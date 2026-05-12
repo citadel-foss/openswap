@@ -1,5 +1,10 @@
 openswap atomic_file::tests::compat_wallet_lock_is_exclusive_until_its_process_exits
 openswap atomic_file::tests::compat_wallet_lock_survives_atomic_wallet_replacement
+openswap bip324_stream::tests::clean_close_is_connection_closed
+openswap bip324_stream::tests::idle_timeout_leaves_stream_usable
+openswap bip324_stream::tests::oversized_packet_is_refused_before_allocating
+openswap bip324_stream::tests::roundtrip_and_session_binding
+openswap bip324_stream::tests::stalled_handshake_hits_deadline
 openswap blocklist::tests::add_rejects_all_entries_when_any_address_is_invalid
 openswap blocklist::tests::add_update_remove_round_trip
 openswap blocklist::tests::compat_blocklist_header_and_entries_use_one_snapshot
@@ -289,10 +294,6 @@ openswap taker::payment::tests::settlement_outputs_refuse_what_dust_cannot_absor
 openswap taker::payment::tests::settlement_outputs_split_the_budget_and_shave_the_surplus
 openswap taker::payment::tests::swap_feerate_returns_the_configured_rate
 openswap taker::taproot_verification::tests::rejects_wrong_internal_key
-openswap utill::tests::assembled_read_rejects_an_oversized_length
-openswap utill::tests::assembled_read_restores_the_stream_timeout
-openswap utill::tests::assembled_read_stops_a_peer_sending_a_message_slowly
-openswap utill::tests::assembled_read_waits_the_stream_timeout_for_the_first_byte
 openswap utill::tests::capped_fee_steps_down_until_the_output_relays
 openswap utill::tests::compat_atomic_write_creates_private_files
 openswap utill::tests::compat_list_rejects_line_breaks
