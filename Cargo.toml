@@ -56,8 +56,11 @@ flate2 = {version = "1.0.35"}
 tar = {version = "0.4.43"}
 # No `electrs_*` feature: those enable electrsd's `download`, which needs the yanked
 # `zip` 0.6. The tests take the binary from ELECTRS_EXEC; see tests/install_electrs.sh.
-electrsd = "0.28"
+# The crate itself does not build on Windows. Windows tests spawn ELECTRS_EXEC.
 openswap-test-macros = { path = "tests/macros" }
+
+[target.'cfg(unix)'.dev-dependencies]
+electrsd = "0.28"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 rustix = { version = "1.1", features = ["fs", "pty", "termios"] }
