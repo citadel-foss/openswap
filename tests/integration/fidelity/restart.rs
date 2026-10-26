@@ -102,7 +102,7 @@ fn evict_mempool_and_restart_node(
         block_hash.as_str(),
     ];
     args.extend_from_slice(extra_args);
-    let new_bitcoind = spawn_replacement_bitcoind(world.temp_dir().join(".bitcoin"), &args);
+    let new_bitcoind = spawn_replacement_bitcoind(world.bitcoind().workdir(), &args);
 
     // Point the backend at the replacement node.
     let mut restart_config = maker_restart_config(maker);
