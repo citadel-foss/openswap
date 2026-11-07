@@ -1645,6 +1645,17 @@ impl Taker {
             .map(|swapcoin| swapcoin.contract_tx.compute_txid())
             .collect();
         let expected_incoming_swapcoins = incoming_contract_txids.len();
+        #[cfg(feature = "integration-test")]
+        let incoming_contract_txids = {
+            let mut txids = incoming_contract_txids;
+            if self.behavior == TakerBehavior::DeferLastIncomingSweep {
+                if let Some(last) = self.swap_state()?.incoming_swapcoins.last() {
+                    log::warn!("Test behavior: leaving the last incoming swapcoin to recovery");
+                    txids.remove(&last.contract_tx.compute_txid());
+                }
+            }
+            txids
+        };
         let chain = self.backend.connect()?;
         let swept = Wallet::sweep_incoming_swapcoins(
             &self.wallet,
@@ -4215,6 +4226,10 @@ pub enum TakerBehavior {
     /// idle timeout. The route heartbeat must keep that last maker live after
     /// the earlier makers have completed.
     StallBeforeLastHandover,
+    /// Leave the last incoming coin out of the post-finalization sweep, as a
+    /// contract a reorg put back in the mempool would be: the swap fails with
+    /// the other coins swept, and recovery must claim the last one.
+    DeferLastIncomingSweep,
     /// Skew one funding split a sat below the contract floor while keeping the
     /// count and total exact (maker per-contract floor rejection tests).
     SkewSplitBelowFloor,

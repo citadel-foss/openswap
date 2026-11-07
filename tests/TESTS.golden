@@ -444,6 +444,7 @@ openswap wallet::api::mempool_deferral_tests::mempool_contract_is_swept_on_a_lat
 openswap wallet::api::mempool_deferral_tests::mempool_incoming_holds_the_matured_refund
 openswap wallet::api::mempool_deferral_tests::outbids_needs_the_full_increment
 openswap wallet::api::mempool_deferral_tests::pending_tx_is_not_replaced_without_a_stored_address
+openswap wallet::api::mempool_deferral_tests::readded_coin_keeps_its_pending_sweep
 openswap wallet::api::mempool_deferral_tests::seen_funding_is_saved_even_when_another_lookup_fails
 openswap wallet::api::mempool_deferral_tests::stuck_recovery_is_replaced_when_fees_rise
 openswap wallet::api::mempool_deferral_tests::stuck_recovery_stays_when_a_replacement_is_not_due
@@ -944,6 +945,9 @@ openswap::integration recovery::maker_abort::legacy_drop_at_proof_of_funding
 openswap::integration recovery::maker_abort::taproot_drop_after_sweep
 openswap::integration recovery::maker_abort::taproot_drop_at_contract_sigs_exchange
 openswap::integration recovery::maker_abort::taproot_drop_at_private_key_handover
+openswap::integration recovery::partial_sweep::legacy_taker_recovers_rest_of_partial_sweep
+openswap::integration recovery::partial_sweep::legacy_taker_recovers_rest_of_partial_sweep_electrum
+openswap::integration recovery::partial_sweep::taproot_taker_recovers_rest_of_partial_sweep
 openswap::integration recovery::refund_fee_bump::core_bumps_a_stuck_taproot_refund
 openswap::integration recovery::refund_fee_bump::electrum_bumps_a_stuck_legacy_refund
 openswap::integration recovery::refund_fee_bump::electrum_bumps_a_stuck_taproot_refund

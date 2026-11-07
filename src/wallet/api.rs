@@ -7666,6 +7666,38 @@ mod mempool_deferral_tests {
         assert!(wallet.read().unwrap().store.incoming_swapcoins.is_empty());
     }
 
+    /// Taker recovery re-adds its in-memory copy of a coin whose sweep is still
+    /// unconfirmed. That copy has no sweep and must not wipe the stored one:
+    /// the next pass still waits on the sent sweep. A Legacy cooperative coin
+    /// that forgot it would build a second, conflicting sweep, then be skipped
+    /// forever once the first one confirms.
+    #[test]
+    fn readded_coin_keeps_its_pending_sweep() {
+        let incoming = incoming_coin();
+        let chain = StubChain::with(&[(&incoming.contract_tx, 50)]);
+        let url = start_electrum_stub(chain.clone());
+        let temp_dir = tempdir().unwrap();
+        let wallet = wallet_with(&temp_dir.path().join("wallet.cbor"), &url, &incoming, None);
+        let backend = electrum(&url);
+        let shutdown = shutdown_after(60);
+
+        let (sent, _) =
+            Wallet::broadcast_incoming_sweeps(&wallet, &backend, &shutdown, None, &mut false)
+                .unwrap();
+        let [(_, _, sweep)] = sent[..] else {
+            panic!("expected one sweep, got {:?}", sent);
+        };
+        chain.lock().unwrap().txs.get_mut(&sweep).unwrap().1 = 0;
+        wallet.write().unwrap().add_incoming_swapcoin(&incoming);
+
+        thread::sleep(SCRIPT_CACHE_TTL);
+        let (resent, _) =
+            Wallet::broadcast_incoming_sweeps(&wallet, &backend, &shutdown, None, &mut false)
+                .unwrap();
+        assert_eq!(resent, sent);
+        assert_eq!(chain.lock().unwrap().broadcast, vec![sweep]);
+    }
+
     /// Txs one recovery pass broadcasts for a swap whose outgoing timelock has
     /// matured, with the incoming contract at `incoming_height` (`None`: never
     /// broadcast).
