@@ -806,9 +806,17 @@ impl Wallet {
         // Use contract txid as key to ensure each swapcoin has a unique entry,
         // even when multiple incoming swapcoins share the same swap_id.
         let key = coin.contract_tx.compute_txid().to_string();
-        self.store
-            .incoming_swapcoins
-            .insert(key.clone(), coin.clone());
+        let mut coin = coin.clone();
+        // A stale copy re-inserted must not forget a sweep already sent: a
+        // second sweep would conflict with it.
+        if coin.spending_tx.is_none() {
+            coin.spending_tx = self
+                .store
+                .incoming_swapcoins
+                .get(&key)
+                .and_then(|stored| stored.spending_tx.clone());
+        }
+        self.store.incoming_swapcoins.insert(key.clone(), coin);
         log::info!(
             "Added incoming swapcoin to wallet store: {} (total: {})",
             key,

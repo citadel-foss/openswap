@@ -1673,6 +1673,13 @@ impl Taker {
                 expected_incoming_swapcoins
             ));
             self.emit_failure_report(&initial_utxos, swap_start_time, &err);
+            // Recovery re-adds the swap's coins from memory. A swept coin left
+            // the wallet once its sweep confirmed; brought back, a Legacy one
+            // waits on a contract output that is never spent.
+            let resolved: HashSet<_> = swept.resolved.iter().map(|(txid, _)| *txid).collect();
+            self.swap_state_mut()?
+                .incoming_swapcoins
+                .retain(|coin| !resolved.contains(&coin.contract_tx.compute_txid()));
             return Err(err);
         }
 
