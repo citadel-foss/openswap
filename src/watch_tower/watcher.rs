@@ -348,7 +348,7 @@ impl<R: Role> Watcher<R> {
                     }
                 };
                 let mut spent = false;
-                for watch in watches {
+                for mut watch in watches {
                     if self.shutdown.load(Ordering::Relaxed) {
                         return false;
                     }
@@ -360,13 +360,16 @@ impl<R: Role> Watcher<R> {
                     if watch.in_block
                         && !self.confirm_recorded_spend(&outpoint, &watch.script_pubkey)
                     {
-                        let mut cleared = watch.clone();
-                        cleared.spent_tx = None;
-                        cleared.in_block = false;
-                        if let Err(e) = self.registry.upsert_watch(&cleared) {
-                            log::error!("registry lock poisoned, spend not cleared: {e:?}");
+                        // Only the confirmed mark goes, matching `reconcile_watch`.
+                        // The transaction stays: it may carry the only copy of a
+                        // preimage.
+                        watch.in_block = false;
+                        if let Err(e) = self.registry.upsert_watch(&watch) {
+                            log::error!(
+                                "registry lock poisoned, confirmed mark not cleared: {e:?}"
+                            );
                         }
-                        continue;
+                        self.queue_reconcile(outpoint);
                     }
                     // What is on record proves nothing for a watch that may have
                     // missed a spend or its replacement, so ask the server. If
@@ -520,7 +523,9 @@ impl<R: Role> Watcher<R> {
         match self.blockchain.is_confirmed_spend(outpoint, spk) {
             Ok(still_there) => {
                 if !still_there {
-                    log::warn!("recorded spend of {outpoint} is no longer on chain, clearing it");
+                    log::warn!(
+                        "recorded spend of {outpoint} is no longer on chain, clearing its confirmed mark"
+                    );
                 }
                 still_there
             }
@@ -3555,5 +3560,271 @@ pub(crate) mod tests {
             .unwrap()
             .iter()
             .any(|call| call == "getrawmempool"));
+    }
+
+    /// A reorg that returns the funding tx to the mempool must not discard an
+    /// evicted recorded spend: it may hold the maker's only copy of a preimage,
+    /// so watch requests keep and serve it unconfirmed until replaced.
+    #[test]
+    fn watch_request_keeps_spend_when_confirmation_lost_and_funding_in_mempool() {
+        let funding = spend(OutPoint::new(Txid::from_byte_array([9; 32]), 0));
+        let outpoint = OutPoint::new(funding.compute_txid(), 0);
+        let claim = spend(outpoint);
+
+        let node = Arc::new(Mutex::new(Node::default()));
+        {
+            let mut node = node.lock().unwrap();
+            node.mine(Vec::new()); // block 0
+            node.mempool.push(funding.clone());
+        }
+
+        let (url, _calls) = mock_node(&node);
+        let mut watcher = core_watcher(&CoreRpcConfig {
+            url,
+            ..CoreRpcConfig::default()
+        });
+        record_confirmed_spend(&mut watcher, &claim);
+
+        // 1st watch request
+        let first = ask(&mut watcher, outpoint);
+        assert_eq!(answered_spend(first), Some(claim.clone()));
+        assert_eq!(recorded_spend(&watcher, outpoint), Some(claim.clone()));
+        assert!(!is_recorded_confirmed(&watcher, outpoint));
+        assert!(watcher
+            .registry
+            .list_watches()
+            .unwrap()
+            .iter()
+            .any(|w| w.outpoint == outpoint));
+        // The 1st watch request already ran check_blind_watch -> reconcile_watch
+        // and settled with Spend::None, leaving pending_reconcile empty.
+        assert!(watcher.pending_reconcile.is_empty());
+
+        // 2nd watch request
+        let second = ask(&mut watcher, outpoint);
+        assert_eq!(answered_spend(second), Some(claim.clone()));
+        assert_eq!(recorded_spend(&watcher, outpoint), Some(claim.clone()));
+        assert!(!is_recorded_confirmed(&watcher, outpoint));
+        assert!(watcher
+            .registry
+            .list_watches()
+            .unwrap()
+            .iter()
+            .any(|w| w.outpoint == outpoint));
+
+        // And finds a replacement spend once a missed event triggers re-check
+        let mut replacement = spend(outpoint);
+        replacement.lock_time = bitcoin::absolute::LockTime::from_consensus(2);
+        {
+            let mut node = node.lock().unwrap();
+            node.mempool.clear();
+            node.mine(vec![funding.clone()]);
+            node.mine(vec![replacement.clone()]);
+        }
+        watcher.handle_event(WatchEvent::Missed);
+        watcher.retry_pending_work();
+        assert_eq!(
+            recorded_spend(&watcher, outpoint),
+            Some(replacement.clone())
+        );
+        assert!(is_recorded_confirmed(&watcher, outpoint));
+    }
+
+    /// When the funding output is reported unspent in Core's UTXO set, clearing
+    /// `in_block` while retaining `spent_tx` preserves any preimage in the
+    /// previously seen claim instead of returning `NoOutpoint`.
+    #[test]
+    fn watch_request_keeps_spend_when_funding_remined_unspent() {
+        let funding = spend(OutPoint::new(Txid::from_byte_array([9; 32]), 0));
+        let outpoint = OutPoint::new(funding.compute_txid(), 0);
+        let claim = spend(outpoint);
+
+        let node = Arc::new(Mutex::new(Node::default()));
+        {
+            let mut node = node.lock().unwrap();
+            node.mine(Vec::new()); // block 0
+            node.mine(vec![funding.clone()]); // funding is mined on chain
+        }
+
+        let (url, _calls) = mock_core_rpc({
+            let node = node.clone();
+            move |method, params| {
+                let node = node.lock().unwrap();
+                if method == "gettxout" && params[0] == json!(outpoint.txid) {
+                    return Ok(unspent_output(&node));
+                }
+                node.answer(method, params)
+            }
+        });
+        let mut watcher = core_watcher(&CoreRpcConfig {
+            url,
+            ..CoreRpcConfig::default()
+        });
+        record_confirmed_spend(&mut watcher, &claim);
+
+        // 1st watch request: confirm_recorded_spend fails because output is in UTXO set
+        let first = ask(&mut watcher, outpoint);
+        assert_eq!(answered_spend(first), Some(claim.clone()));
+        assert_eq!(recorded_spend(&watcher, outpoint), Some(claim.clone()));
+        assert!(!is_recorded_confirmed(&watcher, outpoint));
+        assert!(watcher
+            .registry
+            .list_watches()
+            .unwrap()
+            .iter()
+            .any(|w| w.outpoint == outpoint));
+
+        // 2nd watch request: still serves the kept spend
+        let second = ask(&mut watcher, outpoint);
+        assert_eq!(answered_spend(second), Some(claim.clone()));
+        assert_eq!(recorded_spend(&watcher, outpoint), Some(claim.clone()));
+        assert!(!is_recorded_confirmed(&watcher, outpoint));
+    }
+
+    /// Queuing reconciliation on confirmation loss lets the watch request discover
+    /// and serve an existing mempool replacement spend right away rather than
+    /// returning the stale claim.
+    #[test]
+    fn watch_request_discovers_replacement_spend_immediately() {
+        let funding = spend(OutPoint::new(Txid::from_byte_array([9; 32]), 0));
+        let outpoint = OutPoint::new(funding.compute_txid(), 0);
+        let claim = spend(outpoint);
+        let mut replacement = spend(outpoint);
+        replacement.lock_time = bitcoin::absolute::LockTime::from_consensus(2);
+
+        let node = Arc::new(Mutex::new(Node::default()));
+        {
+            let mut node = node.lock().unwrap();
+            node.mine(Vec::new()); // block 0
+            node.mempool.push(funding.clone());
+            node.mempool.push(replacement.clone());
+        }
+
+        let (url, _calls) = mock_node(&node);
+        let mut watcher = core_watcher(&CoreRpcConfig {
+            url,
+            ..CoreRpcConfig::default()
+        });
+        record_confirmed_spend(&mut watcher, &claim);
+
+        // Watch request arrives when replacement spend is already in mempool.
+        // It should answer with the replacement spend immediately.
+        let answer = ask(&mut watcher, outpoint);
+        assert_eq!(answered_spend(answer), Some(replacement.clone()));
+        assert_eq!(
+            recorded_spend(&watcher, outpoint),
+            Some(replacement.clone())
+        );
+        assert!(!is_recorded_confirmed(&watcher, outpoint));
+    }
+
+    /// Electrum watcher: when an outpoint's spend was recorded as confirmed, if a reorg
+    /// loses its confirmation, the watch request must keep the recorded spend, clear in_block,
+    /// and answer with the kept spend rather than NoOutpoint.
+    #[test]
+    fn electrum_watch_request_keeps_spend_when_confirmation_lost() {
+        let outpoint = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+        let claim = spend(outpoint);
+        let spk = contract_script(1);
+        let node = Arc::new(Mutex::new(ElectrumNode::default()));
+        let (mut watcher, _calls) = electrum_watcher(&node);
+        watcher
+            .registry
+            .upsert_watch(&WatchRequest {
+                outpoint,
+                script_pubkey: spk.clone(),
+                in_block: true,
+                spent_tx: Some(claim.clone()),
+            })
+            .unwrap();
+
+        // 1st watch request
+        let first = ask(&mut watcher, outpoint);
+        assert_eq!(answered_spend(first), Some(claim.clone()));
+        assert_eq!(recorded_spend(&watcher, outpoint), Some(claim.clone()));
+        assert!(!is_recorded_confirmed(&watcher, outpoint));
+        assert!(watcher
+            .registry
+            .list_watches()
+            .unwrap()
+            .iter()
+            .any(|w| w.outpoint == outpoint));
+
+        // 2nd watch request
+        let second = ask(&mut watcher, outpoint);
+        assert_eq!(answered_spend(second), Some(claim.clone()));
+        assert_eq!(recorded_spend(&watcher, outpoint), Some(claim.clone()));
+        assert!(!is_recorded_confirmed(&watcher, outpoint));
+    }
+
+    /// When a reorg leaves the funding tx only in the stale txindex (header
+    /// confirmations: -1), retaining `spent_tx` preserves any preimage on record
+    /// so watch requests still serve it unconfirmed.
+    #[test]
+    fn watch_request_keeps_spend_when_funding_in_stale_index() {
+        let funding = spend(OutPoint::new(Txid::from_byte_array([9; 32]), 0));
+        let outpoint = OutPoint::new(funding.compute_txid(), 0);
+        let claim = spend(outpoint);
+        let stale_block = BlockHash::from_byte_array([0xee; 32]);
+
+        let node = Arc::new(Mutex::new(Node::default()));
+        {
+            let mut node = node.lock().unwrap();
+            node.mine(Vec::new()); // block 0
+            node.reorged_out.push(funding.clone());
+        }
+
+        let (url, _calls) = mock_core_rpc({
+            let node = node.clone();
+            move |method, params| {
+                let node = node.lock().unwrap();
+                if method == "getblockheader" && params[0] == json!(stale_block) {
+                    return Ok(json!({
+                        "hash": stale_block,
+                        "confirmations": -1,
+                        "height": 1,
+                        "version": 1,
+                        "merkleroot": "00".repeat(32),
+                        "time": 0,
+                        "mediantime": 0,
+                        "nonce": 0,
+                        "bits": "207fffff",
+                        "difficulty": 1.0,
+                        "chainwork": "00",
+                        "nTx": 1,
+                    }));
+                }
+                node.answer(method, params)
+            }
+        });
+        let mut watcher = core_watcher(&CoreRpcConfig {
+            url,
+            ..CoreRpcConfig::default()
+        });
+        record_confirmed_spend(&mut watcher, &claim);
+
+        // 1st watch request
+        let first = ask(&mut watcher, outpoint);
+        assert_eq!(answered_spend(first), Some(claim.clone()));
+        assert_eq!(recorded_spend(&watcher, outpoint), Some(claim.clone()));
+        assert!(!is_recorded_confirmed(&watcher, outpoint));
+        assert!(watcher
+            .registry
+            .list_watches()
+            .unwrap()
+            .iter()
+            .any(|w| w.outpoint == outpoint));
+
+        // 2nd watch request
+        let second = ask(&mut watcher, outpoint);
+        assert_eq!(answered_spend(second), Some(claim.clone()));
+        assert_eq!(recorded_spend(&watcher, outpoint), Some(claim.clone()));
+        assert!(!is_recorded_confirmed(&watcher, outpoint));
+        assert!(watcher
+            .registry
+            .list_watches()
+            .unwrap()
+            .iter()
+            .any(|w| w.outpoint == outpoint));
     }
 }
