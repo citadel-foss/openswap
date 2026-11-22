@@ -252,6 +252,7 @@ openswap taker::lightning_swap::tests::possibly_sent_second_hop_claim_is_rebroad
 openswap taker::lightning_swap::tests::record_is_kept_until_its_spend_is_deep_enough
 openswap taker::lightning_swap::tests::record_removal_survives_a_failed_save
 openswap taker::lightning_swap::tests::recovery_pass_without_a_tip_does_nothing
+openswap taker::lightning_swap::tests::recovery_returns_when_the_backend_is_down_at_the_final_sync
 openswap taker::lightning_swap::tests::refused_payment_drops_the_swap_record_only_when_nothing_was_sent
 openswap taker::lightning_swap::tests::resolved_first_hop_drops_second_hop_without_asking_the_maker
 openswap taker::lightning_swap::tests::resumed_first_claim_is_withheld_when_the_final_lookup_fails
