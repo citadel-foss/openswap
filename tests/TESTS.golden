@@ -830,6 +830,7 @@ openswap watch_tower::watcher::tests::core_height_failure_queues_and_retries_blo
 openswap watch_tower::watcher::tests::core_retry_removes_block_orphaned_by_reorg
 openswap watch_tower::watcher::tests::dead_connection_answers_unknown_until_recovered
 openswap watch_tower::watcher::tests::electrum_recovery_keeps_a_confirmed_spend
+openswap watch_tower::watcher::tests::electrum_watch_request_keeps_spend_when_confirmation_lost
 openswap watch_tower::watcher::tests::failed_check_of_an_unsubscribed_watch_is_unknown_and_retried
 openswap watch_tower::watcher::tests::failed_core_recheck_answers_unknown_but_keeps_a_recorded_spend
 openswap watch_tower::watcher::tests::failed_reconcile_stays_queued_and_retries
@@ -865,6 +866,10 @@ openswap watch_tower::watcher::tests::unwatching_a_re_registered_armed_watch_rel
 openswap watch_tower::watcher::tests::unwatching_an_armed_watch_releases_it_while_another_waits
 openswap watch_tower::watcher::tests::unwatching_one_of_two_refused_watches_keeps_the_backoff
 openswap watch_tower::watcher::tests::watch_asks_the_server_until_a_reconnect_is_replayed
+openswap watch_tower::watcher::tests::watch_request_discovers_replacement_spend_immediately
+openswap watch_tower::watcher::tests::watch_request_keeps_spend_when_confirmation_lost_and_funding_in_mempool
+openswap watch_tower::watcher::tests::watch_request_keeps_spend_when_funding_in_stale_index
+openswap watch_tower::watcher::tests::watch_request_keeps_spend_when_funding_remined_unspent
 openswap watch_tower::watcher::tests::watch_requests_do_not_recycle_a_refusing_connection
 openswap watch_tower::watcher::tests::watch_stays_queued_while_core_cannot_find_the_funding_tx
 openswap watch_tower::watcher::tests::watches_recover_after_an_outage
