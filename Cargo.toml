@@ -87,3 +87,16 @@ required-features = ["lightning"]
 [[example]]
 name = "ln_swap_out"
 required-features = ["lightning"]
+
+# Patched `ldk-server`: upstream cannot set a hold invoice's
+# `min_final_cltv_expiry_delta`, which a swap-out maker needs — it only learns
+# the preimage from the taker's on-chain claim, long after a payment-sized
+# delta would have failed the HTLC back. The branch adds that field and
+# carries upstream ldk-node PR #1137 cherry-picked onto the rev this release
+# already pins. Drop this once the field lands upstream.
+#
+# `ldk-server-client` pulls in only `ldk-server-grpc`, which is where the
+# proto change lives, so this rev builds openswap on its own; the ldk-node
+# cherry-pick is needed only to build the sidecar binary a maker runs.
+[patch."https://github.com/lightningdevkit/ldk-server"]
+ldk-server-client = { git = "https://github.com/citadel-foss/ldk-server", rev = "702aeba727c41fe62488084ebfb7bdf86d913dc9" }

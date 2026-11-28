@@ -487,6 +487,32 @@ pub struct LnMakerSwapRecord {
     /// Older records lack it. This field does not authorize financial actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_deadline: Option<u32>,
+    /// Swap-out only: the authorization secret committed in the HTLC's claim
+    /// branch.
+    ///
+    /// Persisted before the funding is broadcast. It is the only copy: the
+    /// taker cannot claim without it, so losing it would strand the swap
+    /// until the refund matures, and a restart must be able to answer a
+    /// reconnecting taker's authorization request with the *same* secret the
+    /// script commits to.
+    #[serde(default)]
+    pub auth_secret: Option<[u8; 32]>,
+    /// Swap-out only: the height at which the authorization secret was
+    /// released, if it has been.
+    ///
+    /// Once released the taker can claim at any time, so the refund path
+    /// must not assume the output is still exclusively the maker's.
+    #[serde(default)]
+    pub authorized_height: Option<u32>,
+    /// Swap-out only: the block height by which the held Lightning payment
+    /// must be settled, as the node reported when the payment arrived.
+    ///
+    /// Persisted because the authorization decision needs it, and it is
+    /// delivered once, in an at-most-once event: a maker that restarted
+    /// between funding and authorizing would otherwise have no way to tell
+    /// whether releasing the secret is still safe.
+    #[serde(default)]
+    pub hold_claim_deadline: Option<u32>,
 }
 
 /// Redacted like [`LnPendingSwap`]: `Wallet` formats its store.
@@ -533,6 +559,14 @@ pub struct LnPendingSwap {
     pub outpoint: Option<OutPoint>,
     /// The HTLC funding value, once known.
     pub value: Option<bitcoin::Amount>,
+    /// Swap-out only: the maker's authorization secret, once it has been
+    /// released.
+    ///
+    /// The claim branch needs it alongside the preimage, so recovery cannot
+    /// rebuild a claim without it. `None` means the maker has not authorized
+    /// the claim yet, and the swap can only end in the maker's refund.
+    #[serde(default)]
+    pub auth_secret: Option<[u8; 32]>,
 }
 
 /// Redacted: the preimage is the secret the whole swap turns on, and
@@ -570,6 +604,14 @@ impl Requires for LnMakerSwapRecord {
             funding_value: _,
             funding_height: _,
             claim_deadline: _,
+            // The authorization secret does not need a requirement name of
+            // its own. A record written before it existed reads as `None`
+            // and still refunds correctly, because the record carries its own
+            // redeemscript: the secret's absence *is* the signal that the
+            // swap used the older claim-on-preimage-alone script.
+            auth_secret: _,
+            authorized_height: _,
+            hold_claim_deadline: _,
         } = self;
         out.insert(match direction {
             LnMakerDirection::SwapIn => "ln-swap-in",
@@ -595,6 +637,9 @@ impl Requires for LnPendingSwap {
             privkey: _,
             outpoint: _,
             value: _,
+            // See the note on `LnMakerSwapRecord`: absence distinguishes the
+            // older construction rather than needing its own requirement.
+            auth_secret: _,
         } = self;
         out.insert(if *is_swap_in {
             "ln-swap-in"
@@ -1189,6 +1234,7 @@ pub(crate) mod compat_support {
                     privkey: mine,
                     outpoint: Some(point),
                     value: Some(Amount::from_sat(100_000)),
+                    auth_secret: None,
                 },
             );
         }
@@ -1220,6 +1266,9 @@ pub(crate) mod compat_support {
                     funding_value: Some(Amount::from_sat(101_000)),
                     funding_height: Some(125),
                     claim_deadline: None,
+                    auth_secret: None,
+                    authorized_height: None,
+                    hold_claim_deadline: None,
                 },
             );
         }
@@ -1994,6 +2043,9 @@ mod tests {
                     funding_value: Some(Amount::from_sat(50_000)),
                     funding_height: Some(43),
                     claim_deadline: None,
+                    auth_secret: None,
+                    authorized_height: None,
+                    hold_claim_deadline: None,
                 };
                 let mut names = BTreeSet::new();
                 record.requires(&mut names);
@@ -2007,6 +2059,7 @@ mod tests {
                     privkey: SecretKey::from_slice(&[9; 32]).unwrap(),
                     outpoint: Some(cache_entry(0).0),
                     value: Some(Amount::from_sat(50_000)),
+                    auth_secret: None,
                 };
                 let mut pending_names = BTreeSet::new();
                 pending.requires(&mut pending_names);
@@ -2748,6 +2801,9 @@ mod tests {
             funding_value: None,
             funding_height: None,
             claim_deadline: None,
+            auth_secret: None,
+            authorized_height: None,
+            hold_claim_deadline: None,
         };
         let debug = format!("{record:?}");
         assert!(debug.contains("preimage: Some(\"<redacted>\")"));

@@ -224,13 +224,28 @@ Lightning swap state lives in your wallet file. A build without the `lightning` 
 
 ## Current limitations
 
-- Makers do not accept new swap-outs for now, so `ln-swap-out` and
-  `ln-swap-routed` (whose second hop is a swap-out) are refused before you pay
-  or fund anything. A maker cannot yet make sure the held Lightning payment
-  stays collectible if its on-chain funding confirms late, which could cost it
-  the swap amount ([#1239](https://github.com/citadel-foss/openswap/issues/1239)).
-  Swap-outs already in progress still complete or refund as before. Swap-in is
-  unaffected.
+- Every swap direction is exercised only against `MockLightningBackend`. The
+  mock shares a ledger between its nodes and emits real signed bolt11, so the
+  protocol and verification code run for real, but no automated test drives
+  `LdkServerBackend` against a live node. Treat the suite as covering the
+  swap logic, not the sidecar integration.
+
+  The construction that could cost a maker the swap amount on late funding
+  ([#1239](https://github.com/citadel-foss/openswap/issues/1239)) is fixed,
+  and makers admit swap-outs again: a swap-out HTLC's claim branch now
+  requires a maker authorization secret alongside the preimage, and the maker
+  releases it only once the funding is confirmed on the active chain and the
+  held payment can still be settled. `swap_out_claim_without_authorization_is_rejected`
+  executes the script on-chain, so bitcoind, not a unit test, is what rejects
+  an unauthorized claim.
+- Swap-out needs a maker whose `ldk-server` can set a hold invoice's
+  `min_final_cltv_expiry_delta`. A maker settles only after reading the
+  preimage from the taker's on-chain claim, which cannot happen until the
+  funding confirms; a stock sidecar's few-block hold window is far too narrow,
+  and the maker refuses the swap rather than risk it. Upstream `ldk-node` has
+  the capability (PR #1137) but `ldk-server` does not expose it yet, so a
+  maker offering swap-out runs a patched sidecar. Swap-in and the taker side
+  are unaffected: a taker only pays the invoice.
 - Requires an external `ldk-server` sidecar; there is no embedded node.
 - The `ldk-server` dependency is pinned to a specific upstream commit, so build
   it from the matching revision.

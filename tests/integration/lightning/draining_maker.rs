@@ -11,10 +11,7 @@ use bitcoin::{
 };
 use openswap::{
     lightning::{InvoiceParams, LightningBackend, MockLightningBackend, Preimage},
-    maker::{
-        handlers::{handle_message, ConnectionState, Maker as _},
-        lightning_handlers::ADMIT_NEW_SWAP_OUTS,
-    },
+    maker::handlers::{handle_message, ConnectionState, Maker as _},
     protocol::{
         common_messages::{Hello, MakerToTakerMessage, TakerToMakerMessage},
         lightning_messages::{
@@ -74,6 +71,7 @@ fn swap_in_request(amount: Amount, preimage: Preimage) -> LightningTakerMessage 
                 amount_msat: Some(amount.to_sat() * 1000),
                 description: "swap-in".to_string(),
                 expiry_secs: 3600,
+                min_final_cltv_expiry_delta: None,
             },
         )
         .unwrap();
@@ -111,9 +109,11 @@ fn swap_out_request(amount: Amount, preimage: Preimage) -> LightningTakerMessage
     setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
 )]
 fn a_draining_maker_refuses_new_lightning_swaps(world: &mut World) {
-    // Swap-out admission is closed by default (#1242). Open it, so the drain
-    // is what refuses the swap-out below.
-    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
+    // #1257 opened swap-out admission here, because #1242 closed it by
+    // default and the swap-out below was refused for that reason rather than
+    // by the drain. The blanket gate is gone now that the construction it
+    // stood in for is fixed, so the drain is what refuses the swap-out again
+    // and there is nothing to open.
     let maker = world.makers()[0].inner().clone();
     let amount = Amount::from_sat(40_000);
 

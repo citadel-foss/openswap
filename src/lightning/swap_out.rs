@@ -46,7 +46,7 @@
 use std::sync::Arc;
 
 use bitcoin::{
-    hashes::sha256,
+    hashes::{sha256, Hash as _},
     secp256k1::{
         rand::{rngs::OsRng, RngCore},
         SecretKey,
@@ -54,13 +54,40 @@ use bitcoin::{
     Amount, OutPoint, PublicKey, ScriptBuf, Transaction, TxOut,
 };
 
-use crate::utill::generate_keypair;
+use crate::{protocol::Hash160, utill::generate_keypair};
 
 use super::{
     backend::LightningBackend,
     swap::{HtlcFunded, SwapError, SwapHtlc},
     types::{LnEvent, PaymentId, Preimage},
 };
+
+/// Blocks a swap-out hold invoice asks to hold the payment for.
+///
+/// The maker only learns `P` from the taker's on-chain claim, so the hold
+/// must survive the funding confirming, the claim confirming, and the
+/// settlement after it. It is a fixed budget rather than `locktime` plus a
+/// margin: the taker caps its route's total CLTV at `locktime` minus
+/// [`ROUTE_CLTV_MARGIN`](super::swap::ROUTE_CLTV_MARGIN) so a payment cannot
+/// outlive the on-chain window, and a delta above `locktime` could never fit
+/// under that cap — the two would be unsatisfiable together for every
+/// locktime. What keeps the maker safe is not a long hold but withholding
+/// the authorization secret until the funding is confirmed and the hold can
+/// still be settled.
+///
+/// Matches the maker server's `hold_cltv_delta` at one confirmation.
+const SWAP_OUT_HOLD_CLTV_DELTA: u16 = 43;
+
+/// The smallest `min_final_cltv_expiry_delta` LDK will build an invoice for.
+///
+/// `ChannelManager::create_bolt11_invoice` refuses a delta where
+/// `delta + 3 < MIN_FINAL_CLTV_EXPIRY_DELTA`, and that constant is
+/// `HTLC_FAIL_BACK_BUFFER + 3 = CLTV_CLAIM_BUFFER + LATENCY_GRACE_PERIOD_BLOCKS + 3`,
+/// which works out to 42 — so the floor on what we may ask for is 39. A short
+/// locktime plus [`SWAP_OUT_HOLD_SLACK`] can land under it, and the sidecar
+/// reports that only as "Failed to create invoice", so clamp here where the
+/// reason is visible.
+const LDK_MIN_FINAL_CLTV_EXPIRY_DELTA: u16 = 39;
 
 /// Economic and timing terms of a swap-out.
 ///
@@ -106,6 +133,10 @@ pub struct SwapOutAccept {
     pub payment_hash: sha256::Hash,
     /// Maker pubkey for the timelock (refund) branch of the HTLC script.
     pub maker_timelock_pubkey: PublicKey,
+    /// `hash160` of the maker's authorization secret, committed in the claim
+    /// branch. The taker needs it to derive the script, but cannot claim
+    /// until the maker reveals the secret itself.
+    pub auth_hashvalue: Hash160,
     /// Agreed refund locktime (echo of the requested terms).
     pub locktime: u16,
     /// Agreed confirmation requirement (echo of the requested terms).
@@ -122,6 +153,7 @@ pub struct SwapOutTaker {
     hashlock_privkey: SecretKey,
     invoice: Option<String>,
     htlc: Option<SwapHtlc>,
+    auth_hashvalue: Option<Hash160>,
 }
 
 impl SwapOutTaker {
@@ -141,6 +173,7 @@ impl SwapOutTaker {
             hashlock_privkey,
             invoice: None,
             htlc: None,
+            auth_hashvalue: None,
         }
     }
 
@@ -194,12 +227,14 @@ impl SwapOutTaker {
                 accept.locktime, accept.min_confirmations
             )));
         }
-        self.htlc = Some(SwapHtlc::new(
+        self.htlc = Some(SwapHtlc::new_swap_out(
             &self.hashlock_pubkey,
             &accept.maker_timelock_pubkey,
             &self.payment_hash,
+            &accept.auth_hashvalue,
             accept.locktime,
         ));
+        self.auth_hashvalue = Some(accept.auth_hashvalue);
         self.invoice = Some(accept.invoice.clone());
         Ok(self.htlc.as_ref().expect("just set"))
     }
@@ -256,21 +291,37 @@ impl SwapOutTaker {
 
     /// Builds the signed claim transaction sweeping the HTLC through the
     /// hashlock branch. Broadcasting it publishes the preimage on-chain.
+    /// Builds the signed claim transaction sweeping the HTLC through the
+    /// hashlock branch, using the maker's released authorization secret.
+    ///
+    /// Fails if `auth_secret` does not match the commitment the HTLC was
+    /// built from: a wrong secret would yield a claim the script rejects, and
+    /// that would only surface as a failed broadcast.
     pub fn claim_tx(
         &self,
         outpoint: OutPoint,
         input_value: Amount,
+        auth_secret: &[u8; 32],
         destination: ScriptBuf,
     ) -> Result<Transaction, SwapError> {
         let htlc = self
             .htlc
             .as_ref()
             .ok_or(SwapError::NotReady("claim_tx before on_accept"))?;
-        htlc.create_hashlock_spend(
+        let expected = self
+            .auth_hashvalue
+            .ok_or(SwapError::NotReady("claim_tx before on_accept"))?;
+        if Hash160::hash(auth_secret) != expected {
+            return Err(SwapError::Validation(
+                "authorization secret does not match the hash the HTLC commits to".to_string(),
+            ));
+        }
+        htlc.create_authorized_hashlock_spend(
             outpoint,
             input_value,
             &self.hashlock_privkey,
             &self.preimage,
+            auth_secret,
             destination,
         )
     }
@@ -284,6 +335,9 @@ pub struct SwapOutMaker {
     timelock_privkey: SecretKey,
     request: Option<SwapOutRequest>,
     htlc: Option<SwapHtlc>,
+    /// The claim branch's authorization secret, released only once the maker
+    /// is satisfied the swap can still complete.
+    auth_secret: Option<[u8; 32]>,
 }
 
 impl SwapOutMaker {
@@ -296,6 +350,7 @@ impl SwapOutMaker {
             timelock_privkey,
             request: None,
             htlc: None,
+            auth_secret: None,
         }
     }
 
@@ -304,25 +359,53 @@ impl SwapOutMaker {
         self.htlc.as_ref()
     }
 
+    /// Releases the claim branch's authorization secret.
+    ///
+    /// A real maker calls this only once the funding is confirmed on the
+    /// active chain and the held payment can still be settled after a claim;
+    /// the decision itself lives in the maker server, not here. Until it is
+    /// called the taker cannot satisfy the claim branch at all, which is what
+    /// keeps a late-confirming funding output from being claimable after the
+    /// held payment has failed back.
+    pub fn authorize(&self) -> Result<[u8; 32], SwapError> {
+        self.auth_secret
+            .ok_or(SwapError::NotReady("authorize before accept"))
+    }
+
     /// Accepts a swap request: creates the hold invoice for the taker's hash
     /// (over `amount + maker_fee`) and builds the HTLC from the agreed
     /// parameters. The maker never sees the preimage at this point.
     pub fn accept(&mut self, request: SwapOutRequest) -> Result<SwapOutAccept, SwapError> {
+        let mut auth_secret = [0u8; 32];
+        bitcoin::secp256k1::rand::RngCore::fill_bytes(
+            &mut bitcoin::secp256k1::rand::thread_rng(),
+            &mut auth_secret,
+        );
+        let auth_hashvalue = Hash160::hash(&auth_secret);
+        self.auth_secret = Some(auth_secret);
         let invoice = self.ln.create_hold_invoice(
             request.payment_hash,
             super::types::InvoiceParams {
                 amount_msat: Some(request.params.invoice_amount().to_sat() * 1000),
                 description: "swap-out".to_string(),
                 expiry_secs: 3600,
+                // The hold has to outlast our funding confirming, the taker's
+                // claim confirming, and our settling on top of that: we only
+                // learn `P` from that claim.
+                min_final_cltv_expiry_delta: Some(
+                    SWAP_OUT_HOLD_CLTV_DELTA.max(LDK_MIN_FINAL_CLTV_EXPIRY_DELTA),
+                ),
             },
         )?;
-        self.htlc = Some(SwapHtlc::new(
+        self.htlc = Some(SwapHtlc::new_swap_out(
             &request.taker_hashlock_pubkey,
             &self.timelock_pubkey,
             &request.payment_hash,
+            &auth_hashvalue,
             request.params.locktime,
         ));
         let accept = SwapOutAccept {
+            auth_hashvalue,
             invoice: invoice.invoice,
             payment_hash: request.payment_hash,
             maker_timelock_pubkey: self.timelock_pubkey,
@@ -463,14 +546,27 @@ mod tests {
         taker.pay_invoice().unwrap();
         assert!(maker.try_await_payment().unwrap());
 
+        let auth_secret = maker.authorize().unwrap();
         let claim = taker
             .claim_tx(
                 OutPoint::default(),
                 Amount::from_sat(50_000),
+                &auth_secret,
                 ScriptBuf::new(),
             )
             .unwrap();
         let learned = maker.settle_from_spend(&claim).unwrap();
+
+        // A secret that does not match the commitment is refused up front,
+        // rather than producing a claim the script would reject.
+        assert!(taker
+            .claim_tx(
+                OutPoint::default(),
+                Amount::from_sat(50_000),
+                &[0xEEu8; 32],
+                ScriptBuf::new(),
+            )
+            .is_err());
         assert_eq!(learned, taker.preimage());
 
         // A refund spend carries no preimage and must be rejected.
