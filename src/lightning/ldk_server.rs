@@ -372,6 +372,7 @@ impl LightningBackend for LdkServerBackend {
         params: InvoiceParams,
     ) -> Result<Bolt11Invoice, LightningError> {
         let request = proto_api::Bolt11ReceiveForHashRequest {
+            min_final_cltv_expiry_delta: params.min_final_cltv_expiry_delta.map(u32::from),
             amount_msat: params.amount_msat,
             description: Some(invoice_description(params.description)),
             expiry_secs: params.expiry_secs,

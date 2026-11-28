@@ -341,6 +341,7 @@ pub(super) fn generate(release: &Path) {
                 invoice,
                 fee: Amount::from_sat(100),
                 maker_timelock_pubkey: next_pubkey,
+                auth_hashvalue: Some(crate::protocol::Hash160::hash(&[5u8; 32])),
                 locktime: 144,
                 min_confirmations: 1,
             }),

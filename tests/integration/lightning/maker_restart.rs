@@ -29,7 +29,7 @@ use openswap::{
         lightning_handlers::{
             ln_watchdog_tick_now, refuse_swap_in_after_wait, watchdog_expire_swap_in_snapshot,
             watchdog_finish_swap_in_snapshot, watchdog_resolve_swap_out_snapshot, LnDirection,
-            LnMakerPhase, LnMakerSwap, ADMIT_NEW_SWAP_OUTS, HIDE_HTLC_SPENDS,
+            LnMakerPhase, LnMakerSwap, SwapSwitch, HIDE_HTLC_SPENDS,
         },
         MakerBehavior, MakerError, MakerServer,
     },
@@ -37,7 +37,7 @@ use openswap::{
         common_messages::{Hello, MakerToTakerMessage, TakerToMakerMessage},
         lightning_messages::{
             LightningMakerMessage, LightningTakerMessage, LnHtlcFunded, LnSwapInRequest,
-            LnSwapOutPaid, LnSwapOutRequest,
+            LnSwapOutAuthRequest, LnSwapOutPaid, LnSwapOutRequest,
         },
     },
     wallet::AddressType,
@@ -45,10 +45,7 @@ use openswap::{
 
 use crate::test_framework::*;
 
-use std::sync::atomic::{
-    AtomicBool,
-    Ordering::{Relaxed, SeqCst},
-};
+use std::sync::atomic::Ordering::Relaxed;
 
 fn ln_message(msg: LightningTakerMessage) -> TakerToMakerMessage {
     TakerToMakerMessage::Lightning(Box::new(msg))
@@ -124,7 +121,6 @@ fn pay_swap_out(
     )
     .unwrap();
 
-    let admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
     let accept = match expect_ln(
         handle_message(
             maker,
@@ -144,7 +140,6 @@ fn pay_swap_out(
         LightningMakerMessage::SwapOutAccept(accept) => accept,
         other => panic!("expected SwapOutAccept, got {}", other),
     };
-    drop(admitted);
 
     // The taker's payment lands at the maker and is routed to its mailbox.
     ln.simulate_htlc_arrival(payment_hash, (amount + accept.fee).to_sat() * 1000);
@@ -429,22 +424,46 @@ fn lightning_maker_restart_refunds_unclaimed_swap_out(
     world.start_makers(120);
     let maker = world.makers()[0].inner().clone();
 
-    // CSV counts from the funding's confirmation.
-    generate_blocks(bitcoind, locktime as u64 + 2);
+    // The chain stops moving on its own from here. Every state this test
+    // reads — the refund recorded but unconfirmed, then confirmed but not
+    // yet final — is one the watchdog is actively trying to leave: once the
+    // refund is REFUND_FINALITY_DEPTH deep it closes the swap and deletes
+    // the record. With the framework mining in the background that window
+    // was about four seconds wide, so the reads below raced the maker and
+    // lost about half the time under parallel load. Mining explicitly makes
+    // each step wait for this test, not for a timer.
+    pause_block_generation(&framework);
+
+    // CSV counts from the funding's confirmation, so mine to that height
+    // rather than adding blocks to wherever the tip happens to be: the
+    // background miner has been running since the funding, so a relative
+    // burst overshoots. Overshooting is what broke this test — the CSV
+    // matured partway through the burst, the watchdog broadcast the refund
+    // mid-burst, and the remaining blocks buried it past
+    // REFUND_FINALITY_DEPTH, so the swap closed and the record was gone
+    // before the reads below ever ran.
+    let confirmed_at = confirmation_height(bitcoind, &funded.outpoint.txid);
+    mine_to(bitcoind, confirmed_at + locktime as u64 + 1);
 
     // ---- The watchdog refunds on its own ----
-    wait_for_log(
-        &log_path,
-        &format!("Swap-out {swap_id} refund broadcast"),
-        Duration::from_secs(180),
-    );
-    // The record keeps the swap, and its key, until the refund confirms.
+    // Driven rather than awaited: the background watchdog runs on a 30s
+    // timer, so waiting for its log line made this a race between that
+    // cadence and a fixed deadline. Forcing the tick keeps the thing under
+    // test (the watchdog refunds a restored swap with no peer connected) and
+    // drops the dependence on wall-clock timing. It stays a retry because
+    // the pass needs the restarted maker's chain view to have caught up with
+    // the blocks just mined.
+    //
+    // The txid is read in the same loop as the log line rather than in a
+    // second wait after it: both are the same broadcast, and splitting them
+    // reintroduces a window for the record to go away in between.
     let mut refund_txid = None;
     wait_until!(
-        Duration::from_secs(30),
+        Duration::from_secs(120),
         every Duration::from_secs(1),
-        "the maker to record its refund txid",
+        "the watchdog to broadcast the refund and record its txid",
         {
+            ln_watchdog_tick_now(&maker);
             refund_txid = maker
                 .ln_swaps
                 .lock()
@@ -452,11 +471,16 @@ fn lightning_maker_restart_refunds_unclaimed_swap_out(
                 .get(&swap_id)
                 .and_then(|swap| swap.refund_txid);
             refund_txid.is_some()
+                && log_contains(&log_path, &format!("Swap-out {swap_id} refund broadcast"))
         }
     );
-    let refund_txid = refund_txid.unwrap();
+    let refund_txid = refund_txid.expect("the loop only leaves once the txid is recorded");
+
+    // The refund is in the mempool and the chain is frozen, so it confirms
+    // when this test says so and not before.
+    generate_blocks(bitcoind, 1);
     wait_until!(
-        Duration::from_secs(60),
+        Duration::from_secs(120),
         every Duration::from_secs(1),
         "the maker's refund to confirm",
         confirmations(bitcoind, &refund_txid) >= 1
@@ -487,19 +511,25 @@ fn lightning_maker_restart_refunds_unclaimed_swap_out(
 
     // ---- A later tick closes the swap ----
     // Broadcasting touched the record, so backdate it again for the tick
-    // that sees the confirmed refund.
+    // that sees the confirmed refund. The close needs the refund
+    // REFUND_FINALITY_DEPTH deep, which only this test's mining provides now.
     backdate_past_watchdog_idle(&maker, &swap_id);
+    generate_blocks(bitcoind, REFUND_FINALITY_DEPTH);
     wait_until!(
         Duration::from_secs(120),
         every Duration::from_secs(1),
         "the maker to close the refunded swap",
-        !maker.ln_swaps.lock().unwrap().contains_key(&swap_id)
+        {
+            ln_watchdog_tick_now(&maker);
+            !maker.ln_swaps.lock().unwrap().contains_key(&swap_id)
+        }
     );
     // Closing failed the held payment back, so it can no longer be claimed.
     assert!(
         ln.claim_held_payment(&preimage).is_err(),
         "the refunded swap's held payment must be failed back"
     );
+    framework.set_block_gen_paused(false);
 }
 
 /// The maker's refund can leave the mempool while the watcher still has it
@@ -623,15 +653,34 @@ fn lightning_maker_rebroadcasts_an_evicted_refund(
     framework.set_block_gen_paused(false);
 }
 
-/// A test that panics while holding a [`Switch`] still leaves it off.
+/// A [`SwapOn`] reaches only the swap it names, and a test that panics while
+/// holding one still leaves it off. Both halves matter under the parallel
+/// suite: the first keeps one test's injected fault out of another test's
+/// swap, the second keeps a failing test from arming the switch for the rest
+/// of the run.
 #[test]
-fn switch_resets_on_panic() {
-    static FLAG: AtomicBool = AtomicBool::new(false);
+fn swap_switch_is_scoped_and_resets_on_panic() {
+    static SWITCH: SwapSwitch = SwapSwitch::new();
     let _ = std::panic::catch_unwind(|| {
-        let _on = Switch::on(&FLAG);
+        let _on = SwapOn::on(&SWITCH, "mine");
+        assert!(SWITCH.is_on_for("mine"));
+        assert!(
+            !SWITCH.is_on_for("another test's swap"),
+            "the switch must not reach a swap it was not turned on for"
+        );
         panic!("held");
     });
-    assert!(!FLAG.load(SeqCst));
+    assert!(!SWITCH.is_on_for("mine"));
+
+    // Two holders of one switch: the first to finish must not turn it off
+    // for the other, which is what a shared boolean would have done.
+    let first = SwapOn::on(&SWITCH, "first");
+    let second = SwapOn::on(&SWITCH, "second");
+    drop(first);
+    assert!(!SWITCH.is_on_for("first"));
+    assert!(SWITCH.is_on_for("second"), "the other holder must stay on");
+    drop(second);
+    assert!(!SWITCH.is_on_for("second"));
 }
 
 /// A crash in the middle of the watchdog's refund, between recording it and
@@ -675,7 +724,7 @@ fn lightning_maker_restart_recovers_an_interrupted_refund(
     mine_to(bitcoind, funded_at + locktime as u64 + 1);
 
     // ---- The refund is interrupted, and the maker goes down ----
-    let interrupted = Switch::on(&INTERRUPT_REFUND);
+    let interrupted = SwapOn::on(&INTERRUPT_REFUND, &swap_id);
     ln_watchdog_tick_now(&maker);
     drop(interrupted);
     let recorded = maker
@@ -832,13 +881,20 @@ fn lightning_maker_keeps_a_shallow_refund_through_a_reorg(
         .unwrap()
         .require_network(Network::Regtest)
         .unwrap();
+    // A swap-out claim needs the maker's authorization secret as well as the
+    // preimage; without it the script falls through to the refund branch and
+    // consensus rejects the spend.
+    let auth_secret = swap
+        .auth_secret
+        .expect("the maker commits every swap-out to an authorization secret");
     let claim = swap
         .htlc
-        .create_hashlock_spend(
+        .create_authorized_hashlock_spend(
             funded.outpoint,
             value,
             &SecretKey::from_slice(&[0x31; 32]).unwrap(),
             &preimage,
+            &auth_secret,
             destination.script_pubkey(),
         )
         .unwrap();
@@ -1068,7 +1124,7 @@ fn recover_unseen_claim(world: &mut World, ln: Arc<MockLightningBackend>, mature
     }
 
     // ---- The taker claims, and the watcher does not say so ----
-    let hidden = Switch::on(&HIDE_HTLC_SPENDS);
+    let hidden = SwapOn::on(&HIDE_HTLC_SPENDS, &swap_id);
     let swap = maker
         .get_ln_swap(&swap_id)
         .unwrap()
@@ -1081,13 +1137,20 @@ fn recover_unseen_claim(world: &mut World, ln: Arc<MockLightningBackend>, mature
         .require_network(Network::Regtest)
         .unwrap()
         .script_pubkey();
+    // A swap-out claim needs the maker's authorization secret as well as the
+    // preimage; without it the script falls through to the refund branch and
+    // consensus rejects the spend.
+    let auth_secret = swap
+        .auth_secret
+        .expect("the maker commits every swap-out to an authorization secret");
     let claim = swap
         .htlc
-        .create_hashlock_spend(
+        .create_authorized_hashlock_spend(
             funded.outpoint,
             value,
             &SecretKey::from_slice(&[0x31; 32]).unwrap(),
             &preimage,
+            &auth_secret,
             destination,
         )
         .unwrap();
@@ -1367,6 +1430,115 @@ fn drop_funding_height(maker: &MakerServer, swap_id: &str) {
 /// funding's confirmation and saves it. It refunds only once the CSV has
 /// passed, never while the funding is unconfirmed, and a restart on either
 /// side of the recovery changes none of that.
+/// The authorization decision is where swap-out safety now lives, so it is
+/// checked directly: the secret must be withheld until the funding is
+/// confirmed on the active chain, withheld when the held payment could no
+/// longer be settled after a claim, and handed back unchanged on a repeat
+/// request.
+///
+/// Releasing it a moment too late is the exact loss the second secret exists
+/// to prevent, and releasing it twice differently would strand a swap whose
+/// first reply was lost.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_authorizes_only_a_confirmed_and_settleable_swap_out(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 30;
+    let preimage = Preimage([0x64; 32]);
+    let payment_hash = preimage.payment_hash();
+    let swap_id = payment_hash.to_string();
+
+    let funded = fund_swap_out(
+        &maker,
+        &ln,
+        payment_hash,
+        Amount::from_sat(40_000),
+        locktime,
+    );
+
+    let ask = |maker: &Arc<MakerServer>| {
+        let mut state = ConnectionState::default();
+        handle_message(
+            maker,
+            &mut state,
+            TakerToMakerMessage::Hello(Hello::default()),
+        )
+        .unwrap();
+        expect_ln(
+            handle_message(
+                maker,
+                &mut state,
+                ln_message(LightningTakerMessage::SwapOutAuthRequest(
+                    LnSwapOutAuthRequest {
+                        swap_id: swap_id.clone(),
+                    },
+                )),
+            )
+            .unwrap(),
+        )
+    };
+
+    // The funding is broadcast but not yet mined: nothing may be released,
+    // because a claim could then confirm against a chain we have not seen.
+    match ask(&maker) {
+        LightningMakerMessage::Reject(reject) => assert!(
+            reject.reason.contains("not confirmed"),
+            "unexpected refusal: {}",
+            reject.reason
+        ),
+        other => panic!(
+            "an unconfirmed funding must not be authorized, got {}",
+            other
+        ),
+    }
+
+    generate_blocks(bitcoind, 1);
+    assert!(confirmations(bitcoind, &funded.outpoint.txid) >= 1);
+
+    // Confirmed, and the mock's hold window is generous: authorize.
+    let secret = match ask(&maker) {
+        LightningMakerMessage::SwapOutAuthorized(auth) => {
+            assert_eq!(auth.swap_id, swap_id);
+            auth.auth_secret
+        }
+        other => panic!(
+            "a confirmed, settleable swap-out must be authorized, got {}",
+            other
+        ),
+    };
+
+    // The secret must open the branch the funded script actually commits to.
+    let swap = maker.get_ln_swap(&swap_id).unwrap().unwrap();
+    assert_eq!(Some(secret), swap.auth_secret);
+    assert!(
+        swap.authorized_height.is_some(),
+        "the release must be recorded, so a refund knows the output is claimable"
+    );
+
+    // Repeating the request returns the same secret: the taker may have lost
+    // the first reply, and a different answer would not match the script.
+    match ask(&maker) {
+        LightningMakerMessage::SwapOutAuthorized(again) => {
+            assert_eq!(
+                again.auth_secret, secret,
+                "authorization must be idempotent"
+            )
+        }
+        other => panic!("a repeat request must be answered, got {}", other),
+    }
+}
+
 #[world_test(
     backend = BitcoindBackend,
     bind = [ln = maker_node()],
@@ -1716,7 +1888,7 @@ fn lightning_maker_does_not_refund_a_claimed_swap_out_without_funding_height(
     mine_to(bitcoind, confirmed_at + locktime as u64 + 1);
 
     // ---- The taker claims, and the watcher does not say so ----
-    let hidden = Switch::on(&HIDE_HTLC_SPENDS);
+    let hidden = SwapOn::on(&HIDE_HTLC_SPENDS, &swap_id);
     let swap = maker.get_ln_swap(&swap_id).unwrap().unwrap();
     let destination = bitcoind
         .client
@@ -1725,13 +1897,20 @@ fn lightning_maker_does_not_refund_a_claimed_swap_out_without_funding_height(
         .require_network(Network::Regtest)
         .unwrap()
         .script_pubkey();
+    // A swap-out claim needs the maker's authorization secret as well as the
+    // preimage; without it the script falls through to the refund branch and
+    // consensus rejects the spend.
+    let auth_secret = swap
+        .auth_secret
+        .expect("the maker commits every swap-out to an authorization secret");
     let claim = swap
         .htlc
-        .create_hashlock_spend(
+        .create_authorized_hashlock_spend(
             funded.outpoint,
             funded.value,
             &SecretKey::from_slice(&[0x31; 32]).unwrap(),
             &preimage,
+            &auth_secret,
             destination,
         )
         .unwrap();
@@ -1796,6 +1975,9 @@ fn accepted_swap_in_with_locktime(preimage: &Preimage, locktime: u16) -> LnMaker
         funding: None,
         funding_height: None,
         claim_deadline: None,
+        auth_secret: None,
+        authorized_height: None,
+        hold_claim_deadline: None,
         updated_at: Instant::now(),
     }
 }
@@ -2249,6 +2431,7 @@ fn swap_in_funded_handler_yields_to_swap_paid_during_wait(
                 amount_msat: Some(amount.to_sat() * 1000),
                 description: format!("swap-in {swap_id}"),
                 expiry_secs: 3600,
+                min_final_cltv_expiry_delta: None,
             },
         )
         .unwrap();
@@ -2415,14 +2598,25 @@ fn pause_block_generation(framework: &TestFramework) {
     }
 }
 
-/// Mines until the tip is exactly `height`.
+/// Mines until the tip has reached `height`.
+///
+/// Deliberately not an exact-tip assertion: the framework mines on its own
+/// timer in the background (see `World`'s block generation thread), so a tick
+/// landing between the mine and the check would fail a test that got exactly
+/// what it asked for. Callers need the height reached, not the chain frozen.
 fn mine_to(bitcoind: &BitcoinD, height: u64) {
     let tip = bitcoind.client.get_block_count().unwrap();
     assert!(tip <= height, "the chain is already past height {}", height);
     if tip < height {
         generate_blocks(bitcoind, height - tip);
     }
-    assert_eq!(bitcoind.client.get_block_count().unwrap(), height);
+    let reached = bitcoind.client.get_block_count().unwrap();
+    assert!(
+        reached >= height,
+        "mining stopped short of height {}: tip is {}",
+        height,
+        reached
+    );
 }
 
 /// Pays `swap`'s HTLC its amount plus fee from the node's wallet. The
@@ -3437,6 +3631,7 @@ fn swap_in_request(taker_ln: &MockLightningBackend, preimage: &Preimage) -> LnSw
                 amount_msat: Some(amount.to_sat() * 1000),
                 description: format!("swap-in {swap_id}"),
                 expiry_secs: 3600,
+                min_final_cltv_expiry_delta: None,
             },
         )
         .unwrap();

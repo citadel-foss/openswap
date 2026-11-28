@@ -67,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         amount_msat: Some(25_000_000), // 25k sats
         description: "coinswap smoke test".to_string(),
         expiry_secs: 600,
+        min_final_cltv_expiry_delta: None,
     })?;
     println!(
         "create_invoice: hash={} invoice={}...",
@@ -87,17 +88,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Preimage(bytes)
     };
     let payment_hash = preimage.payment_hash();
+    // A swap-out maker settles only after reading the preimage off the
+    // taker's on-chain claim, so the hold has to outlast the funding
+    // confirming and the claim after it. Ask for a window that wide and
+    // check the invoice actually commits to it: a backend that silently
+    // ignored the request would hand back an invoice whose HTLC fails back
+    // long before a swap could complete.
+    const HOLD_DELTA: u16 = 43;
     let hold = backend.create_hold_invoice(
         payment_hash,
         InvoiceParams {
             amount_msat: Some(50_000_000),
             description: "coinswap hold invoice".to_string(),
             expiry_secs: 600,
+            min_final_cltv_expiry_delta: Some(HOLD_DELTA),
         },
     )?;
     assert_eq!(
         hold.payment_hash, payment_hash,
         "server must commit to our externally supplied hash"
+    );
+    // Read it back through the same verification the swap code uses, rather
+    // than trusting the backend's word.
+    let verified =
+        openswap::lightning::invoice::verify_invoice(&hold.invoice, &payment_hash, 50_000_000)
+            .expect("hold invoice must verify");
+    println!(
+        "hold invoice min_final_cltv_expiry_delta = {} (asked for {})",
+        verified.min_final_cltv_expiry_delta, HOLD_DELTA
+    );
+    assert!(
+        verified.min_final_cltv_expiry_delta >= u64::from(HOLD_DELTA),
+        "backend ignored the requested hold window: got {}, need at least {}",
+        verified.min_final_cltv_expiry_delta,
+        HOLD_DELTA
     );
     println!(
         "create_hold_invoice: hash={} invoice={}...",

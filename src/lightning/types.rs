@@ -169,6 +169,16 @@ pub struct InvoiceParams {
     pub description: String,
     /// Invoice expiry in seconds.
     pub expiry_secs: u32,
+    /// Blocks the final HTLC must have left when it arrives, or `None` for
+    /// the backend's default.
+    ///
+    /// Only meaningful for a hold invoice, and the reason swap-out needs it:
+    /// the maker settles with a preimage it only learns from the taker's
+    /// on-chain claim, which cannot happen until the funding confirms. A
+    /// payment-sized default fails the HTLC back long before then. Backends
+    /// that cannot set it reject the request rather than quietly issuing an
+    /// invoice with a window too narrow to use.
+    pub min_final_cltv_expiry_delta: Option<u16>,
 }
 
 impl Default for InvoiceParams {
@@ -177,6 +187,7 @@ impl Default for InvoiceParams {
             amount_msat: None,
             description: String::new(),
             expiry_secs: 3600,
+            min_final_cltv_expiry_delta: None,
         }
     }
 }

@@ -24,7 +24,7 @@ use std::{
 };
 
 use bitcoin::{
-    hashes::sha256,
+    hashes::{sha256, Hash as _},
     secp256k1::rand::{rngs::OsRng, RngCore},
     Amount, OutPoint, Txid,
 };
@@ -38,8 +38,10 @@ use crate::{
         features::{choose_pins, unmet_for_flow},
         lightning_messages::{
             LightningMakerMessage, LightningOffer, LightningTakerMessage, LnHtlcFunded,
-            LnSwapInRequest, LnSwapOutClaimed, LnSwapOutPaid, LnSwapOutRequest,
+            LnSwapInRequest, LnSwapOutAuthRequest, LnSwapOutClaimed, LnSwapOutPaid,
+            LnSwapOutRequest,
         },
+        Hash160,
     },
     utill::{
         generate_keypair, read_message_assembled_within, read_message_until, send_message,
@@ -572,6 +574,9 @@ impl Taker {
                     amount_msat: Some(msat(params.amount)?),
                     description: format!("swap-in {swap_id}"),
                     expiry_secs: 3600,
+                    // Swap-in: we generated `P`, so nothing delays our claim
+                    // and the backend's default window is enough.
+                    min_final_cltv_expiry_delta: None,
                 },
             )
             .map_err(|e| general(format!("hold invoice: {e:?}")))?;
@@ -639,6 +644,7 @@ impl Taker {
                 privkey: timelock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
             },
         )?;
         let funding_value = total_with_fee(params.amount, accept.fee)?;
@@ -737,10 +743,22 @@ impl Taker {
         )
         .map_err(|e| general(format!("maker invoice failed verification: {e}")))?;
 
-        let htlc = SwapHtlc::new(
+        // A maker that commits to no authorization secret is offering the
+        // construction where a late-confirming funding output stays
+        // claimable after its held payment has failed back. We do not take
+        // that side of the trade even though it would be ours to profit
+        // from: it is the hole this flow was disabled for.
+        let auth_hashvalue = accept.auth_hashvalue.ok_or_else(|| {
+            general("maker offered a swap-out without an authorization commitment")
+        })?;
+        // The claim branch commits to the maker's authorization secret as
+        // well as our preimage: we cannot spend until the maker publishes it,
+        // which it only does once funding is safely confirmed.
+        let htlc = SwapHtlc::new_swap_out(
             &hashlock_pubkey,
             &accept.maker_timelock_pubkey,
             &payment_hash,
+            &auth_hashvalue,
             locktime,
         );
         self.save_pending_swap(
@@ -753,6 +771,7 @@ impl Taker {
                 privkey: hashlock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
             },
         )?;
 
@@ -811,16 +830,54 @@ impl Taker {
             wallet.save_to_disk()?;
         }
 
+        // The funding is confirmed and verified, so ask the maker to release
+        // the authorization secret. Until it does, the claim branch cannot be
+        // satisfied at all; a refusal means the swap unwinds through our
+        // Lightning refund and the maker's timelock.
+        conn.send(LightningTakerMessage::SwapOutAuthRequest(
+            LnSwapOutAuthRequest {
+                swap_id: swap_id.clone(),
+            },
+        ))?;
+        let auth_secret = match conn.read_ln()? {
+            LightningMakerMessage::SwapOutAuthorized(auth) if auth.swap_id == swap_id => {
+                auth.auth_secret
+            }
+            LightningMakerMessage::Reject(reject) => {
+                return Err(general(format!(
+                    "maker refused to authorize the claim: {}; the held payment will fail \
+                     back and the maker will refund on-chain",
+                    reject.reason
+                )))
+            }
+            other => return Err(general(format!("expected SwapOutAuthorized, got {other}"))),
+        };
+        // Never trust the echo: a wrong secret would build a claim the script
+        // rejects, and we would learn that only from a failed broadcast.
+        if Hash160::hash(&auth_secret) != auth_hashvalue {
+            return Err(general(
+                "maker released a secret that does not match the hash the HTLC commits to",
+            ));
+        }
+        {
+            let mut wallet = self.write_wallet()?;
+            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(&swap_id) {
+                record.auth_secret = Some(auth_secret);
+            }
+            wallet.save_to_disk()?;
+        }
+
         let destination = self
             .write_wallet()?
             .get_next_external_address(AddressType::P2WPKH)?
             .script_pubkey();
         let claim_tx = htlc
-            .create_hashlock_spend(
+            .create_authorized_hashlock_spend(
                 funded.outpoint,
                 output.value,
                 &hashlock_privkey,
                 &preimage,
+                &auth_secret,
                 destination,
             )
             .map_err(|e| general(format!("claim build: {e}")))?;
@@ -972,10 +1029,18 @@ impl Taker {
             &payment_hash,
             in_locktime,
         );
-        let htlc2 = SwapHtlc::new(
+        // Hop 2 is a swap-out, so maker 2 commits its claim branch to an
+        // authorization secret. Build the same script it funds, or our
+        // derived scriptPubKey would not match the output and the swap would
+        // fail verification.
+        let auth_hashvalue2 = accept2.auth_hashvalue.ok_or_else(|| {
+            general("second maker offered a swap-out without an authorization commitment")
+        })?;
+        let htlc2 = SwapHtlc::new_swap_out(
             &hashlock_pubkey,
             &accept2.maker_timelock_pubkey,
             &payment_hash,
+            &auth_hashvalue2,
             out_locktime,
         );
 
@@ -991,6 +1056,7 @@ impl Taker {
                 privkey: timelock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
             },
         )?;
         self.save_pending_swap(
@@ -1003,6 +1069,7 @@ impl Taker {
                 privkey: hashlock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
             },
         )?;
 
@@ -1067,17 +1134,57 @@ impl Taker {
             wallet.save_to_disk()?;
         }
 
+        // ---- Authorize hop 2 ----
+        // Hop 2's funding is confirmed and verified, so ask maker 2 to
+        // release the secret. A refusal means hop 2 unwinds through its own
+        // refund paths; hop 1 is unaffected because the preimage stays
+        // unpublished.
+        conn2.send(LightningTakerMessage::SwapOutAuthRequest(
+            LnSwapOutAuthRequest {
+                swap_id: swap_id.clone(),
+            },
+        ))?;
+        let auth_secret2 = match conn2.read_ln()? {
+            LightningMakerMessage::SwapOutAuthorized(auth) if auth.swap_id == swap_id => {
+                auth.auth_secret
+            }
+            LightningMakerMessage::Reject(reject) => {
+                return Err(general(format!(
+                    "second maker refused to authorize the claim: {}",
+                    reject.reason
+                )))
+            }
+            other => {
+                return Err(general(format!(
+                    "expected SwapOutAuthorized from the second maker, got {other}"
+                )))
+            }
+        };
+        if Hash160::hash(&auth_secret2) != auth_hashvalue2 {
+            return Err(general(
+                "second maker released a secret that does not match the hash its HTLC commits to",
+            ));
+        }
+        {
+            let mut wallet = self.write_wallet()?;
+            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(&out_key) {
+                record.auth_secret = Some(auth_secret2);
+            }
+            wallet.save_to_disk()?;
+        }
+
         // ---- Claim hop 2: publishes the preimage that unlocks hop 1 ----
         let destination = self
             .write_wallet()?
             .get_next_external_address(AddressType::P2WPKH)?
             .script_pubkey();
         let claim_tx = htlc2
-            .create_hashlock_spend(
+            .create_authorized_hashlock_spend(
                 funded2.outpoint,
                 output2.value,
                 &hashlock_privkey,
                 &preimage,
+                &auth_secret2,
                 destination,
             )
             .map_err(|e| general(format!("claim build: {e}")))?;
@@ -1149,7 +1256,28 @@ impl Taker {
                         .preimage
                         .ok_or_else(|| general("swap-out record without preimage"))?,
                 );
-                htlc.create_hashlock_spend(outpoint, value, &record.privkey, &preimage, destination)
+                // Which witness the claim branch wants is decided by whether
+                // the maker ever authorized this swap. A record with no
+                // secret is either pre-authorization — in which case the
+                // branch is unspendable and the maker will refund — or from
+                // an older build whose script needed the preimage alone.
+                match record.auth_secret {
+                    Some(auth_secret) => htlc.create_authorized_hashlock_spend(
+                        outpoint,
+                        value,
+                        &record.privkey,
+                        &preimage,
+                        &auth_secret,
+                        destination,
+                    ),
+                    None => htlc.create_hashlock_spend(
+                        outpoint,
+                        value,
+                        &record.privkey,
+                        &preimage,
+                        destination,
+                    ),
+                }
             }
             .map_err(|e| general(format!("recovery spend build: {e}")))?;
 

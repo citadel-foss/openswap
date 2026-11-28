@@ -15,9 +15,6 @@
 //! 3. `SwapOutClaimed` -> extract preimage from the claim tx, settle the
 //!    held payment -> `SwapOutComplete`
 //!
-//! New swap-outs are refused for now (see `SWAP_OUT_ADMISSION_CLOSED`); the
-//! steps after the request still run for swap-outs already on record.
-//!
 //! The connection-independent safety net lives in `ln_watchdog_tick`: it
 //! settles swaps whose final message never arrived (crashed taker, dropped
 //! connection) by watching the chain and the Lightning event stream, and
@@ -30,7 +27,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bitcoin::{hashes::sha256, secp256k1::SecretKey, Amount, OutPoint};
+use bitcoin::{
+    hashes::{sha256, Hash as _},
+    secp256k1::SecretKey,
+    Amount, OutPoint,
+};
 
 use crate::{
     lightning::{swap::SwapHtlc, ChannelInfo, LightningBackend, LnEvent, PaymentOutcome, Preimage},
@@ -39,9 +40,10 @@ use crate::{
         features::check_pins,
         lightning_messages::{
             LightningMakerMessage, LightningOffer, LightningTakerMessage, LnHtlcFunded, LnReject,
-            LnSwapInAccept, LnSwapInComplete, LnSwapInRequest, LnSwapOutAccept, LnSwapOutComplete,
-            LnSwapOutRequest,
+            LnSwapInAccept, LnSwapInComplete, LnSwapInRequest, LnSwapOutAccept,
+            LnSwapOutAuthorized, LnSwapOutComplete, LnSwapOutRequest,
         },
+        Hash160,
     },
     utill::generate_keypair,
     wallet::LnMakerSwapRecord,
@@ -90,6 +92,15 @@ const REFUND_GRACE_BLOCKS: u32 = 12;
 /// Covers spotting the preimage on-chain and getting the settlement through.
 const SETTLE_MARGIN: u32 = 6;
 
+/// Blocks allowed for the taker's claim to confirm once the authorization
+/// secret is released.
+///
+/// This is the maker's remaining exposure in a swap-out: after the secret is
+/// out the claim can be broadcast at any time, and the maker only learns the
+/// preimage when it confirms. The secret is withheld unless the held payment
+/// can still be settled this many blocks from now, plus [`SETTLE_MARGIN`].
+const CLAIM_CONF_BUDGET: u32 = 12;
+
 /// Blocks allowed for the maker's own HTLC funding to confirm.
 ///
 /// The refund branch is CSV, so it opens `locktime` blocks after the funding
@@ -100,6 +111,19 @@ const SETTLE_MARGIN: u32 = 6;
 /// Like [`REFUND_MINING_BUDGET`], this is an assumed latency, not a
 /// guarantee: nothing fee-bumps the funding if it confirms later.
 const FUNDING_CONF_BUDGET: u32 = 24;
+
+/// The final CLTV delta a swap-out hold invoice must request.
+///
+/// Sums every wait between the taker paying and the maker settling: our
+/// funding confirming, the taker seeing it at the agreed depth, the claim
+/// confirming once authorized, and the settlement itself.
+fn hold_cltv_delta(min_confirmations: u32) -> u16 {
+    let blocks = FUNDING_CONF_BUDGET
+        .saturating_add(min_confirmations)
+        .saturating_add(CLAIM_CONF_BUDGET)
+        .saturating_add(SETTLE_MARGIN);
+    u16::try_from(blocks).unwrap_or(u16::MAX)
+}
 
 /// Confirmations the swap-out refund needs before the maker closes the swap.
 ///
@@ -172,6 +196,13 @@ pub struct LnMakerSwap {
     pub funding_height: Option<u32>,
     /// Backend deadline for claiming the held payment (swap-out only).
     pub claim_deadline: Option<u32>,
+    /// Swap-out only: the authorization secret the HTLC's claim branch
+    /// commits to. The taker cannot claim without it.
+    pub auth_secret: Option<[u8; 32]>,
+    /// Swap-out only: the height at which `auth_secret` was released.
+    pub authorized_height: Option<u32>,
+    /// Swap-out only: the height by which the held payment must be settled.
+    pub hold_claim_deadline: Option<u32>,
     /// Last phase-change time; the watchdog only touches idle states.
     pub updated_at: Instant,
 }
@@ -207,6 +238,9 @@ impl LnMakerSwap {
             funding_value,
             funding_height: self.funding_height,
             claim_deadline: self.claim_deadline,
+            auth_secret: self.auth_secret,
+            authorized_height: self.authorized_height,
+            hold_claim_deadline: self.hold_claim_deadline,
         }
     }
 
@@ -232,6 +266,9 @@ impl LnMakerSwap {
             funding: record.funding_outpoint.zip(record.funding_value),
             funding_height: record.funding_height,
             claim_deadline: record.claim_deadline,
+            auth_secret: record.auth_secret,
+            authorized_height: record.authorized_height,
+            hold_claim_deadline: record.hold_claim_deadline,
             updated_at: Instant::now(),
         }
     }
@@ -404,59 +441,18 @@ fn ln_fee(base_fee: u64, amount_relative_fee_pct: f64, amount: Amount) -> Amount
     let fee = base_fee as f64 + amount.to_sat() as f64 * amount_relative_fee_pct / 100.0;
     Amount::from_sat(fee.ceil() as u64)
 }
-
-/// Why a new swap-out is refused (#1239).
+/// The offer as advertised.
 ///
-/// The taker can claim a swap-out HTLC through its hashlock until the output
-/// is spent. The maker's competing CSV refund becomes valid `locktime` blocks
-/// after the funding confirms.
-/// The maker gets paid only if the held Lightning payment is still held when
-/// that claim reveals the preimage. Admission can only estimate when the
-/// funding will confirm, and nothing afterwards enforces the estimate, so a
-/// late confirmation can leave the claim valid after the payment has failed
-/// back: the taker keeps both sides. A routed swap's second hop is a
-/// swap-out, so routed swaps stop here too.
+/// Both directions are offered on their own merits now: the blanket swap-out
+/// block is gone, because the construction that made a late-confirming
+/// funding output a maker loss is fixed (see
+/// [`create_ln_swapout_redeemscript`]). What limits swap-out is per-swap —
+/// channel capacity in [`size_offer`], and a hold window wide enough to
+/// settle, enforced at admission and again before the claim is authorized.
 ///
-/// Only admission closes. Swaps already on record are funded, settled and
-/// refunded as before.
-const SWAP_OUT_ADMISSION_CLOSED: &str = "new swap-outs are disabled: the maker cannot yet keep \
-     the held Lightning payment collectible for the whole on-chain claim window";
-
-/// Opens swap-out admission for tests that need a swap-out on record, as a
-/// maker built before #1239 would have admitted it.
-#[cfg(feature = "integration-test")]
-pub static ADMIT_NEW_SWAP_OUTS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Whether new swap-outs are admitted: never, outside tests. See
-/// [`SWAP_OUT_ADMISSION_CLOSED`].
-#[cfg(not(feature = "integration-test"))]
-fn new_swap_outs_admitted() -> bool {
-    false
-}
-
-/// See the non-test variant.
-#[cfg(feature = "integration-test")]
-fn new_swap_outs_admitted() -> bool {
-    ADMIT_NEW_SWAP_OUTS.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// The offer as advertised: without swap-out while its admission is closed,
-/// and no offer at all if swap-out was all it served.
+/// [`create_ln_swapout_redeemscript`]: crate::protocol::contract
 pub(super) fn advertised_offer(offer: LightningOffer) -> Option<LightningOffer> {
-    if new_swap_outs_admitted() {
-        return Some(offer);
-    }
-    let offer = LightningOffer {
-        swap_out: false,
-        max_swap_out: 0,
-        ..offer
-    };
-    if offer.swap_in {
-        Some(offer)
-    } else {
-        None
-    }
+    Some(offer)
 }
 
 /// Everything the Lightning handlers need from the maker; bails with a
@@ -526,6 +522,9 @@ pub fn handle_lightning_message<M: Maker>(
         }
         LightningTakerMessage::SwapOutClaimed(claimed) => {
             handle_swap_out_claimed(maker, &ctx, &claimed.swap_id, claimed.claim_txid)
+        }
+        LightningTakerMessage::SwapOutAuthRequest(req) => {
+            handle_swap_out_auth_request(maker, &req.swap_id)
         }
     };
 
@@ -778,6 +777,10 @@ fn handle_swap_in_request<M: Maker>(
             funding: None,
             funding_height: None,
             claim_deadline: None,
+            // Swap-in's claim is the maker's own and needs no authorization.
+            auth_secret: None,
+            authorized_height: None,
+            hold_claim_deadline: None,
             updated_at: Instant::now(),
         },
     )?;
@@ -1125,9 +1128,6 @@ fn handle_swap_out_request<M: Maker>(
     req: LnSwapOutRequest,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
     // First, so a refused request leaves no invoice, mailbox or record.
-    if !new_swap_outs_admitted() {
-        return Ok(reject(&req.swap_id, SWAP_OUT_ADMISSION_CLOSED));
-    }
     if let Err(reason) = swap_id_matches_hash(&req.swap_id, &req.payment_hash)
         .and_then(|()| check_flow_pins(maker, &req.features, "ln-swap-out"))
         .and_then(|()| reject_if_swap_exists(maker, &req.swap_id))
@@ -1152,6 +1152,17 @@ fn handle_swap_out_request<M: Maker>(
             amount_msat: Some(invoice_amount.to_sat() * 1000),
             description: format!("swap-out {}", req.swap_id),
             expiry_secs: SWAP_OUT_PAYMENT_DEADLINE.as_secs() as u32,
+            // Ask for a hold wide enough to actually run the swap. We settle
+            // only after reading `P` off the taker's claim, which cannot
+            // happen until our funding confirms, the taker sees it at the
+            // agreed depth, we authorize, and the claim itself confirms.
+            //
+            // Derived from the very constants the admission and authorization
+            // checks use, so the window we request and the windows we demand
+            // cannot drift apart. A backend that cannot honour it rejects the
+            // request, which is the honest outcome: the alternative is an
+            // invoice whose hold expires before the swap can complete.
+            min_final_cltv_expiry_delta: Some(hold_cltv_delta(req.min_confirmations)),
         },
     ) {
         Ok(invoice) => invoice,
@@ -1159,10 +1170,21 @@ fn handle_swap_out_request<M: Maker>(
     };
 
     let (timelock_pubkey, timelock_privkey) = generate_keypair();
-    let htlc = SwapHtlc::new(
+    // The claim branch commits to a secret only this maker knows. It is
+    // published once funding has confirmed and the held payment can still be
+    // collected, so a late-confirming output never becomes claimable after
+    // the maker has lost its own side. See `create_ln_swapout_redeemscript`.
+    let mut auth_secret = [0u8; 32];
+    bitcoin::secp256k1::rand::RngCore::fill_bytes(
+        &mut bitcoin::secp256k1::rand::thread_rng(),
+        &mut auth_secret,
+    );
+    let auth_hashvalue = Hash160::hash(&auth_secret);
+    let htlc = SwapHtlc::new_swap_out(
         &req.taker_hashlock_pubkey,
         &timelock_pubkey,
         &req.payment_hash,
+        &auth_hashvalue,
         req.locktime,
     );
 
@@ -1188,6 +1210,12 @@ fn handle_swap_out_request<M: Maker>(
             funding: None,
             funding_height: None,
             claim_deadline: None,
+            // Persisted before anything is funded: it is the only copy, and
+            // a restart must answer a reconnecting taker with the same
+            // secret the funded script commits to.
+            auth_secret: Some(auth_secret),
+            authorized_height: None,
+            hold_claim_deadline: None,
             updated_at: Instant::now(),
         },
     )?;
@@ -1205,6 +1233,7 @@ fn handle_swap_out_request<M: Maker>(
             invoice: invoice.invoice,
             fee,
             maker_timelock_pubkey: timelock_pubkey,
+            auth_hashvalue: Some(auth_hashvalue),
             locktime: req.locktime,
             min_confirmations: req.min_confirmations,
         }),
@@ -1252,14 +1281,17 @@ fn handle_swap_out_paid<M: Maker>(
         return Ok(reject(swap_id, "held payment not observed"));
     };
 
-    // The taker can claim on-chain right up to the moment our refund branch
-    // opens, and only then do we learn the preimage we need to settle the
-    // held payment. If that moment falls after the payment's own claim
-    // deadline, the payment fails back first and the taker takes both sides.
+    // This is a liveness check, not the safety boundary. The claim branch
+    // also needs our authorization secret, which we publish only once
+    // funding has confirmed and a claim can still be settled in time (see
+    // `handle_swap_out_auth_request`). So slow funding costs us the funding
+    // fees, never the swap amount, and we do not have to guarantee the
+    // worst-case window up front the way an unauthorized claim branch would
+    // demand.
     //
-    // Refusing here is the honest answer when the node's hold window is
-    // narrower than the on-chain window — which is the case for an unpatched
-    // ldk-node, whose window is only a few blocks wide.
+    // What we do refuse is a hold that cannot work at all: no room for the
+    // funding to reach the agreed depth, a claim to confirm, and a
+    // settlement on top.
     let tip = maker.get_current_height()?;
     // Worst case: our funding takes the whole confirmation budget, so the
     // CSV clock starts that late and the taker can claim until then plus
@@ -1309,6 +1341,7 @@ fn handle_swap_out_paid<M: Maker>(
             ));
         }
     }
+    swap.hold_claim_deadline = claim_deadline;
 
     // Fund the HTLC from the wallet with exactly `amount` (the fee is
     // collected on the Lightning side).
@@ -1393,6 +1426,125 @@ fn handle_swap_out_paid<M: Maker>(
             value,
         }),
     ))))
+}
+
+/// Releases the claim branch's authorization secret, or refuses.
+///
+/// This is where swap-out safety is decided. The claim branch cannot be
+/// satisfied without this secret, so until it is published a late-confirming
+/// funding output is simply unclaimable and the worst case is that both sides
+/// unwind: the taker's held payment fails back and the maker refunds through
+/// the timelock branch.
+///
+/// Two things must hold before releasing it:
+///
+/// 1. The funding must be confirmed on the **active chain**. A height from a
+///    reorged-out block would let the maker authorize against a confirmation
+///    that no longer exists.
+/// 2. The held payment must still be settleable after a claim confirms —
+///    `deadline >= tip + CLAIM_CONF_BUDGET + SETTLE_MARGIN`. Releasing the
+///    secret with less room is precisely the loss this construction exists to
+///    prevent.
+///
+/// Also refused once the maker's own refund branch is close to opening: with
+/// the secret out and the refund open, both sides could spend the output, and
+/// a maker that lost that race would have paid out on-chain with no preimage
+/// to settle its payment.
+///
+/// Idempotent: a reconnecting taker gets the same secret back. Re-publishing
+/// a secret the taker already has costs nothing, whereas refusing would
+/// strand a swap whose authorization reply was lost.
+fn handle_swap_out_auth_request<M: Maker>(
+    maker: &Arc<M>,
+    swap_id: &str,
+) -> Result<Option<MakerToTakerMessage>, MakerError> {
+    let mut swap = match maker.get_ln_swap(swap_id)? {
+        Some(swap)
+            if swap.direction == LnDirection::SwapOut && swap.phase == LnMakerPhase::OutFunded =>
+        {
+            swap
+        }
+        Some(_) => return Ok(reject(swap_id, "not a funded swap-out")),
+        None => return Ok(reject(swap_id, "unknown swap")),
+    };
+
+    let Some(auth_secret) = swap.auth_secret else {
+        return Ok(reject(
+            swap_id,
+            "this swap-out predates authorized claims and has no secret to release",
+        ));
+    };
+    let authorized = |secret: [u8; 32]| {
+        Ok(Some(MakerToTakerMessage::Lightning(Box::new(
+            LightningMakerMessage::SwapOutAuthorized(LnSwapOutAuthorized {
+                swap_id: swap_id.to_string(),
+                auth_secret: secret,
+            }),
+        ))))
+    };
+    if swap.authorized_height.is_some() {
+        return authorized(auth_secret);
+    }
+
+    let Some((outpoint, _)) = swap.funding else {
+        return Ok(reject(swap_id, "swap-out has no funding on record"));
+    };
+    // Active-chain only: `tx_confirmation_height` answers `None` for a
+    // transaction whose block was reorged out, which must read as "not
+    // confirmed" rather than as a height.
+    let Some(confirmed_at) = maker.tx_confirmation_height(&outpoint.txid)? else {
+        return Ok(reject(
+            swap_id,
+            "funding is not confirmed on the active chain yet",
+        ));
+    };
+    let Some(deadline) = swap.hold_claim_deadline else {
+        return Ok(reject(
+            swap_id,
+            "the held payment's claim deadline is unknown, so releasing the secret \
+             cannot be shown to be safe",
+        ));
+    };
+
+    let tip = maker.get_current_height()?;
+    let settle_by = tip
+        .saturating_add(CLAIM_CONF_BUDGET)
+        .saturating_add(SETTLE_MARGIN);
+    if deadline < settle_by {
+        return Ok(reject(
+            swap_id,
+            format!(
+                "refusing to authorize: the held payment must be settled by {deadline}, but a \
+                 claim released now could not be settled before {settle_by} (tip {tip} + \
+                 {CLAIM_CONF_BUDGET} claim budget + {SETTLE_MARGIN} margin)"
+            ),
+        ));
+    }
+    let refund_opens = confirmed_at.saturating_add(swap.locktime as u32);
+    if refund_opens <= tip.saturating_add(CLAIM_CONF_BUDGET) {
+        return Ok(reject(
+            swap_id,
+            format!(
+                "refusing to authorize: our refund branch opens at {refund_opens} (funding \
+                 confirmed at {confirmed_at} + {} locktime), which a claim released now \
+                 could not reliably beat",
+                swap.locktime
+            ),
+        ));
+    }
+
+    swap.authorized_height = Some(tip);
+    swap.touch();
+    store_swap(maker, swap_id, swap)?;
+    log::info!(
+        "[{}] Authorized swap-out {} claim at height {} (funding confirmed {}, hold deadline {})",
+        maker.network_port(),
+        swap_id,
+        tip,
+        confirmed_at,
+        deadline
+    );
+    authorized(auth_secret)
 }
 
 fn handle_swap_out_claimed<M: Maker>(
@@ -1736,7 +1888,7 @@ fn watchdog_resolve_swap_out(
 
     let answer = maker.watch_service.watch_request(outpoint);
     #[cfg(feature = "integration-test")]
-    let answer = if HIDE_HTLC_SPENDS.load(std::sync::atomic::Ordering::SeqCst) {
+    let answer = if HIDE_HTLC_SPENDS.is_on_for(swap_id) {
         Ok(WatcherEvent::UtxoSpent {
             outpoint,
             spending_tx: None,
@@ -1969,7 +2121,7 @@ fn watchdog_resolve_swap_out(
                 }
             }
             #[cfg(feature = "integration-test")]
-            if INTERRUPT_REFUND.load(std::sync::atomic::Ordering::SeqCst) {
+            if INTERRUPT_REFUND.is_on_for(swap_id) {
                 return Err(MakerError::General("Test: refund interrupted"));
             }
             // Broadcast but keep the record: the refund is only ours once it
@@ -2034,18 +2186,70 @@ pub fn watchdog_resolve_swap_out_snapshot(
     watchdog_resolve_swap_out(maker, &LnContext { ln, router }, swap_id, swap)
 }
 
+/// A fault a test injects into the watchdog, for the swaps it names.
+///
+/// Keyed by swap id rather than a plain `AtomicBool`, because the integration
+/// tests share one process and run in parallel. A global flag here reaches
+/// every concurrent test's swaps: one test simulating a crash mid-refund
+/// would interrupt an unrelated test's refund, and two tests holding the same
+/// flag would clear it for each other as the first of them finished. Both
+/// read as load-dependent flakiness, since whether the windows overlap
+/// depends on timing.
+#[cfg(feature = "integration-test")]
+#[derive(Debug)]
+pub struct SwapSwitch(std::sync::Mutex<Vec<String>>);
+
+#[cfg(feature = "integration-test")]
+impl SwapSwitch {
+    /// A switch that is on for no swap.
+    pub const fn new() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+
+    /// Turns the switch on for `swap_id`, leaving every other swap's state
+    /// alone. Repeated calls for one id are idempotent.
+    pub fn turn_on(&self, swap_id: &str) {
+        let mut on = self.0.lock().expect("test switch poisoned");
+        if !on.iter().any(|id| id == swap_id) {
+            on.push(swap_id.to_string());
+        }
+    }
+
+    /// Turns the switch off for `swap_id` only.
+    pub fn turn_off(&self, swap_id: &str) {
+        self.0
+            .lock()
+            .expect("test switch poisoned")
+            .retain(|id| id != swap_id);
+    }
+
+    /// Whether the switch is on for `swap_id`.
+    pub fn is_on_for(&self, swap_id: &str) -> bool {
+        self.0
+            .lock()
+            .expect("test switch poisoned")
+            .iter()
+            .any(|id| id == swap_id)
+    }
+}
+
+#[cfg(feature = "integration-test")]
+impl Default for SwapSwitch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Stops the watchdog's swap-out refund between its two steps, recording it
 /// and broadcasting it, as a crash there would. Set by tests.
 #[cfg(feature = "integration-test")]
-pub static INTERRUPT_REFUND: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static INTERRUPT_REFUND: SwapSwitch = SwapSwitch::new();
 
-/// Makes the watchdog read every swap-out HTLC as watched with no spend on
+/// Makes the watchdog read a swap-out HTLC as watched with no spend on
 /// record, as the watcher answers while a Core re-check after lost
 /// notifications is still pending. Set by tests.
 #[cfg(feature = "integration-test")]
-pub static HIDE_HTLC_SPENDS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static HIDE_HTLC_SPENDS: SwapSwitch = SwapSwitch::new();
 
 /// Whether `spend` is the refund this swap built. Lacking the preimage
 /// does not make a spend ours; only the persisted refund txid does.
@@ -2410,6 +2614,9 @@ mod tests {
             funding: Some((OutPoint::default(), Amount::from_sat(40_000))),
             funding_height: Some(812_345),
             claim_deadline: None,
+            auth_secret: None,
+            authorized_height: None,
+            hold_claim_deadline: None,
             updated_at: Instant::now(),
         }
     }
@@ -3060,17 +3267,15 @@ mod tests {
         (maker, ln)
     }
 
-    /// Swap-out admission is closed (#1239): a maker whose channels and
-    /// wallet could fund a swap-out still advertises only swap-ins, and an
-    /// offer with nothing but swap-out left is not advertised at all.
+    /// Both directions are advertised on their own capacity now that the
+    /// blanket swap-out block is gone: what each direction offers is bounded
+    /// by the channels and wallet behind it, nothing else.
     #[test]
-    fn offer_withholds_swap_out_while_admission_is_closed() {
+    fn offer_advertises_both_directions_on_their_capacity() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let (maker, ln) = maker_with_capacity(dir.path());
 
-        let offer = Maker::lightning_offer(maker.as_ref()).expect("swap-ins are still offered");
-        // Capacity is not what withholds it: the same channels and wallet
-        // would serve a swap-out.
+        let offer = Maker::lightning_offer(maker.as_ref()).expect("an offer is advertised");
         let capacity = directional_limits(
             &ln.list_channels().unwrap(),
             1_000_000,
@@ -3078,40 +3283,32 @@ mod tests {
             offer.base_fee,
             offer.amount_relative_fee_pct,
         );
-        assert!(capacity.swap_out && capacity.max_swap_out > offer.min_size);
 
         assert!(offer.swap_in && offer.max_swap_in > offer.min_size);
-        assert!(!offer.swap_out, "swap-out must not be advertised");
-        assert_eq!(offer.max_swap_out, 0);
-        // A second read within LN_OFFER_TTL comes from the cache, which holds
-        // the offer as computed, swap-out included. It must be withheld there
-        // too.
         assert_eq!(
-            Maker::lightning_offer(maker.as_ref()),
-            Some(offer),
-            "a cached offer must not advertise swap-out"
+            (offer.swap_out, offer.max_swap_out),
+            (capacity.swap_out, capacity.max_swap_out),
+            "swap-out must be advertised exactly as its capacity allows"
         );
-
-        let swap_out_only = LightningOffer {
-            swap_in: false,
-            swap_out: true,
-            max_swap_in: 0,
-            max_swap_out: 500_000,
-            ..offer
-        };
-        assert_eq!(advertised_offer(swap_out_only), None);
+        // A second read inside LN_OFFER_TTL comes from the cache and must say
+        // the same thing.
+        assert_eq!(Maker::lightning_offer(maker.as_ref()), Some(offer));
         maker.watch_service.shutdown();
     }
 
-    /// A new swap-out request is refused before anything the maker could
-    /// not take back: no hold invoice on its node, no mailbox, no swap
-    /// record, and the connection stays unbound.
+    /// A refused swap-out request leaves nothing the maker could not take
+    /// back: no hold invoice on its node, no mailbox, no swap record, and the
+    /// connection stays unbound.
+    ///
+    /// The refusal here is a swap id that does not match its payment hash,
+    /// which is checked before any of that is created.
     #[test]
     fn swap_out_request_is_refused_before_any_side_effect() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let (maker, ln) = maker_with_capacity(dir.path());
         let payment_hash = Preimage([0x55; 32]).payment_hash();
-        let swap_id = payment_hash.to_string();
+        // Deliberately not this hash's own id.
+        let swap_id = Preimage([0x56; 32]).payment_hash().to_string();
 
         let mut state = ConnectionState {
             phase: SwapPhase::AwaitingOfferRequest,
@@ -3135,7 +3332,11 @@ mod tests {
             Some(MakerToTakerMessage::Lightning(msg)) => match *msg {
                 LightningMakerMessage::Reject(reject) => {
                     assert_eq!(reject.swap_id, swap_id);
-                    assert_eq!(reject.reason, SWAP_OUT_ADMISSION_CLOSED);
+                    assert!(
+                        reject.reason.contains("swap id does not match"),
+                        "unexpected refusal: {}",
+                        reject.reason
+                    );
                 }
                 other => panic!("expected a rejection, got {}", other),
             },
