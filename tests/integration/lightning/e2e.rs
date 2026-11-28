@@ -564,6 +564,9 @@ fn lightning_swap_out_resumes_after_a_lost_funding_reply(
     world: &mut World,
     taker_ln: Arc<MockLightningBackend>,
 ) {
+    // Swap-out admission is closed by default (#1242). Open it, so the swap
+    // stops at the lost funding reply rather than at the offer.
+    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
     let framework = world.framework().clone();
     let maker = world.makers()[0].inner().clone();
     let maker_address = world.makers()[0].address();
