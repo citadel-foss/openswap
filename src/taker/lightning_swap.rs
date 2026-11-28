@@ -1187,8 +1187,9 @@ impl Taker {
                 }
                 _ => None,
             };
+            let agreed = record.resume.as_ref().map_or(0, |r| r.min_confirmations);
             let hold = |chain: &AnyBlockchain| {
-                let first_hop = |hop: &LnPendingSwap| first_hop_state(chain, hop).ok();
+                let first_hop = |hop: &LnPendingSwap| first_hop_state(chain, hop, agreed).ok();
                 match first_hop_hold(swap_id, &records, first_hop) {
                     Some((why, _)) => Some(why),
                     None if direct_payment_failed(swap_id, |hash| self.payment_outcome(hash)) => {
@@ -1324,10 +1325,11 @@ impl Taker {
         outcomes: &mut Vec<String>,
     ) -> Result<Option<(OutPoint, Amount)>, TakerError> {
         let payment = |hash| self.payment_outcome(hash);
+        let agreed = record.resume.as_ref().map_or(0, |r| r.min_confirmations);
         let first_hop = |hop: &LnPendingSwap| {
             let wallet = self.read_wallet().ok()?;
             let chain = &wallet.blockchain;
-            on_one_chain(chain, || first_hop_state(chain, hop)).ok()
+            on_one_chain(chain, || first_hop_state(chain, hop, agreed)).ok()
         };
         let decide = || unfunded_action(key, record, records, payment, first_hop);
         let Some(resume) = self.settle_unfunded(key, decide(), outcomes)? else {
@@ -1472,6 +1474,9 @@ enum FirstHop {
     /// Funding seen but not in a block, as after a reorg: maker 1 has no
     /// confirmed HTLC to take with the preimage.
     Unconfirmed,
+    /// Mined, but short of the confirmations the route agreed per HTLC, as
+    /// after a reorg: the live swap claims hop 2 only once hop 1 has them.
+    Shallow,
     /// Unspent, and our refund cannot be mined yet.
     Unspent,
     /// Unspent, but our refund can be mined in the next block.
@@ -1528,11 +1533,12 @@ fn unfunded_action<'a>(
 
 /// Why a routed second hop under `key` must not reveal the preimage with a
 /// first claim, and whether its first hop is resolved for good. `None` while
-/// the first hop's funding is mined and unspent and our refund of it cannot
-/// be mined yet, and for a key that is not a second hop. A claim already sent has
-/// revealed the preimage and goes out again whatever the first hop's state,
-/// so this is only for a claim not yet sent. `records` is the pass's
-/// snapshot; `first_hop` reads a funded first hop, `None` when it cannot.
+/// the first hop's funding has the agreed confirmations and is unspent, and
+/// our refund of it cannot be mined yet, and for a key that is not a second
+/// hop. A claim already sent has revealed the preimage and goes out again
+/// whatever the first hop's state, so this is only for a claim not yet sent.
+/// `records` is the pass's snapshot; `first_hop` reads a funded first hop,
+/// `None` when it cannot.
 fn first_hop_hold(
     key: &str,
     records: &[(String, LnPendingSwap)],
@@ -1561,15 +1567,23 @@ fn first_hop_hold(
             // or a conflicting spend after the preimage is out. Wait until
             // it is mined again.
             Some(FirstHop::Unconfirmed) => Some(("first hop unconfirmed", false)),
+            // A shallower reorg can still take maker 1's HTLC after the
+            // preimage is out. Wait for the depth maker 1 paid against.
+            Some(FirstHop::Shallow) => Some(("first hop short of the agreed confirmations", false)),
             Some(FirstHop::Unspent) => None,
             None => Some(("first hop status unknown", false)),
         },
     }
 }
 
-/// Reads a funded first hop's state. Read it inside the caller's
-/// [`on_one_chain`] decision.
-fn first_hop_state(chain: &AnyBlockchain, hop: &LnPendingSwap) -> Result<FirstHop, TakerError> {
+/// Reads a funded first hop's state. `min_confirmations` is the route's
+/// agreed depth per HTLC, saved with hop 2's resume data; 0 when hop 2 has
+/// none. Read it inside the caller's [`on_one_chain`] decision.
+fn first_hop_state(
+    chain: &AnyBlockchain,
+    hop: &LnPendingSwap,
+    min_confirmations: u32,
+) -> Result<FirstHop, TakerError> {
     use crate::wallet::blockchain::Blockchain;
     let outpoint = hop
         .outpoint
@@ -1584,6 +1598,7 @@ fn first_hop_state(chain: &AnyBlockchain, hop: &LnPendingSwap) -> Result<FirstHo
     // `locktime` confirmations (BIP68), and recovery broadcasts it.
     Ok(match funding_confirmations(chain, &outpoint.txid)? {
         0 => FirstHop::Unconfirmed,
+        n if n < min_confirmations => FirstHop::Shallow,
         n if n >= hop.locktime as u32 => FirstHop::RefundMature,
         _ => FirstHop::Unspent,
     })
@@ -4791,6 +4806,103 @@ mod tests {
         assert_eq!(on_disk(dir.path(), &out_key), Some(second.record.clone()));
     }
 
+    /// The route agreed 3 confirmations per HTLC. A reorg leaves hop 1 mined
+    /// again with 1 while hop 2 has its 3 and is otherwise claimable. The
+    /// live swap claims hop 2 only once hop 1 has the agreed 3, and maker 1
+    /// pays only then, so hop 2's first claim is withheld and its funded
+    /// record kept. Once hop 1 has 3 again, the claim goes out. Before, any
+    /// mined hop 1 read as unspent and the claim went out at once.
+    #[test]
+    fn unsent_second_hop_claim_is_withheld_while_first_hop_is_short_of_agreed_confirmations() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        let (mut taker, server) = taker_with(dir.path(), &chain);
+        let (first, mut second, in_key, out_key) = unsent_route(&taker, &chain, true, 100);
+        second.record.resume.as_mut().unwrap().min_confirmations = 3;
+        taker.save_pending_swap(&out_key, funded(&second)).unwrap();
+        // Hop 1 mined again at 102: 1 of 3 at tip 102; hop 2 has 3.
+        chain.lock().unwrap().set(&first.funding, Some(102));
+        chain.lock().unwrap().csv_tip = Some(102);
+        connect(&taker, &server, 102);
+        let index = external_index(&taker);
+
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert_eq!(spends(&chain, second.outpoint), 0, "{:?}", outcomes);
+        assert!(
+            outcome(&outcomes, &out_key)
+                .contains("claim withheld: first hop short of the agreed confirmations"),
+            "{:?}",
+            outcomes
+        );
+        assert_eq!(on_disk(dir.path(), &out_key), Some(funded(&second)));
+        assert!(on_disk(dir.path(), &in_key).is_some());
+        // One address, for our refund of hop 1; none for hop 2.
+        assert_eq!(external_index(&taker), index + 1);
+
+        // Hop 1 has its 3 at tip 104.
+        chain.lock().unwrap().csv_tip = Some(104);
+        connect(&taker, &server, 104);
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert!(
+            outcome(&outcomes, &out_key).contains("awaiting confirmation"),
+            "{:?}",
+            outcomes
+        );
+        assert_eq!(spends(&chain, second.outpoint), 1, "{:?}", outcomes);
+    }
+
+    /// A routed second hop with no outpoint, on a route that agreed 3
+    /// confirmations, whose first hop has 1: the record is kept and maker 2
+    /// is not asked. Once hop 1 has 3, maker 2 is asked as before.
+    #[test]
+    fn second_hop_is_not_resumed_while_first_hop_is_short_of_agreed_confirmations() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        let first = swap_out("unused:1");
+        let mut second = swap_out("unused:1");
+        let unknown = LightningMakerMessage::Reject(LnReject {
+            swap_id: second.id.clone(),
+            reason: "unknown swap".into(),
+        });
+        let (maker, asked) = counting_maker(&second.id, unknown);
+        let resume = second.record.resume.as_mut().unwrap();
+        resume.maker = maker;
+        resume.min_confirmations = 3;
+        let (in_key, out_key) = (format!("{}-in", first.id), format!("{}-out", first.id));
+        chain.lock().unwrap().set(&first.funding, Some(102));
+        chain.lock().unwrap().csv_tip = Some(102);
+        let (mut taker, server) = taker_with(dir.path(), &chain);
+        connect(&taker, &server, 102);
+        taker
+            .save_pending_swap(&in_key, first_hop_record(&first))
+            .unwrap();
+        taker
+            .save_pending_swap(&out_key, second.record.clone())
+            .unwrap();
+
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert!(
+            outcome(&outcomes, &out_key)
+                .ends_with(": first hop short of the agreed confirmations; kept"),
+            "{:?}",
+            outcomes
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert_eq!(on_disk(dir.path(), &out_key), Some(second.record.clone()));
+
+        // Hop 1 has its 3 at tip 104.
+        chain.lock().unwrap().csv_tip = Some(104);
+        connect(&taker, &server, 104);
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert!(
+            outcome(&outcomes, &out_key).contains("funding not recovered yet"),
+            "{:?}",
+            outcomes
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(on_disk(dir.path(), &out_key), Some(second.record.clone()));
+    }
+
     /// Hop 2's first claim is withheld, and its funded record kept, while
     /// hop 1's state is not settled from one view of the chain: hop 1's
     /// history cannot be read; a block replaces the tip at the same height
@@ -4908,7 +5020,8 @@ mod tests {
                 second.record.locktime,
                 &second.outpoint.txid,
                 |chain| {
-                    let first_hop = |hop: &LnPendingSwap| first_hop_state(chain, hop).ok();
+                    let agreed = second.record.resume.as_ref().unwrap().min_confirmations;
+                    let first_hop = |hop: &LnPendingSwap| first_hop_state(chain, hop, agreed).ok();
                     first_hop_hold(&out_key, &records, first_hop).map(|(why, _)| why)
                 },
             );
