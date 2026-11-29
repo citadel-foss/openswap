@@ -2573,7 +2573,21 @@ impl Wallet {
     /// drops `key`. For replacing the transaction that created `outpoint`.
     #[cfg(feature = "lightning")]
     pub(crate) fn hold_for_replacement(&mut self, key: &str, outpoint: OutPoint) -> bool {
-        if self.locked_utxos.contains(&outpoint) || self.is_swap_reserved(&outpoint) {
+        // A swap's funding sent from this output frees its reservation, but
+        // the swap still commits to that exact transaction and recovery sends
+        // it again, so its parent must stay even once the node drops it.
+        let funds_a_swap = self
+            .store
+            .outgoing_swapcoins
+            .values()
+            .filter_map(Self::own_funding)
+            .any(|tx| {
+                tx.input
+                    .iter()
+                    .any(|input| input.previous_output == outpoint)
+            });
+        if self.locked_utxos.contains(&outpoint) || self.is_swap_reserved(&outpoint) || funds_a_swap
+        {
             return false;
         }
         self.reserve_swap_locks(key, &[outpoint]);
@@ -5335,6 +5349,44 @@ mod swap_reservation_tests {
 
     fn outpoint(n: u8) -> OutPoint {
         OutPoint::new(Txid::from_slice(&[n; 32]).unwrap(), 0)
+    }
+
+    /// A Legacy swap's funding sent from an output keeps that output's
+    /// parent from being replaced, even though no reservation is left.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn an_output_a_swaps_funding_spends_is_not_held() {
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet.cbor"));
+        let sweep_output = outpoint(6);
+        let spending = |previous_output| Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output,
+                ..Default::default()
+            }],
+            output: vec![],
+        };
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[1; 32]).unwrap();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let pubkey =
+            bitcoin::PublicKey::new(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &key));
+        let mut coin = crate::wallet::swapcoin::OutgoingSwapCoin::new_legacy(
+            key,
+            pubkey,
+            spending(outpoint(7)),
+            ScriptBuf::new(),
+            key,
+            Amount::from_sat(40_000),
+            1,
+        );
+        coin.funding_tx = Some(spending(sweep_output));
+
+        assert!(wallet.hold_for_replacement("ln-replace:a", sweep_output));
+        wallet.release_swap_locks("ln-replace:a", None);
+        wallet.add_outgoing_swapcoin(&coin);
+        assert!(!wallet.hold_for_replacement("ln-replace:a", sweep_output));
     }
 
     #[cfg(feature = "lightning")]

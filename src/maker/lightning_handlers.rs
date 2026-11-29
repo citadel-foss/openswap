@@ -1155,21 +1155,23 @@ fn watchdog_finish_sweep<M: Maker>(
         Ok(Some(refund)) => {
             // The taker's refund is racing the sweep. The invoice is already
             // paid, so the sweep outbids it.
-            let family = match maker.mempool_package_fee(&refund.compute_txid()) {
-                Ok(Some(fee)) => Some(fee),
+            let (family, read_own) = match maker.mempool_package_fee(&refund.compute_txid()) {
+                Ok(Some((family, own))) => (Some(family), own),
                 // Gone since it was read: the next pass sees what replaced it.
                 Ok(None) => return Ok(()),
                 Err(e) => {
                     log::warn!(
                         "Swap-in {swap_id}: cannot read what spends from the taker's refund: {e:?}"
                     );
-                    None
+                    (None, None)
                 }
             };
             // The taker signs the refund and can add inputs of its own, so its
-            // fee is read from all of them.
-            let own = refund_fee(&refund, outpoint, value, |txid| {
-                maker.get_raw_transaction(txid).ok()
+            // fee is read from all of them, unless the family read gave it.
+            let own = read_own.or_else(|| {
+                refund_fee(&refund, outpoint, value, |txid| {
+                    maker.read_refund_input(txid)
+                })
             });
             let Some((refund_paid, to_beat, family_known)) = refund_bid(family, own) else {
                 log::warn!(

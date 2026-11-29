@@ -797,7 +797,9 @@ impl Electrum {
     /// through the server's current script histories, read for all of a
     /// transaction's outputs in one round trip, and each fee is worked out
     /// from the transaction's inputs and outputs, not taken from the server.
-    /// `None` when `txid` is not in the mempool. A family no replacement could
+    /// Returns the family's fee and `txid`'s own, so no other connection has
+    /// to read its inputs. `None` when `txid` is not in the mempool. A family
+    /// no replacement could
     /// evict, or one that takes too long to read, is an error, so a partial
     /// sum is never taken for the whole. One read of each `txid` runs at a
     /// time, and two in all: while a thread a caller gave up on is still
@@ -810,7 +812,7 @@ impl Electrum {
         shutdown: Arc<AtomicBool>,
         txid: Txid,
         budget: Duration,
-    ) -> Result<Option<bitcoin::Amount>, WalletError> {
+    ) -> Result<Option<(bitcoin::Amount, bitcoin::Amount)>, WalletError> {
         static RUNNING: std::sync::Mutex<Vec<Txid>> = std::sync::Mutex::new(Vec::new());
         struct Running(Txid);
         impl Drop for Running {
@@ -886,7 +888,8 @@ impl Electrum {
         txid: &Txid,
         budget: Duration,
     ) -> Result<Option<bitcoin::Amount>, WalletError> {
-        self.package_fee_until(txid, budget, &AtomicBool::new(false))
+        let fees = self.package_fee_until(txid, budget, &AtomicBool::new(false))?;
+        Ok(fees.map(|(family, _)| family))
     }
 
     /// The package fee of `txid` read on this connection within `budget`,
@@ -898,7 +901,7 @@ impl Electrum {
         txid: &Txid,
         budget: Duration,
         cancel: &AtomicBool,
-    ) -> Result<Option<bitcoin::Amount>, WalletError> {
+    ) -> Result<Option<(bitcoin::Amount, bitcoin::Amount)>, WalletError> {
         // A replacement may evict at most 100 transactions (BIP125 rule 5).
         const MAX_FAMILY: usize = 100;
         // Transactions per batched fetch.
@@ -913,6 +916,7 @@ impl Electrum {
             Ok(())
         };
         let mut total = bitcoin::Amount::ZERO;
+        let mut own = bitcoin::Amount::ZERO;
         let mut family = HashSet::from([*txid]);
         let mut queue = vec![*txid];
         while let Some(parent) = queue.pop() {
@@ -1003,9 +1007,12 @@ impl Electrum {
                 }
             }
             let fee = self.fee_from_inputs(&tx, &in_time)?;
+            if parent == *txid {
+                own = fee;
+            }
             total = checked_add_amount(total, fee, "package fee")?;
         }
-        Ok(Some(total))
+        Ok(Some((total, own)))
     }
 
     /// What `tx` pays in fees: its inputs' values, read in batches from the
@@ -3615,6 +3622,17 @@ pub(crate) mod tests {
             { "tx_hash": unrelated.compute_txid(), "height": 0, "fee": 50 },
         ]);
         let (backend, _server) = family_backend(entries, &[&funding, &refund, &child, &unrelated]);
+        // The refund's own fee comes from the same read.
+        assert_eq!(
+            backend
+                .package_fee_until(
+                    &refund.compute_txid(),
+                    Duration::from_secs(20),
+                    &AtomicBool::new(false)
+                )
+                .unwrap(),
+            Some((Amount::from_sat(800), Amount::from_sat(300)))
+        );
         // 1000 - 700 for the refund, whatever the server reports, and 700 - 200
         // for its child.
         assert_eq!(
@@ -3849,7 +3867,7 @@ pub(crate) mod tests {
         txid: Txid,
         budget: Duration,
     ) -> Result<Option<bitcoin::Amount>, WalletError> {
-        Electrum::package_fee_on_side_connection(
+        let fees = Electrum::package_fee_on_side_connection(
             ElectrumConfig {
                 url: url.to_string(),
                 socks5: socks5.map(str::to_string),
@@ -3860,7 +3878,8 @@ pub(crate) mod tests {
             Arc::new(AtomicBool::new(false)),
             txid,
             budget,
-        )
+        )?;
+        Ok(fees.map(|(family, _)| family))
     }
 
     /// Whether a read was refused because others are still running.

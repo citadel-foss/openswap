@@ -408,6 +408,7 @@ openswap wallet::api::restore_history_probe_tests::v023_and_pre_port_backups_res
 openswap wallet::api::restore_history_probe_tests::window_cap_and_old_core_are_not_retried
 openswap wallet::api::swap_reservation_tests::a_replaced_output_leaves_the_wallet_with_its_hold
 openswap wallet::api::swap_reservation_tests::a_reservation_survives_a_wallet_reload
+openswap wallet::api::swap_reservation_tests::an_output_a_swaps_funding_spends_is_not_held
 openswap wallet::api::swap_reservation_tests::only_a_spendable_coin_no_swap_holds_can_be_claimed
 openswap wallet::api::timelock_reconcile_tests::cleanup_save_failure_preserves_coins_and_monotonic_flags
 openswap wallet::api::timelock_reconcile_tests::compat_coin_flags_default_to_safe_values_and_preserve_fresh_values

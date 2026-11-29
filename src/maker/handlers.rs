@@ -815,11 +815,21 @@ pub trait Maker: Send + Sync {
     }
 
     /// Fees of mempool transaction `txid` and everything spending from it:
-    /// what replacing `txid` has to pay above. `None` when `txid` is not in
-    /// the mempool.
+    /// what replacing `txid` has to pay above, with `txid`'s own fee when the
+    /// same read gave it. `None` when `txid` is not in the mempool.
     #[cfg(feature = "lightning")]
-    fn mempool_package_fee(&self, _txid: &bitcoin::Txid) -> Result<Option<Amount>, MakerError> {
+    fn mempool_package_fee(
+        &self,
+        _txid: &bitcoin::Txid,
+    ) -> Result<Option<(Amount, Option<Amount>)>, MakerError> {
         Err(MakerError::General("lightning swaps not supported"))
+    }
+
+    /// A transaction a taker's refund spends from, to price the refund, read
+    /// only where a read cannot stall the watchdog.
+    #[cfg(feature = "lightning")]
+    fn read_refund_input(&self, txid: &bitcoin::Txid) -> Option<Transaction> {
+        self.get_raw_transaction(txid).ok()
     }
 
     /// Holds `outpoint`, the output of a pending spend of ours, under `key`

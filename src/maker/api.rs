@@ -4051,7 +4051,7 @@ impl MakerTrait for MakerServer {
     fn mempool_package_fee(
         &self,
         txid: &bitcoin::Txid,
-    ) -> Result<Option<bitcoin::Amount>, MakerError> {
+    ) -> Result<Option<(bitcoin::Amount, Option<bitcoin::Amount>)>, MakerError> {
         #[cfg(feature = "integration-test")]
         if crate::maker::lightning_handlers::FAIL_REFUND_FAMILY_LOOKUP
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -4063,7 +4063,8 @@ impl MakerTrait for MakerServer {
                 .map_err(|_| MakerError::General("Failed to lock wallet"))?;
             match &wallet.blockchain {
                 AnyBlockchain::CoreRPC(core) => {
-                    return core.mempool_package_fee(txid).map_err(MakerError::Wallet)
+                    let family = core.mempool_package_fee(txid).map_err(MakerError::Wallet)?;
+                    return Ok(family.map(|family| (family, None)));
                 }
                 AnyBlockchain::Electrum(electrum) => electrum.side_connection_config(),
             }
@@ -4077,7 +4078,19 @@ impl MakerTrait for MakerServer {
             *txid,
             std::time::Duration::from_secs(20),
         )
+        .map(|fees| fees.map(|(family, own)| (family, Some(own))))
         .map_err(MakerError::Wallet)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn read_refund_input(&self, txid: &bitcoin::Txid) -> Option<Transaction> {
+        // On Electrum each read opens an ordinary connection with no deadline,
+        // and the bounded family read already gives the refund's own fee.
+        let core = matches!(
+            lock_debug!(self.wallet.read()).ok()?.blockchain,
+            AnyBlockchain::CoreRPC(_)
+        );
+        core.then(|| self.get_raw_transaction(txid).ok()).flatten()
     }
 
     #[cfg(feature = "lightning")]
