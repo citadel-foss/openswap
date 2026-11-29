@@ -648,7 +648,7 @@ openswap wallet::storage::tests::compat_wallet_headers_authenticate_and_bare_fil
 openswap wallet::storage::tests::compat_wallet_requirements_precede_password_and_decryption
 openswap wallet::storage::tests::encrypted_wallet_without_password_says_password_required
 openswap wallet::storage::tests::failed_first_write_leaves_no_wallet_file
-openswap wallet::storage::tests::funding_resume_record_refuses_older_readers_until_funded
+openswap wallet::storage::tests::funding_resume_record_refuses_older_readers
 openswap wallet::storage::tests::legacy_tracker_predicates_match_v023
 openswap wallet::storage::tests::legacy_upgrade_archives_exact_inputs_and_seals_the_master_key
 openswap wallet::storage::tests::legacy_upgrade_refuses_before_creating_archives

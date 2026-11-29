@@ -44,8 +44,9 @@ pub const KNOWN: &[Feature] = &[
         flows: &["ln-swap-out"],
         lightning: true,
     },
-    // Storage only: a taker record that resumes a swap-out's lost funding
-    // reply. It changes no flow, so it is never pinned or negotiated.
+    // Storage only: a taker swap-out record with resume data, kept under
+    // this build's recovery rules. It changes no flow, so it is never pinned
+    // or negotiated.
     Feature {
         name: "ln-funding-resume",
         flows: &[],

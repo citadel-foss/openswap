@@ -3870,6 +3870,13 @@ mod tests {
             .count()
     }
 
+    /// The features the wallet file in `dir` requires of a reader.
+    fn wallet_requires(dir: &std::path::Path) -> Vec<String> {
+        let file: crate::security::EncryptedDataV2 =
+            serde_cbor::from_slice(&std::fs::read(dir.join("wallet")).unwrap()).unwrap();
+        file.requires
+    }
+
     /// The record as the wallet file in `dir` holds it.
     fn on_disk(dir: &std::path::Path, id: &str) -> Option<LnPendingSwap> {
         let (stored, _) = crate::wallet::WalletStore::read_from_disk(
@@ -3967,6 +3974,14 @@ mod tests {
                 "{}",
                 pass
             );
+            // Funded, its first claim not sent: a build without the
+            // first-claim checks must refuse this wallet.
+            assert!(
+                wallet_requires(dir.path()).contains(&"ln-funding-resume".to_string()),
+                "{}: {:?}",
+                pass,
+                wallet_requires(dir.path())
+            );
         }
 
         // 3 of 3 again: one claim, paying the script saved before it.
@@ -3981,6 +3996,9 @@ mod tests {
         let claim = chain.lock().unwrap().broadcasts[0].clone();
         let payout = Some(claim.output[0].script_pubkey.clone());
         assert_eq!(on_disk(dir.path(), &swap.id).unwrap().payout_script, payout);
+        // Sent: the record keeps its resume data, so the wallet still needs
+        // the feature.
+        assert!(wallet_requires(dir.path()).contains(&"ln-funding-resume".to_string()));
 
         // Evicted; the funding now has 31 confirmations, past the maker's
         // refund. A claim already sent goes out again, unchanged.
@@ -4437,6 +4455,13 @@ mod tests {
             outcomes
         );
         assert_eq!(on_disk(dir.path(), &out_key), Some(funded(&second)));
+        // Funded, its first claim not sent: a build without the hop-1 check
+        // must refuse this wallet.
+        assert!(
+            wallet_requires(dir.path()).contains(&"ln-funding-resume".to_string()),
+            "{:?}",
+            wallet_requires(dir.path())
+        );
         // Hop 1 has 6 of its 78 blocks: our refund is refused.
         assert!(
             outcome(&outcomes, &in_key)

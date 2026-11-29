@@ -607,7 +607,7 @@ impl Requires for LnPendingSwap {
             redeemscript: _,
             locktime: _,
             privkey: _,
-            outpoint,
+            outpoint: _,
             value: _,
             // An older build that drops it only takes a new payout address.
             payout_script: _,
@@ -618,9 +618,11 @@ impl Requires for LnPendingSwap {
         } else {
             "ln-swap-out"
         });
-        // An older build reads a record without an outpoint as "nothing was
-        // funded" and deletes it, though the maker may have funded.
-        if outpoint.is_none() && resume.is_some() {
+        // Only this build writes resume data, and an older build applies
+        // none of its rules to such a record: it deletes one without an
+        // outpoint as unfunded, though the maker may have funded, and claims
+        // a funded one without the first-claim checks.
+        if resume.is_some() {
             out.insert("ln-funding-resume");
         }
     }
@@ -2066,13 +2068,15 @@ mod tests {
         assert_eq!(file.requires, [WALLET_STORE_FORMAT]);
     }
 
-    /// A swap-out record that can resume its funding but has no outpoint yet
-    /// names `ln-funding-resume`, so a build without it refuses the wallet
-    /// instead of deleting the record as unfunded. Records an older build
-    /// reads correctly keep the old requirements, and the new fields
+    /// A swap-out record with resume data names `ln-funding-resume` for as
+    /// long as it is kept, so a build without it refuses the wallet: such a
+    /// build would delete it while it has no outpoint, claim it without the
+    /// first-claim checks once funded, and delete it at the first
+    /// confirmation of its claim. Records written before these fields
+    /// existed, and swap-ins, keep the old requirements, and the new fields
     /// round-trip through the older record shape both ways.
     #[test]
-    fn funding_resume_record_refuses_older_readers_until_funded() {
+    fn funding_resume_record_refuses_older_readers() {
         #[derive(Serialize, Deserialize)]
         struct OlderLnPendingSwap {
             is_swap_in: bool,
@@ -2132,17 +2136,48 @@ mod tests {
             assert!(matches!(read, Err(WalletError::NeedsUpgrade(_))));
         }
 
-        // Funded: an older build claims it like any other record.
+        // Funded with its first claim withheld, then with the claim sent:
+        // still refused, and still read back intact.
         pending.outpoint = Some(cache_entry(0).0);
         pending.value = Some(Amount::from_sat(50_000));
-        pending.payout_script = Some(ScriptBuf::from_bytes(vec![0x52]));
-        store
-            .ln_pending_swaps
-            .insert("taker".into(), pending.clone());
-        assert_eq!(
-            header(&store).requires,
-            ["ln-swap-out", WALLET_STORE_FORMAT]
-        );
+        for payout_script in [None, Some(ScriptBuf::from_bytes(vec![0x52]))] {
+            pending.payout_script = payout_script;
+            store
+                .ln_pending_swaps
+                .insert("taker".into(), pending.clone());
+            assert_eq!(
+                header(&store).requires,
+                ["ln-funding-resume", "ln-swap-out", WALLET_STORE_FORMAT]
+            );
+            if cfg!(feature = "lightning") {
+                let (read, _) = WalletStore::read_from_disk(&path, Some(PASSWORD.into())).unwrap();
+                assert_eq!(read, store);
+            }
+        }
+
+        // The same record from an older build, or a swap-in: no new name.
+        for record in [
+            LnPendingSwap {
+                resume: None,
+                ..pending.clone()
+            },
+            LnPendingSwap {
+                is_swap_in: true,
+                preimage: None,
+                resume: None,
+                ..pending.clone()
+            },
+        ] {
+            store
+                .ln_pending_swaps
+                .insert("taker".into(), record.clone());
+            let name = if record.is_swap_in {
+                "ln-swap-in"
+            } else {
+                "ln-swap-out"
+            };
+            assert_eq!(header(&store).requires, [name, WALLET_STORE_FORMAT]);
+        }
         let older: OlderLnPendingSwap =
             serde_cbor::from_slice(&serde_cbor::to_vec(&pending).unwrap()).unwrap();
         assert_eq!(older.outpoint, pending.outpoint);

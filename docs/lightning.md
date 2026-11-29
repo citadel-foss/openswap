@@ -231,7 +231,7 @@ until your node reports the payment failed.
 
 ## Upgrading and downgrading
 
-Lightning swap state lives in your wallet file. A build without the `lightning` feature refuses a wallet that holds Lightning swaps and names the missing feature. Build with `--features lightning` to open it. A taker wallet holding a paid swap-out whose funding reply was lost needs `ln-funding-resume`, so an older build refuses it rather than deleting the record. The upgrade steps for the wallet itself are in the [maker doc](makerd.md#upgrading-and-downgrading) and the [taker doc](taker.md#upgrading-and-downgrading).
+Lightning swap state lives in your wallet file. A build without the `lightning` feature refuses a wallet that holds Lightning swaps and names the missing feature. Build with `--features lightning` to open it. A taker wallet holding a swap-out recorded with resume data by this release needs `ln-funding-resume` for as long as the record is kept. An older build refuses such a wallet. Otherwise it would drop the record while it has no funding outpoint, or claim it without this release's first-claim checks. Swap-in records, a routed swap's first hop and swap-outs recorded by an older release need no new feature. The upgrade steps for the wallet itself are in the [maker doc](makerd.md#upgrading-and-downgrading) and the [taker doc](taker.md#upgrading-and-downgrading).
 
 ## Current limitations
 
