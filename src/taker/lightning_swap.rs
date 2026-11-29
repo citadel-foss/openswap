@@ -64,6 +64,16 @@ const LN_STEP_TIMEOUT: Duration = Duration::from_secs(300);
 /// the default swap-in locktime.
 const CLTV_SAFETY_MARGIN: u16 = 12;
 
+/// Confirmations a record's spend needs before recovery drops the record.
+///
+/// The record is the only copy of the key that rebuilds our claim or
+/// refund, and dropping it cannot be undone. A shallower spend can still be
+/// reorged out, and if it is not mined again nothing could spend the HTLC
+/// for us. Six is LDK's `ANTI_REORG_DELAY`: the reorg depth our Lightning
+/// node already assumes does not happen, and the depth after which it stops
+/// rebroadcasting its own claims. A deeper reorg is not ruled out.
+const RECORD_RETENTION_DEPTH: u32 = 6;
+
 /// Default headroom over the CLTV floor for the swap-in refund locktime.
 const DEFAULT_LOCKTIME_HEADROOM: u16 = 48;
 
@@ -867,10 +877,11 @@ impl Taker {
             log::warn!("swap-out {swap_id}: settlement not observed: {e:?}");
         }
 
-        // The record stays until the claim confirms. The maker may already
+        // The record stays after the claim is sent. The maker may already
         // have settled with the preimage, so a claim that is evicted or
         // reorged out must still be rebuilt. `recover_lightning_swaps` drops
-        // it once the spend is confirmed.
+        // the record once a spend of the funding is `RECORD_RETENTION_DEPTH`
+        // blocks deep.
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
         Ok(LnSwapReport {
             swap_id,
@@ -1117,9 +1128,9 @@ impl Taker {
             Err(e) => log::debug!("no completion message from second maker: {e:?}"),
         }
 
-        // Hop 2's record stays until its claim confirms, as in a swap-out.
-        // Hop 1 needs nothing more from us: maker 1 sweeps it with the
-        // preimage our claim publishes.
+        // Hop 2's record stays for recovery, as in a swap-out. Hop 1 needs
+        // nothing more from us: maker 1 sweeps it with the preimage our claim
+        // publishes. Recovery never reads hop 1 for a claim already sent.
         self.remove_pending_swap(&in_key)?;
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
 
@@ -1211,11 +1222,11 @@ impl Taker {
             };
 
             // A record is the only copy of the key that reaches this HTLC, so
-            // it is dropped on one condition alone: the outpoint has a
-            // *confirmed* spend. Neither a successful broadcast nor an
-            // ambiguous backend error qualifies — a mempool spend can still
-            // be evicted or reorged out, and deleting on one strands the
-            // HTLC for good.
+            // it is dropped on one condition alone: the outpoint has a spend
+            // [`RECORD_RETENTION_DEPTH`] blocks deep. Neither a successful
+            // broadcast, a shallower spend nor an ambiguous backend error
+            // qualifies — each can still be evicted or reorged out, and
+            // deleting on one strands the HTLC for good.
             let broadcast = match withheld {
                 Some(why) => Err(general(why)),
                 None => {
@@ -1275,23 +1286,33 @@ impl Taker {
             let script = htlc
                 .script_pubkey()
                 .map_err(|e| general(format!("htlc spk: {e}")))?;
-            let settled = {
-                use crate::wallet::blockchain::Blockchain;
-                let wallet = self.read_wallet()?;
-                let chain = &wallet.blockchain;
-                // A reorg between Core's funding-height and UTXO reads can
-                // make orphaned funding look spent. Keep the key on a tip change.
-                on_one_chain(chain, || Ok(chain.is_confirmed_spend(&outpoint, &script)?))
-            };
+            let settled =
+                {
+                    use crate::wallet::blockchain::Blockchain;
+                    let wallet = self.read_wallet()?;
+                    let chain = &wallet.blockchain;
+                    // A reorg between Core's funding-height and UTXO reads can
+                    // make orphaned funding look spent. Keep the key on a tip change.
+                    on_one_chain(chain, || Ok(chain.is_confirmed_spend(&outpoint, &script)?))
+                        .and_then(|spent| match spent {
+                            false => Ok(None),
+                            true => on_one_chain(chain, || spend_depth(chain, &outpoint, &script))
+                                .map(Some),
+                        })
+                };
             match settled {
-                Ok(true) => {
+                Ok(Some(depth)) if depth >= RECORD_RETENTION_DEPTH => {
                     self.remove_pending_swap(swap_id)?;
                     outcomes.push(match broadcast {
                         Ok(txid) => format!("{swap_id}: recovered via {txid}"),
                         Err(_) => format!("{swap_id}: already resolved on-chain"),
                     });
                 }
-                Ok(false) => outcomes.push(match broadcast {
+                Ok(Some(depth)) => outcomes.push(format!(
+                    "{swap_id}: spend has {depth} of the {RECORD_RETENTION_DEPTH} confirmations \
+                     before the record is dropped; kept"
+                )),
+                Ok(None) => outcomes.push(match broadcast {
                     Ok(txid) => {
                         format!("{swap_id}: recovery {txid} broadcast, awaiting confirmation")
                     }
@@ -1549,16 +1570,20 @@ fn first_hop_hold(
     let first_hop_key = format!("{}-in", key.strip_suffix("-out")?);
     match records.iter().find(|(id, _)| *id == first_hop_key) {
         Some((_, hop)) if hop.outpoint.is_none() => Some(("first hop never funded", true)),
-        // The first hop's record goes once its spend confirms. While no
-        // claim of this hop has been sent, nothing has revealed the preimage
-        // maker 1 needs, so that spend was our refund. Nothing on this hop is
-        // ours to claim, and claiming it would reveal the preimage after we
-        // were refunded.
+        // The live swap removes the first hop's record only after it saved
+        // this hop's payout script and sent its claim, and a record with a
+        // payout script never comes here. So recovery removed it: as never
+        // funded, or once its spend was [`RECORD_RETENTION_DEPTH`] blocks
+        // deep while nothing had revealed the preimage maker 1 needs, so that
+        // spend was our refund. Nothing on this hop is ours to claim, and
+        // claiming it would reveal the preimage after we were refunded.
         None => Some(("first hop already resolved", true)),
         // The same holds while the record is still here: decided from the
-        // chain, not from which record this pass visits first.
+        // chain, not from which record this pass visits first. Until the
+        // record goes, a reorg can still undo the refund, so this hop is
+        // kept with it.
         Some((_, hop)) => match first_hop(hop) {
-            Some(FirstHop::Spent) => Some(("first hop already resolved", true)),
+            Some(FirstHop::Spent) => Some(("first hop already resolved", false)),
             // Our refund of hop 1 can confirm at any block now, even while
             // it waits unconfirmed: claiming hop 2 would reveal the preimage
             // maker 1 needs too late for it to be repaid.
@@ -1683,6 +1708,19 @@ fn funding_confirmations(chain: &AnyBlockchain, txid: &Txid) -> Result<u32, Take
         .get_raw_transaction_info(txid, None)?
         .confirmations
         .unwrap_or(0))
+}
+
+/// Confirmations of the mined spend of `outpoint`; an error when no mined
+/// spend is found. Read it inside the caller's [`on_one_chain`] decision.
+fn spend_depth(
+    chain: &AnyBlockchain,
+    outpoint: &OutPoint,
+    script: &bitcoin::Script,
+) -> Result<u32, TakerError> {
+    let spend = chain
+        .confirmed_spending_transaction(outpoint, script)?
+        .ok_or_else(|| general("confirmed spend not found"))?;
+    funding_confirmations(chain, &spend.compute_txid())
 }
 
 /// Check the funding's eligibility, then `hold` (a routed second hop's first
@@ -2265,7 +2303,7 @@ mod tests {
         assert_eq!(record(&taker, &swap.id).unwrap().payout_script, payout);
     }
 
-    /// The record goes only when the claim is confirmed on the chain the
+    /// The record goes only when the claim is 6 deep on the chain the
     /// backend serves now: not while the claim waits in the mempool, not
     /// after a reorg drops the block that held it, and not while the lookup
     /// fails.
@@ -2305,10 +2343,10 @@ mod tests {
         );
         assert!(record(&taker, &swap.id).is_some());
 
-        // Confirmed on the current chain: dropped.
+        // 6 deep on the current chain: dropped.
         chain.lock().unwrap().failing.clear();
         chain.lock().unwrap().set(&claim, Some(104));
-        connect(&taker, &server, 104);
+        connect(&taker, &server, 109);
         let outcomes = taker.recover_lightning_swaps().unwrap();
         assert!(outcomes[0].contains("already resolved"), "{:?}", outcomes);
         assert!(record(&taker, &swap.id).is_none());
@@ -2700,14 +2738,15 @@ mod tests {
                 }),
                 Unfunded::Keep("first hop refund mature")
             );
-            // Hop 1's spend confirmed, or its record gone after that: the
-            // spend can only be our refund while hop 2 has no outpoint.
-            // Nothing on hop 2 is ours to claim.
+            // Hop 1's spend confirmed, or its record gone once that spend is
+            // deep enough: the spend can only be our refund while hop 2 has
+            // no outpoint, and nothing on hop 2 is ours to claim. Hop 2 goes
+            // with hop 1's record, since a reorg can undo the refund first.
             assert_eq!(
                 unfunded_action(&out_key, hop, &funded_first_hop, no_lookup, |_| {
                     Some(FirstHop::Spent)
                 }),
-                Unfunded::Forget("first hop already resolved")
+                Unfunded::Keep("first hop already resolved")
             );
             assert_eq!(
                 unfunded_action(&out_key, hop, &[], no_lookup, no_spend),
@@ -2718,9 +2757,10 @@ mod tests {
 
     /// A routed second hop without an outpoint is asked for while its first
     /// hop is funded and unresolved. After a restart from the wallet on disk,
-    /// the pass in which the first hop's refund confirms drops both records
-    /// without contacting maker 2 again. Before, the second hop was kept and
-    /// maker 2 was asked on every pass, with no end.
+    /// the pass in which the first hop's refund is 6 deep drops hop 1's
+    /// record, and the next drops hop 2's, without contacting maker 2 again.
+    /// Before, the second hop was kept and maker 2 was asked on every pass,
+    /// with no end.
     #[test]
     fn resolved_first_hop_drops_second_hop_without_asking_the_maker() {
         let dir = tempfile::tempdir().unwrap();
@@ -2773,7 +2813,8 @@ mod tests {
         assert_eq!(record(&taker, &out_key), Some(second.record.clone()));
         assert!(record(&taker, &in_key).is_some());
 
-        // Our refund of hop 1 confirms: that pass drops both hops.
+        // Our refund of hop 1 is 6 deep: that pass drops hop 1, and hop 2
+        // goes on the next.
         let refund = Transaction {
             input: vec![TxIn {
                 previous_output: first.outpoint,
@@ -2783,15 +2824,19 @@ mod tests {
         };
         chain.lock().unwrap().refuse = None;
         chain.lock().unwrap().set(&refund, Some(102));
-        connect(&taker, &server, 103);
+        connect(&taker, &server, 107);
         let mut outcomes = taker.recover_lightning_swaps().unwrap();
         outcomes.sort();
         assert_eq!(
             outcomes,
             [
                 format!("{in_key}: already resolved on-chain"),
-                format!("{out_key}: first hop already resolved; forgotten"),
+                format!("{out_key}: first hop already resolved; kept"),
             ]
+        );
+        assert_eq!(
+            taker.recover_lightning_swaps().unwrap(),
+            [format!("{out_key}: first hop already resolved; forgotten")]
         );
         assert!(taker.recover_lightning_swaps().unwrap().is_empty());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
@@ -2833,9 +2878,10 @@ mod tests {
 
     /// A routed second hop without an outpoint is resumed only while its
     /// first hop is positively unspent. Once the first hop's refund is
-    /// confirmed, the second hop is dropped without asking maker 2, whether
-    /// it is considered before or after the first hop in the pass. While the
-    /// first hop cannot be read, the second is kept and maker 2 not asked.
+    /// confirmed, the second hop is kept with the first hop's record and
+    /// maker 2 not asked; it is dropped, again without asking, once that
+    /// record goes with the refund 6 deep. While the first hop cannot be
+    /// read, the second is kept and maker 2 not asked.
     #[test]
     fn second_hop_is_resumed_only_while_first_hop_is_unspent() {
         let dir = tempfile::tempdir().unwrap();
@@ -2895,7 +2941,7 @@ mod tests {
         assert_eq!(record(&taker, &out_key), Some(second.record.clone()));
 
         // Hop 1's refund confirms; its record is still here. Hop 2 first:
-        // dropped, maker 2 not asked.
+        // kept, maker 2 not asked.
         let refund = Transaction {
             input: vec![TxIn {
                 previous_output: first.outpoint,
@@ -2912,22 +2958,26 @@ mod tests {
         connect(&taker, &server, 103);
         assert_eq!(
             consider_hop2(&taker),
-            [format!("{out_key}: first hop already resolved; forgotten")]
+            [format!("{out_key}: first hop already resolved; kept")]
         );
-        assert!(record(&taker, &out_key).is_none());
+        assert_eq!(record(&taker, &out_key), Some(second.record.clone()));
         assert!(record(&taker, &in_key).is_some());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
 
-        // Hop 1 first, in a whole pass: both go, maker 2 not asked.
-        taker
-            .save_pending_swap(&out_key, second.record.clone())
-            .unwrap();
+        // The refund 6 deep, in whole passes: hop 1 goes, then hop 2, and
+        // maker 2 is not asked.
+        connect(&taker, &server, 107);
         let mut outcomes = taker.recover_lightning_swaps().unwrap();
         outcomes.sort();
         assert_eq!(outcomes.len(), 2, "{:?}", outcomes);
-        assert!(outcomes.contains(&format!("{out_key}: first hop already resolved; forgotten")));
+        assert!(outcomes.contains(&format!("{out_key}: first hop already resolved; kept")));
         assert!(outcomes.contains(&format!("{in_key}: already resolved on-chain")));
-        assert!(record(&taker, &out_key).is_none() && record(&taker, &in_key).is_none());
+        assert!(record(&taker, &in_key).is_none());
+        assert_eq!(
+            taker.recover_lightning_swaps().unwrap(),
+            [format!("{out_key}: first hop already resolved; forgotten")]
+        );
+        assert!(record(&taker, &out_key).is_none());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
@@ -2968,8 +3018,8 @@ mod tests {
     /// Hop 1's refund confirms while recovery waits for maker 2's reply, and
     /// the reply arrives at once, while the backend still holds the script
     /// history it read before asking. Recovery decides again from the chain
-    /// as it is now, so hop 2's funding is neither recorded nor claimed and
-    /// the preimage stays private. The refund lands in a new block in one
+    /// as it is now, so hop 2's funding is neither recorded nor claimed, the
+    /// record is kept with hop 1's, and the preimage stays private. The refund lands in a new block in one
     /// case and in a block replacing the tip at the same height in the other.
     #[test]
     fn second_hop_funding_is_rechecked_after_the_maker_replies() {
@@ -3026,9 +3076,9 @@ mod tests {
             assert_eq!(funding, None, "refund at {}", refund_height);
             assert_eq!(
                 outcomes,
-                [format!("{out_key}: first hop already resolved; forgotten")]
+                [format!("{out_key}: first hop already resolved; kept")]
             );
-            assert!(record(&taker, &out_key).is_none());
+            assert_eq!(record(&taker, &out_key), Some(second.record.clone()));
             assert!(chain.lock().unwrap().broadcasts.is_empty());
         }
     }
@@ -3038,7 +3088,7 @@ mod tests {
     /// confirming a spend of hop 1 lands right after, before hop 2 is
     /// considered. The pass reads the tip before any history, so hop 2's tip
     /// read sees the new block and the history cached before it is dropped:
-    /// hop 2 is forgotten and maker 2 never asked.
+    /// hop 2 is kept with hop 1's record and maker 2 never asked.
     #[test]
     fn first_recovery_pass_reads_the_tip_before_any_history() {
         let dir = tempfile::tempdir().unwrap();
@@ -3091,12 +3141,12 @@ mod tests {
         let outcomes = taker.recover_lightning_swaps().unwrap();
         assert!(chain.lock().unwrap().after_history.is_none());
         assert!(
-            outcomes.contains(&format!("{out_key}: first hop already resolved; forgotten")),
+            outcomes.contains(&format!("{out_key}: first hop already resolved; kept")),
             "{:?}",
             outcomes
         );
         assert_eq!(asked.load(Ordering::SeqCst), 0);
-        assert!(record(&taker, &out_key).is_none());
+        assert_eq!(record(&taker, &out_key), Some(second.record.clone()));
     }
 
     /// A pass that cannot read the tip does not start: nothing is read,
@@ -3412,7 +3462,7 @@ mod tests {
     /// its preimage: here the payout-script save failed after the funding was
     /// recorded. Its first claim waits for the refund window like resumed
     /// funding: past the guard it is withheld and the record kept, and once
-    /// the maker refunds the record goes, unclaimed. Inside the window it is
+    /// the maker's refund is 6 deep the record goes, unclaimed. Inside the window it is
     /// claimed. A claim already sent, and a record from an older build, are
     /// claimed as before.
     #[test]
@@ -3444,7 +3494,7 @@ mod tests {
         assert!(outcomes[0].contains("claim withheld"), "{:?}", outcomes);
         assert_eq!(claims(unsent.outpoint), 0);
         assert_eq!(record(&taker, "unsent").unwrap().payout_script, None);
-        // The maker refunds; the record goes without a claim.
+        // The maker's refund is 6 deep; the record goes without a claim.
         let refund = Transaction {
             input: vec![TxIn {
                 previous_output: unsent.outpoint,
@@ -3453,7 +3503,7 @@ mod tests {
             ..funding_paying(ScriptBuf::from_bytes(vec![0x51]), AMOUNT)
         };
         chain.lock().unwrap().set(&refund, Some(130));
-        connect(&taker, &server, 130);
+        connect(&taker, &server, 135);
         let outcomes = taker.recover_lightning_swaps().unwrap();
         assert!(outcomes[0].contains("already resolved"), "{:?}", outcomes);
         assert!(record(&taker, "unsent").is_none());
@@ -3817,6 +3867,24 @@ mod tests {
         assert!(chain.lock().unwrap().broadcasts.is_empty());
     }
 
+    /// The taker as a restart finds it: the wallet loaded from disk.
+    fn restarted(dir: &std::path::Path, server: &MockElectrum) -> Taker {
+        let wallet = Wallet::load_or_init(
+            &dir.join("wallet"),
+            AnyBlockchain::Electrum(
+                Electrum::new(&ElectrumConfig {
+                    url: server.url.clone(),
+                    max_retries: 0,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            Some("test-password".into()),
+        )
+        .unwrap();
+        Taker::for_test(wallet, dir)
+    }
+
     /// If the payout script cannot be saved, nothing is broadcast and the
     /// record on disk still holds everything needed to claim later.
     #[test]
@@ -3996,8 +4064,8 @@ mod tests {
         let claim = chain.lock().unwrap().broadcasts[0].clone();
         let payout = Some(claim.output[0].script_pubkey.clone());
         assert_eq!(on_disk(dir.path(), &swap.id).unwrap().payout_script, payout);
-        // Sent: the record keeps its resume data, so the wallet still needs
-        // the feature.
+        // Sent, but kept until the claim is deep enough: a build that would
+        // drop it sooner must still refuse this wallet.
         assert!(wallet_requires(dir.path()).contains(&"ln-funding-resume".to_string()));
 
         // Evicted; the funding now has 31 confirmations, past the maker's
@@ -4114,8 +4182,8 @@ mod tests {
     /// leaving the record funded with no payout script. The taker's payment
     /// then fails for good. Later passes find the funding eligible but send
     /// no claim, which would take the maker's coins for a payment that never
-    /// arrived; the record stays, without a new address, until a confirmed
-    /// spend of the funding clears it. Before, the funded record skipped the
+    /// arrived; the record stays, without a new address, until a spend of
+    /// the funding 6 deep clears it. Before, the funded record skipped the
     /// payment check that guards a record without an outpoint.
     #[test]
     fn failed_direct_payment_withholds_a_resumed_first_claim_on_retry() {
@@ -4158,11 +4226,11 @@ mod tests {
             assert_eq!(external_index(&taker), index);
         }
 
-        // Only a confirmed spend may clear this funded record.
+        // Only a spend 6 deep may clear this funded record.
         let mut spend = funding_paying(ScriptBuf::new(), AMOUNT);
         spend.input[0].previous_output = swap.outpoint;
         chain.lock().unwrap().set(&spend, Some(102));
-        connect(&taker, &server, 102);
+        connect(&taker, &server, 107);
         taker.recover_lightning_swaps().unwrap();
         assert_eq!(spends(&chain, swap.outpoint), 0);
         assert!(on_disk(dir.path(), &swap.id).is_none());
@@ -4369,7 +4437,8 @@ mod tests {
     /// same block, and two blocks later hop 2 is eligible for its first claim
     /// again. A claim now would reveal the preimage after we were refunded,
     /// and take maker 2's coins as well: none is sent, while hop 1's record
-    /// is still in the pass, once it is gone, or after a restart, no address
+    /// is kept with the refund 3 deep, in the pass that drops it at 6, once
+    /// it is gone, or after a restart, no address
     /// is taken, and hop 2's funded record and key are kept. Before, a funded
     /// hop 2 skipped the first-hop checks.
     #[test]
@@ -4535,7 +4604,14 @@ mod tests {
         chain.lock().unwrap().set(&second.funding, Some(mined));
         at_tip(&taker, &server, &chain, mined + 2);
         let index = external_index(&taker);
-        for pass in ["hop 1 recorded at the start", "hop 1 record gone"] {
+        // Hop 1's record stays while the refund is 3 deep, goes in the pass
+        // that finds it 6 deep, and is gone in the next.
+        for (pass, tip) in [
+            ("hop 1 kept, its refund 3 deep", mined + 2),
+            ("hop 1 recorded at the start", mined + 5),
+            ("hop 1 record gone", mined + 5),
+        ] {
+            at_tip(&taker, &server, &chain, tip);
             let outcomes = taker.recover_lightning_swaps().unwrap();
             assert_eq!(
                 spends(&chain, second.outpoint),
@@ -4551,7 +4627,12 @@ mod tests {
                 pass,
                 outcomes
             );
-            assert!(record(&taker, &in_key).is_none(), "{}", pass);
+            assert_eq!(
+                record(&taker, &in_key).is_some(),
+                tip == mined + 2,
+                "{}",
+                pass
+            );
             assert_eq!(record(&taker, &out_key), Some(funded(&second)), "{}", pass);
             assert_eq!(
                 on_disk(dir.path(), &out_key),
@@ -4591,7 +4672,7 @@ mod tests {
     }
 
     /// Hop 2's funding is recorded and its first claim never sent, and hop
-    /// 1's record is gone. That record goes once a spend of hop 1 confirms,
+    /// 1's record is gone. That record goes once a spend of hop 1 is 6 deep,
     /// and while no claim has revealed the preimage, that spend is our
     /// refund. The claim is withheld on every pass, with no new address,
     /// and the funded record and its key are kept.
@@ -4928,6 +5009,447 @@ mod tests {
         assert_eq!(on_disk(dir.path(), &out_key), Some(second.record.clone()));
     }
 
+    /// A record goes only once its spend is 6 deep: our swap-out claim, or
+    /// our swap-in refund, is mined, and the record is kept at 1 and, after
+    /// a restart, at 5 confirmations. At 6 a failed lookup still keeps it,
+    /// and it goes once the lookup works. Before, it went at the first
+    /// confirmation.
+    #[test]
+    fn record_is_kept_until_its_spend_is_deep_enough() {
+        for swap_in in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let chain = Arc::new(Mutex::new(Chain::default()));
+            let swap = swap_out("unused:1");
+            // A swap-out claims within its window; a swap-in refunds once
+            // its CSV allows.
+            let (saved, funded_at) = if swap_in {
+                (first_hop_record(&swap), 70)
+            } else {
+                (funded(&swap), 100)
+            };
+            chain.lock().unwrap().set(&swap.funding, Some(funded_at));
+            chain.lock().unwrap().csv_tip = Some(101);
+            let (mut taker, server) = taker_with(dir.path(), &chain);
+            taker.save_pending_swap(&swap.id, saved.clone()).unwrap();
+            taker.recover_lightning_swaps().unwrap();
+            assert_eq!(spends(&chain, swap.outpoint), 1, "swap-in {}", swap_in);
+            let spend = chain.lock().unwrap().broadcasts[0].clone();
+
+            // Mined at 102: 1 of 6.
+            chain.lock().unwrap().set(&spend, Some(102));
+            connect(&taker, &server, 102);
+            let outcomes = taker.recover_lightning_swaps().unwrap();
+            assert!(
+                outcome(&outcomes, &swap.id).contains("spend has 1 of the 6 confirmations"),
+                "swap-in {}: {:?}",
+                swap_in,
+                outcomes
+            );
+            assert!(
+                on_disk(dir.path(), &swap.id).is_some(),
+                "swap-in {}",
+                swap_in
+            );
+
+            // Restarted at 106: 5 of 6.
+            drop(taker);
+            let mut taker = restarted(dir.path(), &server);
+            connect(&taker, &server, 106);
+            let outcomes = taker.recover_lightning_swaps().unwrap();
+            assert!(
+                outcome(&outcomes, &swap.id).contains("spend has 5 of the 6 confirmations"),
+                "swap-in {}: {:?}",
+                swap_in,
+                outcomes
+            );
+            assert!(
+                on_disk(dir.path(), &swap.id).is_some(),
+                "swap-in {}",
+                swap_in
+            );
+
+            // At 107, 6 of 6, but the spend cannot be read: kept.
+            connect(&taker, &server, 107);
+            chain.lock().unwrap().failing = vec![spend.compute_txid().to_string()];
+            let outcomes = taker.recover_lightning_swaps().unwrap();
+            assert!(
+                outcome(&outcomes, &swap.id).contains("spend status unknown"),
+                "swap-in {}: {:?}",
+                swap_in,
+                outcomes
+            );
+            assert!(
+                on_disk(dir.path(), &swap.id).is_some(),
+                "swap-in {}",
+                swap_in
+            );
+
+            // Read again: it goes.
+            chain.lock().unwrap().failing.clear();
+            connect(&taker, &server, 107);
+            let outcomes = taker.recover_lightning_swaps().unwrap();
+            assert_eq!(
+                outcomes,
+                [format!("{}: already resolved on-chain", swap.id)],
+                "swap-in {}",
+                swap_in
+            );
+            assert!(
+                on_disk(dir.path(), &swap.id).is_none(),
+                "swap-in {}",
+                swap_in
+            );
+        }
+    }
+
+    /// Our claim is mined, then reorged out at 3 confirmations and evicted,
+    /// before the record goes. The kept record sends the same claim again,
+    /// also after a restart, and goes once that claim is 6 deep. Before, the
+    /// record went at the first confirmation, and after the reorg nothing
+    /// held the key that claims the funding.
+    #[test]
+    fn claim_reorged_out_before_cleanup_is_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        let swap = swap_out("unused:1");
+        chain.lock().unwrap().set(&swap.funding, Some(100));
+        let (mut taker, server) = taker_with(dir.path(), &chain);
+        taker.save_pending_swap(&swap.id, funded(&swap)).unwrap();
+        taker.recover_lightning_swaps().unwrap();
+        let claim = chain.lock().unwrap().broadcasts[0].clone();
+
+        for tip in [102, 104] {
+            chain.lock().unwrap().set(&claim, Some(102));
+            connect(&taker, &server, tip);
+            let outcomes = taker.recover_lightning_swaps().unwrap();
+            assert!(
+                on_disk(dir.path(), &swap.id).is_some(),
+                "{}: {:?}",
+                tip,
+                outcomes
+            );
+        }
+
+        // Reorged out and evicted: the funding is unspent again.
+        chain.lock().unwrap().set(&claim, None);
+        drop(taker);
+        let mut taker = restarted(dir.path(), &server);
+        connect(&taker, &server, 105);
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert!(
+            outcome(&outcomes, &swap.id).contains("awaiting confirmation"),
+            "{:?}",
+            outcomes
+        );
+        assert_eq!(chain.lock().unwrap().broadcasts.last(), Some(&claim));
+
+        // Mined again at 106, and 6 deep at 111.
+        chain.lock().unwrap().set(&claim, Some(106));
+        connect(&taker, &server, 111);
+        taker.recover_lightning_swaps().unwrap();
+        assert!(on_disk(dir.path(), &swap.id).is_none());
+    }
+
+    /// A kept record needs no save while its spend deepens, so passes with
+    /// an unwritable wallet still keep it. The removal at 6 confirmations
+    /// fails with the wallet and leaves the record on disk; a restart from
+    /// that file removes it.
+    #[test]
+    fn record_removal_survives_a_failed_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        let swap = swap_out("unused:1");
+        chain.lock().unwrap().set(&swap.funding, Some(100));
+        let (mut taker, server) = taker_with(dir.path(), &chain);
+        taker.save_pending_swap(&swap.id, funded(&swap)).unwrap();
+        taker.recover_lightning_swaps().unwrap();
+        let claim = chain.lock().unwrap().broadcasts[0].clone();
+        chain.lock().unwrap().set(&claim, Some(102));
+
+        let path = dir.path().join("wallet");
+        let aside = dir.path().join("wallet-aside");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        connect(&taker, &server, 104);
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert!(
+            outcome(&outcomes, &swap.id).contains("spend has 3 of the 6 confirmations"),
+            "{:?}",
+            outcomes
+        );
+        connect(&taker, &server, 107);
+        assert!(taker.recover_lightning_swaps().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        assert_eq!(
+            on_disk(dir.path(), &swap.id).unwrap().outpoint,
+            Some(swap.outpoint)
+        );
+
+        // The process stops before any later save, as a crash would leave it.
+        let on_failure = std::fs::read(&path).unwrap();
+        drop(taker);
+        std::fs::write(&path, on_failure).unwrap();
+        let mut taker = restarted(dir.path(), &server);
+        connect(&taker, &server, 107);
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert_eq!(
+            outcomes,
+            [format!("{}: already resolved on-chain", swap.id)]
+        );
+        assert!(on_disk(dir.path(), &swap.id).is_none());
+    }
+
+    /// Our refund of hop 1 is mined while hop 2 is unclaimed, funded or not.
+    /// Hop 1's record is kept until the refund is 6 deep, and hop 2's with
+    /// it: a funded hop 2 stays withheld, and one with no outpoint is kept,
+    /// not forgotten, and maker 2 is not asked. A reorg drops the refund at
+    /// 3 confirmations and it is evicted: the kept record sends it again.
+    /// Once it is 6 deep, hop 1's record goes, and on the next pass a hop 2
+    /// with no outpoint goes too. Before, both went at the refund's first
+    /// confirmation, and after the reorg nothing held our refund key.
+    #[test]
+    fn first_hop_refund_is_kept_with_hop_two_until_deep_enough() {
+        for hop2_funded in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let chain = Arc::new(Mutex::new(Chain::default()));
+            let first = swap_out("unused:1");
+            let mut second = swap_out("unused:1");
+            let (maker, asked) = counting_maker(&second.id, funded_reply(&second));
+            second.record.resume.as_mut().unwrap().maker = maker;
+            let (in_key, out_key) = (format!("{}-in", first.id), format!("{}-out", first.id));
+            let hop2 = if hop2_funded {
+                funded(&second)
+            } else {
+                second.record.clone()
+            };
+            // Hop 1 is past its CSV of 30 at tip 130.
+            chain.lock().unwrap().set(&first.funding, Some(100));
+            chain.lock().unwrap().set(&second.funding, Some(100));
+            chain.lock().unwrap().csv_tip = Some(130);
+            let (mut taker, server) = taker_with(dir.path(), &chain);
+            connect(&taker, &server, 130);
+            taker
+                .save_pending_swap(&in_key, first_hop_record(&first))
+                .unwrap();
+            taker.save_pending_swap(&out_key, hop2.clone()).unwrap();
+            let pass = |taker: &mut Taker, tip: u64, case: &str| {
+                connect(taker, &server, tip);
+                let outcomes = taker.recover_lightning_swaps().unwrap();
+                assert_eq!(spends(&chain, second.outpoint), 0, "{case}: {outcomes:?}");
+                assert_eq!(asked.load(Ordering::SeqCst), 0, "{case}: {outcomes:?}");
+                outcomes
+            };
+
+            let outcomes = pass(&mut taker, 130, "refund sent");
+            let refund = chain.lock().unwrap().broadcasts.last().unwrap().clone();
+            assert_eq!(
+                refund.input[0].previous_output, first.outpoint,
+                "{outcomes:?}"
+            );
+
+            for (tip, case) in [(131, "1 of the 6"), (133, "3 of the 6")] {
+                chain.lock().unwrap().set(&refund, Some(131));
+                let outcomes = pass(&mut taker, tip, case);
+                assert!(
+                    outcome(&outcomes, &in_key).contains(&format!("spend has {case}")),
+                    "{:?}",
+                    outcomes
+                );
+                assert!(on_disk(dir.path(), &in_key).is_some(), "{}", case);
+                assert_eq!(on_disk(dir.path(), &out_key), Some(hop2.clone()), "{case}");
+            }
+
+            // Reorged out and evicted: the kept record refunds again.
+            chain.lock().unwrap().set(&refund, None);
+            pass(&mut taker, 134, "refund reorged out");
+            assert_eq!(chain.lock().unwrap().broadcasts.last(), Some(&refund));
+            assert_eq!(on_disk(dir.path(), &out_key), Some(hop2.clone()));
+
+            // Mined again at 135, 6 deep at 140: hop 1's record goes.
+            chain.lock().unwrap().set(&refund, Some(135));
+            pass(&mut taker, 140, "6 of 6");
+            assert!(on_disk(dir.path(), &in_key).is_none());
+            let outcomes = pass(&mut taker, 140, "hop 1 gone");
+            if hop2_funded {
+                assert!(
+                    outcome(&outcomes, &out_key).contains("claim withheld"),
+                    "{:?}",
+                    outcomes
+                );
+                assert_eq!(on_disk(dir.path(), &out_key), Some(hop2.clone()));
+            } else {
+                assert!(
+                    outcome(&outcomes, &out_key).ends_with("first hop already resolved; forgotten"),
+                    "{:?}",
+                    outcomes
+                );
+                assert!(on_disk(dir.path(), &out_key).is_none());
+            }
+        }
+    }
+
+    /// On Bitcoin Core 22 and 23, which lack `gettxspendingprevout`, and on
+    /// later versions, our mined refund of hop 1 keeps hop 1's record at 5
+    /// confirmations, while a block cannot be read, and while a block lands
+    /// mid-scan. At 6 the record goes, and hop 2, kept with no outpoint, goes
+    /// on the next pass. No pass asks Core for mempool spends.
+    #[test]
+    fn confirmed_spend_cleanup_needs_no_mempool_lookup_on_core() {
+        use crate::{
+            wallet::blockchain::{CoreRPC, CoreRpcConfig},
+            watch_tower::watcher::tests::{mock_core_rpc, Node},
+        };
+        use std::sync::atomic::AtomicBool;
+
+        for core_22 in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut taker, _server) =
+                taker_with(dir.path(), &Arc::new(Mutex::new(Chain::default())));
+            let (first, second) = (swap_out("unused:1"), swap_out("unused:1"));
+            let (in_key, out_key) = (format!("{}-in", first.id), format!("{}-out", first.id));
+            taker
+                .save_pending_swap(&in_key, first_hop_record(&first))
+                .unwrap();
+            taker
+                .save_pending_swap(&out_key, second.record.clone())
+                .unwrap();
+            // The refund was sent, so its payout script is saved.
+            payout_script(&mut taker.write_wallet().unwrap(), &in_key).unwrap();
+            let mut refund = funding_paying(ScriptBuf::new(), Amount::from_sat(1_000));
+            refund.input[0].previous_output = first.outpoint;
+
+            // Hop 1 funded at 1, refunded at 2; tip 6 gives 5 confirmations.
+            let node = Arc::new(Mutex::new(Node::default()));
+            {
+                let mut node = node.lock().unwrap();
+                node.mine(vec![]);
+                node.mine(vec![first.funding.clone()]);
+                node.mine(vec![refund]);
+                for _ in 0..4 {
+                    node.mine(vec![]);
+                }
+            }
+            let (fail_blocks, mine_mid_scan) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let (url, calls) = {
+                let (node, fail_blocks, mine_mid_scan) =
+                    (node.clone(), fail_blocks.clone(), mine_mid_scan.clone());
+                mock_core_rpc(move |method, params| {
+                    let mut node = node.lock().unwrap();
+                    match method {
+                        // The trailing best-effort wallet sync exits at its
+                        // version check.
+                        "getnetworkinfo" => Ok(json!({ "version": 210100 })),
+                        "gettxspendingprevout" if core_22 => {
+                            Err(json!({ "code": -32601, "message": "Method not found" }))
+                        }
+                        "getblockchaininfo" => {
+                            let blocks = node.answer("getblockcount", &json!([]))?;
+                            let hash = node.answer("getblockhash", &json!([blocks]))?;
+                            Ok(json!({
+                                "chain": "regtest", "blocks": blocks, "headers": blocks,
+                                "bestblockhash": hash, "difficulty": 1.0, "mediantime": 0,
+                                "verificationprogress": 1.0, "initialblockdownload": false,
+                                "chainwork": "00", "size_on_disk": 0, "pruned": false,
+                                "warnings": ""
+                            }))
+                        }
+                        "getblock" if fail_blocks.load(Ordering::SeqCst) => {
+                            Err(json!({ "code": -1, "message": "block unavailable" }))
+                        }
+                        "getblock" if mine_mid_scan.swap(false, Ordering::SeqCst) => {
+                            let block = node.answer(method, params);
+                            node.mine(vec![]);
+                            block
+                        }
+                        _ => node.answer(method, params),
+                    }
+                })
+            };
+            taker.write_wallet().unwrap().blockchain = AnyBlockchain::CoreRPC(
+                CoreRPC::new(&CoreRpcConfig {
+                    url,
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            let pass = |taker: &mut Taker, case: &str| {
+                let outcomes = taker.recover_lightning_swaps().unwrap();
+                assert!(
+                    on_disk(dir.path(), &out_key).is_some() || case == "hop 1 gone",
+                    "core 22 {}, {}: {:?}",
+                    core_22,
+                    case,
+                    outcomes
+                );
+                outcomes
+            };
+
+            let outcomes = pass(&mut taker, "5 of 6");
+            assert!(
+                outcome(&outcomes, &in_key).contains("spend has 5 of the 6 confirmations"),
+                "core 22 {}: {:?}",
+                core_22,
+                outcomes
+            );
+            assert!(
+                outcome(&outcomes, &out_key).contains("first hop already resolved"),
+                "core 22 {}: {:?}",
+                core_22,
+                outcomes
+            );
+            assert!(on_disk(dir.path(), &in_key).is_some());
+
+            // 6 deep, but a block cannot be read, then a block lands while
+            // the refund is looked for: kept both times.
+            node.lock().unwrap().mine(vec![]);
+            for (flag, reason) in [
+                (&fail_blocks, "block unavailable"),
+                (&mine_mid_scan, "the chain changed"),
+            ] {
+                flag.store(true, Ordering::SeqCst);
+                let outcomes = pass(&mut taker, reason);
+                fail_blocks.store(false, Ordering::SeqCst);
+                assert!(
+                    outcome(&outcomes, &in_key).contains("spend status unknown")
+                        && outcome(&outcomes, &in_key).contains(reason),
+                    "core 22 {}: {:?}",
+                    core_22,
+                    outcomes
+                );
+                assert!(on_disk(dir.path(), &in_key).is_some(), "{}", reason);
+            }
+
+            let outcomes = pass(&mut taker, "6 of 6");
+            assert!(
+                outcome(&outcomes, &in_key).ends_with("already resolved on-chain"),
+                "core 22 {}: {:?}",
+                core_22,
+                outcomes
+            );
+            assert!(on_disk(dir.path(), &in_key).is_none());
+            let outcomes = pass(&mut taker, "hop 1 gone");
+            assert!(
+                outcome(&outcomes, &out_key).ends_with("first hop already resolved; forgotten"),
+                "core 22 {}: {:?}",
+                core_22,
+                outcomes
+            );
+            assert!(on_disk(dir.path(), &out_key).is_none());
+            let calls = calls.lock().unwrap();
+            assert!(calls.iter().any(|call| call == "getblock"), "{:?}", calls);
+            assert!(
+                !calls.iter().any(|call| call == "gettxspendingprevout"),
+                "core 22 {}: {:?}",
+                core_22,
+                calls
+            );
+        }
+    }
+
     /// Hop 2's first claim is withheld, and its funded record kept, while
     /// hop 1's state is not settled from one view of the chain: hop 1's
     /// history cannot be read; a block replaces the tip at the same height
@@ -5066,20 +5588,21 @@ mod tests {
         }
     }
 
-    /// Records are visited in no fixed order. Our refund of hop 1 has
-    /// confirmed and its record is still here when the pass starts: hop 2's
-    /// first claim is withheld whether hop 1 is visited first, and its
-    /// record dropped, or after hop 2.
+    /// Records are visited in no fixed order. Our refund of hop 1 is 6 deep
+    /// and its record is still here when the pass starts: hop 2's first
+    /// claim is withheld whether hop 1 is visited first, and its record
+    /// dropped, or after hop 2.
     #[test]
     fn unsent_second_hop_claim_does_not_depend_on_record_order() {
         let dir = tempfile::tempdir().unwrap();
         let chain = Arc::new(Mutex::new(Chain::default()));
-        let (mut taker, _server) = taker_with(dir.path(), &chain);
+        let (mut taker, server) = taker_with(dir.path(), &chain);
         let (first, second, in_key, out_key) = unsent_route(&taker, &chain, true, 100);
         chain
             .lock()
             .unwrap()
             .set(&spending(first.outpoint), Some(101));
+        connect(&taker, &server, 106);
         let records = [
             (in_key.clone(), first_hop_record(&first)),
             (out_key.clone(), funded(&second)),

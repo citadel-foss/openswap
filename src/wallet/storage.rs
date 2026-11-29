@@ -620,8 +620,9 @@ impl Requires for LnPendingSwap {
         });
         // Only this build writes resume data, and an older build applies
         // none of its rules to such a record: it deletes one without an
-        // outpoint as unfunded, though the maker may have funded, and claims
-        // a funded one without the first-claim checks.
+        // outpoint as unfunded, though the maker may have funded; claims a
+        // funded one without the first-claim checks; and deletes one at the
+        // first confirmation of a spend, not at `RECORD_RETENTION_DEPTH`.
         if resume.is_some() {
             out.insert("ln-funding-resume");
         }

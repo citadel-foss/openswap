@@ -20,6 +20,7 @@ use openswap::{
     wallet::AddressType,
 };
 
+use super::pause_block_generation;
 use crate::test_framework::*;
 
 /// One node per maker over a shared ledger, each with a ready channel to the
@@ -136,8 +137,29 @@ fn lightning_routed_swap_e2e(world: &mut World, ln1: Arc<MockLightningBackend>) 
         max_bound
     );
 
-    // Hop 1's record went with the swap. Hop 2's stays until its claim
-    // confirms, so recovery finds that spend now and drops it.
+    // Hop 1's record went with the swap. Hop 2's stays until its claim is 6
+    // deep, so once it is, recovery finds that spend and drops it. Hold the
+    // chain still and bury the claim with blocks mined here: a block landing
+    // between recovery's tip reads would leave the spend status unknown for
+    // this pass.
+    pause_block_generation(&framework);
+    let confirmations = |txid| {
+        bitcoind
+            .client
+            .get_raw_transaction_info(txid, None)
+            .ok()
+            .and_then(|info| info.confirmations)
+            .unwrap_or(0)
+    };
+    generate_blocks(
+        bitcoind,
+        6u32.saturating_sub(confirmations(&report.claim_txid))
+            .into(),
+    );
+    assert!(
+        confirmations(&report.claim_txid) >= 6,
+        "the claim must be 6 deep"
+    );
     let outcomes = taker.recover_lightning_swaps().unwrap();
     assert_eq!(outcomes.len(), 1, "{:?}", outcomes);
     assert!(

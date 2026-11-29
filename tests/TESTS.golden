@@ -223,8 +223,10 @@ openswap taker::config::tests::test_missing_fields
 openswap taker::config::tests::test_missing_file
 openswap taker::config::tests::test_valid_config
 openswap taker::config::tests::unreadable_values_are_refused
+openswap taker::lightning_swap::tests::claim_reorged_out_before_cleanup_is_sent_again
 openswap taker::lightning_swap::tests::cleanup_keeps_the_key_when_funding_disappears_during_the_spend_check
 openswap taker::lightning_swap::tests::cltv_delta_above_u16_is_rejected_not_truncated
+openswap taker::lightning_swap::tests::confirmed_spend_cleanup_needs_no_mempool_lookup_on_core
 openswap taker::lightning_swap::tests::failed_direct_payment_does_not_block_rebroadcast
 openswap taker::lightning_swap::tests::failed_direct_payment_withholds_a_resumed_first_claim_on_retry
 openswap taker::lightning_swap::tests::failed_payout_script_save_is_not_kept_in_memory
@@ -232,6 +234,7 @@ openswap taker::lightning_swap::tests::failed_save_after_a_withheld_first_claim_
 openswap taker::lightning_swap::tests::first_claim_needs_the_agreed_confirmations
 openswap taker::lightning_swap::tests::first_claim_of_a_funded_record_waits_for_the_refund_window
 openswap taker::lightning_swap::tests::first_hop_check_is_refused_when_the_chain_moves_during_it
+openswap taker::lightning_swap::tests::first_hop_refund_is_kept_with_hop_two_until_deep_enough
 openswap taker::lightning_swap::tests::first_recovery_pass_reads_the_tip_before_any_history
 openswap taker::lightning_swap::tests::funded_records_are_claimed_before_any_maker_is_asked
 openswap taker::lightning_swap::tests::funded_routed_claim_ignores_the_takers_own_payment_status
@@ -245,6 +248,8 @@ openswap taker::lightning_swap::tests::mature_first_hop_refund_stops_second_hop_
 openswap taker::lightning_swap::tests::newly_resumed_first_claim_rechecks_payment_after_preparation
 openswap taker::lightning_swap::tests::oversized_amounts_are_rejected_not_wrapped
 openswap taker::lightning_swap::tests::possibly_sent_second_hop_claim_is_rebroadcast_whatever_first_hop_state
+openswap taker::lightning_swap::tests::record_is_kept_until_its_spend_is_deep_enough
+openswap taker::lightning_swap::tests::record_removal_survives_a_failed_save
 openswap taker::lightning_swap::tests::recovery_pass_without_a_tip_does_nothing
 openswap taker::lightning_swap::tests::refused_payment_drops_the_swap_record_only_when_nothing_was_sent
 openswap taker::lightning_swap::tests::resolved_first_hop_drops_second_hop_without_asking_the_maker

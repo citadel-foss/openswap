@@ -26,6 +26,7 @@ use openswap::{
     wallet::AddressType,
 };
 
+use super::pause_block_generation;
 use crate::test_framework::*;
 
 /// Two mock Lightning nodes over one shared ledger: the maker's first, the
@@ -115,22 +116,26 @@ fn lightning_submarine_swaps_e2e(world: &mut World, taker_ln: Arc<MockLightningB
     log::info!("swap-out report: {swap_out:?}");
     let claim_txid = swap_out.claim_txid.expect("swap-out produces a claim tx");
 
-    // The taker's claim must confirm (the framework mines continuously).
-    wait_until!(
-        Duration::from_secs(60),
-        every Duration::from_secs(1),
-        "the taker's swap-out claim to confirm",
+    // Hold the chain still and bury the claim 6 deep with blocks mined here:
+    // a block landing between recovery's tip reads would leave the spend
+    // status unknown for this pass.
+    pause_block_generation(&framework);
+    let confirmations = |txid| {
         bitcoind
             .client
-            .get_raw_transaction_info(&claim_txid, None)
+            .get_raw_transaction_info(txid, None)
             .ok()
             .and_then(|info| info.confirmations)
             .unwrap_or(0)
-            >= 1
+    };
+    generate_blocks(
+        bitcoind,
+        6u32.saturating_sub(confirmations(&claim_txid)).into(),
     );
+    assert!(confirmations(&claim_txid) >= 6, "the claim must be 6 deep");
 
     // The swap-in record went with the swap. The swap-out record stays until
-    // its claim confirms, so recovery finds that spend now and drops it.
+    // its claim is 6 deep, so recovery finds that spend now and drops it.
     let outcomes = taker.recover_lightning_swaps().unwrap();
     assert_eq!(outcomes.len(), 1, "{:?}", outcomes);
     assert!(
@@ -140,6 +145,7 @@ fn lightning_submarine_swaps_e2e(world: &mut World, taker_ln: Arc<MockLightningB
         outcomes
     );
     assert!(taker.recover_lightning_swaps().unwrap().is_empty());
+    framework.set_block_gen_paused(false);
 
     // The maker read the preimage from the taker's claim and settled the held
     // payment: the taker's node reports it settled with the swap's preimage.
