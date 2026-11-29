@@ -1240,6 +1240,7 @@ fn watchdog_finish_sweep<M: Maker>(
             return Ok(());
         }
     };
+    let had_pending = pending.is_some();
     let mut hold = ReplacementHold::new(maker, swap_id);
     let (claim_tx, replaced) = match plan_spend(
         build,
@@ -1257,7 +1258,21 @@ fn watchdog_finish_sweep<M: Maker>(
             hold.take(&output) && (!pending || maker.is_output_unspent(&output).unwrap_or(false))
         },
     )? {
-        PlannedSpend::Resend(tx) => (tx, false),
+        // A pending sweep that is not the record's, as after a bump saved
+        // but never sent: the record follows it, so a rebuild after an
+        // eviction gives the same sweep and asks about its output.
+        PlannedSpend::Resend(tx) => {
+            if had_pending && tx.compute_txid() != build(built_at)?.compute_txid() {
+                if let Some(rate) = rate_rebuilding(build, &tx, value) {
+                    let mut next = swap.clone();
+                    next.sweep_feerate = Some(rate);
+                    if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)? {
+                        return Ok(());
+                    }
+                }
+            }
+            (tx, false)
+        }
         PlannedSpend::New { tx, rate, .. } => {
             let mut next = swap.clone();
             next.sweep_feerate = Some(rate);
@@ -2295,6 +2310,21 @@ fn outbid_refund(
     Ok(None)
 }
 
+/// The rate at which `build` makes `tx` again, from the fee `tx` pays, or
+/// `None` when no rate does. A fee divided back into a rate can round up by a
+/// satoshi, so half a satoshi less is tried too.
+fn rate_rebuilding(
+    build: impl Fn(f64) -> Result<bitcoin::Transaction, MakerError>,
+    tx: &bitcoin::Transaction,
+    value: Amount,
+) -> Option<f64> {
+    let fee = fee_paid(tx, value).to_sat() as f64;
+    [fee, fee - 0.5]
+        .iter()
+        .map(|sats| sats / SPEND_TX_VSIZE as f64)
+        .find(|rate| build(*rate).is_ok_and(|built| built.compute_txid() == tx.compute_txid()))
+}
+
 /// The rate `tx` pays: `rate`, or the floor when the dust fallback stood in
 /// for it, so a record never claims a rate its spend did not pay.
 fn rate_paid(tx: &bitcoin::Transaction, value: Amount, rate: f64) -> f64 {
@@ -2476,6 +2506,7 @@ fn resend_refund(
         }
     };
     let mut hold = ReplacementHold::new(maker, swap_id);
+    let had_pending = pending.is_some();
     let (refund, replaced) = match plan_spend(
         build,
         value,
@@ -2492,7 +2523,27 @@ fn resend_refund(
             hold.take(&output) && (!pending || maker.is_output_unspent(&output).unwrap_or(false))
         },
     )? {
-        PlannedSpend::Resend(tx) => (tx, false),
+        // A pending refund that is not the record's, as after a bump saved
+        // but never sent: the record follows it, as for the sweep.
+        PlannedSpend::Resend(tx) => {
+            let txid = tx.compute_txid();
+            if had_pending && swap.refund_txid != Some(txid) {
+                if let Some(rate) = rate_rebuilding(build, &tx, value) {
+                    let mut next = swap.clone();
+                    if let Some(earlier) = next.refund_txid {
+                        if !next.earlier_refund_txids.contains(&earlier) {
+                            next.earlier_refund_txids.push(earlier);
+                        }
+                    }
+                    next.refund_txid = Some(txid);
+                    next.refund_feerate = Some(rate);
+                    if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutFunded, next)? {
+                        return Ok(());
+                    }
+                }
+            }
+            (tx, false)
+        }
         PlannedSpend::New { tx, rate, .. } => {
             let mut next = swap.clone();
             let txid = tx.compute_txid();
@@ -2907,6 +2958,25 @@ mod tests {
             Some(Amount::from_sat(1_000))
         );
         assert_eq!(reads.get(), 1);
+    }
+
+    /// A pending spend's rate is found again from its fee, rounding
+    /// included, so the record can follow what is in the mempool.
+    #[test]
+    fn a_pending_spends_rate_is_found_from_its_fee() {
+        let swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let value = Amount::from_sat(40_000);
+        let build = |rate| Ok(sweep_at(&swap, value, rate));
+        for rate in [2.0, 2.01, 7.0, 12.34, 40.0] {
+            let tx = sweep_at(&swap, value, rate);
+            let found = rate_rebuilding(build, &tx, value).expect("a rate rebuilds it");
+            assert_eq!(
+                sweep_at(&swap, value, found).compute_txid(),
+                tx.compute_txid(),
+                "rate {}",
+                rate
+            );
+        }
     }
 
     /// A taker refund spread over more funding transactions than are read is

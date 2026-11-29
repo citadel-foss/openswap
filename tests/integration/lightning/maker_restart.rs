@@ -650,6 +650,21 @@ fn lightning_maker_bumps_a_pending_refund(world: &mut World, ln: Arc<MockLightni
         Amount::from_sat(6_000)
     );
 
+    // A bump saved but never sent: the record follows the pending refund.
+    let mut stored = swap;
+    stored.refund_txid = Some(Txid::from_byte_array([0x5c; 32]));
+    stored.refund_feerate = Some(60.0);
+    stored.earlier_refund_txids = vec![first, bumped];
+    maker.store_ln_swap(&swap_id, stored).unwrap();
+    ln_watchdog_tick_now(&maker);
+    let swap = maker.get_ln_swap(&swap_id).unwrap().unwrap();
+    assert_eq!(
+        swap.refund_txid,
+        Some(bumped),
+        "the record must follow the pending refund"
+    );
+    assert_eq!(swap.refund_feerate, Some(40.0));
+
     // ---- The bumped refund is final, so the swap closes ----
     generate_blocks(bitcoind, REFUND_FINALITY_DEPTH);
     assert!(confirmations(bitcoind, &bumped) as u64 >= REFUND_FINALITY_DEPTH);
@@ -3718,6 +3733,21 @@ fn swap_in_sweep_is_bumped_once_the_market_rises(
     assert_eq!(
         mempool_spend_fee(bitcoind, funding, value),
         Amount::from_sat(3_000)
+    );
+
+    // A bump saved but never sent: the record follows the pending sweep.
+    let mut stored = maker.get_ln_swap(&id).unwrap().unwrap();
+    stored.sweep_feerate = Some(40.0);
+    maker.store_ln_swap(&id, stored).unwrap();
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(3_000)
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(20.0),
+        "the record must follow the pending sweep"
     );
 
     // The inline handler and the watchdog both sweep from the paid phase.

@@ -109,6 +109,7 @@ openswap maker::lightning_handlers::tests::a_draining_maker_refuses_new_lightnin
 openswap maker::lightning_handlers::tests::a_fallback_spend_records_the_floor_it_pays
 openswap maker::lightning_handlers::tests::a_pending_spend_is_bumped_past_the_step_while_its_output_is_unspent
 openswap maker::lightning_handlers::tests::a_pending_spend_is_read_by_its_fee_not_by_the_record
+openswap maker::lightning_handlers::tests::a_pending_spends_rate_is_found_from_its_fee
 openswap maker::lightning_handlers::tests::a_rate_the_dust_fallback_undoes_is_not_sent
 openswap maker::lightning_handlers::tests::a_refund_past_the_read_cap_is_contested_from_its_family_fee
 openswap maker::lightning_handlers::tests::a_refund_the_htlc_cannot_outbid_is_left_alone
@@ -502,6 +503,7 @@ openswap wallet::blockchain::electrum::tests::package_fee_asks_a_socks5_proxy_fo
 openswap wallet::blockchain::electrum::tests::package_fee_counts_a_child_paying_only_to_op_return
 openswap wallet::blockchain::electrum::tests::package_fee_cuts_off_a_trickling_reply
 openswap wallet::blockchain::electrum::tests::package_fee_cuts_off_a_trickling_tls_reply
+openswap wallet::blockchain::electrum::tests::package_fee_finds_a_refund_paying_only_to_op_return
 openswap wallet::blockchain::electrum::tests::package_fee_gives_up_on_a_silent_socks5_proxy
 openswap wallet::blockchain::electrum::tests::package_fee_gives_up_on_a_stalled_connection
 openswap wallet::blockchain::electrum::tests::package_fee_gives_up_when_the_server_is_too_slow

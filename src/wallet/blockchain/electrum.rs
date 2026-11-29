@@ -976,9 +976,29 @@ impl Electrum {
                     }
                 }
             }
-            // Only the refund itself is looked for in its own histories. A
+            // Only the refund itself is looked for in histories: a
             // transaction spending from it was found unconfirmed in its
-            // parent's, and one paying only to `OP_RETURN` has none.
+            // parent's. A refund paying only to `OP_RETURN` has no history
+            // among its outputs, so it is looked for under a script it
+            // spends, which lists it.
+            if histories.is_empty() && parent == *txid {
+                if let Some(input) = tx.input.first() {
+                    in_time()?;
+                    let spent = self.transaction_get_validating(&input.previous_output.txid)?;
+                    if let Some(output) = spent.output.get(input.previous_output.vout as usize) {
+                        in_time()?;
+                        let read = self.call(GET_HISTORY, |c| {
+                            c.batch_script_get_history(std::iter::once(
+                                output.script_pubkey.as_script(),
+                            ))
+                        })?;
+                        pending = read
+                            .iter()
+                            .flatten()
+                            .any(|entry| entry.tx_hash == parent && entry.height <= 0);
+                    }
+                }
+            }
             if !pending && parent == *txid {
                 return Ok(None);
             }
@@ -3738,6 +3758,36 @@ pub(crate) mod tests {
                 .package_fee_within(&refund.compute_txid(), Duration::from_secs(20))
                 .unwrap(),
             Some(Amount::from_sat(400))
+        );
+    }
+
+    /// A refund paying only to `OP_RETURN` has no history among its
+    /// outputs, and is found under the script it spends rather than read as
+    /// gone, so it is still outbid.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn package_fee_finds_a_refund_paying_only_to_op_return() {
+        let funding = deposit(1);
+        let mut refund = spend_of(OutPoint::new(funding.compute_txid(), 0));
+        refund.output[0] = bitcoin::TxOut {
+            value: Amount::from_sat(900),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x6a, 0x01, 0x42]),
+        };
+        let entries = json!([
+            { "tx_hash": funding.compute_txid(), "height": 101 },
+            { "tx_hash": refund.compute_txid(), "height": 0 },
+        ]);
+        let (backend, _server) = family_backend(entries, &[&funding, &refund]);
+        // 1000 in, 900 to `OP_RETURN`.
+        assert_eq!(
+            backend
+                .package_fee_until(
+                    &refund.compute_txid(),
+                    Duration::from_secs(20),
+                    &AtomicBool::new(false)
+                )
+                .unwrap(),
+            Some((Amount::from_sat(100), Amount::from_sat(100)))
         );
     }
 
