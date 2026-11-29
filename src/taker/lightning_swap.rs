@@ -1969,6 +1969,8 @@ mod tests {
         /// input with a block-based relative lock is refused until its
         /// funding has that many confirmations in the next block.
         csv_tip: Option<u64>,
+        /// The height an accepted broadcast is put at; 0 is the mempool.
+        broadcast_height: u64,
     }
 
     impl Chain {
@@ -2053,7 +2055,7 @@ mod tests {
             if let Some(reason) = refusal {
                 return Err(json!({ "code": -26, "message": reason }));
             }
-            self.txs.push((tx, 0));
+            self.txs.push((tx, self.broadcast_height));
             Ok(json!(txid))
         }
     }
@@ -3918,6 +3920,313 @@ mod tests {
         );
         assert!(wallet.try_write().is_ok(), "the wallet is still locked");
         assert_eq!(on_disk(dir.path(), &swap.id), Some(sent));
+    }
+
+    /// The fee the fake makers below advertise and quote.
+    const MAKER_FEE: Amount = Amount::from_sat(1_000);
+
+    /// A maker offer with Lightning terms for one direction. Nothing on the
+    /// Lightning path checks its bond.
+    fn ln_offer(swap_in: bool) -> Offer {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[1; 32]).unwrap();
+        let pubkey = bitcoin::PublicKey::new(key.public_key(&secp));
+        let bond = crate::wallet::FidelityBond {
+            outpoint: OutPoint::null(),
+            amount: Amount::ZERO,
+            lock_time: LockTime::from_height(1_000).unwrap(),
+            pubkey,
+            conf_height: None,
+            is_spent: false,
+            bond_index: 0,
+            tx: None,
+            extra: Default::default(),
+        };
+        let cert_hash = bond.generate_cert_hash("maker", &pubkey);
+        let digest = bitcoin::secp256k1::Message::from_digest(cert_hash.to_byte_array());
+        Offer {
+            base_fee: 0,
+            amount_relative_fee_pct: 0.0,
+            time_relative_fee_pct: 0.0,
+            required_confirms: 1,
+            minimum_locktime: 1,
+            max_size: 1_000_000,
+            min_size: 1,
+            tweakable_point: pubkey,
+            fidelity: crate::protocol::common_messages::FidelityProof {
+                bond,
+                cert_hash,
+                cert_sig: secp.sign_ecdsa(&digest, &key),
+            },
+            tweak_chain_code: bitcoin::bip32::ChainCode::from([0; 32]),
+            name: "maker".to_string(),
+            lightning: Some(LightningOffer {
+                swap_in,
+                swap_out: !swap_in,
+                base_fee: MAKER_FEE.to_sat(),
+                amount_relative_fee_pct: 0.0,
+                min_size: 1,
+                max_swap_in: 1_000_000,
+                max_swap_out: 1_000_000,
+            }),
+        }
+    }
+
+    /// Accepts a connection and answers its Hello and GetOffer as a maker
+    /// serving `flow`.
+    fn greet(listener: &TcpListener, flow: &str) -> TcpStream {
+        let (mut socket, _) = listener.accept().unwrap();
+        let read = |socket: &mut TcpStream| -> TakerToMakerMessage {
+            serde_cbor::from_slice(&read_message(socket).unwrap()).unwrap()
+        };
+        assert!(matches!(read(&mut socket), TakerToMakerMessage::Hello(_)));
+        let hello = Hello {
+            features: vec![flow.to_string()],
+        };
+        send_message(&mut socket, &MakerToTakerMessage::Hello(hello)).unwrap();
+        assert!(matches!(
+            read(&mut socket),
+            TakerToMakerMessage::GetOffer(_)
+        ));
+        let offer = ln_offer(flow == "ln-swap-in");
+        send_message(&mut socket, &MakerToTakerMessage::Offer(Box::new(offer))).unwrap();
+        socket
+    }
+
+    fn read_ln_request(socket: &mut TcpStream) -> LightningTakerMessage {
+        match serde_cbor::from_slice(&read_message(socket).unwrap()).unwrap() {
+            TakerToMakerMessage::Lightning(msg) => *msg,
+            other => panic!("expected a Lightning message, got {:?}", other),
+        }
+    }
+
+    fn send_ln_reply(socket: &mut TcpStream, reply: LightningMakerMessage) {
+        let reply = MakerToTakerMessage::Lightning(Box::new(reply));
+        send_message(socket, &reply).unwrap();
+    }
+
+    /// A maker that serves one swap-out: it quotes [`MAKER_FEE`] with a hold
+    /// invoice on `ln`, funds the HTLC at height 100 once paid, and settles
+    /// the payment with the preimage from the taker's claim. `on_claim` runs
+    /// when the taker announces the claim, which it broadcasts first.
+    fn swap_out_maker(
+        chain: &Arc<Mutex<Chain>>,
+        ln: Arc<MockLightningBackend>,
+        on_claim: impl FnOnce() + Send + 'static,
+    ) -> String {
+        use crate::protocol::lightning_messages::{LnSwapOutAccept, LnSwapOutComplete};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let chain = chain.clone();
+        thread::spawn(move || {
+            let mut socket = greet(&listener, "ln-swap-out");
+            let LightningTakerMessage::SwapOutRequest(request) = read_ln_request(&mut socket)
+            else {
+                panic!("expected SwapOutRequest");
+            };
+            let invoice = ln
+                .create_hold_invoice(
+                    request.payment_hash,
+                    InvoiceParams {
+                        amount_msat: Some((request.amount + MAKER_FEE).to_sat() * 1000),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let (timelock_pubkey, _) = generate_keypair();
+            let accept = LnSwapOutAccept {
+                swap_id: request.swap_id.clone(),
+                invoice: invoice.invoice,
+                fee: MAKER_FEE,
+                maker_timelock_pubkey: timelock_pubkey,
+                locktime: request.locktime,
+                min_confirmations: request.min_confirmations,
+            };
+            send_ln_reply(&mut socket, LightningMakerMessage::SwapOutAccept(accept));
+            let paid = read_ln_request(&mut socket);
+            assert!(matches!(paid, LightningTakerMessage::SwapOutPaid(_)));
+            let htlc = SwapHtlc::new(
+                &request.taker_hashlock_pubkey,
+                &timelock_pubkey,
+                &request.payment_hash,
+                request.locktime,
+            );
+            let funding = funding_paying(htlc.script_pubkey().unwrap(), request.amount);
+            chain.lock().unwrap().set(&funding, Some(100));
+            let funded = LnHtlcFunded {
+                swap_id: request.swap_id.clone(),
+                outpoint: OutPoint::new(funding.compute_txid(), 0),
+                value: request.amount,
+            };
+            send_ln_reply(&mut socket, LightningMakerMessage::SwapOutFunded(funded));
+            let LightningTakerMessage::SwapOutClaimed(claimed) = read_ln_request(&mut socket)
+            else {
+                panic!("expected SwapOutClaimed");
+            };
+            let claim = chain
+                .lock()
+                .unwrap()
+                .broadcasts
+                .iter()
+                .find(|tx| tx.compute_txid() == claimed.claim_txid)
+                .cloned()
+                .expect("the claim was broadcast before it was announced");
+            on_claim();
+            let preimage = claim.input[0]
+                .witness
+                .iter()
+                .filter(|item| item.len() == 32)
+                .map(|item| {
+                    let mut bytes = [0; 32];
+                    bytes.copy_from_slice(item);
+                    Preimage(bytes)
+                })
+                .find(|preimage| preimage.payment_hash() == request.payment_hash)
+                .expect("the claim reveals the preimage");
+            // Nothing to settle when another node made the payment.
+            let _ = ln.claim_held_payment(&preimage);
+            let complete = LnSwapOutComplete {
+                swap_id: request.swap_id,
+            };
+            send_ln_reply(
+                &mut socket,
+                LightningMakerMessage::SwapOutComplete(complete),
+            );
+        });
+        address
+    }
+
+    /// A maker that accepts one swap-in for [`MAKER_FEE`] and then stays
+    /// silent, as maker 1 of a routed swap does until it learns the preimage.
+    fn swap_in_maker() -> String {
+        use crate::protocol::lightning_messages::LnSwapInAccept;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            let mut socket = greet(&listener, "ln-swap-in");
+            let LightningTakerMessage::SwapInRequest(request) = read_ln_request(&mut socket) else {
+                panic!("expected SwapInRequest");
+            };
+            let (hashlock_pubkey, _) = generate_keypair();
+            let accept = LnSwapInAccept {
+                swap_id: request.swap_id,
+                maker_hashlock_pubkey: hashlock_pubkey,
+                fee: MAKER_FEE,
+                locktime: request.locktime,
+                min_confirmations: request.min_confirmations,
+            };
+            send_ln_reply(&mut socket, LightningMakerMessage::SwapInAccept(accept));
+            let funded = read_ln_request(&mut socket);
+            assert!(matches!(funded, LightningTakerMessage::SwapInFunded(_)));
+            // Open until the taker hangs up.
+            let _ = read_message(&mut socket);
+        });
+        address
+    }
+
+    /// The backend goes down once a swap-out's claim is broadcast. The
+    /// wallet sync that ends the swap is best-effort: the swap returns its
+    /// report, the record stays for recovery, and the wallet is not left
+    /// locked. Before, the sync retried until the backend came back,
+    /// holding the wallet's write lock.
+    #[test]
+    fn swap_out_returns_when_the_backend_is_down_at_the_final_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        let (mut taker, server) = taker_with(dir.path(), &chain);
+        let server = Arc::new(server);
+        let (maker_ln, taker_ln) = MockLightningBackend::new_pair();
+        taker.lightning = Some(taker_ln);
+        let maker = {
+            let server = server.clone();
+            swap_out_maker(&chain, maker_ln, move || server.set_down(true))
+        };
+        let wallet = taker.wallet.clone();
+
+        let (report, _taker) = returned_within_30s(taker, move |taker| {
+            taker.lightning_swap_out(LnSwapParams {
+                amount: AMOUNT,
+                maker_address: Some(maker),
+                locktime: Some(30),
+                min_confirmations: 1,
+            })
+        });
+        let report = report.unwrap();
+
+        let claim = {
+            let chain = chain.lock().unwrap();
+            assert_eq!(chain.broadcasts.len(), 1);
+            chain.broadcasts[0].clone()
+        };
+        assert_eq!(report.claim_txid, Some(claim.compute_txid()));
+        assert_eq!(claim.input[0].previous_output, report.funding_outpoint);
+        assert_eq!((report.amount, report.fee), (AMOUNT, MAKER_FEE));
+        assert!(wallet.try_write().is_ok(), "the wallet is still locked");
+        let kept = on_disk(dir.path(), &report.swap_id).expect("the record is kept");
+        assert_eq!(kept.outpoint, Some(report.funding_outpoint));
+        assert_eq!(kept.value, Some(AMOUNT));
+        assert_eq!(
+            kept.payout_script,
+            Some(claim.output[0].script_pubkey.clone())
+        );
+    }
+
+    /// As above, for a routed swap: the backend goes down once hop 2's claim
+    /// is broadcast. The swap returns its report, hop 1's record goes as it
+    /// does on success, and hop 2's stays for recovery.
+    #[test]
+    fn routed_swap_returns_when_the_backend_is_down_at_the_final_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        // Hop 1 is funded from the wallet; it is mined when broadcast, so the
+        // taker sees it confirmed on its first look.
+        chain.lock().unwrap().broadcast_height = 100;
+        let (taker, server) = taker_with(dir.path(), &chain);
+        let server = Arc::new(server);
+        crate::wallet::add_seed_coin(
+            &mut taker.write_wallet().unwrap(),
+            OutPoint::new(Txid::from_byte_array([9; 32]), 0),
+            Amount::from_sat(200_000),
+        );
+        let first = swap_in_maker();
+        let second = {
+            let server = server.clone();
+            let ln = Arc::new(MockLightningBackend::new());
+            swap_out_maker(&chain, ln, move || server.set_down(true))
+        };
+        let wallet = taker.wallet.clone();
+
+        let (report, _taker) = returned_within_30s(taker, move |taker| {
+            taker.lightning_swap_routed(LnRoutedSwapParams {
+                amount: AMOUNT,
+                first_maker: Some(first),
+                second_maker: Some(second),
+                locktime: Some(30),
+                min_confirmations: 1,
+            })
+        });
+        let report = report.unwrap();
+
+        let (funding, claim) = {
+            let chain = chain.lock().unwrap();
+            assert_eq!(chain.broadcasts.len(), 2);
+            (chain.broadcasts[0].clone(), chain.broadcasts[1].clone())
+        };
+        assert_eq!(report.funding_outpoint.txid, funding.compute_txid());
+        assert_eq!(report.claim_txid, claim.compute_txid());
+        assert_eq!(report.received, AMOUNT);
+        assert_eq!(report.sent, AMOUNT + MAKER_FEE + MAKER_FEE);
+        assert!(wallet.try_write().is_ok(), "the wallet is still locked");
+        let in_key = format!("{}-in", report.swap_id);
+        assert_eq!(on_disk(dir.path(), &in_key), None);
+        let out_key = format!("{}-out", report.swap_id);
+        let kept = on_disk(dir.path(), &out_key).expect("hop 2's record is kept");
+        assert_eq!(kept.outpoint, Some(claim.input[0].previous_output));
+        assert_eq!(kept.value, Some(AMOUNT));
+        assert_eq!(
+            kept.payout_script,
+            Some(claim.output[0].script_pubkey.clone())
+        );
     }
 
     /// The save that records a new payout script fails after the address

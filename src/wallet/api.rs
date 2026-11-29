@@ -5269,6 +5269,37 @@ pub(crate) mod test_support {
             _in_use: None,
         }
     }
+
+    /// Puts a confirmed seed coin of `value` at `outpoint` in the wallet's
+    /// UTXO cache, for tests that spend without a sync. Nothing checks its
+    /// script, so neither does this.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn add_seed_coin(wallet: &mut Wallet, outpoint: OutPoint, value: Amount) {
+        let entry = ListUnspentResultEntry {
+            txid: outpoint.txid,
+            vout: outpoint.vout,
+            address: None,
+            label: None,
+            redeem_script: None,
+            witness_script: None,
+            script_pub_key: ScriptBuf::from_bytes(vec![0x51]),
+            amount: value,
+            confirmations: 6,
+            spendable: true,
+            solvable: true,
+            descriptor: None,
+            safe: true,
+        };
+        let spend_info = UTXOSpendInfo::SeedCoin {
+            path: "m/0/0".into(),
+            input_value: value,
+            address_type: AddressType::P2WPKH,
+        };
+        wallet
+            .store
+            .utxo_cache
+            .insert(outpoint, (entry, spend_info));
+    }
 }
 
 #[cfg(test)]
