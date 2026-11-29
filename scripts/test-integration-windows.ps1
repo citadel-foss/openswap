@@ -20,8 +20,9 @@ if ($Filter -and $FullSuite) {
 $envNames = @(
     "BITCOIND_TARBALL_FILE",
     "CARGO_NET_OFFLINE",
+    "CC_SHELL_ESCAPED_FLAGS",
     "CXXFLAGS",
-    "OPENSWAP_TEST_LOG"
+    "ELECTRS_EXEC"
 )
 $savedEnv = @{}
 foreach ($name in $envNames) {
@@ -46,22 +47,28 @@ try {
     if ($needsElectrs -and ([string]::IsNullOrWhiteSpace($env:ELECTRS_EXEC) -or -not (Test-Path -LiteralPath $env:ELECTRS_EXEC))) {
         throw "Set ELECTRS_EXEC to a local electrs executable for the focused default tests, Electrum filters, or -FullSuite."
     }
+    if (-not [string]::IsNullOrWhiteSpace($env:ELECTRS_EXEC) -and (Test-Path -LiteralPath $env:ELECTRS_EXEC)) {
+        $env:ELECTRS_EXEC = (Resolve-Path -LiteralPath $env:ELECTRS_EXEC).ProviderPath
+    }
 
     # zeromq-src enables Windows IPC in its bundled libzmq build. This project
     # uses TCP endpoints only; undefining the IPC feature avoids a Windows poller
     # crash in libzmq 4.3.4.
-    $env:CXXFLAGS = "/FI$zmqHeader"
-    $env:OPENSWAP_TEST_LOG = "info"
+    # cc's default flag parser splits on spaces even inside quotes. Its shell
+    # parser keeps the header path together and single quotes preserve backslashes.
+    $escapedHeader = $zmqHeader.Replace("'", "'\''")
+    $env:CC_SHELL_ESCAPED_FLAGS = "true"
+    $env:CXXFLAGS = "/FI'$escapedHeader'"
 
     Push-Location $repoRoot
     $pushedLocation = $true
 
     if ($FullSuite) {
-        cargo test --features integration-test -- --nocapture --test-threads=2
+        cargo test --features integration-test -- --nocapture --test-threads=1
         $testExitCode = $LASTEXITCODE
     }
     elseif ($Filter) {
-        cargo test --features integration-test --test integration $Filter -- --nocapture --test-threads=2
+        cargo test --features integration-test --test integration $Filter -- --nocapture --test-threads=1
         $testExitCode = $LASTEXITCODE
     }
     else {
