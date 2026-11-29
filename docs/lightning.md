@@ -230,8 +230,10 @@ paid.
 
 If the maker's funding reply was lost after you paid, `recover` asks the maker
 for it again before claiming, using the resume data this release saves with
-each swap-out. Resent funding gets the same checks as in the swap itself. A
-swap-out without a funding outpoint is handled as follows:
+each swap-out. Resent funding gets the same checks as in the swap itself. If
+it arrives less than 12 blocks before the maker can refund, it is recorded but
+not claimed, and the record stays until a spend is 6 deep. A swap-out without
+a funding outpoint is handled as follows:
 
 - A direct swap-out is dropped once your node reports its payment failed,
   since the maker has nothing to fund.

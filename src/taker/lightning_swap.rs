@@ -1357,7 +1357,7 @@ impl Taker {
             return Ok(None);
         };
         match self.resume_funding(key, record, resume) {
-            Ok(Some((outpoint, value))) => {
+            Ok(Resumed::Claimable((outpoint, value))) => {
                 // The reply can take minutes. Decide again before the claim
                 // reveals the preimage: hop 1's refund may have confirmed, or
                 // our payment failed, in the meantime.
@@ -1368,7 +1368,18 @@ impl Taker {
                 log::info!("{key}: funding {outpoint} recovered from the maker");
                 Ok(Some((outpoint, value)))
             }
-            Ok(None) => {
+            // Recorded without a claim, so asking the maker stops here. No
+            // claim goes out, so this needs no second decision.
+            Ok(Resumed::WindowClosed((outpoint, value), confirmations)) => {
+                save_funding(&mut *self.write_wallet()?, key, outpoint, value)?;
+                outcomes.push(format!(
+                    "{key}: claim withheld: funding has {confirmations} of the {} confirmations \
+                     before the maker can refund; funding {outpoint} recorded",
+                    record.locktime
+                ));
+                Ok(None)
+            }
+            Ok(Resumed::Waiting) => {
                 outcomes.push(format!(
                     "{key}: funding announced, waiting for {} confirmation(s)",
                     resume.min_confirmations
@@ -1425,13 +1436,13 @@ impl Taker {
     /// Asks the maker for a swap-out's funding again. `SwapOutPaid` is
     /// idempotent: once the maker has funded, it answers with the same
     /// `SwapOutFunded`. Returns the funding once it is checked, screened and
-    /// confirmed, and `None` while it waits for confirmations.
+    /// either confirmed or past its claim window.
     fn resume_funding(
         &self,
         key: &str,
         record: &LnPendingSwap,
         resume: &LnFundingResume,
-    ) -> Result<Option<(OutPoint, Amount)>, TakerError> {
+    ) -> Result<Resumed<(OutPoint, Amount)>, TakerError> {
         let swap_id = key.strip_suffix("-out").unwrap_or(key);
         // Hello only: the offer and its limits were settled when the swap
         // was agreed, and a maker may stop offering swap-outs meanwhile.
@@ -1466,12 +1477,19 @@ impl Taker {
             resume,
             &funded,
         )?;
-        let Some(funding_tx) = checked else {
-            return Ok(None);
-        };
+        let funding = (funded.outpoint, funded.value);
         // As in the swap itself: never record funding we refuse to claim.
-        self.screen_funding_tx(&funding_tx)?;
-        Ok(Some((funded.outpoint, funded.value)))
+        Ok(match checked {
+            Resumed::Waiting => Resumed::Waiting,
+            Resumed::Claimable(funding_tx) => {
+                self.screen_funding_tx(&funding_tx)?;
+                Resumed::Claimable(funding)
+            }
+            Resumed::WindowClosed(funding_tx, confirmations) => {
+                self.screen_funding_tx(&funding_tx)?;
+                Resumed::WindowClosed(funding, confirmations)
+            }
+        })
     }
 }
 
@@ -1638,17 +1656,33 @@ fn direct_payment_failed(
     key.parse().ok().and_then(payment) == Some(PaymentOutcome::Failed)
 }
 
+/// What a resent `SwapOutFunded` that passed its checks allows.
+#[derive(Debug)]
+enum Resumed<T> {
+    /// Short of the agreed confirmations: nothing to record yet.
+    Waiting,
+    /// Record it, then send the first claim.
+    Claimable(T),
+    /// The maker can refund too soon for a first claim: record it without
+    /// one. The first-claim check then withholds the claim, and the spend
+    /// check drops the record once a spend of its outpoint is
+    /// [`RECORD_RETENTION_DEPTH`] blocks deep. Holds the funding's
+    /// confirmations.
+    WindowClosed(T, u32),
+}
+
 /// Checks a resent `SwapOutFunded` the way the swap does before claiming:
 /// our swap, an output paying our HTLC exactly the agreed amount, the value
 /// the maker announced, and the agreed confirmations. Returns the funding
-/// transaction, or `None` while it lacks confirmations.
+/// transaction, unless it lacks confirmations while its claim window is
+/// still open.
 fn check_resumed_funding(
     chain: &AnyBlockchain,
     swap_id: &str,
     record: &LnPendingSwap,
     resume: &LnFundingResume,
     funded: &LnHtlcFunded,
-) -> Result<Option<Transaction>, TakerError> {
+) -> Result<Resumed<Transaction>, TakerError> {
     use crate::wallet::blockchain::Blockchain;
     if funded.swap_id != swap_id {
         return Err(general("funding for a different swap"));
@@ -1668,15 +1702,12 @@ fn check_resumed_funding(
         funding_confirmations(chain, &funded.outpoint.txid)
     })?;
     if !claim_window_open(confirmations, record.locktime) {
-        return Err(general(format!(
-            "funding has {confirmations} of the {} confirmations before the maker can refund",
-            record.locktime
-        )));
+        return Ok(Resumed::WindowClosed(funding_tx, confirmations));
     }
     if confirmations < resume.min_confirmations {
-        return Ok(None);
+        return Ok(Resumed::Waiting);
     }
-    Ok(Some(funding_tx))
+    Ok(Resumed::Claimable(funding_tx))
 }
 
 /// Runs `read` between two reads of the best block and refuses its answer
@@ -1773,6 +1804,17 @@ fn record_funding(
     outpoint: OutPoint,
     value: Amount,
 ) -> Result<ScriptBuf, TakerError> {
+    save_funding(wallet, key, outpoint, value)?;
+    payout_script(wallet, key)
+}
+
+/// Saves a verified funding outpoint without a payout script.
+fn save_funding(
+    wallet: &mut Wallet,
+    key: &str,
+    outpoint: OutPoint,
+    value: Amount,
+) -> Result<(), TakerError> {
     let record = wallet
         .store
         .ln_pending_swaps
@@ -1781,7 +1823,7 @@ fn record_funding(
     record.outpoint = Some(outpoint);
     record.value = Some(value);
     wallet.save_to_disk()?;
-    payout_script(wallet, key)
+    Ok(())
 }
 
 /// Takes the payout script off a record whose first claim was withheld
@@ -2595,13 +2637,6 @@ mod tests {
                 true,
                 "funding not recovered yet",
             ),
-            (
-                "near the maker's refund",
-                Some(fake_maker(&swap.id, vec![Some(funded_reply(&swap))])),
-                Some(83),
-                false,
-                "before the maker can refund",
-            ),
         ];
         for (case, maker, height, failing, expected) in cases {
             let mut pending = swap.record.clone();
@@ -3199,7 +3234,7 @@ mod tests {
             let wallet = taker.read_wallet().unwrap();
             wallet.blockchain.get_block_count().unwrap();
         }
-        assert!(matches!(check(&taker), Ok(Some(_))));
+        assert!(matches!(check(&taker), Ok(Resumed::Claimable(_))));
 
         // Within the cache's lifetime, a block replacing the tip drops the
         // funding back into the mempool.
@@ -3209,9 +3244,9 @@ mod tests {
         server.set_tip(101, &replacement);
         let result = check(&taker);
         assert!(
-            matches!(result, Ok(None)),
+            matches!(result, Ok(Resumed::Waiting)),
             "{:?}",
-            result.as_ref().map(Option::is_some)
+            result.as_ref().map(|_| ())
         );
     }
 
@@ -3261,7 +3296,7 @@ mod tests {
                 result.is_err(),
                 "tip {}: {:?}",
                 height,
-                result.as_ref().map(Option::is_some)
+                result.as_ref().map(|_| ())
             );
         }
     }
@@ -3305,7 +3340,7 @@ mod tests {
                 &funded,
             );
             server.drop_requests_for(None);
-            let accepted = matches!(result, Ok(Some(_)));
+            let accepted = matches!(result, Ok(Resumed::Claimable(_)));
             assert_eq!(
                 accepted,
                 case == "stable",
@@ -3551,8 +3586,9 @@ mod tests {
     /// The maker's refund can be mined once the funding has `locktime`
     /// confirmations. Resumed funding is accepted for a claim only while at
     /// least `CLTV_SAFETY_MARGIN` blocks remain before then; closer, at
-    /// maturity and after it, it is refused. A failed confirmation lookup
-    /// is refused too.
+    /// maturity and after it, it is refused a claim and reported as past its
+    /// claim window, with its confirmations. A failed confirmation lookup is
+    /// an error.
     #[test]
     fn resumed_funding_near_the_maker_refund_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -3587,10 +3623,14 @@ mod tests {
         ] {
             connect(&taker, &server, 99 + confirmations);
             let result = check(&taker);
-            let accepted = matches!(result, Ok(Some(_)));
+            let accepted = matches!(result, Ok(Resumed::Claimable(_)));
             assert_eq!(accepted, claimable, "{} confirmations", confirmations);
             if !claimable {
-                assert!(result.is_err(), "{} confirmations", confirmations);
+                assert!(
+                    matches!(result, Ok(Resumed::WindowClosed(_, n)) if n as u64 == confirmations),
+                    "{} confirmations",
+                    confirmations
+                );
             }
         }
         // The funding's history cannot be read: no confirmation count.
@@ -3830,41 +3870,47 @@ mod tests {
 
     /// Screening refuses resent funding from a listed address. The maker
     /// sends the same funding every time and we will never claim it, so the
-    /// record is dropped without a claim.
+    /// record is dropped without a claim. This holds as well once the claim
+    /// window has closed. Before, the window check returned first, so that
+    /// funding was never screened.
     #[test]
     fn screened_out_resent_funding_is_dropped_unclaimed() {
-        let dir = tempfile::tempdir().unwrap();
-        let chain = Arc::new(Mutex::new(Chain::default()));
-        let (listed_key, _) = generate_keypair();
-        let listed = bitcoin::Address::p2wpkh(
-            &bitcoin::CompressedPublicKey(listed_key.inner),
-            bitcoin::Network::Regtest,
-        );
-        let parent = funding_paying(listed.script_pubkey(), AMOUNT * 2);
-        let mut swap = swap_out("unused:1");
-        swap.funding.input[0].previous_output = OutPoint::new(parent.compute_txid(), 0);
-        swap.outpoint = OutPoint::new(swap.funding.compute_txid(), 0);
-        swap.record.resume.as_mut().unwrap().maker =
-            fake_maker(&swap.id, vec![Some(funded_reply(&swap))]);
-        chain.lock().unwrap().set(&parent, Some(99));
-        chain.lock().unwrap().set(&swap.funding, Some(100));
-        let (mut taker, _server) = taker_with(dir.path(), &chain);
-        taker.config.check_blocklist = Some(true);
-        taker.add_blocklist_entry(listed.to_string(), None).unwrap();
-        taker
-            .save_pending_swap(&swap.id, swap.record.clone())
-            .unwrap();
+        // At tip 101: 2 confirmations, or 19, past locktime 30 less the margin.
+        for (case, funded_at) in [("window open", 100), ("window closed", 83)] {
+            let dir = tempfile::tempdir().unwrap();
+            let chain = Arc::new(Mutex::new(Chain::default()));
+            let (listed_key, _) = generate_keypair();
+            let listed = bitcoin::Address::p2wpkh(
+                &bitcoin::CompressedPublicKey(listed_key.inner),
+                bitcoin::Network::Regtest,
+            );
+            let parent = funding_paying(listed.script_pubkey(), AMOUNT * 2);
+            let mut swap = swap_out("unused:1");
+            swap.funding.input[0].previous_output = OutPoint::new(parent.compute_txid(), 0);
+            swap.outpoint = OutPoint::new(swap.funding.compute_txid(), 0);
+            swap.record.resume.as_mut().unwrap().maker =
+                fake_maker(&swap.id, vec![Some(funded_reply(&swap))]);
+            chain.lock().unwrap().set(&parent, Some(funded_at - 1));
+            chain.lock().unwrap().set(&swap.funding, Some(funded_at));
+            let (mut taker, _server) = taker_with(dir.path(), &chain);
+            taker.config.check_blocklist = Some(true);
+            taker.add_blocklist_entry(listed.to_string(), None).unwrap();
+            taker
+                .save_pending_swap(&swap.id, swap.record.clone())
+                .unwrap();
 
-        let outcomes = taker.recover_lightning_swaps().unwrap();
-        assert_eq!(
-            outcomes,
-            [format!(
-                "{}: funding refused by screening; forgotten",
-                swap.id
-            )]
-        );
-        assert!(record(&taker, &swap.id).is_none());
-        assert!(chain.lock().unwrap().broadcasts.is_empty());
+            let outcomes = taker.recover_lightning_swaps().unwrap();
+            assert_eq!(
+                outcomes,
+                [format!(
+                    "{}: funding refused by screening; forgotten",
+                    swap.id
+                )],
+                "{case}"
+            );
+            assert!(record(&taker, &swap.id).is_none(), "{}", case);
+            assert!(chain.lock().unwrap().broadcasts.is_empty(), "{}", case);
+        }
     }
 
     /// The taker as a restart finds it: the wallet loaded from disk.
@@ -3883,6 +3929,125 @@ mod tests {
         )
         .unwrap();
         Taker::for_test(wallet, dir)
+    }
+
+    /// A funded record with no payout script, whose claim window has closed,
+    /// is withheld by the first-claim check without taking an address, also
+    /// after a restart, and goes once its outpoint has a spend 6 deep.
+    #[test]
+    fn funded_record_past_the_claim_window_waits_for_its_spend() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        let swap = swap_out("unused:1");
+        // 19 confirmations at tip 101: past locktime 30 less the margin.
+        chain.lock().unwrap().set(&swap.funding, Some(83));
+        let (mut taker, server) = taker_with(dir.path(), &chain);
+        taker.save_pending_swap(&swap.id, funded(&swap)).unwrap();
+        let index = external_index(&taker);
+        let withheld =
+            "claim withheld: funding has 19 of the 30 confirmations before the maker can refund";
+
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert!(
+            outcome(&outcomes, &swap.id).contains(withheld),
+            "{:?}",
+            outcomes
+        );
+        assert_eq!(spends(&chain, swap.outpoint), 0);
+        assert_eq!(on_disk(dir.path(), &swap.id), Some(funded(&swap)));
+        assert_eq!(external_index(&taker), index);
+
+        drop(taker);
+        let mut taker = restarted(dir.path(), &server);
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert!(
+            outcome(&outcomes, &swap.id).contains(withheld),
+            "{:?}",
+            outcomes
+        );
+        assert_eq!(spends(&chain, swap.outpoint), 0);
+        assert_eq!(on_disk(dir.path(), &swap.id), Some(funded(&swap)));
+        assert_eq!(external_index(&taker), index);
+
+        chain
+            .lock()
+            .unwrap()
+            .set(&spending(swap.outpoint), Some(102));
+        connect(&taker, &server, 107);
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert_eq!(
+            outcomes,
+            [format!("{}: already resolved on-chain", swap.id)]
+        );
+        assert_eq!(on_disk(dir.path(), &swap.id), None);
+    }
+
+    /// A resent funding whose claim window has closed passes the same checks
+    /// and screening as any other, then is recorded with no claim and no
+    /// payout script. The maker is asked once: later passes withhold the
+    /// claim from the record, also after a restart, and the record goes once
+    /// its outpoint has a spend 6 deep. Before, nothing was recorded and
+    /// every pass asked the maker again.
+    #[test]
+    fn resumed_funding_past_the_claim_window_is_recorded_without_a_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Arc::new(Mutex::new(Chain::default()));
+        let mut swap = swap_out("unused:1");
+        let (maker, served) = counting_maker(&swap.id, funded_reply(&swap));
+        swap.record.resume.as_mut().unwrap().maker = maker;
+        // 19 confirmations at tip 101: past locktime 30 less the margin.
+        chain.lock().unwrap().set(&swap.funding, Some(83));
+        let (mut taker, server) = taker_with(dir.path(), &chain);
+        taker
+            .save_pending_swap(&swap.id, swap.record.clone())
+            .unwrap();
+        let index = external_index(&taker);
+        let withheld =
+            "claim withheld: funding has 19 of the 30 confirmations before the maker can refund";
+
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert_eq!(
+            on_disk(dir.path(), &swap.id),
+            Some(funded(&swap)),
+            "{:?}",
+            outcomes
+        );
+        assert!(
+            outcome(&outcomes, &swap.id).contains(withheld),
+            "{:?}",
+            outcomes
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        assert_eq!(spends(&chain, swap.outpoint), 0);
+        assert_eq!(external_index(&taker), index);
+        // A build without the first-claim checks would claim it.
+        assert!(wallet_requires(dir.path()).contains(&"ln-funding-resume".to_string()));
+
+        drop(taker);
+        let mut taker = restarted(dir.path(), &server);
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert!(
+            outcome(&outcomes, &swap.id).contains(withheld),
+            "{:?}",
+            outcomes
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        assert_eq!(spends(&chain, swap.outpoint), 0);
+        assert_eq!(on_disk(dir.path(), &swap.id), Some(funded(&swap)));
+        assert_eq!(external_index(&taker), index);
+
+        chain
+            .lock()
+            .unwrap()
+            .set(&spending(swap.outpoint), Some(102));
+        connect(&taker, &server, 107);
+        let outcomes = taker.recover_lightning_swaps().unwrap();
+        assert_eq!(
+            outcomes,
+            [format!("{}: already resolved on-chain", swap.id)]
+        );
+        assert_eq!(on_disk(dir.path(), &swap.id), None);
+        assert_eq!(served.load(Ordering::SeqCst), 1);
     }
 
     /// If the payout script cannot be saved, nothing is broadcast and the
