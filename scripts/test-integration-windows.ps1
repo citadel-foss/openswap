@@ -14,31 +14,48 @@ if ($Filter -and $FullSuite) {
     throw "Use either -Filter or -FullSuite, not both."
 }
 
-# The test framework otherwise downloads Bitcoin Core when its cached binary
-# is missing. Require the local archive in that case so this helper stays offline.
-if (-not (Test-Path $bitcoinExe)) {
-    if (-not (Test-Path $bitcoinArchive)) {
-        throw "Missing local Bitcoin Core 28.1 binary and archive; refusing the test framework's download fallback."
-    }
-    $env:BITCOIND_TARBALL_FILE = $bitcoinArchive
+# $env: writes are process-wide. Invoking this helper from an existing session
+# would otherwise leave the caller's Cargo and compiler flags changed, including
+# when a check below throws before the tests start.
+$envNames = @(
+    "BITCOIND_TARBALL_FILE",
+    "CARGO_NET_OFFLINE",
+    "CXXFLAGS",
+    "OPENSWAP_TEST_LOG"
+)
+$savedEnv = @{}
+foreach ($name in $envNames) {
+    $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 
-# Keep dependency resolution offline as well as the test daemons.
-$env:CARGO_NET_OFFLINE = "true"
-
-$needsElectrs = $FullSuite -or -not $Filter -or $Filter -match "electrum"
-if ($needsElectrs -and ([string]::IsNullOrWhiteSpace($env:ELECTRS_EXEC) -or -not (Test-Path -LiteralPath $env:ELECTRS_EXEC))) {
-    throw "Set ELECTRS_EXEC to a local electrs executable for the focused default tests, Electrum filters, or -FullSuite."
-}
-
-# zeromq-src enables Windows IPC in its bundled libzmq build. This project
-# uses TCP endpoints only; undefining the IPC feature avoids a Windows poller
-# crash in libzmq 4.3.4. CXXFLAGS is inherited only by this script's process.
-$env:CXXFLAGS = "/FI$zmqHeader"
-$env:OPENSWAP_TEST_LOG = "info"
-
-Push-Location $repoRoot
+$pushedLocation = $false
 try {
+    # The test framework otherwise downloads Bitcoin Core when its cached binary
+    # is missing. Require the local archive in that case so this helper stays offline.
+    if (-not (Test-Path $bitcoinExe)) {
+        if (-not (Test-Path $bitcoinArchive)) {
+            throw "Missing local Bitcoin Core 28.1 binary and archive; refusing the test framework's download fallback."
+        }
+        $env:BITCOIND_TARBALL_FILE = $bitcoinArchive
+    }
+
+    # Keep dependency resolution offline as well as the test daemons.
+    $env:CARGO_NET_OFFLINE = "true"
+
+    $needsElectrs = $FullSuite -or -not $Filter -or $Filter -match "electrum"
+    if ($needsElectrs -and ([string]::IsNullOrWhiteSpace($env:ELECTRS_EXEC) -or -not (Test-Path -LiteralPath $env:ELECTRS_EXEC))) {
+        throw "Set ELECTRS_EXEC to a local electrs executable for the focused default tests, Electrum filters, or -FullSuite."
+    }
+
+    # zeromq-src enables Windows IPC in its bundled libzmq build. This project
+    # uses TCP endpoints only; undefining the IPC feature avoids a Windows poller
+    # crash in libzmq 4.3.4.
+    $env:CXXFLAGS = "/FI$zmqHeader"
+    $env:OPENSWAP_TEST_LOG = "info"
+
+    Push-Location $repoRoot
+    $pushedLocation = $true
+
     if ($FullSuite) {
         cargo test --features integration-test -- --nocapture --test-threads=2
         $testExitCode = $LASTEXITCODE
@@ -65,7 +82,17 @@ try {
     }
 }
 finally {
-    Pop-Location
+    if ($pushedLocation) {
+        Pop-Location
+    }
+    foreach ($name in $envNames) {
+        if ($null -eq $savedEnv[$name]) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+        }
+        else {
+            [Environment]::SetEnvironmentVariable($name, $savedEnv[$name])
+        }
+    }
 }
 
 exit $testExitCode
