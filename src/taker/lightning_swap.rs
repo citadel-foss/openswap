@@ -1361,8 +1361,20 @@ impl Taker {
                 // The reply can take minutes. Decide again before the claim
                 // reveals the preimage: hop 1's refund may have confirmed, or
                 // our payment failed, in the meantime.
-                if self.settle_unfunded(key, decide(), outcomes)?.is_none() {
-                    return Ok(None);
+                match decide() {
+                    Unfunded::Resume(_) => {}
+                    // Held, not resolved: the checked funding is recorded
+                    // with no payout script, so later passes still apply the
+                    // first-claim checks and need no reply from the maker.
+                    Unfunded::Keep(why) => {
+                        save_funding(&mut *self.write_wallet()?, key, outpoint, value)?;
+                        outcomes.push(format!("{key}: {why}; funding {outpoint} recorded; kept"));
+                        return Ok(None);
+                    }
+                    forget => {
+                        self.settle_unfunded(key, forget, outcomes)?;
+                        return Ok(None);
+                    }
                 }
                 record_funding(&mut *self.write_wallet()?, key, outpoint, value)?;
                 log::info!("{key}: funding {outpoint} recovered from the maker");
@@ -3053,9 +3065,10 @@ mod tests {
     /// Hop 1's refund confirms while recovery waits for maker 2's reply, and
     /// the reply arrives at once, while the backend still holds the script
     /// history it read before asking. Recovery decides again from the chain
-    /// as it is now, so hop 2's funding is neither recorded nor claimed, the
-    /// record is kept with hop 1's, and the preimage stays private. The refund lands in a new block in one
-    /// case and in a block replacing the tip at the same height in the other.
+    /// as it is now, so hop 2's funding is recorded without a payout script
+    /// but not claimed, the record is kept with hop 1's, and the preimage
+    /// stays private. The refund lands in a new block in one case and in a
+    /// block replacing the tip at the same height in the other.
     #[test]
     fn second_hop_funding_is_rechecked_after_the_maker_replies() {
         let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header;
@@ -3111,10 +3124,135 @@ mod tests {
             assert_eq!(funding, None, "refund at {}", refund_height);
             assert_eq!(
                 outcomes,
-                [format!("{out_key}: first hop already resolved; kept")]
+                [format!(
+                    "{out_key}: first hop already resolved; funding {} recorded; kept",
+                    second.outpoint
+                )]
             );
-            assert_eq!(record(&taker, &out_key), Some(second.record.clone()));
+            assert_eq!(
+                record(&taker, &out_key),
+                Some(LnPendingSwap {
+                    outpoint: Some(second.outpoint),
+                    value: Some(AMOUNT),
+                    ..second.record.clone()
+                })
+            );
             assert!(chain.lock().unwrap().broadcasts.is_empty());
+        }
+    }
+
+    /// Maker 2 answers a lost funding reply, but hop 1 is held when recovery
+    /// decides again: its state cannot be read, or a reorg left it short of
+    /// the agreed depth. The checked funding is recorded without a payout
+    /// script, so the first claim stays withheld while the hold lasts and
+    /// maker 2 is not asked again. After a restart, with maker 2 gone and hop
+    /// 1 settled, the claim goes out from the recorded funding. Before, the
+    /// funding was dropped, and with maker 2 gone nothing could claim it.
+    #[test]
+    fn second_hop_funding_is_recorded_while_first_hop_is_held() {
+        for (case, why) in [
+            ("status unknown", "first hop status unknown"),
+            ("shallow", "first hop short of the agreed confirmations"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let chain = Arc::new(Mutex::new(Chain::default()));
+            let first = swap_out("unused:1");
+            let mut second = swap_out("unused:1");
+            let (in_key, out_key) = (format!("{}-in", first.id), format!("{}-out", first.id));
+            // Both fundings have the agreed 2 confirmations at tip 101, and
+            // our refund of hop 1 is refused until its CSV allows.
+            chain.lock().unwrap().set(&first.funding, Some(100));
+            chain.lock().unwrap().set(&second.funding, Some(100));
+            chain.lock().unwrap().csv_tip = Some(101);
+            let (mut taker, server) = taker_with(dir.path(), &chain);
+            let server = Arc::new(server);
+            // Runs after the first decision, before maker 2 replies. The
+            // reorg replaces the tip at the same height and mines hop 1's
+            // funding again in it.
+            let hold = {
+                let (chain, server, funding) =
+                    (chain.clone(), server.clone(), first.funding.clone());
+                move || {
+                    let mut chain = chain.lock().unwrap();
+                    match case {
+                        "status unknown" => {
+                            chain.failing = vec![funding.compute_txid().to_string()]
+                        }
+                        _ => {
+                            chain.set(&funding, Some(101));
+                            let mut replacement =
+                                bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header;
+                            replacement.nonce += 1;
+                            server.set_tip(101, &replacement);
+                        }
+                    }
+                }
+            };
+            let maker = slow_maker(&second.id, hold, funded_reply(&second));
+            let resume = second.record.resume.as_mut().unwrap();
+            resume.min_confirmations = 2;
+            resume.maker = maker;
+            taker
+                .save_pending_swap(&in_key, first_hop_record(&first))
+                .unwrap();
+            taker
+                .save_pending_swap(&out_key, second.record.clone())
+                .unwrap();
+            let recorded = LnPendingSwap {
+                outpoint: Some(second.outpoint),
+                value: Some(AMOUNT),
+                ..second.record.clone()
+            };
+
+            let outcomes = taker.recover_lightning_swaps().unwrap();
+            assert!(
+                outcome(&outcomes, &out_key).contains(why),
+                "{}: {:?}",
+                case,
+                outcomes
+            );
+            assert_eq!(
+                on_disk(dir.path(), &out_key),
+                Some(recorded.clone()),
+                "{case}"
+            );
+            assert_eq!(spends(&chain, second.outpoint), 0, "{case}");
+            assert!(
+                wallet_requires(dir.path()).contains(&"ln-funding-resume".to_string()),
+                "{}",
+                case
+            );
+
+            // Maker 2 is gone, and the hold lasts: withheld, not asked.
+            let outcomes = taker.recover_lightning_swaps().unwrap();
+            assert!(
+                outcome(&outcomes, &out_key).contains("claim withheld")
+                    && outcome(&outcomes, &out_key).contains(why),
+                "{}: {:?}",
+                case,
+                outcomes
+            );
+            assert_eq!(
+                on_disk(dir.path(), &out_key),
+                Some(recorded.clone()),
+                "{case}"
+            );
+            assert_eq!(spends(&chain, second.outpoint), 0, "{case}");
+
+            // Restarted with hop 1 settled: claimed from the recorded funding.
+            drop(taker);
+            {
+                let mut chain = chain.lock().unwrap();
+                chain.failing.clear();
+                chain.set(&first.funding, Some(100));
+            }
+            let mut taker = restarted(dir.path(), &server);
+            connect(&taker, &server, 101);
+            let outcomes = taker.recover_lightning_swaps().unwrap();
+            assert_eq!(spends(&chain, second.outpoint), 1, "{case}: {outcomes:?}");
+            let claimed = on_disk(dir.path(), &out_key).unwrap();
+            assert!(claimed.payout_script.is_some(), "{}", case);
+            assert_eq!(claimed.outpoint, Some(second.outpoint), "{case}");
         }
     }
 

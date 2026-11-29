@@ -241,9 +241,10 @@ a funding outpoint is handled as follows:
   until your node reports the payment failed.
 - A routed swap's second hop waits on its first hop instead. The maker is
   asked only while the first hop is funded, unspent, has the agreed
-  confirmations, and our refund of it cannot be mined yet. The second hop is
-  dropped if the first hop was never funded, or once the first hop's record is
-  gone.
+  confirmations, and our refund of it cannot be mined yet. Funding that
+  arrives after the first hop stops meeting these conditions is recorded
+  without a claim. The second hop is dropped if the first hop was never
+  funded, or once the first hop's record is gone.
 
 A swap-out recorded by this release whose first claim has not been sent is
 claimed only while these conditions hold: the funding has the agreed
