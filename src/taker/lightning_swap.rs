@@ -500,6 +500,24 @@ impl Taker {
         Ok(before)
     }
 
+    /// Test-only: point every record at `outpoint` and return what each named
+    /// before.
+    #[cfg(feature = "integration-test")]
+    pub fn set_ln_outpoints_for_test(
+        &self,
+        outpoint: OutPoint,
+    ) -> Result<Vec<Option<OutPoint>>, TakerError> {
+        let mut wallet = self.write_wallet()?;
+        let before = wallet
+            .store
+            .ln_pending_swaps
+            .values_mut()
+            .map(|record| record.outpoint.replace(outpoint))
+            .collect();
+        wallet.save_to_disk()?;
+        Ok(before)
+    }
+
     fn remove_pending_swap(&self, swap_id: &str) -> Result<(), TakerError> {
         let mut wallet = self.write_wallet()?;
         wallet.store.ln_pending_swaps.remove(swap_id);
@@ -1269,29 +1287,39 @@ impl Taker {
                 }
                 (Ok(false), Ok(Some(_))) => None,
                 (Ok(false), Ok(None)) => {
-                    // Only our claim reveals the preimage, so a swap-out's
-                    // pending spend without it is the maker's refund.
-                    let pending = if record.is_swap_in {
-                        Ok(None)
-                    } else {
-                        pending_htlc_spend(&self.read_wallet()?.blockchain, &outpoint, &script)
-                    };
+                    // Not unspent: a spend is pending, or the node does not
+                    // hold the funding at all. Only our claim reveals the
+                    // preimage, so a swap-out's pending spend without it is
+                    // the maker's refund.
+                    let pending =
+                        pending_htlc_spend(&self.read_wallet()?.blockchain, &outpoint, &script);
                     match pending {
-                        Ok(Some(spend))
-                            if record.claim_sent && htlc.extract_preimage(&spend).is_none() =>
-                        {
-                            Some(spend)
-                        }
-                        Ok(spend) => {
-                            // Our claim, pending, on a record not yet marked,
-                            // as one an older build sent.
-                            let ours =
-                                spend.is_some_and(|spend| htlc.extract_preimage(&spend).is_some());
-                            if ours && !record.claim_sent {
-                                self.mark_claim_sent(&swap_id)?;
+                        Ok(Some(spend)) => {
+                            let claim = !record.is_swap_in;
+                            let ours = claim && htlc.extract_preimage(&spend).is_some();
+                            if claim && record.claim_sent && !ours {
+                                Some(spend)
+                            } else {
+                                // Our claim, pending, on a record not yet
+                                // marked, as one an older build sent.
+                                if ours && !record.claim_sent {
+                                    self.mark_claim_sent(&swap_id)?;
+                                }
+                                outcomes.push(format!(
+                                    "{swap_id}: spend pending, awaiting confirmation"
+                                ));
+                                continue;
                             }
-                            outcomes
-                                .push(format!("{swap_id}: spend pending, awaiting confirmation"));
+                        }
+                        // Nothing spends it, so the funding was evicted,
+                        // reorged out or never sent. Nothing is sent for it,
+                        // which would hand the backend the claim and its
+                        // preimage, and every run looks again.
+                        Ok(None) => {
+                            outcomes.push(format!(
+                                "{swap_id}: funding {outpoint} not found, \
+                                 checked again on the next run"
+                            ));
                             continue;
                         }
                         Err(e) => {

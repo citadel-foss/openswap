@@ -13,7 +13,10 @@ use std::{
     time::Duration,
 };
 
-use bitcoin::{hashes::sha256, Amount, Network, TxOut, Txid};
+use bitcoin::{
+    hashes::{sha256, Hash},
+    Amount, Network, OutPoint, TxOut, Txid,
+};
 use bitcoind::bitcoincore_rpc::{json::ScanTxOutRequest, RpcApi};
 use openswap::{
     blocklist::BlocklistError,
@@ -556,6 +559,24 @@ fn lightning_swap_out_recovery_claims_at_the_market_rate(world: &mut World) {
     // The chain holds still, so the claim is still in the mempool when
     // recovery runs again after the market moves.
     pause_block_generation(&framework);
+
+    // A funding the node does not have is reported, and nothing is sent or
+    // marked for it.
+    let unknown = OutPoint::new(Txid::from_byte_array([0x5d; 32]), 0);
+    let funding = taker.set_ln_outpoints_for_test(unknown).unwrap()[0].expect("a funded record");
+    let lost = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        lost.len() == 1 && lost[0].contains("not found"),
+        "an unknown funding must be reported: {:?}",
+        lost
+    );
+    assert_eq!(
+        taker.set_ln_claims_sent_for_test(false).unwrap(),
+        vec![false],
+        "no claim may go out for a funding that is not there"
+    );
+    taker.set_ln_outpoints_for_test(funding).unwrap();
+
     let first = taker.recover_lightning_swaps().unwrap();
     let claim_txid = recovery_txid(&first).expect("recovery reports its claim txid");
     assert_eq!(
