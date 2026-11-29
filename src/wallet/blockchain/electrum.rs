@@ -789,7 +789,7 @@ impl Electrum {
     /// spending from it: what a replacement of `txid` has to pay above. Read
     /// on a separate connection built from `config`, on a thread of its own,
     /// and the whole answer, name lookup and connection setup included, is
-    /// given at most `budget`: past it the caller gets an error. Every read
+    /// given at most `budget`: past it the caller stops waiting. Every read
     /// and write on that connection, its handshakes included, also ends by
     /// then and its replies are capped in size (see [`side`]), so a server
     /// that trickles or pads its reply cannot hold the thread the caller gave
@@ -798,10 +798,11 @@ impl Electrum {
     /// transaction's outputs in one round trip, and each fee is worked out
     /// from the transaction's inputs and outputs, not taken from the server.
     /// Returns the family's fee and `txid`'s own, so no other connection has
-    /// to read its inputs. `None` when `txid` is not in the mempool. A family
-    /// no replacement could
-    /// evict, or one that takes too long to read, is an error, so a partial
-    /// sum is never taken for the whole. One read of each `txid` runs at a
+    /// to read its inputs. `None` when `txid` is not in the mempool. The own
+    /// fee is read first: a family no replacement could evict, or one that
+    /// takes too long to read, comes back as `None` beside it, so a partial
+    /// sum is never taken for the whole. It is an error only when the own fee
+    /// was not read either. One read of each `txid` runs at a
     /// time, and two in all: while a thread a caller gave up on is still
     /// finishing, the next caller for that `txid`, or any caller once two
     /// are running, gets an error rather than another thread and
@@ -812,7 +813,7 @@ impl Electrum {
         shutdown: Arc<AtomicBool>,
         txid: Txid,
         budget: Duration,
-    ) -> Result<Option<(bitcoin::Amount, bitcoin::Amount)>, WalletError> {
+    ) -> Result<Option<(Option<bitcoin::Amount>, bitcoin::Amount)>, WalletError> {
         static RUNNING: std::sync::Mutex<Vec<Txid>> = std::sync::Mutex::new(Vec::new());
         struct Running(Txid);
         impl Drop for Running {
@@ -845,6 +846,7 @@ impl Electrum {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
         let (answer, wait) = std::sync::mpsc::channel();
+        let (first, own_read) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("electrum-package-fee".to_string())
             .spawn(move || {
@@ -857,6 +859,23 @@ impl Electrum {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 let fee = Self::side_connection(&config, shutdown, deadline).and_then(|side| {
+                    // The transaction's own fee first: it needs only what the
+                    // transaction spends, so a family that cannot be read
+                    // still leaves it.
+                    let in_time = || {
+                        if Instant::now() > deadline || cancelled.load(Ordering::SeqCst) {
+                            return Err(electrum_err(format!(
+                                "electrum: reading what {txid} pays ran out of time"
+                            )));
+                        }
+                        Ok(())
+                    };
+                    let own = in_time()
+                        .and_then(|()| side.transaction_get_validating(&txid))
+                        .and_then(|tx| side.fee_from_inputs(&tx, &in_time));
+                    if let Ok(own) = own {
+                        let _ = first.send(own);
+                    }
                     side.package_fee_until(
                         &txid,
                         budget.saturating_sub(started.elapsed()),
@@ -871,12 +890,22 @@ impl Electrum {
             .map_err(|e| {
                 electrum_err(format!("electrum: cannot start the package fee read: {e}"))
             })?;
-        wait.recv_timeout(budget).unwrap_or_else(|_| {
+        let fees = wait.recv_timeout(budget).unwrap_or_else(|_| {
             cancel.store(true, Ordering::SeqCst);
             Err(electrum_err(format!(
                 "electrum: reading what spends from {txid} took more than {budget:?}"
             )))
-        })
+        });
+        match fees {
+            Ok(fees) => Ok(fees.map(|(family, own)| (Some(family), own))),
+            Err(e) => match own_read.try_recv() {
+                Ok(own) => {
+                    log::warn!("electrum: only {txid}'s own fee was read: {e:?}");
+                    Ok(Some((None, own)))
+                }
+                Err(_) => Err(e),
+            },
+        }
     }
 
     /// The package fee of `txid` read on this connection within `budget`,
@@ -3929,7 +3958,10 @@ pub(crate) mod tests {
             txid,
             budget,
         )?;
-        Ok(fees.map(|(family, _)| family))
+        match fees {
+            Some((None, _)) => Err(electrum_err("the family was not read".to_string())),
+            fees => Ok(fees.and_then(|(family, _)| family)),
+        }
     }
 
     /// Whether a read was refused because others are still running.
@@ -4083,6 +4115,49 @@ pub(crate) mod tests {
                 .ok_or_else(|| json!({ "code": 1, "message": "daemon error" })),
             method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
         })
+    }
+
+    /// A server that refuses every history still serves transactions, so a
+    /// refund's own fee is read, every input of it, and its family is not.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn package_fee_keeps_the_own_fee_of_a_family_it_cannot_read() {
+        let _turn = SIDE_READS.lock().unwrap_or_else(|e| e.into_inner());
+        let (funding, other) = (deposit(41), deposit(42));
+        let mut refund = spend_of(OutPoint::new(funding.compute_txid(), 0));
+        refund.input.push(bitcoin::TxIn {
+            previous_output: OutPoint::new(other.compute_txid(), 0),
+            ..Default::default()
+        });
+        refund.output[0].value = Amount::from_sat(1_700);
+        let served: HashMap<String, String> = [&funding, &other, &refund]
+            .iter()
+            .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
+            .collect();
+        let server = mock_electrum(move |method, params| match method {
+            "blockchain.scripthash.get_history" => {
+                Err(json!({ "code": 1, "message": "history too large" }))
+            }
+            "blockchain.transaction.get" => served
+                .get(params[0].as_str().unwrap_or_default())
+                .map(|hex| json!(hex))
+                .ok_or_else(|| json!({ "code": 1, "message": "daemon error" })),
+            method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
+        });
+        let fees = Electrum::package_fee_on_side_connection(
+            ElectrumConfig {
+                url: server.url.clone(),
+                timeout: Some(5),
+                max_retries: 0,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            refund.compute_txid(),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        // 1000 from each deposit, 1700 out.
+        assert_eq!(fees, Some((None, Amount::from_sat(300))));
     }
 
     /// A refund paying 300 with a child paying 500, built on deposit `n` so

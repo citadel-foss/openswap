@@ -823,6 +823,7 @@ mod tests {
                 privkey: key,
                 outpoint: None,
                 value: None,
+                claim_sent: false,
             },
         );
         wallet.store.ln_maker_swaps.insert(

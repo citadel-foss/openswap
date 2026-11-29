@@ -563,6 +563,12 @@ fn lightning_swap_out_recovery_claims_at_the_market_rate(world: &mut World) {
         Amount::from_sat(1_500),
         "the recovered claim must pay the market rate, 10 sat/vB for 150 vB"
     );
+    // Unmarked, as a claim an older build sent: the next pass learns it.
+    assert_eq!(
+        taker.set_ln_claims_sent_for_test(false).unwrap(),
+        vec![true],
+        "recovery must record that its claim went out"
+    );
 
     // A second pass at a higher rate leaves the pending claim alone. A
     // rebuild would replace it, and evict anything spending its output.
@@ -578,6 +584,12 @@ fn lightning_swap_out_recovery_claims_at_the_market_rate(world: &mut World) {
         bitcoind.client.get_mempool_entry(&claim_txid).is_ok(),
         "the first claim left the mempool: {:?}",
         second
+    );
+
+    assert_eq!(
+        taker.set_ln_claims_sent_for_test(true).unwrap(),
+        vec![true],
+        "a claim seen pending must be recorded as sent"
     );
 
     // Either lookup failing keeps the record and sends nothing, until a
@@ -610,4 +622,138 @@ fn lightning_swap_out_recovery_claims_at_the_market_rate(world: &mut World) {
             >= 1,
         "the first claim must be the spend that confirms"
     );
+}
+
+/// The maker's refund can reach the mempool before the taker's recovery runs.
+/// A claim never sent leaves it alone, so the preimage stays private. Once a
+/// claim went out, the refund is not taken for it: the claim outbids it, and a
+/// later pass leaves that claim alone.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [Normal],
+    takers = [StopBeforeSwapOutClaim],
+    maker_lightning = [maker_ln],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_out_recovery_outbids_the_makers_pending_refund(world: &mut World) {
+    // A new swap-out needs admission open (#1239).
+    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let maker_address = world.makers()[0].address();
+    let taker = world.taker_mut().inner_mut();
+    let market = SpendFeerate::set(10.0);
+
+    let result = taker.lightning_swap_out(LnSwapParams {
+        amount: Amount::from_sat(40_000),
+        maker_address: Some(maker_address),
+        locktime: Some(30),
+        min_confirmations: 1,
+    });
+    assert!(
+        result.is_err(),
+        "the taker must stop before its claim, got: {:?}",
+        result
+    );
+
+    // The refund window passes and the maker refunds, unconfirmed.
+    pause_block_generation(&framework);
+    generate_blocks(bitcoind, 32);
+    ln_watchdog_tick_now(&maker);
+    let pending = bitcoind.client.get_raw_mempool().unwrap();
+    let [refund] = pending.as_slice() else {
+        panic!("expected the maker's refund alone, found {:?}", pending);
+    };
+
+    market.set_rate(40.0);
+    let held = taker.recover_lightning_swaps().unwrap();
+    assert_eq!(
+        recovery_txid(&held),
+        None,
+        "recovery published a preimage never sent: {:?}",
+        held
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(refund).is_ok(),
+        "the maker's refund left the mempool: {:?}",
+        held
+    );
+
+    // As after a claim that went out and was then lost.
+    assert_eq!(
+        taker.set_ln_claims_sent_for_test(true).unwrap(),
+        vec![false]
+    );
+    let first = taker.recover_lightning_swaps().unwrap();
+    let claim_txid =
+        recovery_txid(&first).unwrap_or_else(|| panic!("recovery sent no claim: {:?}", first));
+    assert!(
+        bitcoind.client.get_mempool_entry(&claim_txid).is_ok(),
+        "the claim is not in the mempool"
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(refund).is_err(),
+        "the maker's refund is still in the mempool"
+    );
+    assert!(
+        tx_fee(bitcoind, &claim_txid) >= Amount::from_sat(6_000),
+        "the claim must pay at least the market rate"
+    );
+
+    let second = taker.recover_lightning_swaps().unwrap();
+    assert_eq!(
+        recovery_txid(&second),
+        None,
+        "recovery replaced its own claim: {:?}",
+        second
+    );
+
+    framework.set_block_gen_paused(false);
+    recover_all_lightning_swaps(taker, Duration::from_secs(300));
+}
+
+/// A swap-out marks its record when it sends its claim, so a taker that stops
+/// right after can still contest a refund that displaces it.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [Normal],
+    takers = [StopAfterSwapOutClaim],
+    maker_lightning = [maker_ln],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_out_records_the_claim_it_sent(world: &mut World) {
+    // A new swap-out needs admission open (#1239).
+    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
+    let maker_address = world.makers()[0].address();
+    let taker = world.taker_mut().inner_mut();
+
+    let result = taker.lightning_swap_out(LnSwapParams {
+        amount: Amount::from_sat(40_000),
+        maker_address: Some(maker_address),
+        locktime: Some(30),
+        min_confirmations: 1,
+    });
+    assert!(
+        result.is_err(),
+        "the taker must stop after its claim, got: {:?}",
+        result
+    );
+    assert_eq!(
+        taker.set_ln_claims_sent_for_test(true).unwrap(),
+        vec![true],
+        "the record must be marked once the claim went out"
+    );
+
+    recover_all_lightning_swaps(taker, Duration::from_secs(300));
 }

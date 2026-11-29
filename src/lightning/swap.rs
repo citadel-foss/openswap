@@ -29,7 +29,7 @@
 //! The on-chain primitive [`SwapHtlc`] is direction-agnostic and is shared
 //! with the reverse swap ([`super::swap_out`], Lightning -> on-chain BTC).
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use bitcoin::{
     absolute::LockTime,
@@ -50,7 +50,7 @@ use crate::{
         capped_fee, generate_keypair, redeemscript_to_scriptpubkey, LEGACY_CONTRACT_SPEND_VSIZE,
         MIN_RELAY_FEE_RATE,
     },
-    wallet::{Blockchain, FeePriority, WalletError},
+    wallet::{AnyBlockchain, Blockchain, FeePriority, Wallet, WalletError},
 };
 
 use super::{
@@ -79,6 +79,53 @@ pub fn htlc_spend_feerate<B: Blockchain + ?Sized>(chain: &B) -> f64 {
         return spend_feerate_from(Ok(rate));
     }
     spend_feerate_with(|priority| chain.estimate_feerate(priority))
+}
+
+/// The transaction spending `outpoint`, which a new spend of it would
+/// replace. Asked only once the outpoint has no confirmed spend: Core answers
+/// from the mempool alone, with no block scan.
+pub(crate) fn pending_htlc_spend(
+    chain: &AnyBlockchain,
+    outpoint: &OutPoint,
+    script: &bitcoin::Script,
+) -> Result<Option<Transaction>, WalletError> {
+    match chain {
+        AnyBlockchain::CoreRPC(core) => core.mempool_spending_transaction(outpoint),
+        AnyBlockchain::Electrum(_) => chain.spending_transaction(outpoint, script, None),
+    }
+}
+
+/// What a pending spend pays: with everything spending from it, and on its
+/// own, each when it was read.
+pub type SpendFees = (Option<Amount>, Option<Amount>);
+
+/// The [`SpendFees`] of mempool transaction `txid`, `None` when it is not in
+/// the mempool.
+pub(crate) fn pending_spend_fees(
+    wallet: &RwLock<Wallet>,
+    txid: &bitcoin::Txid,
+) -> Result<Option<SpendFees>, WalletError> {
+    let (config, shutdown) = {
+        let wallet = crate::lock_debug!(wallet.read())
+            .map_err(|_| WalletError::General("Failed to lock wallet".to_string()))?;
+        match &wallet.blockchain {
+            AnyBlockchain::CoreRPC(core) => {
+                let family = core.mempool_package_fee(txid)?;
+                return Ok(family.map(|family| (Some(family), None)));
+            }
+            AnyBlockchain::Electrum(electrum) => electrum.side_connection_config(),
+        }
+    };
+    // The family takes several round trips to read. They go over a
+    // connection of their own, after the wallet lock is released, and the
+    // caller waits at most 20 seconds for the whole answer.
+    let fees = crate::wallet::Electrum::package_fee_on_side_connection(
+        config,
+        shutdown,
+        *txid,
+        std::time::Duration::from_secs(20),
+    )?;
+    Ok(fees.map(|(family, own)| (family, Some(own))))
 }
 
 /// Feerate (sat/vB) to fund an HTLC at: the backend's estimate for about an

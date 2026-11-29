@@ -4028,6 +4028,9 @@ pub enum TakerBehavior {
     /// Stop a Lightning swap-out once the maker's HTLC funding is recorded,
     /// before the claim is broadcast, so only recovery can claim it.
     StopBeforeSwapOutClaim,
+    /// Stop a Lightning swap-out right after its claim is broadcast, leaving
+    /// the recovery record as a crash there would.
+    StopAfterSwapOutClaim,
     /// Once the hop-0 funding is signed and before it is broadcast, pay from
     /// its planned coins through the public wallet API. The funding claim must
     /// refuse the payment, and the swap must go on.

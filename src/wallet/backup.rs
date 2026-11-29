@@ -995,6 +995,7 @@ mod tests {
                 privkey: key,
                 outpoint: None,
                 value: None,
+                claim_sent: false,
             },
         );
         store.ln_maker_swaps.insert(

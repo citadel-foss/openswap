@@ -2575,19 +2575,25 @@ impl Wallet {
     pub(crate) fn hold_for_replacement(&mut self, key: &str, outpoint: OutPoint) -> bool {
         // A swap's funding sent from this output frees its reservation, but
         // the swap still commits to that exact transaction and recovery sends
-        // it again, so its parent must stay even once the node drops it.
-        let funds_a_swap = self
+        // it again, and an unconfirmed fidelity bond is sent again as signed
+        // too, so their parent must stay even once the node drops it.
+        let committed = self
             .store
             .outgoing_swapcoins
             .values()
             .filter_map(Self::own_funding)
+            .chain(
+                self.store
+                    .fidelity_bond
+                    .iter()
+                    .filter_map(|bond| bond.tx.as_ref()),
+            )
             .any(|tx| {
                 tx.input
                     .iter()
                     .any(|input| input.previous_output == outpoint)
             });
-        if self.locked_utxos.contains(&outpoint) || self.is_swap_reserved(&outpoint) || funds_a_swap
-        {
+        if self.locked_utxos.contains(&outpoint) || self.is_swap_reserved(&outpoint) || committed {
             return false;
         }
         self.reserve_swap_locks(key, &[outpoint]);
@@ -5387,6 +5393,47 @@ mod swap_reservation_tests {
         wallet.release_swap_locks("ln-replace:a", None);
         wallet.add_outgoing_swapcoin(&coin);
         assert!(!wallet.hold_for_replacement("ln-replace:a", sweep_output));
+    }
+
+    /// An unconfirmed fidelity bond is sent again as signed, so the parent of
+    /// an output it spends is kept until the bond confirms.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn an_output_a_pending_fidelity_bond_spends_is_not_held() {
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet.cbor"));
+        let sweep_output = outpoint(8);
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[1; 32]).unwrap();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        wallet
+            .store
+            .fidelity_bond
+            .push(crate::wallet::FidelityBond {
+                outpoint: outpoint(9),
+                amount: Amount::from_sat(40_000),
+                lock_time: bitcoin::absolute::LockTime::from_height(800_000).unwrap(),
+                pubkey: bitcoin::PublicKey::new(bitcoin::secp256k1::PublicKey::from_secret_key(
+                    &secp, &key,
+                )),
+                conf_height: None,
+                is_spent: false,
+                bond_index: 0,
+                tx: Some(Transaction {
+                    version: bitcoin::transaction::Version::TWO,
+                    lock_time: bitcoin::absolute::LockTime::ZERO,
+                    input: vec![bitcoin::TxIn {
+                        previous_output: sweep_output,
+                        ..Default::default()
+                    }],
+                    output: vec![],
+                }),
+                extra: Default::default(),
+            });
+        assert!(!wallet.hold_for_replacement("ln-replace:a", sweep_output));
+
+        // Confirmed, the bond is not sent again.
+        wallet.store.fidelity_bond[0].tx = None;
+        assert!(wallet.hold_for_replacement("ln-replace:a", sweep_output));
     }
 
     #[cfg(feature = "lightning")]

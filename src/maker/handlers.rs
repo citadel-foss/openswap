@@ -814,14 +814,14 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
-    /// Fees of mempool transaction `txid` and everything spending from it:
-    /// what replacing `txid` has to pay above, with `txid`'s own fee when the
-    /// same read gave it. `None` when `txid` is not in the mempool.
+    /// Fees of mempool transaction `txid` and everything spending from it,
+    /// what replacing `txid` has to pay above, and `txid`'s own fee, each
+    /// when the read gave it. `None` when `txid` is not in the mempool.
     #[cfg(feature = "lightning")]
     fn mempool_package_fee(
         &self,
         _txid: &bitcoin::Txid,
-    ) -> Result<Option<(Amount, Option<Amount>)>, MakerError> {
+    ) -> Result<Option<crate::lightning::swap::SpendFees>, MakerError> {
         Err(MakerError::General("lightning swaps not supported"))
     }
 

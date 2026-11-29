@@ -1156,7 +1156,7 @@ fn watchdog_finish_sweep<M: Maker>(
             // The taker's refund is racing the sweep. The invoice is already
             // paid, so the sweep outbids it.
             let (family, read_own) = match maker.mempool_package_fee(&refund.compute_txid()) {
-                Ok(Some((family, own))) => (Some(family), own),
+                Ok(Some(fees)) => fees,
                 // Gone since it was read: the next pass sees what replaced it.
                 Ok(None) => return Ok(()),
                 Err(e) => {
@@ -2230,7 +2230,10 @@ fn outputs_total(tx: &bitcoin::Transaction) -> Option<Amount> {
 /// against the refund alone. That can only replace a refund nothing spends
 /// from, and the rate is not recorded, so the next pass bids on what it
 /// reads then. `None` when neither was read.
-fn refund_bid(family: Option<Amount>, own: Option<Amount>) -> Option<(Amount, Amount, bool)> {
+pub(crate) fn refund_bid(
+    family: Option<Amount>,
+    own: Option<Amount>,
+) -> Option<(Amount, Amount, bool)> {
     match (family, own) {
         (Some(family), Some(own)) => Some((own, family.max(own), true)),
         (Some(family), None) => Some((family, family, true)),
@@ -2247,7 +2250,7 @@ const MAX_REFUND_FUNDING_READS: usize = 16;
 /// it spends, through `read_tx`, each transaction once and at most
 /// [`MAX_REFUND_FUNDING_READS`] of them. `None` when an input cannot be read
 /// or the amounts do not add up.
-fn refund_fee(
+pub(crate) fn refund_fee(
     refund: &bitcoin::Transaction,
     htlc: OutPoint,
     value: Amount,
@@ -2281,15 +2284,15 @@ fn refund_fee(
 /// It takes `floor_rate`, the market or recorded rate, when that is more and
 /// the HTLC affords it. `None` when the HTLC cannot pay even the least that
 /// replaces the refund.
-fn outbid_refund(
-    build: impl Fn(f64) -> Result<bitcoin::Transaction, MakerError>,
+pub(crate) fn outbid_refund<E>(
+    build: impl Fn(f64) -> Result<bitcoin::Transaction, E>,
     value: Amount,
     floor_rate: f64,
     increment: f64,
     refund: &bitcoin::Transaction,
     refund_paid: Amount,
     to_beat: Amount,
-) -> Result<Option<(bitcoin::Transaction, f64)>, MakerError> {
+) -> Result<Option<(bitcoin::Transaction, f64)>, E> {
     let refund_rate = refund_paid.to_sat() as f64 / refund.vsize() as f64;
     let needed = (to_beat.to_sat() as f64 / SPEND_TX_VSIZE as f64 + increment)
         .max(refund_rate + increment)
@@ -2987,7 +2990,7 @@ mod tests {
         let swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
         let value = Amount::from_sat(40_000);
         let (htlc, _) = swap.funding.unwrap();
-        let build = |rate| Ok(sweep_at(&swap, value, rate));
+        let build = |rate| Ok::<_, MakerError>(sweep_at(&swap, value, rate));
         let mut refund = refund_at(&swap, value, SPEND_FEE_RATE_FLOOR);
         refund.input.extend(
             (1..=MAX_REFUND_FUNDING_READS as u8 + 1).map(|n| bitcoin::TxIn {
@@ -3180,7 +3183,7 @@ mod tests {
     fn a_taker_refund_is_outbid_by_fee_and_by_feerate() {
         let swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
         let value = Amount::from_sat(40_000);
-        let build = |rate| Ok(sweep_at(&swap, value, rate));
+        let build = |rate| Ok::<_, MakerError>(sweep_at(&swap, value, rate));
         // At the floor, at a high rate where the larger sweep would lose on
         // feerate with only the fee step, and with a child of the refund
         // paying 1500 sat.
@@ -3261,7 +3264,7 @@ mod tests {
     fn an_unaffordable_market_rate_outbids_at_the_least_that_replaces() {
         let swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
         let value = Amount::from_sat(40_000);
-        let build = |rate| Ok(sweep_at(&swap, value, rate));
+        let build = |rate| Ok::<_, MakerError>(sweep_at(&swap, value, rate));
         let refund = refund_at(&swap, value, SPEND_FEE_RATE_FLOOR);
         // The refund and a child pay 1800 sat; 300 sat/vB asks 45,000.
         let to_beat = Amount::from_sat(1_800);
@@ -3285,7 +3288,7 @@ mod tests {
     fn a_refund_the_htlc_cannot_outbid_is_left_alone() {
         let swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
         let value = Amount::from_sat(40_000);
-        let build = |rate| Ok(sweep_at(&swap, value, rate));
+        let build = |rate| Ok::<_, MakerError>(sweep_at(&swap, value, rate));
         let refund = refund_at(&swap, value, SPEND_FEE_RATE_FLOOR);
         // A child paying most of the HTLC: the rate that beats it would
         // leave dust, and the floor fallback pays less than the refund.

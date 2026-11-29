@@ -409,6 +409,7 @@ openswap wallet::api::restore_history_probe_tests::v023_and_pre_port_backups_res
 openswap wallet::api::restore_history_probe_tests::window_cap_and_old_core_are_not_retried
 openswap wallet::api::swap_reservation_tests::a_replaced_output_leaves_the_wallet_with_its_hold
 openswap wallet::api::swap_reservation_tests::a_reservation_survives_a_wallet_reload
+openswap wallet::api::swap_reservation_tests::an_output_a_pending_fidelity_bond_spends_is_not_held
 openswap wallet::api::swap_reservation_tests::an_output_a_swaps_funding_spends_is_not_held
 openswap wallet::api::swap_reservation_tests::only_a_spendable_coin_no_swap_holds_can_be_claimed
 openswap wallet::api::timelock_reconcile_tests::cleanup_save_failure_preserves_coins_and_monotonic_flags
@@ -507,6 +508,7 @@ openswap wallet::blockchain::electrum::tests::package_fee_finds_a_refund_paying_
 openswap wallet::blockchain::electrum::tests::package_fee_gives_up_on_a_silent_socks5_proxy
 openswap wallet::blockchain::electrum::tests::package_fee_gives_up_on_a_stalled_connection
 openswap wallet::blockchain::electrum::tests::package_fee_gives_up_when_the_server_is_too_slow
+openswap wallet::blockchain::electrum::tests::package_fee_keeps_the_own_fee_of_a_family_it_cannot_read
 openswap wallet::blockchain::electrum::tests::package_fee_reads_a_wide_refund
 openswap wallet::blockchain::electrum::tests::package_fee_reads_an_onion_server_over_tls
 openswap wallet::blockchain::electrum::tests::package_fee_reads_through_a_socks5_proxy
@@ -778,7 +780,9 @@ openswap::integration lightning::draining_maker::a_lightning_swap_in_progress_do
 openswap::integration lightning::e2e::lightning_submarine_swaps_e2e
 openswap::integration lightning::e2e::lightning_swap_in_refuses_announced_value_mismatch
 openswap::integration lightning::e2e::lightning_swap_in_refuses_blocklisted_funding
+openswap::integration lightning::e2e::lightning_swap_out_records_the_claim_it_sent
 openswap::integration lightning::e2e::lightning_swap_out_recovery_claims_at_the_market_rate
+openswap::integration lightning::e2e::lightning_swap_out_recovery_outbids_the_makers_pending_refund
 openswap::integration lightning::e2e::lightning_swap_out_refuses_blocklisted_funding
 openswap::integration lightning::maker_restart::conditional_paid_store_refuses_stale_copy
 openswap::integration lightning::maker_restart::forged_swap_in_funding_keeps_accepted_swap

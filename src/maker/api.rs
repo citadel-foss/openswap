@@ -4034,52 +4034,22 @@ impl MakerTrait for MakerServer {
         }
         let wallet = lock_debug!(self.wallet.read())
             .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-        // Core answers from the mempool alone, with no block scan; callers
-        // ask only once the HTLC has no confirmed spend.
-        match &wallet.blockchain {
-            AnyBlockchain::CoreRPC(core) => core.mempool_spending_transaction(outpoint),
-            AnyBlockchain::Electrum(_) => {
-                wallet
-                    .blockchain
-                    .spending_transaction(outpoint, script.as_script(), None)
-            }
-        }
-        .map_err(MakerError::Wallet)
+        crate::lightning::swap::pending_htlc_spend(&wallet.blockchain, outpoint, script.as_script())
+            .map_err(MakerError::Wallet)
     }
 
     #[cfg(feature = "lightning")]
     fn mempool_package_fee(
         &self,
         txid: &bitcoin::Txid,
-    ) -> Result<Option<(bitcoin::Amount, Option<bitcoin::Amount>)>, MakerError> {
+    ) -> Result<Option<crate::lightning::swap::SpendFees>, MakerError> {
         #[cfg(feature = "integration-test")]
         if crate::maker::lightning_handlers::FAIL_REFUND_FAMILY_LOOKUP
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(MakerError::General("Test: refund family lookup failed"));
         }
-        let (config, shutdown) = {
-            let wallet = lock_debug!(self.wallet.read())
-                .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-            match &wallet.blockchain {
-                AnyBlockchain::CoreRPC(core) => {
-                    let family = core.mempool_package_fee(txid).map_err(MakerError::Wallet)?;
-                    return Ok(family.map(|family| (family, None)));
-                }
-                AnyBlockchain::Electrum(electrum) => electrum.side_connection_config(),
-            }
-        };
-        // The family takes several round trips to read. They go over a
-        // connection of their own, after the wallet lock is released, and the
-        // watchdog waits at most 20 seconds for the whole answer.
-        crate::wallet::Electrum::package_fee_on_side_connection(
-            config,
-            shutdown,
-            *txid,
-            std::time::Duration::from_secs(20),
-        )
-        .map(|fees| fees.map(|(family, own)| (family, Some(own))))
-        .map_err(MakerError::Wallet)
+        crate::lightning::swap::pending_spend_fees(&self.wallet, txid).map_err(MakerError::Wallet)
     }
 
     #[cfg(feature = "lightning")]
