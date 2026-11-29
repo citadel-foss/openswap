@@ -893,7 +893,9 @@ impl Taker {
         log::info!("Swap-out {swap_id}: on-chain claim broadcast: {claim_txid}");
         #[cfg(feature = "integration-test")]
         if self.behavior == super::api::TakerBehavior::StopAfterSwapOutClaim {
-            return Err(general("Test: stopped after the swap-out claim"));
+            return Err(general(format!(
+                "Test: stopped after the swap-out claim {claim_txid}"
+            )));
         }
 
         // Courtesy notification so the maker settles immediately.

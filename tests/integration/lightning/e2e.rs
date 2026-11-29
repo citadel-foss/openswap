@@ -756,19 +756,35 @@ fn lightning_swap_out_recovery_outbids_the_makers_pending_refund(world: &mut Wor
 fn lightning_swap_out_records_the_claim_it_sent(world: &mut World) {
     // A new swap-out needs admission open (#1239).
     let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
     let maker_address = world.makers()[0].address();
     let taker = world.taker_mut().inner_mut();
 
-    let result = taker.lightning_swap_out(LnSwapParams {
-        amount: Amount::from_sat(40_000),
-        maker_address: Some(maker_address),
-        locktime: Some(30),
-        min_confirmations: 1,
-    });
-    assert!(
-        result.is_err(),
-        "the taker must stop after its claim, got: {:?}",
-        result
+    let stopped = taker
+        .lightning_swap_out(LnSwapParams {
+            amount: Amount::from_sat(40_000),
+            maker_address: Some(maker_address),
+            locktime: Some(30),
+            min_confirmations: 1,
+        })
+        .expect_err("the taker must stop after its claim");
+    let message = format!("{:?}", stopped);
+    let claim: Txid = message
+        .split_once("Test: stopped after the swap-out claim ")
+        .and_then(|(_, rest)| rest.get(..64)?.parse().ok())
+        .unwrap_or_else(|| panic!("the taker stopped elsewhere: {}", message));
+    // The record's funding, read and put back.
+    let funding =
+        taker.set_ln_outpoints_for_test(OutPoint::null()).unwrap()[0].expect("a funded record");
+    taker.set_ln_outpoints_for_test(funding).unwrap();
+    let sent = bitcoind
+        .client
+        .get_raw_transaction(&claim, None)
+        .expect("the claim reached the node");
+    assert_eq!(
+        sent.input[0].previous_output, funding,
+        "the claim must spend the funded HTLC"
     );
     assert_eq!(
         taker.set_ln_claims_sent_for_test(true).unwrap(),
