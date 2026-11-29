@@ -490,12 +490,22 @@ impl AnyBlockchain {
         script: &Script,
     ) -> Result<Option<Transaction>, WalletError> {
         match self {
-            // Core's lookup falls through to a block scan once the mempool has
-            // no spender; the height check keeps a mempool answer out.
-            AnyBlockchain::CoreRPC(b) => match b.spending_transaction(outpoint)? {
-                Some(tx) if b.tx_block_height(&tx.compute_txid())?.is_some() => Ok(Some(tx)),
-                _ => Ok(None),
-            },
+            // No mempool lookup: Core 22 and 23 lack `gettxspendingprevout`,
+            // and a mempool spender is never the answer. An output still in
+            // Core's confirmed UTXO set has no mined spender, so it needs no
+            // block scan; the height check keeps a spender the txindex has
+            // not reached out, as before.
+            AnyBlockchain::CoreRPC(b) => {
+                if b.get_tx_out(&outpoint.txid, outpoint.vout, Some(false))?
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                match b.mined_spending_transaction(outpoint)? {
+                    Some(tx) if b.tx_block_height(&tx.compute_txid())?.is_some() => Ok(Some(tx)),
+                    _ => Ok(None),
+                }
+            }
             AnyBlockchain::Electrum(b) => b.confirmed_spending_transaction(outpoint, script),
         }
     }
@@ -853,6 +863,80 @@ mod tests {
         };
         assert_eq!(proxied.max_retries, 1);
         assert_eq!(proxied.timeout, None, "proxied keeps its derived timeout");
+    }
+
+    /// Core's mined-spend lookup never asks for mempool spends, which Core
+    /// 22 and 23 cannot answer: an output still in the confirmed UTXO set
+    /// is answered by `gettxout` alone, with no block scan, and a spent one
+    /// by scanning the blocks from its funding.
+    #[test]
+    fn core_confirmed_spend_lookup_needs_no_mempool_rpc() {
+        use crate::watch_tower::watcher::tests::{mock_core_rpc, Node};
+        use bitcoin::{absolute::LockTime, transaction::Version, Amount, TxIn, TxOut};
+        use serde_json::json;
+
+        let spending = |previous_output| Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output,
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let funding = spending(OutPoint::null());
+        let outpoint = OutPoint::new(funding.compute_txid(), 0);
+        let spend = spending(outpoint);
+        for unspent in [true, false] {
+            let mut node = Node::default();
+            node.mine(vec![]);
+            node.mine(vec![funding.clone()]);
+            if !unspent {
+                node.mine(vec![spend.clone()]);
+            }
+            let (url, calls) = mock_core_rpc(move |method, params| match method {
+                "gettxout" if unspent => {
+                    assert_eq!(params[2], json!(false), "confirmed view only");
+                    Ok(json!({
+                        "bestblock": node.answer("getblockhash", &json!([1]))?,
+                        "confirmations": 1,
+                        "value": 0.00001,
+                        "scriptPubKey": { "asm": "", "hex": "", "type": null },
+                        "coinbase": false,
+                    }))
+                }
+                "gettxspendingprevout" => {
+                    Err(json!({ "code": -32601, "message": "Method not found" }))
+                }
+                _ => node.answer(method, params),
+            });
+            let chain = AnyBlockchain::CoreRPC(
+                CoreRPC::new(&CoreRpcConfig {
+                    url,
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            let found = chain
+                .confirmed_spending_transaction(&outpoint, &ScriptBuf::new())
+                .unwrap();
+            let calls = calls.lock().unwrap();
+            if unspent {
+                assert_eq!(found, None);
+                assert_eq!(*calls, ["gettxout"]);
+            } else {
+                assert_eq!(found, Some(spend.clone()));
+                assert!(calls.iter().any(|call| call == "getblock"), "{:?}", calls);
+                assert!(
+                    !calls.iter().any(|call| call == "gettxspendingprevout"),
+                    "{:?}",
+                    calls
+                );
+            }
+        }
     }
 
     #[test]
