@@ -65,6 +65,9 @@ pub struct TestFramework {
     /// Set by the first teardown, so `stop()` followed by `Drop` tears down once.
     torn_down: AtomicBool,
     block_gen_paused: AtomicBool,
+    /// Held by the miner thread from its pause check to the end of its
+    /// round, so a pause can wait out a round already in flight.
+    block_gen_round: Mutex<()>,
     nostr_relay: Mutex<Option<Child>>,
 }
 
@@ -275,6 +278,7 @@ impl TestFramework {
             shutdown: AtomicBool::new(false),
             torn_down: AtomicBool::new(false),
             block_gen_paused: AtomicBool::new(false),
+            block_gen_round: Mutex::new(()),
             nostr_relay: Mutex::new(nostr_relay.0.take()),
         });
         let (blocks_per_tick, block_tick_interval) = B::block_cadence();
@@ -294,6 +298,7 @@ impl TestFramework {
                 log::info!("Ending block generation thread");
                 return;
             }
+            let round = tf.block_gen_round.lock().unwrap();
             if !tf.block_gen_paused.load(Relaxed) {
                 // Never panic here: teardown stops bitcoind while this thread
                 // may be mid-call, and some tests restart the node themselves.
@@ -302,6 +307,7 @@ impl TestFramework {
                         log::warn!("Background block generation failed: {e}");
                     }
                 }
+                drop(round);
                 if let Some(elec) = tf.electrsd.lock().unwrap().as_ref() {
                     let _ = elec.trigger();
                 }
@@ -367,9 +373,16 @@ impl TestFramework {
     }
 
     /// Pause or resume the periodic mining loop, e.g. to hold a mempool tx
-    /// unconfirmed while a test asserts on that state.
+    /// unconfirmed while a test asserts on that state. A pause returns only
+    /// once no background round is in flight, so no background block lands
+    /// after it.
     pub fn set_block_gen_paused(&self, paused: bool) {
         self.block_gen_paused.store(paused, Relaxed);
+        if paused {
+            // A round that passed its check before the store holds the lock
+            // until its blocks are mined. Later rounds see the flag.
+            drop(self.block_gen_round.lock().unwrap());
+        }
     }
 
     /// Terminate the per-test nostr relay child process, if still running.
