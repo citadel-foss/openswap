@@ -4054,13 +4054,10 @@ impl MakerTrait for MakerServer {
 
     #[cfg(feature = "lightning")]
     fn read_refund_input(&self, txid: &bitcoin::Txid) -> Option<Transaction> {
-        // On Electrum each read opens an ordinary connection with no deadline,
-        // and the bounded family read already gives the refund's own fee.
-        let core = matches!(
-            lock_debug!(self.wallet.read()).ok()?.blockchain,
-            AnyBlockchain::CoreRPC(_)
+        let reads = crate::lightning::swap::reads_refund_inputs(
+            &lock_debug!(self.wallet.read()).ok()?.blockchain,
         );
-        core.then(|| self.get_raw_transaction(txid).ok()).flatten()
+        reads.then(|| self.get_raw_transaction(txid).ok()).flatten()
     }
 
     #[cfg(feature = "lightning")]

@@ -95,6 +95,13 @@ pub(crate) fn pending_htlc_spend(
     }
 }
 
+/// Whether the inputs of a counterparty's refund may be read through `chain`
+/// to price it. Only on Core: on Electrum each read has no deadline, and the
+/// bounded family read already gives the refund's own fee.
+pub(crate) fn reads_refund_inputs(chain: &AnyBlockchain) -> bool {
+    matches!(chain, AnyBlockchain::CoreRPC(_))
+}
+
 /// What a pending spend pays: with everything spending from it, and on its
 /// own, each when it was read.
 pub type SpendFees = (Option<Amount>, Option<Amount>);

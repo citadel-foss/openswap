@@ -34,7 +34,7 @@ use crate::{
         invoice::verify_invoice,
         swap::{
             htlc_funding_feerate, htlc_spend_feerate, pending_htlc_spend, pending_spend_fees,
-            SwapHtlc,
+            reads_refund_inputs, SwapHtlc,
         },
         InvoiceParams, LightningBackend, LnEvent, Preimage,
     },
@@ -48,7 +48,7 @@ use crate::{
         },
     },
     utill::{generate_keypair, read_message, send_message},
-    wallet::{AddressType, LnPendingSwap},
+    wallet::{AddressType, AnyBlockchain, LnPendingSwap},
 };
 
 use super::{
@@ -1205,15 +1205,10 @@ impl Taker {
                 (None, None)
             }
         };
-        // The maker signs the refund and can add inputs of its own, so its
-        // fee is read from all of them, unless the read above gave it.
-        let own = own.or_else(|| {
-            refund_fee(refund, outpoint, value, |txid| {
-                use crate::wallet::blockchain::Blockchain;
-                let wallet = self.read_wallet().ok()?;
-                wallet.blockchain.get_raw_transaction(txid, None).ok()
-            })
-        });
+        let own = match own {
+            Some(own) => Some(own),
+            None => maker_refund_fee(&self.read_wallet()?.blockchain, refund, outpoint, value),
+        };
         let Some((paid, to_beat, _)) = refund_bid(family, own) else {
             return Ok(None);
         };
@@ -1311,10 +1306,10 @@ impl Taker {
                                 continue;
                             }
                         }
-                        // Nothing spends it, so the funding was evicted,
-                        // reorged out or never sent. Nothing is sent for it,
-                        // which would hand the backend the claim and its
-                        // preimage, and every run looks again.
+                        // No spend of it is seen, as when the funding was
+                        // evicted, reorged out or never sent. Nothing is sent
+                        // for it, which would hand the backend the claim and
+                        // its preimage, and every run looks again.
                         Ok(None) => {
                             outcomes.push(format!(
                                 "{swap_id}: funding {outpoint} not found, \
@@ -1433,9 +1428,75 @@ impl Taker {
     }
 }
 
+/// What the maker's `refund` pays in fees, from every input it spends, since
+/// the maker can add its own. Inputs besides the HTLC are read only where
+/// [`reads_refund_inputs`] allows, so on Electrum only a refund spending the
+/// HTLC alone is priced here.
+fn maker_refund_fee(
+    chain: &AnyBlockchain,
+    refund: &Transaction,
+    htlc: OutPoint,
+    value: Amount,
+) -> Option<Amount> {
+    use crate::wallet::blockchain::Blockchain;
+    refund_fee(refund, htlc, value, |txid| {
+        reads_refund_inputs(chain)
+            .then(|| chain.get_raw_transaction(txid, None).ok())
+            .flatten()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Electrum read has no deadline, so a maker's refund with an input of
+    /// its own is not priced by reading it.
+    #[test]
+    fn a_makers_refund_inputs_are_not_read_on_electrum() {
+        use crate::wallet::{blockchain::mock_electrum, Electrum, ElectrumConfig};
+        use bitcoin::hashes::Hash;
+
+        let server = mock_electrum(|_, _| Ok(serde_json::Value::Null));
+        let chain = AnyBlockchain::Electrum(
+            Electrum::new(&ElectrumConfig {
+                url: server.url.clone(),
+                max_retries: 0,
+                ..Default::default()
+            })
+            .expect("connect to mock electrum"),
+        );
+        let spend = |byte| bitcoin::TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([byte; 32]), 0),
+            ..Default::default()
+        };
+        let htlc = spend(1).previous_output;
+        let value = Amount::from_sat(40_000);
+        let mut refund = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![spend(1)],
+            output: vec![bitcoin::TxOut {
+                value: Amount::from_sat(39_000),
+                script_pubkey: bitcoin::ScriptBuf::new(),
+            }],
+        };
+        assert_eq!(
+            maker_refund_fee(&chain, &refund, htlc, value),
+            Some(Amount::from_sat(1_000))
+        );
+        refund.input.push(spend(2));
+        assert_eq!(maker_refund_fee(&chain, &refund, htlc, value), None);
+        assert!(
+            !server
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "blockchain.transaction.get"),
+            "an input was read with no deadline"
+        );
+    }
 
     /// The delta is a `u64` on the invoice but the wire locktime is a
     /// `u16`. A truncating cast maps 65,536 to 0, which then satisfies
