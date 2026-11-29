@@ -3855,6 +3855,24 @@ mod tests {
         assert_eq!(spends(second.outpoint), 1);
     }
 
+    /// Runs `step` on `taker` in a thread and returns its result with the
+    /// taker, failing the test if it takes more than 30 seconds. The caller
+    /// holds the taker until its checks are done: dropping a taker takes the
+    /// wallet's write lock to save it.
+    fn returned_within_30s<T: Send + 'static>(
+        mut taker: Taker,
+        step: impl FnOnce(&mut Taker) -> Result<T, TakerError> + Send + 'static,
+    ) -> (Result<T, String>, Taker) {
+        let (done, returned) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = step(&mut taker).map_err(|e| format!("{e:?}"));
+            let _ = done.send((result, taker));
+        });
+        returned
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the call did not return")
+    }
+
     /// The backend goes down during a recovery pass, after the record's
     /// spend check read the HTLC's history. The wallet sync that ends the
     /// pass is best-effort: the pass returns its outcomes, the record is
@@ -3866,7 +3884,7 @@ mod tests {
         let chain = Arc::new(Mutex::new(Chain::default()));
         let swap = swap_out("unused:1");
         chain.lock().unwrap().set(&swap.funding, Some(100));
-        let (mut taker, server) = taker_with(dir.path(), &chain);
+        let (taker, server) = taker_with(dir.path(), &chain);
         let server = Arc::new(server);
         // A claim that may have been sent is broadcast again without the
         // first-claim checks; the spend check after it is the pass's last
@@ -3886,15 +3904,8 @@ mod tests {
         ));
         let wallet = taker.wallet.clone();
 
-        let (done, returned) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let outcomes = taker.recover_lightning_swaps();
-            let _ = done.send(outcomes.map_err(|e| format!("{e:?}")));
-        });
-        let outcomes = returned
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .expect("the recovery pass did not return")
-            .unwrap();
+        let (outcomes, _taker) = returned_within_30s(taker, Taker::recover_lightning_swaps);
+        let outcomes = outcomes.unwrap();
 
         assert!(chain.lock().unwrap().after_history.is_none());
         assert_eq!(spends(&chain, swap.outpoint), 1, "{:?}", outcomes);
