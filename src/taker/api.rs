@@ -683,10 +683,12 @@ impl Taker {
             .map_err(|_| TakerError::General("Failed to lock wallet".to_string()))
     }
 
-    /// A best-effort sync and save: one attempt, stopped by this taker's
-    /// shutdown, so a backend that stays down neither keeps the wallet
-    /// write-locked nor blocks shutdown. A failure is logged; the next sync
-    /// catches up.
+    /// A best-effort sync and save: one attempt under the wallet write lock,
+    /// instead of retrying until the backend answers. A failure is logged;
+    /// the next sync catches up. The lock is held for as long as the
+    /// attempt's backend calls take, each with its own timeout. On Core that
+    /// includes a descriptor import, which waits for its rescan until it ends
+    /// or this taker shuts down.
     #[cfg(feature = "lightning")]
     pub(crate) fn sync_wallet_once(&self) -> Result<(), TakerError> {
         let synced = self.write_wallet()?.sync_and_save_once(&self.shutdown);

@@ -4785,8 +4785,9 @@ impl Wallet {
 
     /// [`Self::sync_and_save`] with one sync attempt instead of retrying
     /// until one succeeds: for callers that treat the sync as best-effort
-    /// and must not wait on a backend that stays down. A failed sync returns
-    /// its error before the save.
+    /// and must not retry against a backend that stays down. The attempt's
+    /// backend calls keep their own timeouts, including a Core rescan's. A
+    /// failed sync returns its error before the save.
     #[cfg(feature = "lightning")]
     pub(crate) fn sync_and_save_once(
         &mut self,
