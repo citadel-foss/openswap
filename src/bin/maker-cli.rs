@@ -108,6 +108,57 @@ enum Commands {
         /// Bitcoin address to remove.
         address: String,
     },
+    /// Show the Lightning node this maker uses: identity, sync height and
+    /// balances. The node keeps its own on-chain wallet, separate from the
+    /// maker's.
+    LnNode,
+    /// List the Lightning node's channels. Outbound capacity bounds what
+    /// this maker can serve as swap-in, inbound capacity what it can serve
+    /// as swap-out, so this is where an offer serving only one direction is
+    /// explained.
+    LnChannels,
+    /// List the Lightning swaps this maker is currently serving.
+    LnSwaps,
+    /// Open a channel from the Lightning node to a peer, funded from the
+    /// node's own on-chain wallet.
+    LnOpenChannel {
+        /// The peer's node id.
+        node_id: String,
+        /// The peer's network address as `host:port`.
+        address: String,
+        /// Channel capacity in satoshis.
+        #[arg(long, short = 'a')]
+        amount: u64,
+        /// Millisatoshis to push to the peer, giving it inbound capacity at
+        /// open time.
+        #[arg(long, short = 'p')]
+        push_msat: Option<u64>,
+        /// Announce the channel to the network.
+        #[arg(long)]
+        announce: bool,
+    },
+    /// Close one of the Lightning node's channels.
+    LnCloseChannel {
+        /// Stable channel identifier, as `ln-channels` reports it.
+        user_channel_id: String,
+        /// The channel's counterparty node id.
+        counterparty: String,
+        /// Force-close rather than cooperate. This locks the funds up for the
+        /// channel's timelock, so prefer a cooperative close.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Get a fresh on-chain address of the Lightning node, to fund the node's
+    /// own wallet.
+    LnNewAddress,
+    /// Run a Lightning recovery pass now, over every swap on record.
+    ///
+    /// The background watchdog leaves a swap alone for five minutes after it
+    /// was last touched, assuming its connection handler is still working on
+    /// it. Use this when a swap is visibly stuck and you would otherwise
+    /// restart the server to nudge it. Each step is idempotent, so running it
+    /// twice does no harm.
+    LnRecover,
 }
 
 /// Reads the RPC cookie, connects to makerd and runs the chosen command.
@@ -220,6 +271,55 @@ fn main() -> Result<(), MakerError> {
                     addresses: vec![address],
                 },
             )?;
+        }
+        Commands::LnNode => {
+            send_rpc_req(stream, &rpc_cookie, RpcMsgReq::LnNode)?;
+        }
+        Commands::LnChannels => {
+            send_rpc_req(stream, &rpc_cookie, RpcMsgReq::LnChannels)?;
+        }
+        Commands::LnSwaps => {
+            send_rpc_req(stream, &rpc_cookie, RpcMsgReq::LnSwaps)?;
+        }
+        Commands::LnOpenChannel {
+            node_id,
+            address,
+            amount,
+            push_msat,
+            announce,
+        } => {
+            send_rpc_req(
+                stream,
+                &rpc_cookie,
+                RpcMsgReq::LnOpenChannel {
+                    node_id,
+                    address,
+                    amount,
+                    push_msat,
+                    announce,
+                },
+            )?;
+        }
+        Commands::LnCloseChannel {
+            user_channel_id,
+            counterparty,
+            force,
+        } => {
+            send_rpc_req(
+                stream,
+                &rpc_cookie,
+                RpcMsgReq::LnCloseChannel {
+                    user_channel_id,
+                    counterparty,
+                    force,
+                },
+            )?;
+        }
+        Commands::LnNewAddress => {
+            send_rpc_req(stream, &rpc_cookie, RpcMsgReq::LnNewAddress)?;
+        }
+        Commands::LnRecover => {
+            send_rpc_req(stream, &rpc_cookie, RpcMsgReq::LnRecover)?;
         }
     }
 
