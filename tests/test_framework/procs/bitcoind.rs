@@ -295,7 +295,7 @@ fn generate_blocks_once(bitcoind: &BitcoinD, n: u64) {
 
 /// [`generate_blocks`] that returns the RPC error instead of panicking, for
 /// callers that must survive the node going away.
-pub(in crate::test_framework) fn try_generate_blocks(
+pub(crate) fn try_generate_blocks(
     bitcoind: &BitcoinD,
     n: u64,
 ) -> Result<(), bitcoind::bitcoincore_rpc::Error> {
