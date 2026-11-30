@@ -26,7 +26,9 @@ pub mod nostr;
 pub mod server;
 
 pub use error::MakerError;
-pub use rpc::{AuthenticatedRpcRequest, RpcMsgReq, RpcMsgResp};
+pub use rpc::{
+    AuthenticatedRpcRequest, LnChannelSummary, LnNodeStatus, LnSwapSummary, RpcMsgReq, RpcMsgResp,
+};
 
 #[cfg(feature = "integration-test")]
 pub use api::MakerBehavior;

@@ -1612,6 +1612,23 @@ pub(crate) fn ln_watchdog_tick(maker: &Arc<MakerServer>) {
     ln_watchdog_pass(maker, Some(WATCHDOG_MIN_IDLE));
 }
 
+/// Runs one watchdog pass over every swap, however recently it was touched,
+/// and reports how many it examined.
+///
+/// The background watchdog skips a swap touched within [`WATCHDOG_MIN_IDLE`],
+/// on the assumption that its connection handler is still on it. That is the
+/// right default and the wrong one for an operator who can see a swap is
+/// stuck: the alternative used to be restarting the server, which drops every
+/// connection in progress to nudge one swap. This is what `maker-cli
+/// ln-recover` calls.
+///
+/// Safe to call at any time: a pass acts only where the recorded phase says
+/// there is something to do, and each step is idempotent — a sweep or refund
+/// already broadcast is recognised and rebroadcast rather than duplicated.
+pub fn ln_recover_now(maker: &Arc<MakerServer>) -> usize {
+    ln_watchdog_pass(maker, None)
+}
+
 /// Runs one watchdog pass over every swap, however recently it was touched.
 /// Tests use this instead of waiting out `WATCHDOG_MIN_IDLE`.
 #[cfg(feature = "integration-test")]
@@ -1621,9 +1638,12 @@ pub fn ln_watchdog_tick_now(maker: &Arc<MakerServer>) {
 
 /// One watchdog pass over the Lightning swaps. With `min_idle`, swaps touched
 /// more recently than that are skipped; with `None`, every swap is checked.
-fn ln_watchdog_pass(maker: &Arc<MakerServer>, min_idle: Option<Duration>) {
+///
+/// Returns how many swaps the pass examined, which is what an operator-driven
+/// pass reports back.
+fn ln_watchdog_pass(maker: &Arc<MakerServer>, min_idle: Option<Duration>) -> usize {
     let (Some(ctx_ln), Some(router)) = (maker.lightning.clone(), maker.ln_router.clone()) else {
-        return;
+        return 0;
     };
     let ctx = LnContext { ln: ctx_ln, router };
 
@@ -1633,9 +1653,10 @@ fn ln_watchdog_pass(maker: &Arc<MakerServer>, min_idle: Option<Duration>) {
             .filter(|(_, s)| min_idle.is_none_or(|idle| s.updated_at.elapsed() > idle))
             .map(|(id, s)| (id.clone(), s.clone()))
             .collect(),
-        Err(_) => return,
+        Err(_) => return 0,
     };
 
+    let examined = swaps.len();
     for (swap_id, swap) in swaps {
         let result = match (swap.direction, swap.phase) {
             // The invoice was paid but the settlement was missed inline:
@@ -1679,6 +1700,7 @@ fn ln_watchdog_pass(maker: &Arc<MakerServer>, min_idle: Option<Duration>) {
             log::warn!("Lightning watchdog on swap {swap_id}: {e:?}");
         }
     }
+    examined
 }
 
 /// Forgets a swap-in whose funding never arrived within its budget. `swap`

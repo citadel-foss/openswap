@@ -4312,6 +4312,46 @@ impl MakerRpc for MakerServer {
         Some(&self.thread_pool.rpc_client)
     }
 
+    #[cfg(feature = "lightning")]
+    fn lightning(&self) -> Option<std::sync::Arc<dyn crate::lightning::LightningBackend>> {
+        self.lightning.clone()
+    }
+
+    #[cfg(feature = "lightning")]
+    fn ln_recover(maker: &std::sync::Arc<Self>) -> usize {
+        super::lightning_handlers::ln_recover_now(maker)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn ln_swap_summaries(&self) -> Vec<crate::maker::rpc::LnSwapSummary> {
+        let swaps = match self.ln_swaps.lock() {
+            Ok(swaps) => swaps,
+            // A poisoned lock means a handler panicked holding it; reporting
+            // an empty list would read as "no swaps", so say nothing instead.
+            Err(e) => {
+                log::warn!("ln swap list unavailable: {e}");
+                return Vec::new();
+            }
+        };
+        let mut summaries: Vec<_> = swaps
+            .iter()
+            .map(|(swap_id, swap)| crate::maker::rpc::LnSwapSummary {
+                swap_id: swap_id.clone(),
+                direction: format!("{:?}", swap.direction),
+                phase: format!("{:?}", swap.phase),
+                amount_sat: swap.amount.to_sat(),
+                fee_sat: swap.fee.to_sat(),
+                locktime: swap.locktime,
+                funding_outpoint: swap.funding.map(|(outpoint, _)| outpoint.to_string()),
+                funding_height: swap.funding_height,
+                refund_txid: swap.refund_txid.map(|txid| txid.to_string()),
+            })
+            .collect();
+        // A HashMap iterates arbitrarily; sort so repeated calls agree.
+        summaries.sort_by(|a, b| a.swap_id.cmp(&b.swap_id));
+        summaries
+    }
+
     #[cfg(feature = "integration-test")]
     fn take_reserved_rpc_listener(&self) -> Option<TcpListener> {
         self.reserved_rpc_listener.lock().unwrap().take()
