@@ -922,14 +922,16 @@ pub struct MakerServer {
 /// handover reply can retry. The reply goes out before the swap settles. If
 /// the stream stalls, the taker sees neither the reply nor the close, and
 /// waits out its handover read timeout. Then it waits its retry delay and
-/// connects (over Tor, with a connect budget of its own), and the maker gives
-/// that connection its admission budget for the Hello and the handover. The
-/// window covers all four with a margin. Integration tests connect directly.
+/// connects (over Tor, with a connect budget of its own), waits for the
+/// maker's Hello, and the maker gives that connection its admission budget
+/// for the Hello and the handover. The window covers all five with a margin.
+/// Integration tests connect directly.
 #[cfg(not(feature = "integration-test"))]
 const HANDOVER_REPLAY_GRACE: Duration = Duration::from_secs(
     crate::taker::api::HANDOVER_RESPONSE_TIMEOUT.as_secs()
         + crate::taker::api::FINALIZE_RETRY_DELAY.as_secs()
         + crate::taker::api::CONNECT_TIMEOUT_SECS
+        + crate::taker::api::HANDOVER_HELLO_TIMEOUT.as_secs()
         + crate::maker::server::PENDING_CONNECTION_TIMEOUT.as_secs()
         + 15,
 );
@@ -937,6 +939,7 @@ const HANDOVER_REPLAY_GRACE: Duration = Duration::from_secs(
 const HANDOVER_REPLAY_GRACE: Duration = Duration::from_secs(
     crate::taker::api::HANDOVER_RESPONSE_TIMEOUT.as_secs()
         + crate::taker::api::FINALIZE_RETRY_DELAY.as_secs()
+        + crate::taker::api::HANDOVER_HELLO_TIMEOUT.as_secs()
         + 5,
 );
 
@@ -4655,21 +4658,27 @@ pub(crate) mod tests {
     }
 
     /// The replay window covers a taker that waits out a stalled handover
-    /// read, then its retry delay, its connect budget and the maker's
-    /// admission budget for the retry.
+    /// read, then its retry delay, its connect budget, the wait for the
+    /// maker's Hello and the maker's admission budget for the retry.
     #[test]
     fn replay_grace_covers_the_takers_retry_path() {
-        use crate::taker::api::{FINALIZE_RETRY_DELAY, HANDOVER_RESPONSE_TIMEOUT};
+        use crate::taker::api::{
+            FINALIZE_RETRY_DELAY, HANDOVER_HELLO_TIMEOUT, HANDOVER_RESPONSE_TIMEOUT,
+        };
         #[cfg(not(feature = "integration-test"))]
         assert!(
             super::HANDOVER_REPLAY_GRACE
                 >= HANDOVER_RESPONSE_TIMEOUT
                     + FINALIZE_RETRY_DELAY
                     + Duration::from_secs(crate::taker::api::CONNECT_TIMEOUT_SECS)
+                    + HANDOVER_HELLO_TIMEOUT
                     + crate::maker::server::PENDING_CONNECTION_TIMEOUT
         );
         #[cfg(feature = "integration-test")]
-        assert!(super::HANDOVER_REPLAY_GRACE > HANDOVER_RESPONSE_TIMEOUT + FINALIZE_RETRY_DELAY);
+        assert!(
+            super::HANDOVER_REPLAY_GRACE
+                > HANDOVER_RESPONSE_TIMEOUT + FINALIZE_RETRY_DELAY + HANDOVER_HELLO_TIMEOUT
+        );
     }
 
     /// Serving a replay keeps the drain up for a further retry.

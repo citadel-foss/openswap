@@ -98,8 +98,7 @@ const MAKER_RESPONSE_TIMEOUT_SECS: u64 = 1800;
 #[cfg(feature = "integration-test")]
 const MAKER_RESPONSE_TIMEOUT_SECS: u64 = 180;
 
-/// How long the taker waits for each read on a handover connection: the
-/// Hello and the handover reply. A maker answers a handover without waiting
+/// How long the taker waits for the handover reply on a handover connection. A maker answers a handover without waiting
 /// on the chain. It checks the keys, saves them and replies before it sweeps.
 /// A stalled Tor stream delivers neither the reply nor the close, and a
 /// draining maker keeps its replay cache only for
@@ -109,6 +108,15 @@ const MAKER_RESPONSE_TIMEOUT_SECS: u64 = 180;
 pub(crate) const HANDOVER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 #[cfg(feature = "integration-test")]
 pub(crate) const HANDOVER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the taker waits for the maker's Hello reply on a handover
+/// connection. A maker answers a Hello at once, so a silent one means a stalled
+/// stream. A retry that waited as long as [`HANDOVER_RESPONSE_TIMEOUT`] here
+/// could outlast the draining maker's replay window, which counts this wait.
+#[cfg(not(feature = "integration-test"))]
+pub(crate) const HANDOVER_HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "integration-test")]
+pub(crate) const HANDOVER_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the taker waits for a maker's funding to show on-chain before
 /// declaring the swap failed. A live maker broadcasts right after processing;
@@ -2832,14 +2840,16 @@ impl Taker {
     /// Connect to a maker on the live swap and exchange Hellos. The maker must
     /// still list this hop's pins.
     pub(crate) fn net_connect(&self, address: &str) -> Result<TcpStream, TakerError> {
-        self.net_connect_within(address, Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS))
+        let timeout = Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS);
+        self.net_connect_within(address, timeout, timeout)
     }
 
-    /// [`net_connect`](Self::net_connect), waiting at most `read_timeout` for
-    /// each read on the stream, the Hello included.
+    /// [`net_connect`](Self::net_connect), waiting at most `hello_timeout` for
+    /// the maker's Hello and `read_timeout` for each later read.
     fn net_connect_within(
         &self,
         address: &str,
+        hello_timeout: Duration,
         read_timeout: Duration,
     ) -> Result<TcpStream, TakerError> {
         let swap = self.swap_state()?;
@@ -2851,7 +2861,9 @@ impl Taker {
             Some(maker) => maker.needed(),
             None => vec![swap.params.protocol.feature_name().to_string()],
         };
-        Ok(self.connect_and_greet(address, &needed, read_timeout)?.0)
+        Ok(self
+            .connect_and_greet(address, &needed, hello_timeout, read_timeout)?
+            .0)
     }
 
     /// Connect to a maker directly or through Tor and exchange Hellos. The
@@ -2861,18 +2873,17 @@ impl Taker {
         address: &str,
         needed: &[String],
     ) -> Result<(TcpStream, Vec<String>), TakerError> {
-        self.connect_and_greet(
-            address,
-            needed,
-            Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS),
-        )
+        let timeout = Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS);
+        self.connect_and_greet(address, needed, timeout, timeout)
     }
 
-    /// Connect with `read_timeout` on every read, then exchange Hellos.
+    /// Connect, exchange Hellos within `hello_timeout`, then wait at most
+    /// `read_timeout` for each later read.
     fn connect_and_greet(
         &self,
         address: &str,
         needed: &[String],
+        hello_timeout: Duration,
         read_timeout: Duration,
     ) -> Result<(TcpStream, Vec<String>), TakerError> {
         greet_maker(
@@ -2880,6 +2891,7 @@ impl Taker {
             self.config.connection_type,
             self.config.socks_port,
             needed,
+            hello_timeout,
             read_timeout,
         )
     }
@@ -2927,17 +2939,21 @@ pub(crate) fn handshake_with_maker(
     Ok(features)
 }
 
-/// Connect to a maker and exchange Hellos, waiting at most `read_timeout` for
-/// each read on the stream, the Hello reply included.
+/// Connect to a maker and exchange Hellos, waiting at most `hello_timeout` for
+/// the Hello reply. The stream then waits `read_timeout` for each later read.
 fn greet_maker(
     address: &str,
     connection_type: ConnectionType,
     socks_port: u16,
     needed: &[String],
+    hello_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<(TcpStream, Vec<String>), TakerError> {
-    let mut stream = connect_to_maker(address, connection_type, socks_port, read_timeout)?;
+    let mut stream = connect_to_maker(address, connection_type, socks_port, hello_timeout)?;
     let features = handshake_with_maker(&mut stream, needed)?;
+    stream
+        .set_read_timeout(Some(read_timeout))
+        .map_err(|e| TakerError::General(format!("Failed to set socket timeout: {}", e)))?;
     Ok((stream, features))
 }
 
@@ -3060,8 +3076,11 @@ impl Taker {
                 loop {
                     let result = (|| -> Result<Vec<SecretKey>, TakerError> {
                         let maker_address = self.swap_state()?.makers[i].address.to_string();
-                        let mut stream =
-                            self.net_connect_within(&maker_address, HANDOVER_RESPONSE_TIMEOUT)?;
+                        let mut stream = self.net_connect_within(
+                            &maker_address,
+                            HANDOVER_HELLO_TIMEOUT,
+                            HANDOVER_RESPONSE_TIMEOUT,
+                        )?;
 
                         log::info!("Sending privkey to maker {} and awaiting response", i);
 
@@ -4084,8 +4103,8 @@ pub enum TakerBehavior {
 #[cfg(test)]
 mod tests {
     /// A maker that accepts the connection and never answers the Hello. The
-    /// Hello reply is read with the timeout the caller gave, not the long
-    /// maker response timeout, so a stalled handover retry gives up in time.
+    /// Hello reply is read with the Hello timeout the caller gave, not the
+    /// long read timeout, so a stalled handover retry gives up in time.
     #[test]
     fn a_hello_that_is_never_answered_times_out_at_the_given_timeout() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4101,6 +4120,7 @@ mod tests {
                 9050,
                 &[],
                 Duration::from_millis(300),
+                Duration::from_secs(60),
             );
             let _ = sender.send((result.is_err(), started.elapsed()));
         });
@@ -4114,6 +4134,36 @@ mod tests {
             "gave up early: {:?}",
             took
         );
+    }
+
+    /// Once the Hello is answered, later reads get their own, longer timeout.
+    #[test]
+    fn the_read_timeout_applies_after_the_hello() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let maker = thread::spawn(move || {
+            let (mut server, _) = listener.accept().unwrap();
+            let _hello = read_message(&mut server).unwrap();
+            let reply = MakerToTakerMessage::Hello(Hello {
+                features: supported().into_iter().map(String::from).collect(),
+            });
+            send_message(&mut server, &reply).unwrap();
+            server
+        });
+        let (stream, _) = greet_maker(
+            &address,
+            ConnectionType::Clearnet,
+            9050,
+            &[],
+            Duration::from_millis(300),
+            Duration::from_secs(60),
+        )
+        .expect("a maker that answers the Hello");
+        assert_eq!(
+            stream.read_timeout().unwrap(),
+            Some(Duration::from_secs(60))
+        );
+        drop(maker.join().unwrap());
     }
 
     use super::*;
