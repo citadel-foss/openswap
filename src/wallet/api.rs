@@ -103,6 +103,11 @@ pub struct Wallet {
     pub(crate) store_enc_material: KeyMaterial,
     /// Wallet-side set of outpoints excluded from coin selection.
     pub(crate) locked_utxos: HashSet<OutPoint>,
+    /// Outputs of spends a replacement took the place of. A backend can still
+    /// list one for a while, as Electrum does from a script answer it keeps
+    /// until the server's notification, so [`Self::update_utxo_cache`] keeps
+    /// each out of the wallet while a listing shows it unconfirmed.
+    pub(crate) retired_outputs: HashSet<OutPoint>,
     /// Shared for library wallets, exclusive for daemons, held for the
     /// wallet's lifetime. `None` only offline.
     pub(crate) _in_use: Option<WalletInUse>,
@@ -522,6 +527,7 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
+            retired_outputs: HashSet::new(),
             _in_use: Some(in_use),
         })
     }
@@ -649,6 +655,7 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
+            retired_outputs: HashSet::new(),
             _in_use: Some(in_use),
         };
         wallet.warn_if_seed_not_backed_up();
@@ -2600,6 +2607,14 @@ impl Wallet {
         true
     }
 
+    /// Takes `outpoint`, the output of a spend a replacement took the place
+    /// of, out of the wallet while listings still show it unconfirmed.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn retire_output(&mut self, outpoint: OutPoint) {
+        self.store.utxo_cache.remove(&outpoint);
+        self.retired_outputs.insert(outpoint);
+    }
+
     /// Test-only: drop `swap_key`'s reservation and persist it, as the end
     /// of another swap would.
     #[cfg(feature = "integration-test")]
@@ -3209,10 +3224,27 @@ impl Wallet {
             })
             .collect();
 
+        // A retired output stays out while a listing shows it unconfirmed, as
+        // one read before the replacement does. Listed as confirmed, the
+        // replaced spend was mined after all and the output is live; gone from
+        // the listing, nothing is left to keep out. Either way it is forgotten.
+        let unconfirmed: std::collections::HashSet<OutPoint> = utxos
+            .iter()
+            .filter(|utxo| utxo.confirmations == 0)
+            .map(|utxo| OutPoint {
+                txid: utxo.txid,
+                vout: utxo.vout,
+            })
+            .collect();
+        self.retired_outputs
+            .retain(|outpoint| unconfirmed.contains(outpoint));
+
         // Identify UTXOs to be removed (present in store but missing in utxos parameter passed)
         let mut to_remove = Vec::new();
         for existing_outpoint in self.store.utxo_cache.keys().cloned().collect::<Vec<_>>() {
-            if !existing_outpoints.contains(&existing_outpoint) {
+            if !existing_outpoints.contains(&existing_outpoint)
+                || self.retired_outputs.contains(&existing_outpoint)
+            {
                 to_remove.push(existing_outpoint);
             }
         }
@@ -3230,6 +3262,9 @@ impl Wallet {
                 txid: utxo.txid,
                 vout: utxo.vout,
             };
+            if self.retired_outputs.contains(&outpoint) {
+                continue;
+            }
 
             if let Some((cached_utxo, _)) = self.store.utxo_cache.get_mut(&outpoint) {
                 let mut utxo = utxo;
@@ -5255,6 +5290,63 @@ mod utxo_corroboration_tests {
         assert_eq!(cached.script_pub_key, script);
         assert_eq!(cached.confirmations, 6);
     }
+
+    /// The output of a replaced spend stays out of the wallet while a listing
+    /// shows it unconfirmed, as one read before the replacement does. Listed
+    /// as confirmed, the replaced spend was mined after all and it comes back;
+    /// dropped from listings, it is forgotten.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn a_retired_output_stays_out_while_listed_unconfirmed() {
+        let dir = tempdir().unwrap();
+        let mut wallet = super::test_support::test_wallet(&dir.path().join("retire-test-wallet"));
+        let secp = Secp256k1::new();
+        let fingerprint = wallet
+            .with_account_key(AddressType::P2WPKH, |account| {
+                Ok(account.fingerprint(&secp).to_string())
+            })
+            .unwrap();
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        let amount = Amount::from_sat(40_000);
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut {
+                value: amount,
+                script_pubkey: script.clone(),
+            }],
+        };
+        let mut listed = entry_for(&tx, 0, script, amount);
+        listed.descriptor = Some(format!("wpkh([{fingerprint}/0/0])"));
+        listed.confirmations = 0;
+        let output = OutPoint::new(listed.txid, listed.vout);
+        wallet.update_utxo_cache(vec![listed.clone()]).unwrap();
+        assert!(
+            wallet.store.utxo_cache.contains_key(&output),
+            "the listing must read the coin in as the wallet's"
+        );
+
+        wallet.retire_output(output);
+        wallet.update_utxo_cache(vec![listed.clone()]).unwrap();
+        assert!(
+            !wallet.store.utxo_cache.contains_key(&output),
+            "a listing from before the replacement brought the output back"
+        );
+
+        let mut mined = listed;
+        mined.confirmations = 1;
+        wallet.update_utxo_cache(vec![mined]).unwrap();
+        assert!(
+            wallet.store.utxo_cache.contains_key(&output),
+            "a confirmed output stayed out"
+        );
+        assert!(wallet.retired_outputs.is_empty());
+
+        wallet.retire_output(output);
+        wallet.update_utxo_cache(Vec::new()).unwrap();
+        assert!(wallet.retired_outputs.is_empty());
+    }
 }
 
 /// Fixtures shared by unit tests that never reach the backend.
@@ -5296,6 +5388,7 @@ pub(crate) mod test_support {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            retired_outputs: HashSet::new(),
             _in_use: None,
         }
     }
@@ -5801,6 +5894,7 @@ mod restore_history_probe_tests {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            retired_outputs: HashSet::new(),
             _in_use: None,
         }
     }
@@ -6996,6 +7090,7 @@ mod timelock_reconcile_tests {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            retired_outputs: HashSet::new(),
             _in_use: None,
         }
     }

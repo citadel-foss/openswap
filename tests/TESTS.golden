@@ -424,6 +424,7 @@ openswap wallet::api::timelock_reconcile_tests::electrum_keeps_a_contract_the_ot
 openswap wallet::api::timelock_reconcile_tests::electrum_records_our_confirmed_recovery_as_resolved
 openswap wallet::api::timelock_reconcile_tests::electrum_skips_an_unconfirmed_spend_listed_first
 openswap wallet::api::timelock_reconcile_tests::replacement_increment_comes_from_the_backend
+openswap wallet::api::utxo_corroboration_tests::a_retired_output_stays_out_while_listed_unconfirmed
 openswap wallet::api::utxo_corroboration_tests::cached_utxo_refresh_preserves_transaction_value_and_script
 openswap wallet::api::utxo_corroboration_tests::fabricated_utxo_fails_corroboration
 openswap wallet::backup::tests::backup_debug_redacts_master_key

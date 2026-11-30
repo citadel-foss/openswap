@@ -847,9 +847,17 @@ pub trait Maker: Send + Sync {
 
     /// Releases a hold taken by [`Maker::hold_for_replacement`]. `replaced`
     /// is a held output whose transaction was replaced: it leaves the wallet
-    /// in the same step, so no swap reads it as free.
+    /// in the same step, so no swap reads it as free. With `retire`, the
+    /// replacement was accepted, so the output stays out across syncs while a
+    /// listing shows it unconfirmed.
     #[cfg(feature = "lightning")]
-    fn release_replacement_hold(&self, _key: &str, _replaced: Option<&bitcoin::OutPoint>) {}
+    fn release_replacement_hold(
+        &self,
+        _key: &str,
+        _replaced: Option<&bitcoin::OutPoint>,
+        _retire: bool,
+    ) {
+    }
 
     /// One wallet sync and save with no retry, to read a new spend's output
     /// in without holding the wallet through a backend outage.

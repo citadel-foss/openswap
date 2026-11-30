@@ -4080,10 +4080,18 @@ impl MakerTrait for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
-    fn release_replacement_hold(&self, key: &str, replaced: Option<&bitcoin::OutPoint>) {
+    fn release_replacement_hold(
+        &self,
+        key: &str,
+        replaced: Option<&bitcoin::OutPoint>,
+        retire: bool,
+    ) {
         if let Ok(mut wallet) = lock_debug!(self.wallet.write()) {
             if let Some(outpoint) = replaced {
                 wallet.release_swap_locks(key, Some(std::slice::from_ref(outpoint)));
+                if retire {
+                    wallet.retire_output(*outpoint);
+                }
             }
             wallet.release_swap_locks(key, None);
         }

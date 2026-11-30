@@ -1300,9 +1300,11 @@ fn watchdog_finish_sweep<M: Maker>(
 /// replacement the node took, as when its reply is lost: a still-live
 /// output is only out of the wallet until the next sync lists it again,
 /// while a dead one left in would let a swap sign funding the node can't
-/// accept. An accepted replacement's output is read in with one sync.
+/// accept. An accepted replacement's output is read in with one sync, and
+/// the output it replaced stays out while a listing shows it unconfirmed,
+/// since a listing can still show it for a while.
 fn settle_replaced<M: Maker>(maker: &M, swap_id: &str, hold: ReplacementHold<'_, M>, sent: bool) {
-    hold.release_replaced();
+    hold.release_replaced(sent);
     if sent {
         read_new_output_in(maker, swap_id);
     }
@@ -2368,11 +2370,12 @@ impl<'a, M: Maker> ReplacementHold<'a, M> {
     }
 
     /// Releases the hold once the spend that created the output was
-    /// replaced, taking the output out of the wallet in the same step.
-    fn release_replaced(mut self) {
+    /// replaced, taking the output out of the wallet in the same step, and
+    /// keeping it out across syncs once the replacement was `accepted`.
+    fn release_replaced(mut self, accepted: bool) {
         if let Some(output) = self.held.take() {
             self.maker
-                .release_replacement_hold(&self.key, Some(&output));
+                .release_replacement_hold(&self.key, Some(&output), accepted);
         }
     }
 }
@@ -2380,7 +2383,7 @@ impl<'a, M: Maker> ReplacementHold<'a, M> {
 impl<M: Maker> Drop for ReplacementHold<'_, M> {
     fn drop(&mut self) {
         if self.held.take().is_some() {
-            self.maker.release_replacement_hold(&self.key, None);
+            self.maker.release_replacement_hold(&self.key, None, false);
         }
     }
 }
