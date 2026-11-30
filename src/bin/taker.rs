@@ -269,6 +269,18 @@ enum Commands {
         min_confirmations: u32,
     },
 
+    /// List the Lightning swaps this wallet still has records for, without
+    /// resolving any of them. `ln-recover` is what acts on them.
+    #[cfg(feature = "lightning")]
+    LnSwaps,
+    /// Resolve the Lightning swaps on record: claim where we hold the
+    /// preimage and the maker has authorized it, refund through the timelock
+    /// otherwise, and forget records with nothing on-chain behind them.
+    ///
+    /// `recover` does this too, alongside coinswap recovery; this touches
+    /// only the Lightning records.
+    #[cfg(feature = "lightning")]
+    LnRecover,
     /// Swap Lightning balance for on-chain BTC via a maker (reverse submarine swap).
     #[cfg(feature = "lightning")]
     LnSwapOut {
@@ -376,6 +388,13 @@ impl Commands {
             Commands::LnSwapIn { .. }
             | Commands::LnSwapOut { .. }
             | Commands::LnSwapRouted { .. } => true,
+            // Reads the wallet's own records; talks to nobody.
+            #[cfg(feature = "lightning")]
+            Commands::LnSwaps => false,
+            // Recovery spends on-chain and talks to the backend, not to a
+            // maker over Tor.
+            #[cfg(feature = "lightning")]
+            Commands::LnRecover => false,
             Commands::ListUtxo
             | Commands::ListUtxoRegular
             | Commands::ListUtxoSwap
@@ -1065,6 +1084,36 @@ fn run() -> Result<(), TakerError> {
             // Handled above before taker init
             unreachable!()
         }
+        #[cfg(feature = "lightning")]
+        Commands::LnRecover => match taker.recover_lightning_swaps() {
+            Ok(outcomes) if outcomes.is_empty() => println!("No Lightning swaps to recover"),
+            Ok(outcomes) => outcomes.iter().for_each(|outcome| println!("{outcome}")),
+            Err(e) => println!("Error: {e:?}"),
+        },
+        #[cfg(feature = "lightning")]
+        Commands::LnSwaps => match taker.list_lightning_swaps() {
+            Ok(swaps) if swaps.is_empty() => println!("No Lightning swaps on record"),
+            Ok(swaps) => {
+                for swap in swaps {
+                    let funding = match (swap.funding_outpoint, swap.value_sat) {
+                        (Some(outpoint), Some(value)) => format!("{outpoint} ({value} sats)"),
+                        // No outpoint means nothing was committed on-chain,
+                        // which is why recovery can drop such a record.
+                        _ => "not funded".to_string(),
+                    };
+                    println!(
+                        "{} {} locktime {} funding {} preimage {} authorized {}",
+                        swap.swap_id,
+                        swap.direction,
+                        swap.locktime,
+                        funding,
+                        swap.holds_preimage,
+                        swap.claim_authorized,
+                    );
+                }
+            }
+            Err(e) => println!("Error: {e:?}"),
+        },
         Commands::VerifyDeniability { swap_id } => match taker.verify_deniability(swap_id) {
             Ok(true) => println!("Proof valid: swap participated in a completed openswap"),
             Ok(false) => println!("Proof invalid or not found for this swap ID"),

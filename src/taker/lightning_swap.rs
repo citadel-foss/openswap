@@ -135,6 +135,35 @@ pub struct LnRoutedSwapParams {
     pub min_confirmations: u32,
 }
 
+/// One outstanding Lightning swap, as [`Taker::list_lightning_swaps`]
+/// reports it.
+///
+/// Carries no key material: the preimage and the maker's authorization
+/// secret appear only as whether they are held, since those are what decide
+/// whether recovery can claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LnSwapStatus {
+    /// The swap id. A routed swap keeps two records, suffixed `-in` and
+    /// `-out`, one per hop.
+    pub swap_id: String,
+    /// `swap-in` when we funded the HTLC and the refund branch is ours,
+    /// `swap-out` when we claim it with the preimage.
+    pub direction: String,
+    /// Relative locktime (blocks, CSV) of the refund branch.
+    pub locktime: u16,
+    /// The HTLC funding outpoint, once known. `None` means nothing was ever
+    /// committed on-chain for this record, so recovery can simply drop it.
+    pub funding_outpoint: Option<String>,
+    /// The HTLC funding value in satoshis, once known.
+    pub value_sat: Option<u64>,
+    /// Whether we hold the preimage, which a swap-out claim needs.
+    pub holds_preimage: bool,
+    /// Whether the maker has released its authorization secret. Without it a
+    /// swap-out claim cannot be built, so the swap can only end in the
+    /// maker's refund.
+    pub claim_authorized: bool,
+}
+
 /// Outcome of a completed routed swap.
 #[derive(Debug, Clone)]
 pub struct LnRoutedSwapReport {
@@ -1216,6 +1245,40 @@ impl Taker {
             funding_outpoint: outpoint1,
             claim_txid,
         })
+    }
+
+    /// Lists the Lightning swaps this taker still has records for, without
+    /// touching any of them.
+    ///
+    /// [`Self::recover_lightning_swaps`] is the other way to learn what is
+    /// outstanding, but it resolves what it finds — claiming, refunding or
+    /// forgetting each record — so it cannot answer "what is outstanding?"
+    /// without also changing the answer. This can.
+    pub fn list_lightning_swaps(&self) -> Result<Vec<LnSwapStatus>, TakerError> {
+        let wallet = self.read_wallet()?;
+        let mut swaps: Vec<_> = wallet
+            .store
+            .ln_pending_swaps
+            .iter()
+            .map(|(swap_id, record)| LnSwapStatus {
+                swap_id: swap_id.clone(),
+                direction: if record.is_swap_in {
+                    "swap-in".to_string()
+                } else {
+                    "swap-out".to_string()
+                },
+                locktime: record.locktime,
+                funding_outpoint: record.outpoint.map(|outpoint| outpoint.to_string()),
+                value_sat: record.value.map(|value| value.to_sat()),
+                // The secrets themselves stay in the wallet; what a caller
+                // needs is whether recovery can act, and on which branch.
+                holds_preimage: record.preimage.is_some(),
+                claim_authorized: record.auth_secret.is_some(),
+            })
+            .collect();
+        // A HashMap iterates arbitrarily; sort so repeated calls agree.
+        swaps.sort_by(|a, b| a.swap_id.cmp(&b.swap_id));
+        Ok(swaps)
     }
 
     /// Resolves persisted Lightning swap records: claims with the preimage
