@@ -532,11 +532,13 @@ A contract can stay locked on purpose. Once your node receives its coins from a 
 
 ### Backing Up the Wallet
 
-To back up the selected wallet (use `-w` to pick a non-default wallet), run:
+To back up an existing wallet, run:
 
 ```bash
 $ taker backup
 ```
+
+Use `-w` to select another wallet. If the wallet file is missing, the command exits with an error.
 
 The backup is created in the current working directory as `<wallet_name>-backup.json`. Backups contain the master key and are always encrypted. The command asks for two passphrases at hidden prompts. First it asks for your current wallet passphrase, even though the wallet is already unlocked: that fresh entry authorizes putting the seed phrase into the backup. Then it asks for a backup passphrase, which encrypts only the backup file.
 

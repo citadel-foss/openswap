@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
+    process::{Command, Output},
     str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -33,8 +33,7 @@ impl<'n> TakerCli<'n> {
         }
     }
 
-    // Execute a cli-command
-    fn execute(&self, cmd: &[&str]) -> String {
+    fn run(&self, cmd: &[&str]) -> Output {
         let mut args = vec!["--data-directory", self.data_dir.to_str().unwrap()];
 
         // RPC authentication (user:password) from the cookie file
@@ -62,10 +61,16 @@ impl<'n> TakerCli<'n> {
             args.push(arg);
         }
 
-        let output = Command::new(env!("CARGO_BIN_EXE_taker"))
+        Command::new(env!("CARGO_BIN_EXE_taker"))
             .args(args)
+            .current_dir(self.node.temp_dir())
             .output()
-            .expect("Failed to execute taker");
+            .expect("Failed to execute taker")
+    }
+
+    // Execute a cli-command
+    fn execute(&self, cmd: &[&str]) -> String {
+        let output = self.run(cmd);
 
         // Capture the standard output and error from the command execution
         let mut value = output.stdout;
@@ -181,6 +186,24 @@ fn wallet_commands(node: &mut Node) {
     info!("Transfer verification successful");
 
     info!("Taker CLI test completed successfully!");
+}
+
+#[world_test(backend = BitcoindBackend)]
+fn backup_refuses_a_missing_wallet(node: &mut Node) {
+    let taker_cli = TakerCli::new(node);
+    let archive = node.temp_dir().join("test_wallet-backup.json");
+    let previous_backup = b"previous backup";
+    fs::write(&archive, previous_backup).unwrap();
+
+    let output = taker_cli.run(&["backup"]);
+
+    assert!(!output.status.success());
+    let wallet_path = taker_cli.data_dir.join("wallets").join("test_wallet");
+    assert!(!wallet_path.exists(), "backup created {:?}", wallet_path);
+    assert_eq!(fs::read(&archive).unwrap(), previous_backup);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no wallet at"), "{}", stderr);
+    assert!(stderr.contains("test_wallet"), "{}", stderr);
 }
 
 /// `show-seed` is the only way to read the seed, so it must refuse a piped
