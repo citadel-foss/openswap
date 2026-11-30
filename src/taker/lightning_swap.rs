@@ -473,6 +473,16 @@ impl Taker {
         Ok(())
     }
 
+    /// Recovery asks Core what spends an HTLC with `gettxspendingprevout`,
+    /// which Core added in 24.0, so a Lightning swap on Core needs it, as the
+    /// maker does. Checked before any value moves.
+    fn require_core_v24(&self) -> Result<(), TakerError> {
+        if let AnyBlockchain::CoreRPC(core) = &self.read_wallet()?.blockchain {
+            core.require_v24_for_lightning(true)?;
+        }
+        Ok(())
+    }
+
     /// Records that a swap-out claim is about to be sent. From then on the
     /// preimage may be public, and recovery outbids the maker's refund.
     fn mark_claim_sent(&self, swap_id: &str) -> Result<(), TakerError> {
@@ -607,6 +617,7 @@ impl Taker {
 
     /// Swap-in: pay on-chain BTC, receive Lightning balance.
     pub fn lightning_swap_in(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
+        self.require_core_v24()?;
         let ln = self.ln_backend()?;
         let address =
             self.select_lightning_maker(params.maker_address.clone(), true, params.amount)?;
@@ -750,6 +761,7 @@ impl Taker {
 
     /// Swap-out: pay Lightning balance, receive on-chain BTC.
     pub fn lightning_swap_out(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
+        self.require_core_v24()?;
         let ln = self.ln_backend()?;
         let address =
             self.select_lightning_maker(params.maker_address.clone(), false, params.amount)?;
@@ -944,6 +956,7 @@ impl Taker {
         &mut self,
         params: LnRoutedSwapParams,
     ) -> Result<LnRoutedSwapReport, TakerError> {
+        self.require_core_v24()?;
         let mut preimage_bytes = [0u8; 32];
         OsRng.fill_bytes(&mut preimage_bytes);
         let preimage = Preimage(preimage_bytes);
