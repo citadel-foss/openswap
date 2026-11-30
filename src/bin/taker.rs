@@ -135,10 +135,11 @@ enum Commands {
         #[clap(long, short = 'a', required_unless_present = "max")]
         amount: Option<u64>,
         /// Send everything instead of an amount, with the fee taken from it.
-        /// Spends all regular coins; if the wallet has none, all swap coins.
-        /// The two kinds are never sent together, so run it again for the
-        /// other, to a fresh address. Coins held by a swap stay, and so do
-        /// coins that cost more to spend than they hold.
+        /// Spends all regular coins. If the wallet has none, or they are too
+        /// small to pay for an output at the feerate, it spends all swap
+        /// coins instead. The two kinds are never sent together, so run it
+        /// again for the other, to a fresh address. Coins held by a swap
+        /// stay, and so do coins that cost more to spend than they hold.
         #[clap(long, conflicts_with = "amount")]
         max: bool,
         /// Feerate in sats/vByte. Defaults to 1 sat/vByte; values below the

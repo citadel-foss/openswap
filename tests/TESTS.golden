@@ -729,6 +729,7 @@ openswap::bin/taker tests::restore_reads_options_and_keeps_wallet_name_unset
 openswap::bin/taker tests::send_to_address_takes_an_amount_or_max_not_both
 openswap::integration cli::maker::rpc_server
 openswap::integration cli::makerd::makerd_stops_cleanly_on_sigterm_and_sigint
+openswap::integration cli::taker::send_to_address_max_reports_the_coins_it_leaves
 openswap::integration cli::taker::send_to_address_max_sends_the_whole_balance
 openswap::integration cli::taker::show_seed_refuses_pipes_and_argv_passwords
 openswap::integration cli::taker::taker_cli_shows_maker_states

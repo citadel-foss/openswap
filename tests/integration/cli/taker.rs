@@ -271,6 +271,52 @@ fn send_to_address_max_sends_the_whole_balance(node: &mut Node) {
     assert!(stderr.contains("No spendable coins"), "{}", stderr);
 }
 
+/// A coin that costs more to spend than it holds stays in the wallet, and the
+/// command says so on stderr, with the count.
+#[world_test(backend = BitcoindBackend)]
+fn send_to_address_max_reports_the_coins_it_leaves(node: &mut Node) {
+    let taker_cli = TakerCli::new(node);
+    let bitcoind = node.bitcoind();
+
+    // At 20 sat/vB a P2TR input costs 58 vB * 20 = 1,160 sats, more than the
+    // 1,000 sat coin holds; the 5,000,000 sat coin is worth sending.
+    for amount in [Amount::from_sat(1_000), Amount::from_sat(5_000_000)] {
+        let address = taker_cli.execute(&["get-new-address"]);
+        let address: Address<NetworkChecked> =
+            Address::from_str(&address).unwrap().assume_checked();
+        send_to_address(bitcoind, &address, amount);
+    }
+    generate_blocks(bitcoind, 10);
+
+    let destination = bitcoind
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .assume_checked()
+        .to_string();
+    let output = taker_cli.run(&["send-to-address", "-t", &destination, "--max", "-f", "20"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{}", stderr);
+    assert!(
+        stderr.contains("1 coin(s) were left in the wallet"),
+        "{}",
+        stderr
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let txid = Txid::from_str(stdout.lines().last().unwrap().trim()).unwrap();
+    generate_blocks(bitcoind, 1);
+
+    let tx = bitcoind.client.get_raw_transaction(&txid, None).unwrap();
+    assert_eq!(tx.input.len(), 1, "only the coin worth sending is spent");
+
+    // The small coin is still there, and a second `--max` has nothing to send.
+    let balances = taker_cli.execute(&["get-balances"]);
+    let balances = serde_json::from_str::<Value>(&balances).unwrap();
+    assert_eq!(balances["spendable"], json!(1_000));
+    let again = taker_cli.run(&["send-to-address", "-t", &destination, "--max", "-f", "20"]);
+    assert!(!again.status.success());
+}
+
 /// `show-seed` is the only way to read the seed, so it must refuse a piped
 /// stdout and a passphrase on argv, and leave the wallet file untouched.
 #[world_test(backend = BitcoindBackend)]
