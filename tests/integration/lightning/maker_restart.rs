@@ -1183,6 +1183,93 @@ fn swap_in_sweep_is_not_bumped_while_a_swap_holds_its_output(
     maker.watch_service.shutdown();
 }
 
+/// A swap can hold the output of our recorded sweep while the sweep is out
+/// of the mempool, as one building its funding would. When the taker's
+/// refund takes the HTLC, the recorded sweep replaces it rather than a sweep
+/// at the market rate, whose new txid would leave that funding spending
+/// nothing. Once the hold is released, the sweep is bumped.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn a_taker_refund_is_outbid_by_the_sweep_a_swap_holds(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let _ = &ln;
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    pause_block_generation(&framework);
+    let market = SpendFeerate::set(SPEND_FEE_RATE_FLOOR);
+
+    let preimage = Preimage([0xb8; 32]);
+    let id = preimage.payment_hash().to_string();
+    let (swap, funding) = swept_past_its_refund_window(bitcoind, &maker, &preimage);
+    let value = swap.amount + swap.fee;
+    // The recorded sweep pays 5 sat/vB, 750 sats, enough to replace the
+    // refund's 300, and is not in the mempool.
+    let payout = bitcoind
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .require_network(Network::Regtest)
+        .unwrap()
+        .script_pubkey();
+    let mut swept = maker.get_ln_swap(&id).unwrap().unwrap();
+    swept.sweep_feerate = Some(5.0);
+    swept.payout_script = Some(payout.clone());
+    maker.store_ln_swap(&id, swept.clone()).unwrap();
+    let recorded = swept
+        .htlc
+        .create_hashlock_spend(funding, value, &swept.privkey, &preimage, payout, 5.0)
+        .unwrap()
+        .compute_txid();
+    let refund = broadcast_taker_refund(bitcoind, &swap, funding);
+
+    // A swap holds the recorded sweep's output, and the market is at 20 sat/vB.
+    maker
+        .wallet
+        .write()
+        .unwrap()
+        .reserve_swap_locks_for_test("a-coinswap", &[OutPoint::new(recorded, 0)])
+        .unwrap();
+    market.set_rate(20.0);
+    ln_watchdog_tick_now(&maker);
+    assert!(
+        bitcoind.client.get_mempool_entry(&refund).is_err(),
+        "the taker's refund must be out of the mempool"
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(&recorded).is_ok(),
+        "the recorded sweep a swap builds on must be the one replacing the refund"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(5.0)
+    );
+
+    // Released, it is bumped to the market rate, 20 sat/vB.
+    maker
+        .wallet
+        .write()
+        .unwrap()
+        .release_swap_locks_for_test("a-coinswap")
+        .unwrap();
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(3_000)
+    );
+
+    framework.set_block_gen_paused(false);
+    maker.shutdown.store(true, Relaxed);
+    maker.watch_service.shutdown();
+}
+
 /// The taker's refund can spread over many outputs, each to its own
 /// address, so reading what spends from it touches as many scripts. The
 /// sweep still replaces it and a child of one of its outputs, on Core and on

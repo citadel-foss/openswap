@@ -1125,7 +1125,8 @@ fn watchdog_finish_sweep<M: Maker>(
     // bumped once the market clears its rate and nothing spends its output;
     // with nothing pending, evicted or never sent, the sweep goes out again
     // at the market rate when that is higher. A spend that is not ours is
-    // the taker's refund racing the sweep, which the sweep outbids.
+    // the taker's refund racing the sweep, which the sweep outbids, as the
+    // recorded sweep when a swap builds on its output and it still wins.
     let Some(preimage) = swap.preimage else {
         return Err(MakerError::General("swept swap without a preimage"));
     };
@@ -1181,16 +1182,40 @@ fn watchdog_finish_sweep<M: Maker>(
                 );
                 return Ok(());
             };
-            let Some((sweep, rate)) = outbid_refund(
-                build,
-                value,
-                built_at.max(maker.htlc_spend_feerate()),
-                maker.htlc_replacement_increment(),
-                &refund,
-                refund_paid,
-                to_beat,
-            )?
-            else {
+            let increment = maker.htlc_replacement_increment();
+            let bid = |floor_rate| {
+                outbid_refund(
+                    build,
+                    value,
+                    floor_rate,
+                    increment,
+                    &refund,
+                    refund_paid,
+                    to_beat,
+                )
+            };
+            let mut outbid = bid(built_at.max(maker.htlc_spend_feerate()))?;
+            // A sweep with a new txid leaves whatever builds on the recorded
+            // sweep's output spending nothing: a swap holding it to fund, or
+            // funding a swap committed to. That sweep is sent instead when it
+            // still replaces the refund; when it cannot, the HTLC comes first.
+            let mut hold = ReplacementHold::new(maker, swap_id);
+            let recorded = build(built_at)?.compute_txid();
+            let replaced = match &outbid {
+                Some((sweep, _)) if sweep.compute_txid() != recorded => {
+                    let held = hold.take(&OutPoint::new(recorded, 0));
+                    if !held {
+                        if let Some(kept) =
+                            bid(built_at)?.filter(|(tx, _)| tx.compute_txid() == recorded)
+                        {
+                            outbid = Some(kept);
+                        }
+                    }
+                    held
+                }
+                _ => false,
+            };
+            let Some((sweep, rate)) = outbid else {
                 log::warn!(
                     "Swap-in {swap_id}: the HTLC cannot pay enough to replace the taker's \
                      refund {}, which pays {to_beat}",
@@ -1209,23 +1234,22 @@ fn watchdog_finish_sweep<M: Maker>(
                 "Swap-in {swap_id}: contesting the taker's refund {} at {rate} sat/vB",
                 refund.compute_txid()
             );
-            match maker.broadcast_transaction(&sweep) {
-                Ok(_) => {
-                    // A bid on a family it could not read is recorded once the
-                    // node took it: it is then the pending sweep, and a rebuild
-                    // after an eviction must give the same transaction.
-                    if !family_known && rate > built_at {
-                        let mut next = swap.clone();
-                        next.sweep_feerate = Some(rate);
-                        if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)? {
-                            return Ok(());
-                        }
-                    }
-                    read_new_output_in(maker.as_ref(), swap_id)
-                }
-                Err(e) => {
-                    log::warn!("Swap-in {swap_id}: sweep did not replace the taker's refund: {e:?}")
-                }
+            let sent = maker.broadcast_transaction(&sweep);
+            if let Err(e) = &sent {
+                log::warn!("Swap-in {swap_id}: sweep did not replace the taker's refund: {e:?}")
+            }
+            if replaced {
+                settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
+            } else if sent.is_ok() {
+                read_new_output_in(maker.as_ref(), swap_id);
+            }
+            // A bid on a family it could not read is recorded once the node
+            // took it: it is then the pending sweep, and a rebuild after an
+            // eviction must give the same transaction.
+            if sent.is_ok() && !family_known && rate > built_at {
+                let mut next = swap.clone();
+                next.sweep_feerate = Some(rate);
+                maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)?;
             }
             return Ok(());
         }
