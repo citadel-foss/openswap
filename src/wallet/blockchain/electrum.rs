@@ -113,6 +113,8 @@ const TX_CACHE_CAP: usize = 1000;
 /// Request labels for the per-method counters, named after the protocol method.
 const TX_GET: &str = "blockchain.transaction.get";
 const GET_HISTORY: &str = "blockchain.scripthash.get_history";
+#[cfg(feature = "lightning")]
+const GET_MEMPOOL: &str = "blockchain.scripthash.get_mempool";
 const SUBSCRIBE: &str = "blockchain.scripthash.subscribe";
 const HEADERS_SUBSCRIBE: &str = "blockchain.headers.subscribe";
 const BLOCK_HEADER: &str = "blockchain.block.header";
@@ -794,8 +796,8 @@ impl Electrum {
     /// then and its replies are capped in size (see [`side`]), so a server
     /// that trickles or pads its reply cannot hold the thread the caller gave
     /// up on past the budget. Only a name lookup can. The family is found
-    /// through the server's current script histories, read for all of a
-    /// transaction's outputs in one round trip, and each fee is worked out
+    /// through the mempool entries the server lists for each script, read for
+    /// all of a transaction's outputs in one round trip, and each fee is worked out
     /// from the transaction's inputs and outputs, not taken from the server.
     /// Returns the family's fee and `txid`'s own, so no other connection has
     /// to read its inputs. `None` when `txid` is not in the mempool. The own
@@ -960,9 +962,10 @@ impl Electrum {
                 }
                 Err(e) => return Err(e),
             };
-            // Every output's history in one round trip, however many outputs
-            // the transaction has.
-            // An `OP_RETURN` output has no history to read.
+            // Every output's mempool entries in one round trip, however many
+            // outputs the transaction has. A script's confirmed history is not
+            // read: anyone can pay to a script until it is too long to read.
+            // An `OP_RETURN` output has no entries to read.
             let unread: Vec<ScriptBuf> = tx
                 .output
                 .iter()
@@ -975,12 +978,10 @@ impl Electrum {
                 in_time()?;
                 let scripts: Vec<&Script> =
                     unread.iter().map(|script| script.as_script()).collect();
-                let read = self.call(GET_HISTORY, |c| {
-                    c.batch_script_get_history(scripts.iter().copied())
-                })?;
+                let read = self.mempool_entries(&scripts)?;
                 if read.len() != unread.len() {
                     return Err(electrum_err(format!(
-                        "electrum: asked for {} histories, got {}",
+                        "electrum: asked for {} scripts' mempool entries, got {}",
                         unread.len(),
                         read.len()
                     )));
@@ -1016,11 +1017,7 @@ impl Electrum {
                     let spent = self.transaction_get_validating(&input.previous_output.txid)?;
                     if let Some(output) = spent.output.get(input.previous_output.vout as usize) {
                         in_time()?;
-                        let read = self.call(GET_HISTORY, |c| {
-                            c.batch_script_get_history(std::iter::once(
-                                output.script_pubkey.as_script(),
-                            ))
-                        })?;
+                        let read = self.mempool_entries(&[output.script_pubkey.as_script()])?;
                         pending = read
                             .iter()
                             .flatten()
@@ -1062,6 +1059,28 @@ impl Electrum {
             total = checked_add_amount(total, fee, "package fee")?;
         }
         Ok(Some((total, own)))
+    }
+
+    /// The mempool entries the server lists for each of `scripts`, in one
+    /// round trip.
+    #[cfg(feature = "lightning")]
+    fn mempool_entries(&self, scripts: &[&Script]) -> Result<Vec<Vec<GetHistoryRes>>, WalletError> {
+        let mut batch = Batch::default();
+        for script in scripts {
+            batch.raw(
+                GET_MEMPOOL.to_string(),
+                vec![Param::String(
+                    script.to_electrum_scripthash().to_lower_hex_string(),
+                )],
+            );
+        }
+        self.call(GET_MEMPOOL, |c| c.batch_call(&batch))?
+            .into_iter()
+            .map(|answer| {
+                serde_json::from_value(answer)
+                    .map_err(|e| electrum_err(format!("electrum: bad mempool entries: {e}")))
+            })
+            .collect()
     }
 
     /// What `tx` pays in fees: its inputs' values, read in batches from the
@@ -3762,13 +3781,13 @@ pub(crate) mod tests {
             .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
             .collect();
         let server = mock_electrum(move |method, params| match method {
-            // A server keeps no history for an `OP_RETURN` script.
-            "blockchain.scripthash.get_history"
+            // A server keeps no entries for an `OP_RETURN` script.
+            "blockchain.scripthash.get_mempool"
                 if params[0].as_str() == Some(op_return.as_str()) =>
             {
                 Ok(json!([]))
             }
-            "blockchain.scripthash.get_history" => Ok(entries.clone()),
+            "blockchain.scripthash.get_mempool" => Ok(entries.clone()),
             "blockchain.transaction.get" => served
                 .get(params[0].as_str().unwrap_or_default())
                 .map(|hex| json!(hex))
@@ -3877,7 +3896,7 @@ pub(crate) mod tests {
             .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
             .collect();
         let server = mock_electrum(move |method, params| match method {
-            "blockchain.scripthash.get_history" => {
+            "blockchain.scripthash.get_mempool" => {
                 thread::sleep(Duration::from_millis(300));
                 Ok(entries.clone())
             }
@@ -4108,7 +4127,12 @@ pub(crate) mod tests {
             .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
             .collect();
         mock_electrum(move |method, params| match method {
-            "blockchain.scripthash.get_history" => Ok(entries.clone()),
+            // Every full history is refused, as for a script paid to too
+            // often: the family is read from mempool entries alone.
+            "blockchain.scripthash.get_history" => {
+                Err(json!({ "code": 1, "message": "history too large" }))
+            }
+            "blockchain.scripthash.get_mempool" => Ok(entries.clone()),
             "blockchain.transaction.get" => served
                 .get(params[0].as_str().unwrap_or_default())
                 .map(|hex| json!(hex))
@@ -4117,8 +4141,8 @@ pub(crate) mod tests {
         })
     }
 
-    /// A server that refuses every history still serves transactions, so a
-    /// refund's own fee is read, every input of it, and its family is not.
+    /// A server that refuses every script read still serves transactions, so
+    /// a refund's own fee is read, every input of it, and its family is not.
     #[cfg(feature = "lightning")]
     #[test]
     fn package_fee_keeps_the_own_fee_of_a_family_it_cannot_read() {
@@ -4135,8 +4159,8 @@ pub(crate) mod tests {
             .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
             .collect();
         let server = mock_electrum(move |method, params| match method {
-            "blockchain.scripthash.get_history" => {
-                Err(json!({ "code": 1, "message": "history too large" }))
+            "blockchain.scripthash.get_mempool" => {
+                Err(json!({ "code": 1, "message": "too many entries" }))
             }
             "blockchain.transaction.get" => served
                 .get(params[0].as_str().unwrap_or_default())
