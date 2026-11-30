@@ -438,6 +438,12 @@ pub fn read_message(reader: &mut TcpStream) -> Result<Vec<u8>, NetError> {
 /// read open for as long as it liked. Same limit as the maker's.
 pub(crate) const MESSAGE_ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
 
+enum FrameLimit {
+    AfterFirstByte(Duration),
+    #[cfg(feature = "lightning")]
+    Until(Instant),
+}
+
 /// Like [`read_message`], but the rest of a message must arrive within
 /// `assembly` of its first byte. The first byte still waits the stream's
 /// own read timeout, which is back in place when this returns.
@@ -445,8 +451,21 @@ pub(crate) fn read_message_assembled_within(
     stream: &mut TcpStream,
     assembly: Duration,
 ) -> Result<Vec<u8>, NetError> {
+    read_frame(stream, FrameLimit::AfterFirstByte(assembly))
+}
+
+/// Reads a whole frame, including its first byte, by the given deadline.
+#[cfg(feature = "lightning")]
+pub(crate) fn read_message_until(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<Vec<u8>, NetError> {
+    read_frame(stream, FrameLimit::Until(deadline))
+}
+
+fn read_frame(stream: &mut TcpStream, limit: FrameLimit) -> Result<Vec<u8>, NetError> {
     let timeout = stream.read_timeout()?;
-    let message = read_assembled(stream, timeout, assembly);
+    let message = read_assembled(stream, timeout, limit);
     let restored = stream.set_read_timeout(timeout);
     let message = message?;
     restored?;
@@ -456,18 +475,28 @@ pub(crate) fn read_message_assembled_within(
 fn read_assembled(
     stream: &mut TcpStream,
     timeout: Option<Duration>,
-    assembly: Duration,
+    limit: FrameLimit,
 ) -> Result<Vec<u8>, NetError> {
     let mut length = [0u8; 4];
-    read_exact_by(stream, &mut length[..1], None, timeout)?;
-    let deadline = Instant::now() + assembly;
-    read_exact_by(stream, &mut length[1..], Some(deadline), timeout)?;
+    let (deadline, prefix_read, timeout) = match limit {
+        FrameLimit::AfterFirstByte(assembly) => {
+            read_exact_by(stream, &mut length[..1], None, timeout)?;
+            (Instant::now() + assembly, 1, timeout)
+        }
+        #[cfg(feature = "lightning")]
+        FrameLimit::Until(deadline) => (deadline, 0, None),
+    };
+    read_exact_by(stream, &mut length[prefix_read..], Some(deadline), timeout)?;
     let length = u32::from_be_bytes(length) as usize;
     if length > MAX_RPC_MESSAGE_SIZE {
         return Err(NetError::MessageTooLarge);
     }
     let mut message = vec![0; length];
     read_exact_by(stream, &mut message, Some(deadline), timeout)?;
+    #[cfg(feature = "lightning")]
+    if matches!(limit, FrameLimit::Until(_)) && Instant::now() >= deadline {
+        return Err(io::Error::from(ErrorKind::TimedOut).into());
+    }
     Ok(message)
 }
 

@@ -42,8 +42,8 @@ use crate::{
         },
     },
     utill::{
-        generate_keypair, read_message_assembled_within, send_message, MESSAGE_ASSEMBLY_TIMEOUT,
-        MIN_RELAY_FEE_RATE,
+        generate_keypair, read_message_assembled_within, read_message_until, send_message,
+        MESSAGE_ASSEMBLY_TIMEOUT, MIN_RELAY_FEE_RATE,
     },
     wallet::{AddressType, LnPendingSwap},
 };
@@ -284,12 +284,8 @@ impl LnMakerConn {
     /// The caller must not read this connection again afterwards: a read
     /// that times out mid-frame would leave the stream unaligned.
     fn check_no_early_reject(&mut self, window: Duration) -> Result<(), TakerError> {
-        let previous = self.socket.read_timeout().ok().flatten();
-        if self.socket.set_read_timeout(Some(window)).is_err() {
-            return Ok(());
-        }
-        let early = read_message_assembled_within(&mut self.socket, MESSAGE_ASSEMBLY_TIMEOUT);
-        let _ = self.socket.set_read_timeout(previous);
+        let deadline = Instant::now() + window;
+        let early = read_message_until(&mut self.socket, deadline);
         match early {
             Ok(bytes) => match serde_cbor::from_slice::<MakerToTakerMessage>(&bytes) {
                 Ok(MakerToTakerMessage::Lightning(ln)) => match *ln {
@@ -1240,7 +1236,11 @@ mod tests {
     /// lands inside it. The peer stops once the reader hangs up.
     fn slow_maker(message: LightningMakerMessage) -> (LnMakerConn, std::thread::JoinHandle<()>) {
         let (socket, peer) = slow_peer(&MakerToTakerMessage::Lightning(Box::new(message)));
-        let conn = LnMakerConn {
+        (maker_conn(socket), peer)
+    }
+
+    fn maker_conn(socket: TcpStream) -> LnMakerConn {
+        LnMakerConn {
             socket,
             address: String::new(),
             ln_offer: LightningOffer {
@@ -1253,8 +1253,7 @@ mod tests {
                 max_swap_out: 0,
             },
             pins: Vec::new(),
-        };
-        (conn, peer)
+        }
     }
 
     /// A socket whose peer sends `message` as `slow_maker` describes.
@@ -1310,25 +1309,70 @@ mod tests {
         );
     }
 
-    /// The early-reject window cannot be stretched by a reply sent one byte
-    /// at a time: once the assembly limit passes it counts as no early
-    /// reply. Takes about a minute.
+    fn early_reject_peers() -> (LnMakerConn, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (maker_conn(socket), listener.accept().unwrap().0)
+    }
+
+    /// The first byte arrives late, then the peer stalls in the prefix or body.
     #[test]
     fn early_reject_window_is_not_stretched_by_a_slow_reply() {
-        let assembly = MESSAGE_ASSEMBLY_TIMEOUT;
-        let (mut conn, peer) = slow_maker(LightningMakerMessage::Reject(
-            crate::protocol::lightning_messages::LnReject {
-                swap_id: long_swap_id(),
-                reason: String::new(),
-            },
-        ));
+        use std::io::Write as _;
+
+        let window = Duration::from_millis(400);
+        for partial in [&[0, 0][..], &[0, 0, 0, 8, 1]] {
+            let (mut conn, mut peer) = early_reject_peers();
+            let (start_tx, start_rx) = std::sync::mpsc::channel();
+            let sender = std::thread::spawn(move || {
+                start_rx.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(250));
+                peer.write_all(partial).unwrap();
+                peer
+            });
+            let start = Instant::now();
+            start_tx.send(()).unwrap();
+            let early = conn.check_no_early_reject(window);
+            let took = start.elapsed();
+            let mut peer = sender.join().unwrap();
+            assert!(early.is_ok(), "{:?}", early);
+            assert!(
+                took >= window && took < window + Duration::from_millis(150),
+                "took {:?}",
+                took
+            );
+            assert_eq!(conn.socket.read_timeout().unwrap(), None);
+
+            // The consumed prefix/body is gone. The next byte on maker 1's
+            // stream is a continuation, so the route cannot read another frame.
+            peer.write_all(&[7]).unwrap();
+            let mut next = [0];
+            assert_eq!(conn.socket.peek(&mut next).unwrap(), 1);
+            assert_eq!(next, [7]);
+        }
+    }
+
+    #[test]
+    fn early_reject_silence_and_complete_rejection() {
+        let (mut conn, _silent_peer) = early_reject_peers();
+        let previous = Some(Duration::from_secs(2));
+        conn.socket.set_read_timeout(previous).unwrap();
+        let window = Duration::from_millis(100);
         let start = Instant::now();
-        let early = conn.check_no_early_reject(EARLY_REJECT_WINDOW);
-        let took = start.elapsed();
-        drop(conn);
-        peer.join().unwrap();
-        assert!(early.is_ok(), "{:?}", early);
-        assert!(took < assembly + Duration::from_secs(10), "took {:?}", took);
+        conn.check_no_early_reject(window).unwrap();
+        assert!(start.elapsed() >= window);
+        assert_eq!(conn.socket.read_timeout().unwrap(), previous);
+
+        let (mut conn, mut peer) = early_reject_peers();
+        conn.socket.set_read_timeout(previous).unwrap();
+        let reject = LightningMakerMessage::Reject(crate::protocol::lightning_messages::LnReject {
+            swap_id: long_swap_id(),
+            reason: "funding refused".into(),
+        });
+        send_message(&mut peer, &MakerToTakerMessage::Lightning(Box::new(reject))).unwrap();
+        let err = conn.check_no_early_reject(window).unwrap_err();
+        assert!(format!("{err:?}").contains("maker rejected swap: funding refused"));
+        assert_eq!(conn.socket.read_timeout().unwrap(), previous);
     }
 
     /// An offer reply sent one byte at a time, each inside the read timeout,
