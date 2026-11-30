@@ -513,6 +513,7 @@ openswap wallet::blockchain::electrum::tests::package_fee_gives_up_when_the_serv
 openswap wallet::blockchain::electrum::tests::package_fee_keeps_the_own_fee_of_a_family_it_cannot_read
 openswap wallet::blockchain::electrum::tests::package_fee_reads_a_wide_refund
 openswap wallet::blockchain::electrum::tests::package_fee_reads_an_onion_server_over_tls
+openswap wallet::blockchain::electrum::tests::package_fee_reads_full_histories_without_get_mempool
 openswap wallet::blockchain::electrum::tests::package_fee_reads_through_a_socks5_proxy
 openswap wallet::blockchain::electrum::tests::package_fee_refuses_a_certificate_it_cannot_verify
 openswap wallet::blockchain::electrum::tests::package_fee_refuses_a_family_no_replacement_can_evict

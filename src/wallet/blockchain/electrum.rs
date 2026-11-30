@@ -796,8 +796,9 @@ impl Electrum {
     /// then and its replies are capped in size (see [`side`]), so a server
     /// that trickles or pads its reply cannot hold the thread the caller gave
     /// up on past the budget. Only a name lookup can. The family is found
-    /// through the mempool entries the server lists for each script, read for
-    /// all of a transaction's outputs in one round trip, and each fee is worked out
+    /// through the mempool entries the server lists for each script, or full
+    /// histories on a server without that call, read for all of a
+    /// transaction's outputs in one round trip, and each fee is worked out
     /// from the transaction's inputs and outputs, not taken from the server.
     /// Returns the family's fee and `txid`'s own, so no other connection has
     /// to read its inputs. `None` when `txid` is not in the mempool. The own
@@ -948,6 +949,7 @@ impl Electrum {
         };
         let mut total = bitcoin::Amount::ZERO;
         let mut own = bitcoin::Amount::ZERO;
+        let mut mempool_only = true;
         let mut family = HashSet::from([*txid]);
         let mut queue = vec![*txid];
         while let Some(parent) = queue.pop() {
@@ -962,9 +964,8 @@ impl Electrum {
                 }
                 Err(e) => return Err(e),
             };
-            // Every output's mempool entries in one round trip, however many
-            // outputs the transaction has. A script's confirmed history is not
-            // read: anyone can pay to a script until it is too long to read.
+            // Every output's entries in one round trip, however many outputs
+            // the transaction has.
             // An `OP_RETURN` output has no entries to read.
             let unread: Vec<ScriptBuf> = tx
                 .output
@@ -978,7 +979,7 @@ impl Electrum {
                 in_time()?;
                 let scripts: Vec<&Script> =
                     unread.iter().map(|script| script.as_script()).collect();
-                let read = self.mempool_entries(&scripts)?;
+                let read = self.script_entries(&scripts, &mut mempool_only)?;
                 if read.len() != unread.len() {
                     return Err(electrum_err(format!(
                         "electrum: asked for {} scripts' mempool entries, got {}",
@@ -1017,7 +1018,10 @@ impl Electrum {
                     let spent = self.transaction_get_validating(&input.previous_output.txid)?;
                     if let Some(output) = spent.output.get(input.previous_output.vout as usize) {
                         in_time()?;
-                        let read = self.mempool_entries(&[output.script_pubkey.as_script()])?;
+                        let read = self.script_entries(
+                            &[output.script_pubkey.as_script()],
+                            &mut mempool_only,
+                        )?;
                         pending = read
                             .iter()
                             .flatten()
@@ -1061,26 +1065,50 @@ impl Electrum {
         Ok(Some((total, own)))
     }
 
-    /// The mempool entries the server lists for each of `scripts`, in one
-    /// round trip.
+    /// The entries the server lists for each of `scripts`, in one round trip:
+    /// only the mempool's while `mempool_only`, so a script's confirmed
+    /// history, which anyone can make too long to read by paying to it, is
+    /// not read. A server without that call (-32601, as electrs) gives full
+    /// histories instead, and `mempool_only` is cleared so the rest of the
+    /// read asks for those directly.
     #[cfg(feature = "lightning")]
-    fn mempool_entries(&self, scripts: &[&Script]) -> Result<Vec<Vec<GetHistoryRes>>, WalletError> {
-        let mut batch = Batch::default();
-        for script in scripts {
-            batch.raw(
-                GET_MEMPOOL.to_string(),
-                vec![Param::String(
-                    script.to_electrum_scripthash().to_lower_hex_string(),
-                )],
-            );
+    fn script_entries(
+        &self,
+        scripts: &[&Script],
+        mempool_only: &mut bool,
+    ) -> Result<Vec<Vec<GetHistoryRes>>, WalletError> {
+        if *mempool_only {
+            let mut batch = Batch::default();
+            for script in scripts {
+                batch.raw(
+                    GET_MEMPOOL.to_string(),
+                    vec![Param::String(
+                        script.to_electrum_scripthash().to_lower_hex_string(),
+                    )],
+                );
+            }
+            match self.call(GET_MEMPOOL, |c| c.batch_call(&batch)) {
+                Ok(answers) => {
+                    return answers
+                        .into_iter()
+                        .map(|answer| {
+                            serde_json::from_value(answer).map_err(|e| {
+                                electrum_err(format!("electrum: bad mempool entries: {e}"))
+                            })
+                        })
+                        .collect()
+                }
+                Err(WalletError::Electrum(electrum_client::Error::Protocol(ref value)))
+                    if value.get("code").and_then(Value::as_i64) == Some(-32601) =>
+                {
+                    *mempool_only = false;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        self.call(GET_MEMPOOL, |c| c.batch_call(&batch))?
-            .into_iter()
-            .map(|answer| {
-                serde_json::from_value(answer)
-                    .map_err(|e| electrum_err(format!("electrum: bad mempool entries: {e}")))
-            })
-            .collect()
+        self.call(GET_HISTORY, |c| {
+            c.batch_script_get_history(scripts.iter().copied())
+        })
     }
 
     /// What `tx` pays in fees: its inputs' values, read in batches from the
@@ -4182,6 +4210,66 @@ pub(crate) mod tests {
         .unwrap();
         // 1000 from each deposit, 1700 out.
         assert_eq!(fees, Some((None, Amount::from_sat(300))));
+    }
+
+    /// A server without `get_mempool`, as electrs, gives the family from full
+    /// histories, and is asked for mempool entries only once.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn package_fee_reads_full_histories_without_get_mempool() {
+        let funding = deposit(43);
+        let mut refund = spend_of(OutPoint::new(funding.compute_txid(), 0));
+        refund.output[0].value = Amount::from_sat(700);
+        let mut child = spend_of(OutPoint::new(refund.compute_txid(), 0));
+        child.output[0].value = Amount::from_sat(200);
+        let entries = json!([
+            { "tx_hash": funding.compute_txid(), "height": 101 },
+            { "tx_hash": refund.compute_txid(), "height": 0 },
+            { "tx_hash": child.compute_txid(), "height": 0 },
+        ]);
+        let served: HashMap<String, String> = [&funding, &refund, &child]
+            .iter()
+            .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
+            .collect();
+        let server = mock_electrum(move |method, params| match method {
+            "blockchain.scripthash.get_mempool" => {
+                Err(json!({ "code": -32601, "message": "method not found" }))
+            }
+            "blockchain.scripthash.get_history" => Ok(entries.clone()),
+            "blockchain.transaction.get" => served
+                .get(params[0].as_str().unwrap_or_default())
+                .map(|hex| json!(hex))
+                .ok_or_else(|| json!({ "code": 1, "message": "daemon error" })),
+            method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
+        });
+        let backend = Electrum::new(&ElectrumConfig {
+            url: server.url.clone(),
+            max_retries: 0,
+            ..Default::default()
+        })
+        .expect("connect to mock electrum");
+        // 300 for the refund, 500 for its child.
+        assert_eq!(
+            backend
+                .package_fee_until(
+                    &refund.compute_txid(),
+                    Duration::from_secs(20),
+                    &AtomicBool::new(false)
+                )
+                .unwrap(),
+            Some((Amount::from_sat(800), Amount::from_sat(300)))
+        );
+        let asked = server
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|method| *method == "blockchain.scripthash.get_mempool")
+            .count();
+        assert_eq!(
+            asked, 1,
+            "mempool entries asked for again after the server refused"
+        );
     }
 
     /// A refund paying 300 with a child paying 500, built on deposit `n` so
