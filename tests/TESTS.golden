@@ -782,6 +782,8 @@ openswap::integration lightning::e2e::lightning_submarine_swaps_e2e
 openswap::integration lightning::e2e::lightning_swap_in_refuses_announced_value_mismatch
 openswap::integration lightning::e2e::lightning_swap_in_refuses_blocklisted_funding
 openswap::integration lightning::e2e::lightning_swap_out_refuses_blocklisted_funding
+openswap::integration lightning::live_ldk::lightning_routed_swap_against_live_ldk_servers
+openswap::integration lightning::live_ldk::maker_lightning_commands_report_a_live_node
 openswap::integration lightning::maker_restart::conditional_paid_store_refuses_stale_copy
 openswap::integration lightning::maker_restart::forged_swap_in_funding_keeps_accepted_swap
 openswap::integration lightning::maker_restart::lightning_maker_authorizes_only_a_confirmed_and_settleable_swap_out
