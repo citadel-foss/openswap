@@ -7,6 +7,7 @@
 //! [`WalletStore::sealed_mnemonic`].
 
 use crate::{
+    protocol::features::LN_SWAP_OUT_AUTH,
     security::{
         decrypt_struct, decrypt_with_password, encrypt_struct, encrypt_struct_v2,
         is_versioned_container, load_sensitive_struct_from_slice, EncryptedData, EncryptedDataV2,
@@ -604,12 +605,13 @@ impl Requires for LnMakerSwapRecord {
             funding_value: _,
             funding_height: _,
             claim_deadline: _,
-            // The authorization secret does not need a requirement name of
-            // its own. A record written before it existed reads as `None`
-            // and still refunds correctly, because the record carries its own
-            // redeemscript: the secret's absence *is* the signal that the
-            // swap used the older claim-on-preimage-alone script.
-            auth_secret: _,
+            // `serde(default)` lets this build read records written before
+            // the secret existed; it does not stop an older build reading
+            // ours. That build would ignore these three fields and drop them
+            // on its next save, losing the only copy of the secret the
+            // funded script commits to, so a record holding one requires a
+            // name the older build refuses.
+            auth_secret,
             authorized_height: _,
             hold_claim_deadline: _,
         } = self;
@@ -617,6 +619,9 @@ impl Requires for LnMakerSwapRecord {
             LnMakerDirection::SwapIn => "ln-swap-in",
             LnMakerDirection::SwapOut => "ln-swap-out",
         });
+        if auth_secret.is_some() {
+            out.insert(LN_SWAP_OUT_AUTH);
+        }
         match phase {
             LnMakerPhase::InAccepted
             | LnMakerPhase::InPaid
@@ -637,15 +642,18 @@ impl Requires for LnPendingSwap {
             privkey: _,
             outpoint: _,
             value: _,
-            // See the note on `LnMakerSwapRecord`: absence distinguishes the
-            // older construction rather than needing its own requirement.
-            auth_secret: _,
+            // See the note on `LnMakerSwapRecord`: an older build would drop
+            // the secret this taker needs to claim.
+            auth_secret,
         } = self;
         out.insert(if *is_swap_in {
             "ln-swap-in"
         } else {
             "ln-swap-out"
         });
+        if auth_secret.is_some() {
+            out.insert(LN_SWAP_OUT_AUTH);
+        }
     }
 }
 
@@ -2093,6 +2101,90 @@ mod tests {
         store.write_to_disk(&path, &material).unwrap();
         let file: EncryptedDataV2 = serde_cbor::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(file.requires, [WALLET_STORE_FORMAT]);
+    }
+
+    /// A swap-out record holding an authorization secret must keep a build
+    /// that predates the secret out of the wallet: that build reads the
+    /// record, ignores the secret, and would drop it on its next save.
+    #[test]
+    fn authorized_swap_out_records_refuse_builds_without_the_secret() {
+        let dir = tempdir().unwrap();
+        let (path, mut store, material) = stored_wallet(dir.path());
+        let maker = LnMakerSwapRecord {
+            direction: LnMakerDirection::SwapOut,
+            phase: LnMakerPhase::OutFunded,
+            payment_hash: sha256::Hash::hash(b"authorized-payment"),
+            amount: Amount::from_sat(50_000),
+            fee: Amount::from_sat(500),
+            locktime: 60,
+            min_confirmations: 2,
+            redeemscript: ScriptBuf::from_bytes(vec![0x51]),
+            privkey: SecretKey::from_slice(&[9; 32]).unwrap(),
+            invoice: "invoice".into(),
+            preimage: None,
+            refund_txid: None,
+            accepted_height: Some(42),
+            payout_script: None,
+            funding_outpoint: Some(cache_entry(0).0),
+            funding_value: Some(Amount::from_sat(50_000)),
+            funding_height: Some(43),
+            auth_secret: Some([7; 32]),
+            authorized_height: Some(44),
+            hold_claim_deadline: Some(300),
+            claim_deadline: None,
+        };
+        let taker = LnPendingSwap {
+            is_swap_in: false,
+            preimage: Some([8; 32]),
+            redeemscript: ScriptBuf::from_bytes(vec![0x51]),
+            locktime: 60,
+            privkey: SecretKey::from_slice(&[9; 32]).unwrap(),
+            outpoint: Some(cache_entry(0).0),
+            value: Some(Amount::from_sat(50_000)),
+            auth_secret: Some([7; 32]),
+        };
+        let expected = BTreeSet::from(["ln-swap-out", LN_SWAP_OUT_AUTH]);
+        let mut names = BTreeSet::new();
+        maker.requires(&mut names);
+        assert_eq!(names, expected);
+        let mut names = BTreeSet::new();
+        taker.requires(&mut names);
+        assert_eq!(names, expected);
+
+        for (maker, taker) in [(Some(maker), None), (None, Some(taker))] {
+            store.ln_maker_swaps.clear();
+            store.ln_pending_swaps.clear();
+            store
+                .ln_maker_swaps
+                .extend(maker.map(|r| ("maker".to_string(), r)));
+            store
+                .ln_pending_swaps
+                .extend(taker.map(|r| ("taker".to_string(), r)));
+            store.write_to_disk(&path, &material).unwrap();
+            let file: EncryptedDataV2 =
+                serde_cbor::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                file.requires,
+                ["ln-swap-out", LN_SWAP_OUT_AUTH, WALLET_STORE_FORMAT]
+            );
+            // An older Lightning build knows `ln-swap-out` but not the
+            // secret, so it must find the requirement unmet.
+            let older: Vec<&str> = crate::protocol::features::supported()
+                .into_iter()
+                .filter(|n| *n != LN_SWAP_OUT_AUTH)
+                .chain(["ln-swap-in", "ln-swap-out"])
+                .collect();
+            assert_eq!(
+                crate::protocol::features::check_requires(&file.requires, &older),
+                Err(vec![LN_SWAP_OUT_AUTH.to_string()])
+            );
+            let read = WalletStore::read_from_disk(&path, Some(PASSWORD.into()));
+            if cfg!(feature = "lightning") {
+                assert_eq!(read.unwrap().0, store, "this build must keep the secret");
+            } else {
+                assert!(matches!(read, Err(WalletError::NeedsUpgrade(_))));
+            }
+        }
     }
 
     #[test]
