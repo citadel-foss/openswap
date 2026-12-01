@@ -27,16 +27,13 @@
 //! back at the Lightning HTLC's expiry; if the taker never claims, the maker
 //! refunds through the timelock branch and the payment likewise fails back.
 //!
-//! # Timelock safety (documented, not enforced — POC)
+//! # Timelock safety
 //!
 //! The maker is safe only while the held Lightning payment is still
-//! claimable when `P` appears on-chain, so the invoice's
-//! `min_final_cltv_expiry_delta` must exceed `locktime` plus the maker's
-//! sweep margin. Stock ldk-node does not expose that knob and its default
-//! window is only a few usable blocks before the node fails the held HTLC
-//! back, which makes this direction demo-grade on regtest (where blocks are
-//! mined on demand) but not production-safe without patching ldk-server to
-//! raise the invoice delta.
+//! claimable when `P` appears on-chain, and the claim branch never expires,
+//! so the hold invoice's `min_final_cltv_expiry_delta` must outlast the
+//! refund window: see [`hold_cltv_delta`]. Stock ldk-server cannot set that
+//! delta, so this needs the patched sidecar named in `Cargo.toml`.
 //!
 //! [`SwapOutTaker::on_accept`] verifies the maker's invoice against the
 //! swap's own payment hash and amount before it is ever paid: an invoice
@@ -62,32 +59,122 @@ use super::{
     types::{LnEvent, PaymentId, Preimage},
 };
 
-/// Blocks a swap-out hold invoice asks to hold the payment for.
-///
-/// The maker only learns `P` from the taker's on-chain claim, so the hold
-/// must survive the funding confirming, the claim confirming, and the
-/// settlement after it. It is a fixed budget rather than `locktime` plus a
-/// margin: the taker caps its route's total CLTV at `locktime` minus
-/// [`ROUTE_CLTV_MARGIN`](super::swap::ROUTE_CLTV_MARGIN) so a payment cannot
-/// outlive the on-chain window, and a delta above `locktime` could never fit
-/// under that cap — the two would be unsatisfiable together for every
-/// locktime. What keeps the maker safe is not a long hold but withholding
-/// the authorization secret until the funding is confirmed and the hold can
-/// still be settled.
-///
-/// Matches the maker server's `hold_cltv_delta` at one confirmation.
-const SWAP_OUT_HOLD_CLTV_DELTA: u16 = 43;
+// ---------------------------------------------------------------------------
+// Hold-window policy
+//
+// The claim branch has no deadline: Bitcoin script can delay a branch but not
+// expire one. Once the maker releases its authorization secret, the taker
+// can broadcast its claim at any moment until the maker's refund spends the
+// output, and the maker learns `P` only from that claim. So the held payment
+// must still be settleable after the *latest* moment a claim can land, which
+// is the maker's refund becoming final:
+//
+//   claim_deadline >= refund_opens + CLAIM_CONF_BUDGET
+//                     + REFUND_FINALITY_DEPTH + SETTLE_MARGIN
+//
+// where `refund_opens = funding confirmation height + locktime`. Anything
+// shorter lets a taker take `S`, wait for the held payment to fail back, and
+// then claim on-chain anyway. Every value below exists to keep that
+// inequality true; the maker, the taker and the library types all derive
+// from them, so the hold the maker asks for, the hold it checks before
+// authorizing and the route budget the taker allows cannot drift apart.
+// ---------------------------------------------------------------------------
 
-/// The smallest `min_final_cltv_expiry_delta` LDK will build an invoice for.
+/// Blocks between a held HTLC's expiry and the `claim_deadline` LDK reports
+/// for it. LDK fails a held payment back at `expiry - HTLC_FAIL_BACK_BUFFER`
+/// (`CLTV_CLAIM_BUFFER + LATENCY_GRACE_PERIOD_BLOCKS = 36 + 3` in LDK 0.2),
+/// so that many blocks of any requested delta are not the maker's to use.
+pub const LDK_HTLC_FAIL_BACK_BUFFER: u32 = 39;
+
+/// Blocks LDK adds to a requested `min_final_cltv_expiry_delta` when it
+/// encodes the invoice. A taker checking a maker's invoice allows for it.
+pub const LDK_INVOICE_DELTA_SLACK: u32 = 3;
+
+/// Blocks allowed for the maker's HTLC funding to confirm after the held
+/// payment arrives. The refund branch is CSV, so it opens `locktime` blocks
+/// after the funding *confirms*; the hold has to cover that wait too. A
+/// funding slower than this is caught before authorization, so it costs the
+/// maker only the funding fees.
+pub const FUNDING_CONF_BUDGET: u32 = 24;
+
+/// Blocks allowed for a broadcast claim, or the maker's competing refund, to
+/// confirm.
+pub const CLAIM_CONF_BUDGET: u32 = 12;
+
+/// Confirmations the maker's refund needs before the claim branch is treated
+/// as closed. A shallower refund can be reorged out and replaced by the
+/// taker's claim. Six matches LDK's `ANTI_REORG_DELAY`.
+pub const REFUND_FINALITY_DEPTH: u32 = 6;
+
+/// Blocks kept between the last moment a claim can confirm and the held
+/// payment's claim deadline: spotting `P` on-chain and settling.
+pub const SETTLE_MARGIN: u32 = 6;
+
+/// Blocks the held payment must stay settleable after the refund branch
+/// opens: the latest claim confirming, the refund that shuts it out reaching
+/// finality, and the settlement.
+pub const POST_REFUND_SETTLE_WINDOW: u32 =
+    CLAIM_CONF_BUDGET + REFUND_FINALITY_DEPTH + SETTLE_MARGIN;
+
+/// CLTV budget a taker allows for the hops of its route on top of the
+/// invoice's own final delta. Two hops at LDK's default 72-block channel
+/// delta.
+pub const ROUTE_HOPS_CLTV_ALLOWANCE: u32 = 144;
+
+/// The largest total route CLTV LDK will pay with by default
+/// (`DEFAULT_MAX_TOTAL_CLTV_EXPIRY_DELTA`). A swap-out whose hold plus route
+/// allowance exceeds it cannot be paid by a default-configured node.
+pub const MAX_ROUTE_CLTV_EXPIRY_DELTA: u32 = 1008;
+
+/// Blocks a swap-out hold must exceed its on-chain `locktime` by.
+pub const HOLD_OVER_LOCKTIME: u32 =
+    LDK_HTLC_FAIL_BACK_BUFFER + FUNDING_CONF_BUDGET + POST_REFUND_SETTLE_WINDOW;
+
+/// The longest swap-out locktime whose hold still fits a default route
+/// budget once the encoding slack and hop allowance are added.
+pub const MAX_SWAP_OUT_LOCKTIME: u16 = (MAX_ROUTE_CLTV_EXPIRY_DELTA
+    - ROUTE_HOPS_CLTV_ALLOWANCE
+    - LDK_INVOICE_DELTA_SLACK
+    - HOLD_OVER_LOCKTIME) as u16;
+
+/// The `min_final_cltv_expiry_delta` a swap-out hold invoice must request
+/// for a given refund `locktime`: wide enough that, with the funding
+/// confirming inside [`FUNDING_CONF_BUDGET`], the reported claim deadline
+/// lands [`POST_REFUND_SETTLE_WINDOW`] past the refund opening.
 ///
-/// `ChannelManager::create_bolt11_invoice` refuses a delta where
-/// `delta + 3 < MIN_FINAL_CLTV_EXPIRY_DELTA`, and that constant is
-/// `HTLC_FAIL_BACK_BUFFER + 3 = CLTV_CLAIM_BUFFER + LATENCY_GRACE_PERIOD_BLOCKS + 3`,
-/// which works out to 42 — so the floor on what we may ask for is 39. A
-/// [`SWAP_OUT_HOLD_CLTV_DELTA`] below it would be refused, and the sidecar
-/// reports that only as "Failed to create invoice", so clamp here where the
-/// reason is visible.
-const LDK_MIN_FINAL_CLTV_EXPIRY_DELTA: u16 = 39;
+/// It scales with `locktime` on purpose. A fixed hold cannot be safe: the
+/// claim branch outlives any hold shorter than the refund window.
+pub fn hold_cltv_delta(locktime: u16) -> u16 {
+    HOLD_OVER_LOCKTIME
+        .saturating_add(u32::from(locktime))
+        .min(u32::from(u16::MAX)) as u16
+}
+
+/// Checks a maker's swap-out invoice delta from the taker's side and returns
+/// the total route CLTV budget to pay it with.
+///
+/// The delta must be at least the hold the maker needs, or the swap will be
+/// refused at authorization after the payment is already held. It must be
+/// at most that hold plus LDK's encoding slack, so a maker cannot lock the
+/// taker's payment for longer than the swap needs.
+pub fn swap_out_route_cltv_bound(invoice_delta: u64, locktime: u16) -> Result<u32, String> {
+    if locktime > MAX_SWAP_OUT_LOCKTIME {
+        return Err(format!(
+            "swap-out locktime {locktime} exceeds {MAX_SWAP_OUT_LOCKTIME}: its hold would not \
+             fit a {MAX_ROUTE_CLTV_EXPIRY_DELTA}-block route budget"
+        ));
+    }
+    let needed = u64::from(hold_cltv_delta(locktime));
+    let most = needed + u64::from(LDK_INVOICE_DELTA_SLACK);
+    if invoice_delta < needed || invoice_delta > most {
+        return Err(format!(
+            "invoice final cltv delta {invoice_delta} outside [{needed}, {most}] for a \
+             {locktime}-block swap-out"
+        ));
+    }
+    // In range, and `most` is at most a u16 sum, so this cannot truncate.
+    Ok(invoice_delta as u32 + ROUTE_HOPS_CLTV_ALLOWANCE)
+}
 
 /// Economic and timing terms of a swap-out.
 ///
@@ -151,7 +238,8 @@ pub struct SwapOutTaker {
     payment_hash: sha256::Hash,
     hashlock_pubkey: PublicKey,
     hashlock_privkey: SecretKey,
-    invoice: Option<String>,
+    /// The verified invoice and the route CLTV budget it was accepted with.
+    invoice: Option<(String, u32)>,
     htlc: Option<SwapHtlc>,
     auth_hashvalue: Option<Hash160>,
 }
@@ -207,12 +295,15 @@ impl SwapOutTaker {
     /// one that commits to a different hash would let the maker settle
     /// without funding anything.
     pub fn on_accept(&mut self, accept: &SwapOutAccept) -> Result<&SwapHtlc, SwapError> {
-        crate::lightning::invoice::verify_invoice(
+        let verified = crate::lightning::invoice::verify_invoice(
             &accept.invoice,
             &self.payment_hash,
             self.params.invoice_amount().to_sat() * 1000,
         )
         .map_err(SwapError::Validation)?;
+        let cltv_bound =
+            swap_out_route_cltv_bound(verified.min_final_cltv_expiry_delta, self.params.locktime)
+                .map_err(SwapError::Validation)?;
         if accept.payment_hash != self.payment_hash {
             return Err(SwapError::Validation(format!(
                 "maker echoed wrong payment hash {}",
@@ -235,30 +326,22 @@ impl SwapOutTaker {
             accept.locktime,
         ));
         self.auth_hashvalue = Some(accept.auth_hashvalue);
-        self.invoice = Some(accept.invoice.clone());
+        self.invoice = Some((accept.invoice.clone(), cltv_bound));
         Ok(self.htlc.as_ref().expect("just set"))
     }
 
     /// Pays the maker's hold invoice. The payment stays in-flight (held at
     /// the maker's node) until the taker's on-chain claim reveals `P`.
     pub fn pay_invoice(&self) -> Result<PaymentId, SwapError> {
-        let invoice = self
+        let (invoice, cltv_bound) = self
             .invoice
             .as_ref()
             .ok_or(SwapError::NotReady("pay_invoice before on_accept"))?;
-        // Leave the maker room to settle after the preimage appears
-        // on-chain, rather than letting the route run to the refund itself.
-        let margin = super::swap::ROUTE_CLTV_MARGIN;
-        let cltv_bound = (self.params.locktime as u32)
-            .checked_sub(margin)
-            .filter(|bound| *bound > 0)
-            .ok_or_else(|| {
-                SwapError::Validation(format!(
-                    "locktime {} leaves no route budget above the {margin}-block margin",
-                    self.params.locktime
-                ))
-            })?;
-        Ok(self.ln.pay_invoice(invoice, None, Some(cltv_bound))?)
+        // The hold deliberately outlives the refund window (see
+        // `hold_cltv_delta`). That costs the taker nothing but time: the
+        // maker can settle only with `P`, which only our own claim reveals,
+        // so a payment still held when the maker refunds simply fails back.
+        Ok(self.ln.pay_invoice(invoice, None, Some(*cltv_bound))?)
     }
 
     /// Verifies the maker's funding: the output pays the recreated HTLC
@@ -362,11 +445,11 @@ impl SwapOutMaker {
     /// Releases the claim branch's authorization secret.
     ///
     /// A real maker calls this only once the funding is confirmed on the
-    /// active chain and the held payment can still be settled after a claim;
-    /// the decision itself lives in the maker server, not here. Until it is
-    /// called the taker cannot satisfy the claim branch at all, which is what
-    /// keeps a late-confirming funding output from being claimable after the
-    /// held payment has failed back.
+    /// active chain and the held payment's claim deadline is at least
+    /// [`POST_REFUND_SETTLE_WINDOW`] past `confirmation height + locktime`:
+    /// after release the taker may claim at any moment until the refund is
+    /// final. The decision itself lives in the maker server, not here. Until
+    /// it is called the taker cannot satisfy the claim branch at all.
     pub fn authorize(&self) -> Result<[u8; 32], SwapError> {
         self.auth_secret
             .ok_or(SwapError::NotReady("authorize before accept"))
@@ -376,27 +459,33 @@ impl SwapOutMaker {
     /// (over `amount + maker_fee`) and builds the HTLC from the agreed
     /// parameters. The maker never sees the preimage at this point.
     pub fn accept(&mut self, request: SwapOutRequest) -> Result<SwapOutAccept, SwapError> {
+        if request.params.locktime > MAX_SWAP_OUT_LOCKTIME {
+            return Err(SwapError::Validation(format!(
+                "swap-out locktime {} exceeds {MAX_SWAP_OUT_LOCKTIME}",
+                request.params.locktime
+            )));
+        }
         let mut auth_secret = [0u8; 32];
         bitcoin::secp256k1::rand::RngCore::fill_bytes(
             &mut bitcoin::secp256k1::rand::thread_rng(),
             &mut auth_secret,
         );
         let auth_hashvalue = Hash160::hash(&auth_secret);
-        self.auth_secret = Some(auth_secret);
         let invoice = self.ln.create_hold_invoice(
             request.payment_hash,
             super::types::InvoiceParams {
                 amount_msat: Some(request.params.invoice_amount().to_sat() * 1000),
                 description: "swap-out".to_string(),
                 expiry_secs: 3600,
-                // The hold has to outlast our funding confirming, the taker's
-                // claim confirming, and our settling on top of that: we only
-                // learn `P` from that claim.
-                min_final_cltv_expiry_delta: Some(
-                    SWAP_OUT_HOLD_CLTV_DELTA.max(LDK_MIN_FINAL_CLTV_EXPIRY_DELTA),
-                ),
+                // We only learn `P` from the taker's claim, and the claim
+                // branch never expires, so the hold must outlast the refund
+                // window. See `hold_cltv_delta`.
+                min_final_cltv_expiry_delta: Some(hold_cltv_delta(request.params.locktime)),
             },
         )?;
+        // Only now: a failed invoice must not leave a secret that no
+        // accepted HTLC commits to.
+        self.auth_secret = Some(auth_secret);
         self.htlc = Some(SwapHtlc::new_swap_out(
             &request.taker_hashlock_pubkey,
             &self.timelock_pubkey,
@@ -488,11 +577,124 @@ mod tests {
         SwapOutParams {
             amount: Amount::from_sat(50_000),
             maker_fee: Amount::from_sat(2_000),
-            // Above ROUTE_CLTV_MARGIN: a shorter window leaves no room for
-            // the payment to resolve before the refund matures.
             locktime: 30,
             min_confirmations: 1,
         }
+    }
+
+    /// The claim deadline LDK would report for a payment held at
+    /// `paid_height` under an invoice requesting `requested` blocks, taking
+    /// the least the sender may set: `expiry = height + requested`.
+    fn worst_claim_deadline(paid_height: u32, requested: u16) -> u32 {
+        paid_height + u32::from(requested) - LDK_HTLC_FAIL_BACK_BUFFER
+    }
+
+    /// The invariant the whole construction rests on: with the funding
+    /// confirming inside its budget, the held payment is still settleable
+    /// after the latest claim the authorization secret makes possible, which
+    /// is the refund becoming final. And with no block to spare, so the
+    /// hold does not lock the taker's payment longer than needed.
+    #[test]
+    fn hold_outlasts_the_refund_window_for_every_locktime() {
+        let paid = 800_000;
+        for locktime in [10, 30, 60, 144, MAX_SWAP_OUT_LOCKTIME] {
+            let deadline = worst_claim_deadline(paid, hold_cltv_delta(locktime));
+            let refund_opens = paid + FUNDING_CONF_BUDGET + u32::from(locktime);
+            assert_eq!(
+                deadline,
+                refund_opens + POST_REFUND_SETTLE_WINDOW,
+                "locktime {locktime}: the hold must reach exactly past the refund's finality"
+            );
+        }
+    }
+
+    /// The old fixed hold (43 blocks) fails the same invariant: its deadline
+    /// is far inside the refund window, which is the loss this policy fixes.
+    #[test]
+    fn a_fixed_hold_would_expire_inside_the_refund_window() {
+        let paid = 800_000;
+        let refund_opens = paid + FUNDING_CONF_BUDGET + 144;
+        assert!(worst_claim_deadline(paid, 43) < refund_opens);
+    }
+
+    #[test]
+    fn the_longest_swap_out_hold_still_fits_a_default_route() {
+        let total = |locktime: u16| {
+            u32::from(hold_cltv_delta(locktime))
+                + LDK_INVOICE_DELTA_SLACK
+                + ROUTE_HOPS_CLTV_ALLOWANCE
+        };
+        assert!(total(MAX_SWAP_OUT_LOCKTIME) <= MAX_ROUTE_CLTV_EXPIRY_DELTA);
+        assert!(total(MAX_SWAP_OUT_LOCKTIME + 1) > MAX_ROUTE_CLTV_EXPIRY_DELTA);
+    }
+
+    #[test]
+    fn taker_route_bound_accepts_only_the_hold_the_swap_needs() {
+        let locktime = 144;
+        let hold = u64::from(hold_cltv_delta(locktime));
+        let slack = u64::from(LDK_INVOICE_DELTA_SLACK);
+        for delta in [hold, hold + slack] {
+            assert_eq!(
+                swap_out_route_cltv_bound(delta, locktime),
+                Ok(delta as u32 + ROUTE_HOPS_CLTV_ALLOWANCE)
+            );
+        }
+        // Too short: the maker could not authorize, and our payment would
+        // sit held for nothing. Too long: our payment locked past need.
+        assert!(swap_out_route_cltv_bound(hold - 1, locktime).is_err());
+        assert!(swap_out_route_cltv_bound(hold + slack + 1, locktime).is_err());
+        assert!(swap_out_route_cltv_bound(42, locktime).is_err());
+        let too_long = MAX_SWAP_OUT_LOCKTIME + 1;
+        assert!(swap_out_route_cltv_bound(u64::from(hold_cltv_delta(too_long)), too_long).is_err());
+    }
+
+    #[test]
+    fn maker_requests_the_locktime_scaled_hold_and_taker_pays_within_it() {
+        let ln = Arc::new(MockLightningBackend::new());
+        let dyn_ln: Arc<dyn LightningBackend> = ln.clone();
+        let mut taker = SwapOutTaker::new(Arc::clone(&dyn_ln), test_params());
+        let mut maker = SwapOutMaker::new(dyn_ln);
+        let accept = maker.accept(taker.make_request()).unwrap();
+        assert_eq!(
+            ln.last_hold_cltv_delta(),
+            Some(hold_cltv_delta(test_params().locktime))
+        );
+        taker.on_accept(&accept).unwrap();
+        taker.pay_invoice().unwrap();
+        let encoded = u32::from(hold_cltv_delta(test_params().locktime)) + LDK_INVOICE_DELTA_SLACK;
+        assert_eq!(
+            ln.last_pay_cltv_bound(),
+            Some(encoded + ROUTE_HOPS_CLTV_ALLOWANCE)
+        );
+    }
+
+    #[test]
+    fn maker_refuses_a_locktime_whose_hold_cannot_be_routed() {
+        let ln: Arc<dyn LightningBackend> = Arc::new(MockLightningBackend::new());
+        let params = SwapOutParams {
+            locktime: MAX_SWAP_OUT_LOCKTIME + 1,
+            ..test_params()
+        };
+        let taker = SwapOutTaker::new(Arc::clone(&ln), params);
+        let mut maker = SwapOutMaker::new(ln);
+        assert!(matches!(
+            maker.accept(taker.make_request()),
+            Err(SwapError::Validation(_))
+        ));
+        assert!(maker.authorize().is_err(), "a refused accept left a secret");
+    }
+
+    /// A failed retry must not swap out the secret the funded HTLC commits to.
+    #[test]
+    fn a_failed_accept_keeps_the_committed_secret() {
+        let ln: Arc<dyn LightningBackend> = Arc::new(MockLightningBackend::new());
+        let taker = SwapOutTaker::new(Arc::clone(&ln), test_params());
+        let mut maker = SwapOutMaker::new(ln);
+        let accept = maker.accept(taker.make_request()).unwrap();
+        // Same hash again: the backend refuses a duplicate invoice.
+        assert!(maker.accept(taker.make_request()).is_err());
+        let secret = maker.authorize().unwrap();
+        assert_eq!(Hash160::hash(&secret), accept.auth_hashvalue);
     }
 
     fn handshake() -> (SwapOutTaker, SwapOutMaker) {

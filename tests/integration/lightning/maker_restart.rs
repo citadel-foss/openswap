@@ -21,8 +21,10 @@ use bitcoin::{
 use bitcoind::{bitcoincore_rpc::RpcApi, BitcoinD};
 use openswap::{
     lightning::{
-        invoice::verify_invoice, InvoiceParams, LightningBackend, LnEvent, MockLightningBackend,
-        PaymentId, PaymentOutcome, Preimage, SwapHtlc,
+        invoice::verify_invoice,
+        swap_out::{hold_cltv_delta, POST_REFUND_SETTLE_WINDOW},
+        InvoiceParams, LightningBackend, LnEvent, MockLightningBackend, PaymentId, PaymentOutcome,
+        Preimage, SwapHtlc,
     },
     maker::{
         handlers::{handle_message, ConnectionState, Maker},
@@ -1536,6 +1538,168 @@ fn lightning_maker_authorizes_only_a_confirmed_and_settleable_swap_out(
             )
         }
         other => panic!("a repeat request must be answered, got {}", other),
+    }
+}
+
+/// The claim branch never expires, so once the secret is out a taker can
+/// let the held payment fail back and claim afterwards, any time until the
+/// maker's refund is final. The secret must therefore be withheld unless the
+/// held payment outlasts that: `deadline >= confirmed_at + locktime +
+/// POST_REFUND_SETTLE_WINDOW`. A deadline that clears the tip by a wide
+/// margin but stops one block short of that is the exact loss the check
+/// exists for, so it is tested at the boundary.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_withholds_authorization_unless_the_hold_outlasts_the_refund(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 30;
+    let preimage = Preimage([0x65; 32]);
+    let payment_hash = preimage.payment_hash();
+    let swap_id = payment_hash.to_string();
+
+    let funded = fund_swap_out(
+        &maker,
+        &ln,
+        payment_hash,
+        Amount::from_sat(40_000),
+        locktime,
+    );
+    // The maker asked for a hold scaled to the locktime, not a fixed one.
+    assert_eq!(ln.last_hold_cltv_delta(), Some(hold_cltv_delta(locktime)));
+
+    generate_blocks(bitcoind, 1);
+    let confirmed_at = maker
+        .tx_confirmation_height(&funded.outpoint.txid)
+        .unwrap()
+        .expect("funding confirmed");
+    let needed = confirmed_at + locktime as u32 + POST_REFUND_SETTLE_WINDOW;
+
+    let ask = |maker: &Arc<MakerServer>| {
+        let mut state = ConnectionState::default();
+        handle_message(
+            maker,
+            &mut state,
+            TakerToMakerMessage::Hello(Hello::default()),
+        )
+        .unwrap();
+        expect_ln(
+            handle_message(
+                maker,
+                &mut state,
+                ln_message(LightningTakerMessage::SwapOutAuthRequest(
+                    LnSwapOutAuthRequest {
+                        swap_id: swap_id.clone(),
+                    },
+                )),
+            )
+            .unwrap(),
+        )
+    };
+    let set_deadline = |deadline: Option<u32>| {
+        let mut swap = maker.get_ln_swap(&swap_id).unwrap().unwrap();
+        swap.hold_claim_deadline = deadline;
+        maker.store_ln_swap(&swap_id, swap).unwrap();
+    };
+    let expect_refusal = |what: &str, needle: &str| match ask(&maker) {
+        LightningMakerMessage::Reject(reject) => assert!(
+            reject.reason.contains(needle),
+            "{}: unexpected refusal: {}",
+            what,
+            reject.reason
+        ),
+        other => panic!("{} must not be authorized, got {}", what, other),
+    };
+
+    // No deadline on record: nothing shows the release is safe.
+    set_deadline(None);
+    expect_refusal("an unknown deadline", "claim deadline is unknown");
+
+    // Far past the tip, so a prompt claim could be settled, but one block
+    // short of the refund's finality: a patient taker could claim after the
+    // payment failed back.
+    set_deadline(Some(needed - 1));
+    expect_refusal(
+        "a hold expiring inside the refund window",
+        "claim stays possible until our refund is final",
+    );
+    assert_eq!(
+        maker
+            .get_ln_swap(&swap_id)
+            .unwrap()
+            .unwrap()
+            .authorized_height,
+        None,
+        "a refusal recorded an authorization"
+    );
+
+    // Exactly enough: authorize.
+    set_deadline(Some(needed));
+    match ask(&maker) {
+        LightningMakerMessage::SwapOutAuthorized(auth) => assert_eq!(auth.swap_id, swap_id),
+        other => panic!(
+            "a hold outlasting the refund must be authorized, got {}",
+            other
+        ),
+    }
+}
+
+/// A swap-out record from before authorized claims has no secret to give.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_refuses_to_authorize_a_swap_out_without_a_secret(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let maker = world.makers()[0].inner().clone();
+    let payment_hash = Preimage([0x66; 32]).payment_hash();
+    let swap_id = payment_hash.to_string();
+    fund_swap_out(&maker, &ln, payment_hash, Amount::from_sat(40_000), 30);
+    generate_blocks(&framework.bitcoind, 1);
+    let mut swap = maker.get_ln_swap(&swap_id).unwrap().unwrap();
+    swap.auth_secret = None;
+    maker.store_ln_swap(&swap_id, swap).unwrap();
+
+    let mut state = ConnectionState::default();
+    handle_message(
+        &maker,
+        &mut state,
+        TakerToMakerMessage::Hello(Hello::default()),
+    )
+    .unwrap();
+    match expect_ln(
+        handle_message(
+            &maker,
+            &mut state,
+            ln_message(LightningTakerMessage::SwapOutAuthRequest(
+                LnSwapOutAuthRequest { swap_id },
+            )),
+        )
+        .unwrap(),
+    ) {
+        LightningMakerMessage::Reject(reject) => assert!(
+            reject.reason.contains("predates authorized claims"),
+            "unexpected refusal: {}",
+            reject.reason
+        ),
+        other => panic!("a record without a secret must be refused, got {}", other),
     }
 }
 
