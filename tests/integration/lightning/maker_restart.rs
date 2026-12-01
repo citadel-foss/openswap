@@ -1320,6 +1320,97 @@ fn a_sweep_below_its_recorded_rate_is_recorded(world: &mut World, ln: Arc<MockLi
     maker.watch_service.shutdown();
 }
 
+/// A bump the node took can have a swap's funding built on its output and
+/// then be dropped, while the older, cheaper sweep comes back. With the
+/// market back down, the record still names the bump: it is sent again to
+/// replace the older sweep, rather than the record following the older one
+/// and leaving that funding without its parent.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn a_held_bump_replaces_an_older_sweep_that_came_back(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let _ = &ln;
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    pause_block_generation(&framework);
+    let _market = SpendFeerate::set(5.0);
+
+    let preimage = Preimage([0xba; 32]);
+    let id = preimage.payment_hash().to_string();
+    let swap = accepted_swap_in(&preimage);
+    let funding = fund_htlc(bitcoind, &swap);
+    generate_blocks(bitcoind, 1);
+    let value = swap.amount + swap.fee;
+    let payout = bitcoind
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .require_network(Network::Regtest)
+        .unwrap()
+        .script_pubkey();
+    let mut swept = paid_without_height(&swap, funding);
+    swept.funding_height = Some(confirmation_height(bitcoind, &funding.txid) as u32);
+    swept.phase = LnMakerPhase::InSwept;
+    swept.preimage = Some(preimage);
+    swept.payout_script = Some(payout.clone());
+    // The record names the 20 sat/vB bump, 3,000 sats.
+    swept.sweep_feerate = Some(20.0);
+    maker.store_ln_swap(&id, swept.clone()).unwrap();
+    let sweep_at = |rate| {
+        swept
+            .htlc
+            .create_hashlock_spend(
+                funding,
+                value,
+                &swept.privkey,
+                &preimage,
+                payout.clone(),
+                rate,
+            )
+            .unwrap()
+    };
+    let bump = sweep_at(20.0).compute_txid();
+    // The older 5 sat/vB sweep, 750 sats, is the one the node holds.
+    let older = bitcoind
+        .client
+        .send_raw_transaction(&sweep_at(5.0))
+        .unwrap();
+
+    // A swap holds the bump's output, as one building its funding would.
+    maker
+        .wallet
+        .write()
+        .unwrap()
+        .reserve_swap_locks_for_test("a-coinswap", &[OutPoint::new(bump, 0)])
+        .unwrap();
+    ln_watchdog_tick_now(&maker);
+    assert!(
+        bitcoind.client.get_mempool_entry(&older).is_err(),
+        "the older sweep must be replaced"
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(&bump).is_ok(),
+        "the bump a swap builds on must replace the older sweep"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(20.0),
+        "the record must keep naming the bump"
+    );
+
+    framework.set_block_gen_paused(false);
+    maker.shutdown.store(true, Relaxed);
+    maker.watch_service.shutdown();
+}
+
 /// The taker's refund can spread over many outputs, each to its own
 /// address, so reading what spends from it touches as many scripts. The
 /// sweep still replaces it and a child of one of its outputs, on Core and on

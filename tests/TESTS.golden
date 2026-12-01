@@ -424,6 +424,7 @@ openswap wallet::api::timelock_reconcile_tests::electrum_keeps_a_contract_the_ot
 openswap wallet::api::timelock_reconcile_tests::electrum_records_our_confirmed_recovery_as_resolved
 openswap wallet::api::timelock_reconcile_tests::electrum_skips_an_unconfirmed_spend_listed_first
 openswap wallet::api::timelock_reconcile_tests::replacement_increment_comes_from_the_backend
+openswap wallet::api::utxo_corroboration_tests::a_displaced_output_leaves_while_another_swap_keeps_its_hold
 openswap wallet::api::utxo_corroboration_tests::a_retired_output_stays_out_while_listed_unconfirmed
 openswap wallet::api::utxo_corroboration_tests::cached_utxo_refresh_preserves_transaction_value_and_script
 openswap wallet::api::utxo_corroboration_tests::fabricated_utxo_fails_corroboration
@@ -787,6 +788,7 @@ openswap::integration lightning::e2e::lightning_swap_out_records_the_claim_it_se
 openswap::integration lightning::e2e::lightning_swap_out_recovery_claims_at_the_market_rate
 openswap::integration lightning::e2e::lightning_swap_out_recovery_outbids_the_makers_pending_refund
 openswap::integration lightning::e2e::lightning_swap_out_refuses_blocklisted_funding
+openswap::integration lightning::maker_restart::a_held_bump_replaces_an_older_sweep_that_came_back
 openswap::integration lightning::maker_restart::a_sweep_below_its_recorded_rate_is_recorded
 openswap::integration lightning::maker_restart::a_taker_refund_is_outbid_by_the_sweep_a_swap_holds
 openswap::integration lightning::maker_restart::conditional_paid_store_refuses_stale_copy

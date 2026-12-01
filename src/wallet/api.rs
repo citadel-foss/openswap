@@ -5347,6 +5347,59 @@ mod utxo_corroboration_tests {
         wallet.update_utxo_cache(Vec::new()).unwrap();
         assert!(wallet.retired_outputs.is_empty());
     }
+
+    /// The output of a replaced spend leaves the wallet even while another
+    /// swap holds it, as when the watchdog sends a sweep other than the
+    /// recorded one: released under a key that never held it, and retired,
+    /// it stays out of a listing from before the replacement, and the swap
+    /// keeps its reservation.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn a_displaced_output_leaves_while_another_swap_keeps_its_hold() {
+        let dir = tempdir().unwrap();
+        let mut wallet = super::test_support::test_wallet(&dir.path().join("displace-test-wallet"));
+        let secp = Secp256k1::new();
+        let fingerprint = wallet
+            .with_account_key(AddressType::P2WPKH, |account| {
+                Ok(account.fingerprint(&secp).to_string())
+            })
+            .unwrap();
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        let amount = Amount::from_sat(40_000);
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut {
+                value: amount,
+                script_pubkey: script.clone(),
+            }],
+        };
+        let mut listed = entry_for(&tx, 0, script, amount);
+        listed.descriptor = Some(format!("wpkh([{fingerprint}/0/0])"));
+        listed.confirmations = 0;
+        let output = OutPoint::new(listed.txid, listed.vout);
+        wallet.update_utxo_cache(vec![listed.clone()]).unwrap();
+        wallet.reserve_swap_locks("a-coinswap", &[output]);
+        assert!(
+            !wallet.hold_for_replacement("ln-replace:swap", output),
+            "a swap holds the output"
+        );
+
+        // What the watchdog's release does once the replacement was accepted.
+        wallet.release_swap_locks("ln-replace:swap", Some(&[output]));
+        wallet.retire_output(output);
+        wallet.release_swap_locks("ln-replace:swap", None);
+        wallet.update_utxo_cache(vec![listed]).unwrap();
+        assert!(
+            !wallet.store.utxo_cache.contains_key(&output),
+            "a listing from before the replacement brought the output back"
+        );
+        assert!(
+            wallet.is_swap_reserved(&output),
+            "the other swap lost its reservation"
+        );
+    }
 }
 
 /// Fixtures shared by unit tests that never reach the backend.
