@@ -244,10 +244,13 @@ pub trait Blockchain: Send + Sync + 'static {
     /// once it is in neither the mempool nor a block.
     ///
     /// Core's watch-only wallet keeps such a transaction and leaves its coins
-    /// out of `listunspent` until it is abandoned. Electrum has no server-side
-    /// wallet, so there is nothing to do. A transaction the node does not hold,
-    /// or one that is in the mempool or a block, is left as is.
-    fn abandon_transaction(&self, txid: &Txid) -> Result<(), WalletError>;
+    /// out of `listunspent` until it is abandoned. A transaction the node does
+    /// not hold, or one that is in the mempool or a block, is left as is.
+    /// Backends without a server-side wallet, such as Electrum, have nothing to
+    /// abandon, the default.
+    fn abandon_transaction(&self, _txid: &Txid) -> Result<(), WalletError> {
+        Ok(())
+    }
     /// Unspent output at `txid:vout`, following Core's `gettxout`.
     ///
     /// `include_mempool`:
