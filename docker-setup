@@ -612,13 +612,16 @@ start_stack() {
 }
 
 # Let makerd finish the swaps in progress, then wait for it to exit (an hour at
-# most). Docker starts a container again when it exits by itself, so the caller
+# most, and five more minutes for it to shut down). Docker starts a container again when it exits by itself, so the caller
 # must stop the container right after this returns. Returns at once when makerd
 # is not running or does not accept a graceful stop.
 drain_makerd() {
-    local name="openswap-makerd" limit=3900 waited=0 started rpc_port
+    local name="openswap-makerd" limit=3900 waited=0 started rpc_port state fails=0
     [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = "true" ] || return 0
-    started=$(docker inspect -f '{{.State.StartedAt}}' "$name")
+    if ! started=$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null); then
+        print_warning "Cannot read makerd's state from Docker. Stopping it at once."
+        return 0
+    fi
     print_info "Asking makerd to finish its swaps in progress (an hour at most)..."
     print_info "Press Ctrl+C to stop waiting. makerd keeps draining on its own."
     # makerd saves the RPC port it really bound in its config file. The saved
@@ -630,11 +633,21 @@ drain_makerd() {
         return 0
     fi
     while [ "$waited" -lt "$limit" ]; do
-        # A new StartedAt means Docker already started makerd again after it exited.
-        if [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" != "true" ] ||
-            [ "$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null)" != "$started" ]; then
-            print_info "makerd has exited."
-            return 0
+        # A failed inspect says nothing about makerd, so it must not read as
+        # "makerd has exited". Keep waiting, and give up after a few in a row.
+        if state=$(docker inspect -f '{{.State.Running}}|{{.State.StartedAt}}' "$name" 2>/dev/null); then
+            fails=0
+            # A new StartedAt means Docker already started makerd again after it exited.
+            if [ "${state%%|*}" != "true" ] || [ "${state#*|}" != "$started" ]; then
+                print_info "makerd has exited."
+                return 0
+            fi
+        else
+            fails=$((fails + 1))
+            if [ "$fails" -ge 5 ]; then
+                print_warning "Cannot read makerd's state from Docker. Stopping it at once."
+                return 0
+            fi
         fi
         sleep 5
         waited=$((waited + 5))
@@ -642,7 +655,7 @@ drain_makerd() {
             print_info "Still waiting for makerd ($((waited / 60)) min)..."
         fi
     done
-    print_warning "makerd is still running after an hour. Stopping it at once."
+    print_warning "makerd is still running after more than an hour. Stopping it at once."
 }
 
 # The --now flag of stop, restart, show-seed and attach-seed: skip the drain.
