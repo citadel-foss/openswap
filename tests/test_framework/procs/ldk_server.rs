@@ -40,22 +40,23 @@ const CHANNEL_CONFIRMATIONS: u64 = 6;
 
 /// Path to the `ldk-server` binary, or `None` when it is not configured.
 ///
-/// Returns `None` rather than panicking so the live tests skip on a machine
-/// that has no sidecar built: they are an addition to the mock suite, not a
-/// replacement, and CI without the binary should still go green.
+/// Returns `None` when the variable is unset, so the live tests skip on a
+/// machine that has no sidecar built: they are an addition to the mock
+/// suite, not a replacement, and CI without the binary should still go
+/// green. A variable that is set but names nothing panics instead: someone
+/// asked for the live tests, and a typo must not pass them by skipping.
 ///
 /// Swap-out additionally needs a sidecar that can set a hold invoice's
 /// `min_final_cltv_expiry_delta`, which upstream cannot; point this at a
 /// build of the patched branch.
 pub(crate) fn ldk_server_exe() -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var("LDK_SERVER_EXEC").ok()?);
-    if !path.exists() {
-        log::warn!(
-            "LDK_SERVER_EXEC points at {}, which does not exist; skipping the live sidecar tests",
-            path.display()
-        );
-        return None;
-    }
+    assert!(
+        path.is_file(),
+        "LDK_SERVER_EXEC is set to {}, which is not a file; fix the path or unset it to skip \
+         the live sidecar tests",
+        path.display()
+    );
     Some(path)
 }
 
