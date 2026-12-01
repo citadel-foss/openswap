@@ -178,7 +178,7 @@ pub struct LnMakerSwap {
 }
 
 impl LnMakerSwap {
-    fn touch(&mut self) {
+    pub(super) fn touch(&mut self) {
         self.updated_at = Instant::now();
     }
 
@@ -1441,7 +1441,11 @@ fn handle_swap_out_auth_request<M: Maker>(
     maker: &Arc<M>,
     swap_id: &str,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
-    let mut swap = match maker.get_ln_swap(swap_id)? {
+    // A snapshot for the checks below. The authorization itself is written
+    // through `authorize_ln_swap_out`, never by storing this copy back: the
+    // chain calls below leave the watchdog time to record a refund, which a
+    // stale copy would erase.
+    let swap = match maker.get_ln_swap(swap_id)? {
         Some(swap)
             if swap.direction == LnDirection::SwapOut && swap.phase == LnMakerPhase::OutFunded =>
         {
@@ -1520,9 +1524,17 @@ fn handle_swap_out_auth_request<M: Maker>(
         ));
     }
 
-    swap.authorized_height = Some(tip);
-    swap.touch();
-    store_swap(maker, swap_id, swap)?;
+    // The checks ran on a snapshot; record the decision on the stored swap
+    // only if nothing has moved it on since (see `authorize_ln_swap_out`).
+    // The secret never changes after acceptance, so the one read above is
+    // the one the funded script commits to.
+    if !maker.authorize_ln_swap_out(swap_id, tip)? {
+        return Ok(reject(
+            swap_id,
+            "refusing to authorize: the swap-out changed while being checked (a refund \
+             may be under way)",
+        ));
+    }
     log::info!(
         "[{}] Authorized swap-out {} claim at height {} (funding confirmed {}, hold deadline {})",
         maker.network_port(),

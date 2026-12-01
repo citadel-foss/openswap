@@ -743,6 +743,17 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
+    /// Record that a swap-out's claim was authorized at `height`, on the
+    /// record as currently stored. Only `authorized_height` changes, so state
+    /// another writer stored since the caller's read (a refund txid, say) is
+    /// kept. Returns whether the swap is authorized: `true` if it now is,
+    /// including when another writer got there first, `false` if the stored
+    /// swap is no longer a funded swap-out or a refund has been recorded.
+    #[cfg(feature = "lightning")]
+    fn authorize_ln_swap_out(&self, _swap_id: &str, _height: u32) -> Result<bool, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
     /// How many Lightning swaps are currently in flight.
     #[cfg(feature = "lightning")]
     fn ln_swap_count(&self) -> usize {

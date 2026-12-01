@@ -4057,6 +4057,49 @@ impl MakerTrait for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
+    fn authorize_ln_swap_out(&self, swap_id: &str, height: u32) -> Result<bool, MakerError> {
+        use super::lightning_handlers::LnMakerPhase;
+        // Same lock order as store_ln_swap_if_phase, so the check and the
+        // write are one step for every other writer.
+        let mut wallet = lock_debug!(self.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        let mut swaps = lock_debug!(self.ln_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        if !ln_swap_in_phase(&wallet, &swaps, swap_id, LnMakerPhase::OutFunded) {
+            return Ok(false);
+        }
+        let (Some(swap), Some(record)) =
+            (swaps.get(swap_id), wallet.store.ln_maker_swaps.get(swap_id))
+        else {
+            return Ok(false);
+        };
+        // A refund under way means the maker is reclaiming the output.
+        // Releasing the secret now would hand the taker a race against it.
+        if swap.refund_txid.is_some() || record.refund_txid.is_some() {
+            return Ok(false);
+        }
+        if swap.authorized_height.is_some() && record.authorized_height.is_some() {
+            return Ok(true);
+        }
+        // Persist first, as the other stores do. Only the authorization
+        // changes, on the records already stored, so nothing newer is lost.
+        let previous = record.authorized_height;
+        if let Some(record) = wallet.store.ln_maker_swaps.get_mut(swap_id) {
+            record.authorized_height.get_or_insert(height);
+        }
+        if let Err(e) = wallet.save_to_disk() {
+            if let Some(record) = wallet.store.ln_maker_swaps.get_mut(swap_id) {
+                record.authorized_height = previous;
+            }
+            return Err(MakerError::Wallet(e));
+        }
+        if let Some(swap) = swaps.get_mut(swap_id) {
+            swap.authorized_height.get_or_insert(height);
+            swap.touch();
+        }
+        Ok(true)
+    }
+
+    #[cfg(feature = "lightning")]
     fn tx_confirmations(&self, txid: &bitcoin::Txid) -> Result<Option<u32>, MakerError> {
         use crate::wallet::Blockchain;
         let wallet = lock_debug!(self.wallet.read())

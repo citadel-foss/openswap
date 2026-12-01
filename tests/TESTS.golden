@@ -786,6 +786,7 @@ openswap::integration lightning::live_ldk::lightning_routed_swap_against_live_ld
 openswap::integration lightning::live_ldk::maker_lightning_commands_report_a_live_node
 openswap::integration lightning::maker_restart::conditional_paid_store_refuses_stale_copy
 openswap::integration lightning::maker_restart::forged_swap_in_funding_keeps_accepted_swap
+openswap::integration lightning::maker_restart::lightning_maker_authorization_keeps_a_refund_recorded_meanwhile
 openswap::integration lightning::maker_restart::lightning_maker_authorizes_only_a_confirmed_and_settleable_swap_out
 openswap::integration lightning::maker_restart::lightning_maker_closes_a_confirmed_refund_without_a_block_scan
 openswap::integration lightning::maker_restart::lightning_maker_closes_a_refund_at_finality_depth
