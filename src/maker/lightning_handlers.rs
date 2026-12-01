@@ -447,7 +447,7 @@ fn ln_fee(base_fee: u64, amount_relative_fee_pct: f64, amount: Amount) -> Amount
 /// block is gone, because the construction that made a late-confirming
 /// funding output a maker loss is fixed (see
 /// [`create_ln_swapout_redeemscript`]). What limits swap-out is per-swap —
-/// channel capacity in [`size_offer`], and a hold window wide enough to
+/// channel capacity in `compute_lightning_offer`, and a hold window wide enough to
 /// settle, enforced at admission and again before the claim is authorized.
 ///
 /// [`create_ln_swapout_redeemscript`]: crate::protocol::contract
@@ -1615,7 +1615,7 @@ pub(crate) fn ln_watchdog_tick(maker: &Arc<MakerServer>) {
 /// Runs one watchdog pass over every swap, however recently it was touched,
 /// and reports how many it examined.
 ///
-/// The background watchdog skips a swap touched within [`WATCHDOG_MIN_IDLE`],
+/// The background watchdog skips a swap touched within `WATCHDOG_MIN_IDLE`,
 /// on the assumption that its connection handler is still on it. That is the
 /// right default and the wrong one for an operator who can see a swap is
 /// stuck: the alternative used to be restarting the server, which drops every

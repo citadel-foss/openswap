@@ -83,8 +83,8 @@ const SWAP_OUT_HOLD_CLTV_DELTA: u16 = 43;
 /// `ChannelManager::create_bolt11_invoice` refuses a delta where
 /// `delta + 3 < MIN_FINAL_CLTV_EXPIRY_DELTA`, and that constant is
 /// `HTLC_FAIL_BACK_BUFFER + 3 = CLTV_CLAIM_BUFFER + LATENCY_GRACE_PERIOD_BLOCKS + 3`,
-/// which works out to 42 — so the floor on what we may ask for is 39. A short
-/// locktime plus [`SWAP_OUT_HOLD_SLACK`] can land under it, and the sidecar
+/// which works out to 42 — so the floor on what we may ask for is 39. A
+/// [`SWAP_OUT_HOLD_CLTV_DELTA`] below it would be refused, and the sidecar
 /// reports that only as "Failed to create invoice", so clamp here where the
 /// reason is visible.
 const LDK_MIN_FINAL_CLTV_EXPIRY_DELTA: u16 = 39;
