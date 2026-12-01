@@ -71,14 +71,17 @@ pub(crate) struct SweepPick {
 }
 
 /// Splits `pool` into the coins worth more than their own input fee at
-/// `fee_rate`, and a count of the rest.
+/// `fee_rate`, and a count of the rest. An input is priced by its exact
+/// weight, a fraction of a vbyte included: only the whole sweep rounds up, as
+/// it does when the fee is paid, so many small coins that pay off together are
+/// not dropped one by one.
 fn economic_coins(pool: CoinPool, fee_rate: f64) -> (CoinPool, usize) {
     let total = pool.len();
     let kept: CoinPool = pool
         .into_iter()
         .filter(|(utxo, info)| {
-            let input_vsize = ((41 * 4 + info.estimate_witness_size()).div_ceil(4)) as u64;
-            fee_at_rate_sats(input_vsize, fee_rate).is_some_and(|fee| utxo.amount.to_sat() > fee)
+            let input_weight = (41 * 4 + info.estimate_witness_size()) as f64;
+            utxo.amount.to_sat() as f64 > fee_rate * input_weight / 4.0
         })
         .collect();
     let skipped = total - kept.len();
@@ -771,6 +774,17 @@ mod tests {
         .unwrap();
         assert_eq!(amounts(&pick.coins), [50_000]);
         assert_eq!(pick.uneconomic, 1);
+    }
+
+    /// Pricing each input in whole vbytes would drop all 200 coins at once: a
+    /// P2TR input is 57.5 vB, 1,150 sats at 20 sat/vB, and 1,160 rounded up.
+    /// Together they are worth sweeping.
+    #[test]
+    fn coins_are_priced_by_their_exact_weight_not_a_rounded_vbyte() {
+        let coins: CoinPool = (0..200).map(|n| seed(n as u8, 1_159)).collect();
+        let pick = pick_sweep_pool(coins, Vec::new(), 20.0, P2TR_SPK, DUST).unwrap();
+        assert_eq!(pick.coins.len(), 200);
+        assert_eq!(pick.uneconomic, 0);
     }
 
     #[test]

@@ -584,6 +584,7 @@ openswap wallet::spend::tests::a_coin_that_costs_more_than_it_holds_is_left_out
 openswap wallet::spend::tests::a_regular_pool_too_small_to_send_does_not_block_the_swap_coins
 openswap wallet::spend::tests::a_wallet_with_nothing_to_send_says_why
 openswap wallet::spend::tests::change_at_the_dust_limit_is_kept
+openswap wallet::spend::tests::coins_are_priced_by_their_exact_weight_not_a_rounded_vbyte
 openswap wallet::spend::tests::exact_spend_refuses_a_fee_below_the_real_size
 openswap wallet::spend::tests::exact_spend_refuses_dust_change
 openswap wallet::spend::tests::exact_spend_refuses_inputs_below_the_spend
