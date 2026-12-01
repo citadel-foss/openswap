@@ -134,6 +134,7 @@ openswap maker::rpc::messages::tests::no_rpc_variant_carries_the_seed
 openswap maker::rpc::server::tests::compat_rpc_old_requests_and_future_envelope_fields_keep_working
 openswap maker::rpc::server::tests::compat_rpc_unknown_bodies_authenticate_before_request_decode
 openswap maker::rpc::server::tests::lightning_commands_explain_themselves_without_a_backend
+openswap maker::rpc::server::tests::ln_swaps_reports_an_unreadable_inventory_as_an_error
 openswap maker::rpc::server::tests::rpc_checks_the_token_before_the_request
 openswap maker::rpc::server::tests::rpc_cookie_is_random_and_authenticated
 openswap maker::rpc::server::tests::send_to_address_clears_the_relay_floor_over_rpc
@@ -594,6 +595,7 @@ openswap wallet::report::tests::compat_future_reports_and_nested_fields_survive_
 openswap wallet::report::tests::compat_report_writers_save_proofs_and_changes_in_the_wallet
 openswap wallet::report::tests::history_counts_reports_it_cannot_read
 openswap wallet::report::tests::history_lists_newest_first_and_sums_fees_of_finished_swaps
+openswap wallet::report::tests::lightning_records_from_a_file_change_nothing
 openswap wallet::report::tests::listing_from_a_file_changes_nothing
 openswap wallet::report::tests::listing_refuses_an_older_wallet_without_upgrading_it
 openswap wallet::report::tests::one_swap_shows_all_its_reports_without_the_proof
@@ -796,6 +798,7 @@ openswap::integration lightning::maker_restart::conditional_paid_store_refuses_s
 openswap::integration lightning::maker_restart::forged_swap_in_funding_keeps_accepted_swap
 openswap::integration lightning::maker_restart::lightning_maker_authorization_keeps_a_refund_recorded_meanwhile
 openswap::integration lightning::maker_restart::lightning_maker_authorizes_only_a_confirmed_and_settleable_swap_out
+openswap::integration lightning::maker_restart::lightning_maker_cli_recover_refunds_a_swap_the_watchdog_would_skip
 openswap::integration lightning::maker_restart::lightning_maker_closes_a_confirmed_refund_without_a_block_scan
 openswap::integration lightning::maker_restart::lightning_maker_closes_a_refund_at_finality_depth
 openswap::integration lightning::maker_restart::lightning_maker_closes_a_refund_at_finality_depth_on_electrum
@@ -813,6 +816,7 @@ openswap::integration lightning::maker_restart::lightning_maker_restart_recovers
 openswap::integration lightning::maker_restart::lightning_maker_restart_refunds_unclaimed_swap_out
 openswap::integration lightning::maker_restart::lightning_maker_stale_snapshot_keeps_newer_swap_out_state
 openswap::integration lightning::maker_restart::lightning_maker_warns_before_claim_deadline_after_restart_without_funding_height
+openswap::integration lightning::maker_restart::lightning_maker_withholds_authorization_once_its_refund_is_near
 openswap::integration lightning::maker_restart::lightning_maker_withholds_authorization_unless_the_hold_outlasts_the_refund
 openswap::integration lightning::maker_restart::restarted_watchdog_follows_payment_of_swap_in_missing_funding_height
 openswap::integration lightning::maker_restart::stale_swap_in_refusal_keeps_paid_swap
