@@ -109,11 +109,6 @@ fn swap_out_request(amount: Amount, preimage: Preimage) -> LightningTakerMessage
     setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
 )]
 fn a_draining_maker_refuses_new_lightning_swaps(world: &mut World) {
-    // #1257 opened swap-out admission here, because #1242 closed it by
-    // default and the swap-out below was refused for that reason rather than
-    // by the drain. The blanket gate is gone now that the construction it
-    // stood in for is fixed, so the drain is what refuses the swap-out again
-    // and there is nothing to open.
     let maker = world.makers()[0].inner().clone();
     let amount = Amount::from_sat(40_000);
 

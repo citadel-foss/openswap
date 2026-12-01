@@ -46,9 +46,9 @@ use crate::{
         common_messages::MakerToTakerMessage,
         features::check_pins,
         lightning_messages::{
-            LightningMakerMessage, LightningOffer, LightningTakerMessage, LnHtlcFunded, LnReject,
-            LnSwapInAccept, LnSwapInComplete, LnSwapInRequest, LnSwapOutAccept,
-            LnSwapOutAuthorized, LnSwapOutComplete, LnSwapOutRequest,
+            LightningMakerMessage, LightningTakerMessage, LnHtlcFunded, LnReject, LnSwapInAccept,
+            LnSwapInComplete, LnSwapInRequest, LnSwapOutAccept, LnSwapOutAuthorized,
+            LnSwapOutComplete, LnSwapOutRequest,
         },
         Hash160,
     },
@@ -410,19 +410,6 @@ fn max_receivable_amount(inbound_sat: u64, base_fee: u64, amount_relative_fee_pc
 fn ln_fee(base_fee: u64, amount_relative_fee_pct: f64, amount: Amount) -> Amount {
     let fee = base_fee as f64 + amount.to_sat() as f64 * amount_relative_fee_pct / 100.0;
     Amount::from_sat(fee.ceil() as u64)
-}
-/// The offer as advertised.
-///
-/// Both directions are offered on their own merits now: the blanket swap-out
-/// block is gone, because the construction that made a late-confirming
-/// funding output a maker loss is fixed (see
-/// [`create_ln_swapout_redeemscript`]). What limits swap-out is per-swap —
-/// channel capacity in `compute_lightning_offer`, and a hold window wide enough to
-/// settle, enforced at admission and again before the claim is authorized.
-///
-/// [`create_ln_swapout_redeemscript`]: crate::protocol::contract
-pub(super) fn advertised_offer(offer: LightningOffer) -> Option<LightningOffer> {
-    Some(offer)
 }
 
 /// Everything the Lightning handlers need from the maker; bails with a
@@ -3288,9 +3275,8 @@ mod tests {
         (maker, ln)
     }
 
-    /// Both directions are advertised on their own capacity now that the
-    /// blanket swap-out block is gone: what each direction offers is bounded
-    /// by the channels and wallet behind it, nothing else.
+    /// Each direction is advertised on its own capacity: what it offers is
+    /// bounded by the channels and wallet behind it, nothing else.
     #[test]
     fn offer_advertises_both_directions_on_their_capacity() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
