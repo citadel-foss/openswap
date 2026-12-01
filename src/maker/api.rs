@@ -4366,16 +4366,13 @@ impl MakerRpc for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
-    fn ln_swap_summaries(&self) -> Vec<crate::maker::rpc::LnSwapSummary> {
-        let swaps = match self.ln_swaps.lock() {
-            Ok(swaps) => swaps,
-            // A poisoned lock means a handler panicked holding it; reporting
-            // an empty list would read as "no swaps", so say nothing instead.
-            Err(e) => {
-                log::warn!("ln swap list unavailable: {e}");
-                return Vec::new();
-            }
-        };
+    fn ln_swap_summaries(&self) -> Result<Vec<crate::maker::rpc::LnSwapSummary>, MakerError> {
+        // A poisoned lock means a handler panicked holding it. Say so: an
+        // empty list would tell the operator nothing is in flight.
+        let swaps = self.ln_swaps.lock().map_err(|e| {
+            log::warn!("ln swap list unavailable: {e}");
+            MakerError::MutexPossion
+        })?;
         let mut summaries: Vec<_> = swaps
             .iter()
             .map(|(swap_id, swap)| crate::maker::rpc::LnSwapSummary {
@@ -4392,7 +4389,7 @@ impl MakerRpc for MakerServer {
             .collect();
         // A HashMap iterates arbitrarily; sort so repeated calls agree.
         summaries.sort_by(|a, b| a.swap_id.cmp(&b.swap_id));
-        summaries
+        Ok(summaries)
     }
 
     #[cfg(feature = "integration-test")]

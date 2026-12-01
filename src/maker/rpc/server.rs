@@ -159,10 +159,12 @@ pub trait MakerRpc {
         None
     }
 
-    /// The Lightning swaps this maker is serving, newest state as held.
+    /// The Lightning swaps this maker is serving, newest state as held. An
+    /// error when the inventory cannot be read: an empty list would tell the
+    /// operator nothing is in flight.
     #[cfg(feature = "lightning")]
-    fn ln_swap_summaries(&self) -> Vec<super::LnSwapSummary> {
-        Vec::new()
+    fn ln_swap_summaries(&self) -> Result<Vec<super::LnSwapSummary>, MakerError> {
+        Ok(Vec::new())
     }
 
     /// Runs one Lightning recovery pass now and reports how many swaps it
@@ -769,6 +771,56 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
     }
+
+    /// A maker whose swap inventory cannot be read, as after a handler
+    /// panicked holding its lock.
+    #[cfg(feature = "lightning")]
+    struct UnreadableSwapsDouble {
+        config: MakerServerConfig,
+        shutdown: ShutdownSignal,
+    }
+
+    #[cfg(feature = "lightning")]
+    impl MakerRpc for UnreadableSwapsDouble {
+        fn wallet(&self) -> &RwLock<Wallet> {
+            unreachable!("ln-swaps reads the swap map, not the wallet")
+        }
+        fn data_dir(&self) -> &Path {
+            unreachable!("ln-swaps needs no data directory")
+        }
+        fn config(&self) -> &MakerServerConfig {
+            &self.config
+        }
+        fn shutdown(&self) -> &ShutdownSignal {
+            &self.shutdown
+        }
+        fn start_drain(&self) {}
+        #[cfg(not(feature = "integration-test"))]
+        fn get_tor_hostname(&self) -> Result<String, TorError> {
+            unreachable!("ln-swaps never asks for the hostname")
+        }
+        fn ln_swap_summaries(&self) -> Result<Vec<crate::maker::rpc::LnSwapSummary>, MakerError> {
+            Err(MakerError::MutexPossion)
+        }
+    }
+
+    /// An unreadable inventory is an error, never an empty list: "no swaps"
+    /// is the one answer an operator checking on a stuck swap must not get
+    /// by mistake.
+    #[test]
+    #[cfg(feature = "lightning")]
+    fn ln_swaps_reports_an_unreadable_inventory_as_an_error() {
+        let maker = Arc::new(UnreadableSwapsDouble {
+            config: MakerServerConfig::default(),
+            shutdown: ShutdownSignal::default(),
+        });
+        match super::lightning_rpc::ln_swaps(&maker) {
+            RpcMsgResp::ServerError(reason) => {
+                assert!(reason.contains("unavailable"), "{}", reason)
+            }
+            other => panic!("expected a ServerError, got {:?}", other),
+        }
+    }
 }
 
 /// The Lightning RPC handlers.
@@ -850,7 +902,10 @@ mod lightning_rpc {
     pub(super) fn ln_swaps<M: MakerRpc>(maker: &Arc<M>) -> RpcMsgResp {
         // Read from the maker's own records rather than the node: a swap the
         // maker is serving exists whether or not its node is reachable.
-        RpcMsgResp::LnSwapsResp(maker.ln_swap_summaries())
+        match maker.ln_swap_summaries() {
+            Ok(swaps) => RpcMsgResp::LnSwapsResp(swaps),
+            Err(e) => RpcMsgResp::ServerError(format!("Lightning swap list unavailable: {e:?}")),
+        }
     }
 
     pub(super) fn ln_open_channel<M: MakerRpc>(
