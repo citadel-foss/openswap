@@ -1156,6 +1156,7 @@ mod restore_history_probe_tests {
                 }
                 assert!(WalletInUse::exclusive_if_idle(&legacy).unwrap().is_some());
             }
+            std::fs::write(path.with_extension("done"), b"ok").unwrap();
             return;
         }
 
@@ -1167,6 +1168,8 @@ mod restore_history_probe_tests {
             }
         }
         let dir = tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet");
+        let marker = wallet_path.with_extension("done");
         let mut child = ChildProcess(
             Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -1174,7 +1177,7 @@ mod restore_history_probe_tests {
                     "wallet::api::tests::restore_history_probe_tests::owner_process_creates_and_loads_wallet_without_self_deadlock",
                     "--nocapture",
                 ])
-                .env(CHILD_ENV, dir.path().join("wallet"))
+                .env(CHILD_ENV, &wallet_path)
                 .spawn()
                 .unwrap(),
         );
@@ -1182,6 +1185,10 @@ mod restore_history_probe_tests {
         loop {
             if let Some(status) = child.0.try_wait().unwrap() {
                 assert!(status.success(), "owner process failed: {}", status);
+                assert!(
+                    marker.exists(),
+                    "owner process exited without running the test body"
+                );
                 break;
             }
             assert!(Instant::now() < deadline, "owner wallet startup deadlocked");
