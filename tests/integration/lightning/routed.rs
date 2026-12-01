@@ -14,7 +14,10 @@ use bitcoin::Amount;
 use bitcoind::bitcoincore_rpc::RpcApi;
 use openswap::{
     blocklist::BlocklistError,
-    lightning::{LightningBackend, MockLightningBackend},
+    lightning::{
+        swap_out::{hold_cltv_delta, LDK_INVOICE_DELTA_SLACK},
+        LightningBackend, MockLightningBackend,
+    },
     taker::{error::TakerError, lightning_swap::LnRoutedSwapParams},
     wallet::AddressType,
 };
@@ -107,10 +110,12 @@ fn lightning_routed_swap_e2e(world: &mut World, ln1: Arc<MockLightningBackend>) 
 
     // Maker 1 must have bounded the Lightning route's CLTV budget rather
     // than paying with LDK's 1008-block default: its own refund window is
-    // only `locktime` blocks away. Hop 1's locktime is the requested 60 plus
-    // the taker's 48-block routed-hop margin, and the maker budgets what is
-    // left of it after the funding's age, minus its 12-block safety margin.
-    // The age at payment time lies between zero and the funding's age now.
+    // only `locktime` blocks away. Hop 1's locktime must clear maker 2's
+    // hold, which outlasts hop 2's 60-block refund window: the encoded
+    // invoice delta plus the taker's 12-block safety margin, plus its
+    // 48-block routed-hop margin. The maker budgets what is left of that
+    // after the funding's age, minus its own 12-block safety margin. The age
+    // at payment time lies between zero and the funding's age now.
     let bound = ln1
         .last_pay_cltv_bound()
         .expect("first maker must bound its route CLTV");
@@ -124,7 +129,13 @@ fn lightning_routed_swap_e2e(world: &mut World, ln1: Arc<MockLightningBackend>) 
         .unwrap()
         .height as u32;
     let age_now = bitcoind.client.get_block_count().unwrap() as u32 - funding_height;
-    let max_bound = 60 + 48 - 12;
+    let invoice_delta = u32::from(hold_cltv_delta(60)) + LDK_INVOICE_DELTA_SLACK;
+    let in_locktime = invoice_delta + 12 + 48;
+    assert!(
+        in_locktime > 60 + 48,
+        "hop 1 must outlast the hold, not just hop 2"
+    );
+    let max_bound = in_locktime - 12;
     assert!(
         bound <= max_bound && bound >= max_bound.saturating_sub(age_now),
         "route CLTV bound {} must be hop 1's remaining locktime minus the margin \

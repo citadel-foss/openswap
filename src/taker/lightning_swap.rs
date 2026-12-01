@@ -31,7 +31,8 @@ use bitcoin::{
 
 use crate::{
     lightning::{
-        invoice::verify_invoice, swap::SwapHtlc, InvoiceParams, LightningBackend, LnEvent, Preimage,
+        invoice::verify_invoice, swap::SwapHtlc, swap_out::swap_out_route_cltv_bound,
+        InvoiceParams, LightningBackend, LnEvent, Preimage,
     },
     protocol::{
         common_messages::{GetOffer, MakerToTakerMessage, Offer, TakerToMakerMessage},
@@ -68,10 +69,12 @@ const DEFAULT_LOCKTIME_HEADROOM: u16 = 48;
 /// Default swap-out refund locktime (maker's branch) in blocks.
 const DEFAULT_SWAP_OUT_LOCKTIME: u16 = 144;
 
-/// Extra blocks the first hop's refund gets over the second hop's in a
-/// routed swap. The hop we fund must stay locked until after the hop we
-/// claim from has resolved, or we could be refunded on one leg while still
-/// exposed on the other.
+/// Extra blocks the first hop's refund gets in a routed swap, over the later
+/// of the second hop's refund and the Lightning hold the first maker pays
+/// into (plus [`CLTV_SAFETY_MARGIN`]). The hop we fund must stay locked until
+/// after the hop we claim from has resolved, or we could be refunded on one
+/// leg while still exposed on the other; the margin also covers the first
+/// maker's wait for our funding to confirm and the hops between the makers.
 const ROUTED_HOP_TIMELOCK_MARGIN: u16 = 48;
 
 /// How long to listen for an early rejection from the first maker before
@@ -128,8 +131,9 @@ pub struct LnRoutedSwapParams {
     /// Second maker: receives Lightning and funds the taker's on-chain
     /// payout. `None` picks one from the offerbook.
     pub second_maker: Option<String>,
-    /// Refund locktime of the second hop, in blocks. The first hop gets
-    /// `ROUTED_HOP_TIMELOCK_MARGIN` more.
+    /// Refund locktime of the second hop, in blocks. The first hop's is
+    /// longer: it must also outlast the second maker's Lightning hold, which
+    /// itself outlasts this locktime.
     pub locktime: Option<u16>,
     /// Confirmations required on each HTLC funding output.
     pub min_confirmations: u32,
@@ -765,12 +769,17 @@ impl Taker {
         // Never pay an invoice we did not verify: it must commit to OUR
         // payment hash and the agreed amount, or the maker could settle
         // instantly without funding anything.
-        verify_invoice(
+        let verified = verify_invoice(
             &accept.invoice,
             &payment_hash,
             msat(total_with_fee(params.amount, accept.fee)?)?,
         )
         .map_err(|e| general(format!("maker invoice failed verification: {e}")))?;
+        // The hold must be wide enough for the maker to authorize our claim,
+        // and no wider, so our payment is not locked longer than the swap
+        // needs.
+        let cltv_bound = swap_out_route_cltv_bound(verified.min_final_cltv_expiry_delta, locktime)
+            .map_err(|e| general(format!("maker invoice hold window: {e}")))?;
 
         // A maker that commits to no authorization secret is offering the
         // construction where a late-confirming funding output stays
@@ -806,10 +815,12 @@ impl Taker {
 
         // Pay the hold invoice: the payment parks at the maker (it cannot
         // settle without our preimage) and prompts it to fund the HTLC.
-        // Keep the payment's worst-case resolution inside the on-chain
-        // window we are about to claim within, so a swap cannot straddle the
-        // HTLC's timelock.
-        let cltv_bound = (locktime as u32).saturating_sub(CLTV_SAFETY_MARGIN as u32);
+        //
+        // The hold deliberately outlives the HTLC's refund window, because
+        // the claim branch never expires and the maker must be able to
+        // settle after any claim we could make. That costs us only time: the
+        // maker can settle only with `P`, which only our own claim reveals,
+        // so a payment still held when the maker refunds fails back.
         ln.pay_invoice(&accept.invoice, None, Some(cltv_bound))
             .map_err(|e| general(format!("pay invoice: {e:?}")))?;
         conn.send(LightningTakerMessage::SwapOutPaid(LnSwapOutPaid {
@@ -1004,20 +1015,24 @@ impl Taker {
         // fee. Verified against the invoice we are about to hand over, since
         // maker 1 will check the same thing and reject a mismatch.
         let middle_amount = total_with_fee(params.amount, accept2.fee)?;
-        let cltv_delta = cltv_delta_blocks(
-            verify_invoice(&accept2.invoice, &payment_hash, msat(middle_amount)?)
-                .map_err(|e| general(format!("second maker's invoice failed verification: {e}")))?
-                .min_final_cltv_expiry_delta,
-        )?;
+        let raw_delta = verify_invoice(&accept2.invoice, &payment_hash, msat(middle_amount)?)
+            .map_err(|e| general(format!("second maker's invoice failed verification: {e}")))?
+            .min_final_cltv_expiry_delta;
+        // Same hold-window check as a direct swap-out: maker 2 must be able
+        // to authorize our claim, and must not hold maker 1's payment (and so
+        // our hop-1 refund) longer than the swap needs.
+        swap_out_route_cltv_bound(raw_delta, out_locktime)
+            .map_err(|e| general(format!("second maker's invoice hold window: {e}")))?;
+        let cltv_delta = cltv_delta_blocks(raw_delta)?;
 
         // The hop we fund must outlive the hop we claim from, and must also
-        // clear the Lightning claim window maker 1 is exposed to.
-        let in_locktime = out_locktime.saturating_add(ROUTED_HOP_TIMELOCK_MARGIN);
-        if in_locktime < cltv_delta.saturating_add(CLTV_SAFETY_MARGIN) {
-            return Err(general(format!(
-                "first hop locktime {in_locktime} too short for invoice cltv delta {cltv_delta}"
-            )));
-        }
+        // clear the Lightning hold maker 1 pays into. That hold outlasts hop
+        // 2's refund window (see `hold_cltv_delta`), so it, not hop 2's
+        // locktime, sets the floor. The routed-hop margin covers maker 1's
+        // wait for our funding to confirm and the hops between the makers.
+        let in_locktime = out_locktime
+            .max(cltv_delta.saturating_add(CLTV_SAFETY_MARGIN))
+            .saturating_add(ROUTED_HOP_TIMELOCK_MARGIN);
 
         // ---- Hop 1: hand maker 2's invoice to maker 1 ----
         let address1 =

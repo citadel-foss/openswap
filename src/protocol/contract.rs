@@ -297,8 +297,11 @@ pub(crate) fn create_contract_redeemscript(
 /// the swap amount.
 ///
 /// Requiring `S` moves that decision to the maker. It publishes `S` only once
-/// funding has confirmed and the remaining hold window still covers a claim,
-/// so late funding can no longer produce a claimable output. A maker that
+/// funding has confirmed and the hold outlasts the refund window, so late
+/// funding can no longer produce a claimable output. `S` does not bound the
+/// claim in time either: once published, the claim stays open until the
+/// maker's refund is final, which is why the hold is sized past that point
+/// (see `crate::lightning::swap_out::hold_cltv_delta`). A maker that
 /// never publishes `S` costs itself the funding fees and nothing else: the
 /// taker's Lightning payment simply fails back, and the maker refunds through
 /// the timelock branch.

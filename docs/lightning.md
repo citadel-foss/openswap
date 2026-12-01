@@ -235,7 +235,12 @@ Lightning swap state lives in your wallet file. A build without the `lightning` 
   and makers admit swap-outs again: a swap-out HTLC's claim branch now
   requires a maker authorization secret alongside the preimage, and the maker
   releases it only once the funding is confirmed on the active chain and the
-  held payment can still be settled. `swap_out_claim_without_authorization_is_rejected`
+  held payment will still be settleable after the latest claim the secret
+  allows. The claim branch never expires, so that is when the maker's refund
+  becomes final: the hold invoice's delta therefore scales with the swap's
+  locktime (about `locktime + 87` blocks), and swap-out locktimes above 774
+  are refused so the hold still fits a default route budget.
+  `swap_out_claim_without_authorization_is_rejected`
   executes the script on-chain, so bitcoind, not a unit test, is what rejects
   an unauthorized claim.
 - Swap-out needs a maker whose `ldk-server` can set a hold invoice's

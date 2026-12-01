@@ -34,7 +34,14 @@ use bitcoin::{
 };
 
 use crate::{
-    lightning::{swap::SwapHtlc, ChannelInfo, LightningBackend, LnEvent, PaymentOutcome, Preimage},
+    lightning::{
+        swap::SwapHtlc,
+        swap_out::{
+            hold_cltv_delta, CLAIM_CONF_BUDGET, FUNDING_CONF_BUDGET, MAX_SWAP_OUT_LOCKTIME,
+            POST_REFUND_SETTLE_WINDOW, REFUND_FINALITY_DEPTH, SETTLE_MARGIN,
+        },
+        ChannelInfo, LightningBackend, LnEvent, PaymentOutcome, Preimage,
+    },
     protocol::{
         common_messages::MakerToTakerMessage,
         features::check_pins,
@@ -87,54 +94,17 @@ const MIN_REMAINING_LOCKTIME: u32 = 24;
 /// would discard a sweep that could still land.
 const REFUND_GRACE_BLOCKS: u32 = 12;
 
-/// Blocks the swap-out maker keeps between the last moment the taker can
-/// claim on-chain and the deadline for settling the held Lightning payment.
-/// Covers spotting the preimage on-chain and getting the settlement through.
-const SETTLE_MARGIN: u32 = 6;
-
-/// Blocks allowed for the taker's claim to confirm once the authorization
-/// secret is released.
-///
-/// This is the maker's remaining exposure in a swap-out: after the secret is
-/// out the claim can be broadcast at any time, and the maker only learns the
-/// preimage when it confirms. The secret is withheld unless the held payment
-/// can still be settled this many blocks from now, plus [`SETTLE_MARGIN`].
-const CLAIM_CONF_BUDGET: u32 = 12;
-
-/// Blocks allowed for the maker's own HTLC funding to confirm.
-///
-/// The refund branch is CSV, so it opens `locktime` blocks after the funding
-/// *confirms*, not after we build it. Measuring the on-chain window from the
-/// current tip would understate it by however long confirmation takes, and
-/// the taker's claim stays valid for that whole time.
-///
-/// Like [`REFUND_MINING_BUDGET`], this is an assumed latency, not a
-/// guarantee: nothing fee-bumps the funding if it confirms later.
-const FUNDING_CONF_BUDGET: u32 = 24;
-
-/// The final CLTV delta a swap-out hold invoice must request.
-///
-/// Sums every wait between the taker paying and the maker settling: our
-/// funding confirming, the taker seeing it at the agreed depth, the claim
-/// confirming once authorized, and the settlement itself.
-fn hold_cltv_delta(min_confirmations: u32) -> u16 {
-    let blocks = FUNDING_CONF_BUDGET
-        .saturating_add(min_confirmations)
-        .saturating_add(CLAIM_CONF_BUDGET)
-        .saturating_add(SETTLE_MARGIN);
-    u16::try_from(blocks).unwrap_or(u16::MAX)
-}
-
-/// Confirmations the swap-out refund needs before the maker closes the swap.
-///
-/// Closing fails the held Lightning payment and deletes the record holding
-/// the only copy of the refund key, and neither can be undone. A shallower
-/// refund can still be reorged out, and the taker's hashlock claim, which
-/// never expires, can confirm in its place; with the payment already failed
-/// the maker would lose both sides. Six matches LDK's `ANTI_REORG_DELAY`.
-/// Swap-out admission leaves room for this depth before the payment's claim
-/// deadline, at which the node would fail the payment back itself.
-const REFUND_FINALITY_DEPTH: u32 = 6;
+// Swap-out timing (`CLAIM_CONF_BUDGET`, `SETTLE_MARGIN`,
+// `REFUND_FINALITY_DEPTH`, `hold_cltv_delta`, ...) is shared with the taker
+// and lives in `crate::lightning::swap_out`, next to the invariant it serves.
+//
+// `REFUND_FINALITY_DEPTH` is also the depth the swap-out refund needs before
+// the maker closes the swap. Closing fails the held Lightning payment and
+// deletes the record holding the only copy of the refund key, and neither
+// can be undone. A shallower refund can still be reorged out, and the
+// taker's hashlock claim, which never expires, can confirm in its place;
+// with the payment already failed the maker would lose both sides. The hold
+// is sized to stay settleable until that depth is reached.
 
 /// Assumed blocks for the swap-out refund to be mined once its CSV opens.
 ///
@@ -652,6 +622,15 @@ fn validate_terms<M: Maker>(
             super::handlers::MIN_CONTRACT_REACTION_TIME
         ));
     }
+    // A swap-out's hold scales with its locktime. Past this the hold plus a
+    // route's hops exceeds what a default node will pay, and the taker would
+    // only see an opaque routing failure after we had created the invoice.
+    if !swap_in && locktime > MAX_SWAP_OUT_LOCKTIME {
+        return Err(format!(
+            "swap-out locktime {locktime} exceeds {MAX_SWAP_OUT_LOCKTIME}: its hold invoice \
+             would not fit a payer's route budget"
+        ));
+    }
     // The peer picks this, and both extremes hurt us: zero would have us act
     // on an unconfirmed funding the peer can still double-spend, while a huge
     // value pins a connection thread and eats the refund window while we wait.
@@ -1152,17 +1131,17 @@ fn handle_swap_out_request<M: Maker>(
             amount_msat: Some(invoice_amount.to_sat() * 1000),
             description: format!("swap-out {}", req.swap_id),
             expiry_secs: SWAP_OUT_PAYMENT_DEADLINE.as_secs() as u32,
-            // Ask for a hold wide enough to actually run the swap. We settle
-            // only after reading `P` off the taker's claim, which cannot
-            // happen until our funding confirms, the taker sees it at the
-            // agreed depth, we authorize, and the claim itself confirms.
+            // We settle only after reading `P` off the taker's claim, and
+            // once authorized that claim can land at any moment until our
+            // refund is final, so the hold must outlast the refund window,
+            // not just a claim's confirmation. See `hold_cltv_delta`.
             //
-            // Derived from the very constants the admission and authorization
+            // Derived from the same constants the payment and authorization
             // checks use, so the window we request and the windows we demand
             // cannot drift apart. A backend that cannot honour it rejects the
             // request, which is the honest outcome: the alternative is an
-            // invoice whose hold expires before the swap can complete.
-            min_final_cltv_expiry_delta: Some(hold_cltv_delta(req.min_confirmations)),
+            // invoice whose hold expires while the claim branch is open.
+            min_final_cltv_expiry_delta: Some(hold_cltv_delta(req.locktime)),
         },
     ) {
         Ok(invoice) => invoice,
@@ -1289,9 +1268,11 @@ fn handle_swap_out_paid<M: Maker>(
     // worst-case window up front the way an unauthorized claim branch would
     // demand.
     //
-    // What we do refuse is a hold that cannot work at all: no room for the
-    // funding to reach the agreed depth, a claim to confirm, and a
-    // settlement on top.
+    // What we do refuse is a hold that cannot work at all. Authorization
+    // needs the hold to outlast the refund window, which opens `locktime`
+    // blocks after the funding confirms, and the funding cannot confirm
+    // before the next block. A deadline short of that would fail
+    // authorization for certain.
     let tip = maker.get_current_height()?;
     // Worst case: our funding takes the whole confirmation budget, so the
     // CSV clock starts that late and the taker can claim until then plus
@@ -1441,15 +1422,17 @@ fn handle_swap_out_paid<M: Maker>(
 /// 1. The funding must be confirmed on the **active chain**. A height from a
 ///    reorged-out block would let the maker authorize against a confirmation
 ///    that no longer exists.
-/// 2. The held payment must still be settleable after a claim confirms —
-///    `deadline >= tip + CLAIM_CONF_BUDGET + SETTLE_MARGIN`. Releasing the
-///    secret with less room is precisely the loss this construction exists to
-///    prevent.
+/// 2. The held payment must still be settleable after the **latest** claim
+///    the secret makes possible. The claim branch never expires, so once the
+///    secret is out the taker can wait for the held payment to fail back and
+///    claim afterwards, any time until our refund is final. That needs
+///    `deadline >= refund_opens + POST_REFUND_SETTLE_WINDOW`, with
+///    `refund_opens = confirmed_at + locktime`. Comparing the deadline only
+///    with the tip is not enough: a taker need not claim promptly.
 ///
-/// Also refused once the maker's own refund branch is close to opening: with
-/// the secret out and the refund open, both sides could spend the output, and
-/// a maker that lost that race would have paid out on-chain with no preimage
-/// to settle its payment.
+/// Also refused once the refund branch is close to opening. An honest claim
+/// broadcast then would race our refund with `P` already in the mempool, and
+/// a taker that lost the race would have revealed `P` for nothing.
 ///
 /// Idempotent: a reconnecting taker gets the same secret back. Re-publishing
 /// a secret the taker already has costs nothing, whereas refusing would
@@ -1507,19 +1490,6 @@ fn handle_swap_out_auth_request<M: Maker>(
     };
 
     let tip = maker.get_current_height()?;
-    let settle_by = tip
-        .saturating_add(CLAIM_CONF_BUDGET)
-        .saturating_add(SETTLE_MARGIN);
-    if deadline < settle_by {
-        return Ok(reject(
-            swap_id,
-            format!(
-                "refusing to authorize: the held payment must be settled by {deadline}, but a \
-                 claim released now could not be settled before {settle_by} (tip {tip} + \
-                 {CLAIM_CONF_BUDGET} claim budget + {SETTLE_MARGIN} margin)"
-            ),
-        ));
-    }
     let refund_opens = confirmed_at.saturating_add(swap.locktime as u32);
     if refund_opens <= tip.saturating_add(CLAIM_CONF_BUDGET) {
         return Ok(reject(
@@ -1529,6 +1499,23 @@ fn handle_swap_out_auth_request<M: Maker>(
                  confirmed at {confirmed_at} + {} locktime), which a claim released now \
                  could not reliably beat",
                 swap.locktime
+            ),
+        ));
+    }
+    // The last moment a claim enabled by this secret can confirm is when our
+    // refund becomes final; the held payment must outlive that. With
+    // `refund_opens > tip + CLAIM_CONF_BUDGET` above, this also implies a
+    // claim made right now can be settled.
+    let settle_by = refund_opens.saturating_add(POST_REFUND_SETTLE_WINDOW);
+    if deadline < settle_by {
+        return Ok(reject(
+            swap_id,
+            format!(
+                "refusing to authorize: the held payment must be settled by {deadline}, but a \
+                 claim stays possible until our refund is final, so settlement could be \
+                 needed as late as {settle_by} (refund opens {refund_opens} + \
+                 {CLAIM_CONF_BUDGET} confirmation budget + {REFUND_FINALITY_DEPTH} finality + \
+                 {SETTLE_MARGIN} margin)"
             ),
         ));
     }

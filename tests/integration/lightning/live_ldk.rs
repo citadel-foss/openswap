@@ -61,10 +61,9 @@ const SIDECAR_FUNDING: Amount = Amount::from_sat(5_000_000);
 /// What the taker receives on-chain from the second maker.
 const SWAP_AMOUNT: Amount = Amount::from_sat(40_000);
 
-/// Second hop's refund locktime. The first hop gets
-/// `ROUTED_HOP_TIMELOCK_MARGIN` more, and that total has to clear the hold
-/// invoice's final CLTV delta plus the taker's safety margin — with the
-/// maker's 43-block hold and LDK's +3, 60 leaves 108 against a required 58.
+/// Second hop's refund locktime. The second maker's hold scales with it
+/// (`hold_cltv_delta(60)` = 147, encoded as 150 by LDK), and the taker sets
+/// the first hop's locktime past that hold rather than past this value.
 const LOCKTIME: u16 = 60;
 
 #[world_test(
@@ -146,20 +145,18 @@ fn lightning_routed_swap_against_live_ldk_servers(world: &mut World) {
 
     // Slow the chain down for the rest of the test.
     //
-    // The maker's hold window is 43 blocks at one confirmation, and
-    // authorizing a claim needs `CLAIM_CONF_BUDGET + SETTLE_MARGIN` (18) of
-    // that still ahead of the tip — so only 25 blocks may pass between the
-    // hold payment arriving and the taker asking for authorization. The
-    // framework mines 5 blocks every 3 seconds, which turns those 25 blocks
-    // into about 15 seconds of wall-clock, and under parallel load the swap
+    // The maker authorizes a claim only if its funding confirmed within
+    // `FUNDING_CONF_BUDGET` (24) blocks of the held payment arriving, and
+    // while the refund branch is still more than `CLAIM_CONF_BUDGET` blocks
+    // away. The framework mines 5 blocks every 3 seconds, which turns those
+    // budgets into seconds of wall-clock, and under parallel load the swap
     // does not always get there in time. The maker then refuses to authorize,
     // correctly: its own protection, triggered by a chain running roughly a
-    // thousand times faster than the one the window is sized for. On mainnet
-    // 25 blocks is about four hours.
+    // thousand times faster than the one the budgets are sized for.
     //
     // Blocks still have to come, since each hop's funding needs a
     // confirmation before the swap moves on, so this replaces the burst with
-    // one block every two seconds — ~50 seconds of headroom instead of 15.
+    // one block every two seconds.
     framework.set_block_gen_paused(true);
     let slow_mining = Arc::new(AtomicBool::new(true));
     let slow_miner = {
