@@ -104,26 +104,19 @@ impl Wallet {
         swap_id: Option<&str>,
         limit: Option<usize>,
     ) -> Result<String, WalletError> {
-        if !path.exists() {
-            return Err(WalletError::General(format!("no wallet file at {path:?}")));
-        }
-        if password.is_empty() {
-            return Err(WalletError::WrongPassword);
-        }
-        let loaded = WalletStore::read_without_upgrade(path, Some(password.to_string())).map_err(
-            |e| match e {
-                WalletError::Security(SecurityError::Decryption) => WalletError::WrongPassword,
-                e => e,
-            },
-        )?;
-        let Some((store, _)) = loaded else {
-            return Err(WalletError::General(
-                "this wallet file is from an older version and needs its one-time upgrade \
-                 first; run another command, such as get-balances, to upgrade it"
-                    .to_string(),
-            ));
-        };
+        let store = read_store_offline(path, password)?;
         list_json(&store.reports, swap_id, limit)
+    }
+
+    /// The taker's Lightning recovery records, read from a wallet file that
+    /// is not open, on the same terms as [`Self::swap_list_json_from_file`]:
+    /// no write, no lock, no backend, and so no recovery of any kind.
+    #[cfg(feature = "lightning")]
+    pub fn ln_pending_swaps_from_file(
+        path: &Path,
+        password: Zeroizing<String>,
+    ) -> Result<std::collections::HashMap<String, super::LnPendingSwap>, WalletError> {
+        Ok(read_store_offline(path, password)?.ln_pending_swaps)
     }
 
     /// The deniability proofs in the saved file, so a test sees only what
@@ -855,6 +848,35 @@ fn unreadable_for(stored: &StoredReports, swap_id: &str) -> usize {
 
 /// The reports of `swap_id` over `stored`, without proofs. Reports for the id
 /// that this build can't read are counted under `unreadable_reports`.
+/// Reads a wallet file without opening the wallet: it never writes, takes no
+/// lock and needs no backend. A file that still needs its one-time upgrade
+/// is refused, since reading it would rewrite it.
+fn read_store_offline(
+    path: &Path,
+    password: Zeroizing<String>,
+) -> Result<WalletStore, WalletError> {
+    if !path.exists() {
+        return Err(WalletError::General(format!("no wallet file at {path:?}")));
+    }
+    if password.is_empty() {
+        return Err(WalletError::WrongPassword);
+    }
+    let loaded = WalletStore::read_without_upgrade(path, Some(password.to_string())).map_err(
+        |e| match e {
+            WalletError::Security(SecurityError::Decryption) => WalletError::WrongPassword,
+            e => e,
+        },
+    )?;
+    let Some((store, _)) = loaded else {
+        return Err(WalletError::General(
+            "this wallet file is from an older version and needs its one-time upgrade \
+             first; run another command, such as get-balances, to upgrade it"
+                .to_string(),
+        ));
+    };
+    Ok(store)
+}
+
 fn detail_of(stored: &StoredReports, swap_id: &str) -> Option<serde_json::Value> {
     /// The reports that `matches`, as JSON rows without their deniability proof.
     fn rows<T: Serialize>(reports: Vec<T>, matches: impl Fn(&T) -> bool) -> Vec<serde_json::Value> {
@@ -1727,6 +1749,44 @@ mod tests {
         let missing = dir.path().join("nothing");
         let error = Wallet::swap_list_json_from_file(&missing, password(), None, None);
         assert!(error.unwrap_err().to_string().contains("no wallet file"));
+    }
+
+    #[test]
+    #[cfg(feature = "lightning")]
+    /// The Lightning recovery records read by path match the open wallet's,
+    /// and reading them writes nothing: `taker ln-swaps` relies on this to
+    /// list without starting a taker, whose startup recovery can broadcast.
+    fn lightning_records_from_a_file_change_nothing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.cbor");
+        let mut wallet = wallet_with_history(&path);
+        wallet.store.ln_pending_swaps.insert(
+            "ln-swap".into(),
+            super::super::LnPendingSwap {
+                is_swap_in: false,
+                preimage: Some([8; 32]),
+                redeemscript: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+                locktime: 144,
+                privkey: bitcoin::secp256k1::SecretKey::from_slice(&[9; 32]).unwrap(),
+                outpoint: None,
+                value: None,
+                auth_secret: Some([7; 32]),
+            },
+        );
+        wallet.save_to_disk().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let password = || Zeroizing::new("test-password".to_string());
+
+        assert_eq!(
+            Wallet::ln_pending_swaps_from_file(&path, password()).unwrap(),
+            wallet.store.ln_pending_swaps
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(matches!(
+            Wallet::ln_pending_swaps_from_file(&path, Zeroizing::new("wrong".to_string())),
+            Err(WalletError::WrongPassword)
+        ));
     }
 
     #[test]
