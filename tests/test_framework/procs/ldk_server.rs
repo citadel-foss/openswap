@@ -378,7 +378,16 @@ pub(crate) fn open_live_channel(
         announce_channel: false,
     };
     from.open_channel(request).expect("opening a live channel");
+    wait_for_usable_channel(bitcoind, from, &peer.node_id);
+}
 
+/// Mines until `from` can route over a channel to `peer`, after the open was
+/// requested by whatever means: the backend directly, or `maker-cli`.
+pub(crate) fn wait_for_usable_channel(
+    bitcoind: &BitcoinD,
+    from: &dyn LightningBackend,
+    peer: &bitcoin::secp256k1::PublicKey,
+) {
     // The funding transaction has to confirm before either side will route,
     // and the framework's miner is paused in some tests, so mine explicitly.
     generate_blocks(bitcoind, CHANNEL_CONFIRMATIONS);
@@ -388,14 +397,14 @@ pub(crate) fn open_live_channel(
             .list_channels()
             .expect("listing channels")
             .iter()
-            .any(|c| c.counterparty == peer.node_id && c.is_usable);
+            .any(|c| c.counterparty == *peer && c.is_usable);
         if usable {
             return;
         }
         assert!(
             Instant::now() < deadline,
             "channel to {} did not become usable within {:?}",
-            peer.node_id,
+            peer,
             CHANNEL_TIMEOUT
         );
         generate_blocks(bitcoind, 1);

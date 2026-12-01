@@ -411,14 +411,24 @@ fn maker_lightning_commands_report_a_live_node(world: &mut World) {
         }
         other => panic!("expected a channel list, got {:?}", other),
     }
-    open_live_channel(
-        bitcoind,
-        ln.as_ref(),
-        peer_ln.as_ref(),
-        peer.ln_address(),
-        CHANNEL_CAPACITY,
-        None,
-    );
+    // ---- ln-open-channel ----
+    // Opened through the RPC, not the backend: a handler that refused every
+    // open would otherwise pass, since the only other open test is the
+    // no-backend one, which accepts any Lightning error.
+    let peer_id = peer_ln.node_info().unwrap().node_id;
+    match call(RpcMsgReq::LnOpenChannel {
+        node_id: peer_id.to_string(),
+        address: peer.ln_address().to_string(),
+        amount: CHANNEL_CAPACITY.to_sat(),
+        push_msat: None,
+        announce: false,
+    }) {
+        RpcMsgResp::LnOpenChannelResp(id) => {
+            assert!(!id.is_empty(), "the open must name its channel")
+        }
+        other => panic!("expected the channel to open, got {:?}", other),
+    }
+    wait_for_usable_channel(bitcoind, ln.as_ref(), &peer_id);
     let channels = match call(RpcMsgReq::LnChannels) {
         RpcMsgResp::LnChannelsResp(channels) => channels,
         other => panic!("expected a channel list, got {:?}", other),
@@ -433,7 +443,7 @@ fn maker_lightning_commands_report_a_live_node(world: &mut World) {
     );
     assert_eq!(channel.capacity_sat, CHANNEL_CAPACITY.to_sat());
     assert!(channel.is_outbound, "this node funded the channel");
-    assert!(channel.is_usable, "open_live_channel waits for usable");
+    assert!(channel.is_usable, "wait_for_usable_channel waits for usable");
     // The funder holds the outbound capacity, which is what bounds this
     // maker's swap-ins. Reporting the two the wrong way round would point an
     // operator at the wrong direction, which is the whole use of this list.
