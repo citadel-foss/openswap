@@ -28,6 +28,7 @@ openswap lightning::ldk_server::tests::converts_empty_envelope_and_unknown_state
 openswap lightning::ldk_server::tests::converts_ldk_error_to_api_error
 openswap lightning::ldk_server::tests::converts_payment_claimable_event
 openswap lightning::ldk_server::tests::converts_payment_successful_event_with_preimage
+openswap lightning::ldk_server::tests::hold_invoices_below_the_requested_delta_are_refused
 openswap lightning::ldk_server::tests::parses_hashes_and_preimages
 openswap lightning::ldk_server::tests::payment_fields_from_malformed_payment_degrade_gracefully
 openswap lightning::ldk_server::tests::payment_outcome_trusts_only_outbound_records
@@ -533,6 +534,7 @@ openswap wallet::blockchain::electrum::tests::spend_check_finds_a_spend_mined_wi
 openswap wallet::blockchain::electrum::tests::spend_check_finds_the_spend_past_an_unfetchable_tx
 openswap wallet::blockchain::electrum::tests::spend_check_ignores_unfetchable_txs_that_cannot_spend
 openswap wallet::blockchain::electrum::tests::terminal_errors_are_not_retried
+openswap wallet::blockchain::electrum::tests::tx_block_height_drops_a_reorged_block_inside_the_cache_window
 openswap wallet::blockchain::electrum::tests::unreachable_error_names_the_attempt_count
 openswap wallet::blockchain::electrum::tests::unreachable_keeps_root_cause
 openswap wallet::blockchain::electrum::tests::unspent_height_minus_one_deserializes_as_unconfirmed
