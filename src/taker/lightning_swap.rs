@@ -278,6 +278,33 @@ fn cltv_delta_blocks(delta: u64) -> Result<u16, TakerError> {
     Ok(delta as u16)
 }
 
+/// One status per recovery record, sorted by swap id.
+fn ln_swap_statuses(
+    records: &std::collections::HashMap<String, LnPendingSwap>,
+) -> Vec<LnSwapStatus> {
+    let mut swaps: Vec<_> = records
+        .iter()
+        .map(|(swap_id, record)| LnSwapStatus {
+            swap_id: swap_id.clone(),
+            direction: if record.is_swap_in {
+                "swap-in".to_string()
+            } else {
+                "swap-out".to_string()
+            },
+            locktime: record.locktime,
+            funding_outpoint: record.outpoint.map(|outpoint| outpoint.to_string()),
+            value_sat: record.value.map(|value| value.to_sat()),
+            // The secrets themselves stay in the wallet; what a caller
+            // needs is whether recovery can act, and on which branch.
+            holds_preimage: record.preimage.is_some(),
+            claim_authorized: record.auth_secret.is_some(),
+        })
+        .collect();
+    // A HashMap iterates arbitrarily; sort so repeated calls agree.
+    swaps.sort_by(|a, b| a.swap_id.cmp(&b.swap_id));
+    swaps
+}
+
 fn general(msg: impl Into<String>) -> TakerError {
     TakerError::General(msg.into())
 }
@@ -1270,30 +1297,24 @@ impl Taker {
     /// forgetting each record — so it cannot answer "what is outstanding?"
     /// without also changing the answer. This can.
     pub fn list_lightning_swaps(&self) -> Result<Vec<LnSwapStatus>, TakerError> {
-        let wallet = self.read_wallet()?;
-        let mut swaps: Vec<_> = wallet
-            .store
-            .ln_pending_swaps
-            .iter()
-            .map(|(swap_id, record)| LnSwapStatus {
-                swap_id: swap_id.clone(),
-                direction: if record.is_swap_in {
-                    "swap-in".to_string()
-                } else {
-                    "swap-out".to_string()
-                },
-                locktime: record.locktime,
-                funding_outpoint: record.outpoint.map(|outpoint| outpoint.to_string()),
-                value_sat: record.value.map(|value| value.to_sat()),
-                // The secrets themselves stay in the wallet; what a caller
-                // needs is whether recovery can act, and on which branch.
-                holds_preimage: record.preimage.is_some(),
-                claim_authorized: record.auth_secret.is_some(),
-            })
-            .collect();
-        // A HashMap iterates arbitrarily; sort so repeated calls agree.
-        swaps.sort_by(|a, b| a.swap_id.cmp(&b.swap_id));
-        Ok(swaps)
+        Ok(ln_swap_statuses(
+            &self.read_wallet()?.store.ln_pending_swaps,
+        ))
+    }
+
+    /// [`Taker::list_lightning_swaps`] read straight from the wallet file,
+    /// without starting a taker.
+    ///
+    /// Starting one runs coinswap recovery, which can broadcast claims and
+    /// refunds; a listing must not. The file is read without upgrading it,
+    /// so nothing is written either.
+    pub fn list_lightning_swaps_from_file(
+        path: &std::path::Path,
+        password: zeroize::Zeroizing<String>,
+    ) -> Result<Vec<LnSwapStatus>, TakerError> {
+        Ok(ln_swap_statuses(
+            &crate::wallet::Wallet::ln_pending_swaps_from_file(path, password)?,
+        ))
     }
 
     /// Resolves persisted Lightning swap records: claims with the preimage
