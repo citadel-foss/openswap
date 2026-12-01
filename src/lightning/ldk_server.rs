@@ -379,6 +379,9 @@ impl LightningBackend for LdkServerBackend {
             payment_hash: payment_hash.to_string(),
         };
         let response = self.call(self.client.bolt11_receive_for_hash(request))?;
+        if let Some(requested) = params.min_final_cltv_expiry_delta {
+            check_encoded_delta(&response.invoice, requested)?;
+        }
         Ok(Bolt11Invoice {
             invoice: response.invoice,
             payment_hash,
@@ -452,6 +455,25 @@ fn parse_preimage(hex: &str) -> Result<Preimage, LightningError> {
     <[u8; 32]>::from_hex(hex)
         .map(Preimage)
         .map_err(|e| LightningError::InvalidResponse(format!("invalid preimage '{hex}': {e}")))
+}
+
+/// Refuses a hold invoice whose encoded final CLTV delta is below what was
+/// requested. A sidecar that ignores the field (stock ldk-server does)
+/// still answers with an invoice, and `InvoiceParams` promises such a
+/// backend rejects the request: handing that invoice on would only fail
+/// the swap later, with a less useful message.
+fn check_encoded_delta(invoice: &str, requested: u16) -> Result<(), LightningError> {
+    let parsed: lightning_invoice::Bolt11Invoice = invoice
+        .parse()
+        .map_err(|e| LightningError::InvalidInvoice(format!("{e:?}")))?;
+    let encoded = parsed.min_final_cltv_expiry_delta();
+    if encoded < u64::from(requested) {
+        return Err(LightningError::InvalidResponse(format!(
+            "hold invoice encodes a final CLTV delta of {encoded}, below the {requested} \
+             requested; the sidecar does not honour min_final_cltv_expiry_delta"
+        )));
+    }
+    Ok(())
 }
 
 fn invoice_description(description: String) -> proto_types::Bolt11InvoiceDescription {
@@ -908,5 +930,40 @@ mod tests {
         let preimage = Preimage([1u8; 32]);
         assert_eq!(parse_preimage(&preimage.to_hex()).unwrap(), preimage);
         assert!(parse_preimage("deadbeef").is_err());
+    }
+
+    /// A sidecar that ignores the requested delta encodes its own default
+    /// (42 in LDK 0.2); that must be refused, not handed on.
+    #[test]
+    fn hold_invoices_below_the_requested_delta_are_refused() {
+        use crate::lightning::{InvoiceParams, LightningBackend, MockLightningBackend};
+        let node = MockLightningBackend::new();
+        let invoice = |n: u8, delta: Option<u16>| {
+            node.create_hold_invoice(
+                bitcoin::hashes::sha256::Hash::hash(&[n]),
+                InvoiceParams {
+                    amount_msat: Some(1_000),
+                    min_final_cltv_expiry_delta: delta,
+                    ..InvoiceParams::default()
+                },
+            )
+            .unwrap()
+            .invoice
+        };
+        // As a sidecar ignoring the field would answer.
+        let ignored = invoice(1, None);
+        assert!(matches!(
+            check_encoded_delta(&ignored, 231),
+            Err(LightningError::InvalidResponse(_))
+        ));
+        // Honoured: LDK encodes the request plus 3.
+        let honoured = invoice(2, Some(231));
+        assert!(check_encoded_delta(&honoured, 231).is_ok());
+        assert!(check_encoded_delta(&honoured, 234).is_ok());
+        assert!(check_encoded_delta(&honoured, 235).is_err());
+        assert!(matches!(
+            check_encoded_delta("not an invoice", 231),
+            Err(LightningError::InvalidInvoice(_))
+        ));
     }
 }
