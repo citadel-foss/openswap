@@ -846,8 +846,9 @@ pub trait Maker: Send + Sync {
     }
 
     /// Releases a hold taken by [`Maker::hold_for_replacement`]. `replaced`
-    /// is a held output whose transaction was replaced: it leaves the wallet
-    /// in the same step, so no swap reads it as free. With `retire`, the
+    /// is an output whose transaction was replaced, held under `key` or by a
+    /// swap, which keeps its reservation: it leaves the wallet in the same
+    /// step, so no swap reads it as free. With `retire`, the
     /// replacement was accepted, so the output stays out across syncs while a
     /// listing shows it unconfirmed.
     #[cfg(feature = "lightning")]

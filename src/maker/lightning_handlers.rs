@@ -1198,23 +1198,19 @@ fn watchdog_finish_sweep<M: Maker>(
             // A sweep with a new txid leaves whatever builds on the recorded
             // sweep's output spending nothing: a swap holding it to fund, or
             // funding a swap committed to. That sweep is sent instead when it
-            // still replaces the refund; when it cannot, the HTLC comes first.
+            // still replaces the refund; when it cannot, the HTLC comes first,
+            // and the output leaves the wallet while the swap keeps its hold.
             let mut hold = ReplacementHold::new(maker, swap_id);
             let recorded = build(built_at)?.compute_txid();
-            let replaced = match &outbid {
-                Some((sweep, _)) if sweep.compute_txid() != recorded => {
-                    let held = hold.take(&OutPoint::new(recorded, 0));
-                    if !held {
-                        if let Some(kept) =
-                            bid(built_at)?.filter(|(tx, _)| tx.compute_txid() == recorded)
-                        {
-                            outbid = Some(kept);
-                        }
+            if let Some((sweep, _)) = &outbid {
+                let output = OutPoint::new(recorded, 0);
+                if sweep.compute_txid() != recorded && !hold.take(&output) {
+                    match bid(built_at)?.filter(|(tx, _)| tx.compute_txid() == recorded) {
+                        Some(kept) => outbid = Some(kept),
+                        None => hold.displace(&output),
                     }
-                    held
                 }
-                _ => false,
-            };
+            }
             let Some((sweep, rate)) = outbid else {
                 log::warn!(
                     "Swap-in {swap_id}: the HTLC cannot pay enough to replace the taker's \
@@ -1223,7 +1219,12 @@ fn watchdog_finish_sweep<M: Maker>(
                 );
                 return Ok(());
             };
-            if family_known && rate > built_at {
+            // A sweep other than the recorded one has its rate recorded, a
+            // lower one too, as when the market rate would leave dust, so a
+            // rebuild after an eviction gives the sweep whose output the
+            // wallet reads in.
+            let new_sweep = sweep.compute_txid() != recorded;
+            if family_known && new_sweep {
                 let mut next = swap.clone();
                 next.sweep_feerate = Some(rate);
                 if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)? {
@@ -1238,7 +1239,7 @@ fn watchdog_finish_sweep<M: Maker>(
             if let Err(e) = &sent {
                 log::warn!("Swap-in {swap_id}: sweep did not replace the taker's refund: {e:?}")
             }
-            if replaced {
+            if new_sweep {
                 settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
             } else if sent.is_ok() {
                 read_new_output_in(maker.as_ref(), swap_id);
@@ -1246,7 +1247,7 @@ fn watchdog_finish_sweep<M: Maker>(
             // A bid on a family it could not read is recorded once the node
             // took it: it is then the pending sweep, and a rebuild after an
             // eviction must give the same transaction.
-            if sent.is_ok() && !family_known && rate > built_at {
+            if sent.is_ok() && !family_known && new_sweep {
                 let mut next = swap.clone();
                 next.sweep_feerate = Some(rate);
                 maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)?;
@@ -2369,7 +2370,9 @@ fn rate_paid(tx: &bitcoin::Transaction, value: Amount, rate: f64) -> f64 {
 struct ReplacementHold<'a, M: Maker> {
     maker: &'a Arc<M>,
     key: String,
-    held: Option<OutPoint>,
+    /// The output that leaves the wallet once the spend is replaced: held
+    /// under `key`, or displaced while a swap holds it.
+    output: Option<OutPoint>,
 }
 
 impl<'a, M: Maker> ReplacementHold<'a, M> {
@@ -2377,7 +2380,7 @@ impl<'a, M: Maker> ReplacementHold<'a, M> {
         Self {
             maker,
             key: format!("ln-replace:{swap_id}"),
-            held: None,
+            output: None,
         }
     }
 
@@ -2388,16 +2391,23 @@ impl<'a, M: Maker> ReplacementHold<'a, M> {
             .hold_for_replacement(&self.key, output)
             .unwrap_or(false);
         if held {
-            self.held = Some(*output);
+            self.output = Some(*output);
         }
         held
+    }
+
+    /// Marks `output`, which a swap holds, to leave the wallet once the
+    /// spend that created it is replaced, as a held output does. The swap
+    /// keeps its reservation.
+    fn displace(&mut self, output: &OutPoint) {
+        self.output = Some(*output);
     }
 
     /// Releases the hold once the spend that created the output was
     /// replaced, taking the output out of the wallet in the same step, and
     /// keeping it out across syncs once the replacement was `accepted`.
     fn release_replaced(mut self, accepted: bool) {
-        if let Some(output) = self.held.take() {
+        if let Some(output) = self.output.take() {
             self.maker
                 .release_replacement_hold(&self.key, Some(&output), accepted);
         }
@@ -2406,7 +2416,7 @@ impl<'a, M: Maker> ReplacementHold<'a, M> {
 
 impl<M: Maker> Drop for ReplacementHold<'_, M> {
     fn drop(&mut self) {
-        if self.held.take().is_some() {
+        if self.output.take().is_some() {
             self.maker.release_replacement_hold(&self.key, None, false);
         }
     }

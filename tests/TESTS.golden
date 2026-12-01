@@ -787,6 +787,7 @@ openswap::integration lightning::e2e::lightning_swap_out_records_the_claim_it_se
 openswap::integration lightning::e2e::lightning_swap_out_recovery_claims_at_the_market_rate
 openswap::integration lightning::e2e::lightning_swap_out_recovery_outbids_the_makers_pending_refund
 openswap::integration lightning::e2e::lightning_swap_out_refuses_blocklisted_funding
+openswap::integration lightning::maker_restart::a_sweep_below_its_recorded_rate_is_recorded
 openswap::integration lightning::maker_restart::a_taker_refund_is_outbid_by_the_sweep_a_swap_holds
 openswap::integration lightning::maker_restart::conditional_paid_store_refuses_stale_copy
 openswap::integration lightning::maker_restart::forged_swap_in_funding_keeps_accepted_swap

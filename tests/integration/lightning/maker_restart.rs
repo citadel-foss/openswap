@@ -1270,6 +1270,56 @@ fn a_taker_refund_is_outbid_by_the_sweep_a_swap_holds(
     maker.watch_service.shutdown();
 }
 
+/// When the market rate would leave the HTLC dust, the sweep replaces the
+/// taker's refund at the least rate that does, below the rate it was
+/// recorded at. That rate is recorded too, so a rebuild after an eviction
+/// gives the sweep whose output the wallet read in.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn a_sweep_below_its_recorded_rate_is_recorded(world: &mut World, ln: Arc<MockLightningBackend>) {
+    let _ = &ln;
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    pause_block_generation(&framework);
+    let market = SpendFeerate::set(SPEND_FEE_RATE_FLOOR);
+
+    let preimage = Preimage([0xb9; 32]);
+    let id = preimage.payment_hash().to_string();
+    let (swap, funding) = swept_past_its_refund_window(bitcoind, &maker, &preimage);
+    let value = swap.amount + swap.fee;
+    let mut swept = maker.get_ln_swap(&id).unwrap().unwrap();
+    swept.sweep_feerate = Some(40.0);
+    maker.store_ln_swap(&id, swept).unwrap();
+    let refund = broadcast_taker_refund(bitcoind, &swap, funding);
+    let refund_vsize = bitcoind.client.get_mempool_entry(&refund).unwrap().vsize;
+    let rate = (300.0 / refund_vsize as f64 + 1.0).max(3.0);
+    let fee = Amount::from_sat((rate * 150.0).ceil() as u64);
+
+    // 300 sat/vB over 150 vB would take all of the 40,500 sat HTLC.
+    market.set_rate(300.0);
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        fee,
+        "the sweep must replace the refund at the least rate that does"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(rate),
+        "a rate below the recorded one must be recorded too"
+    );
+
+    framework.set_block_gen_paused(false);
+    maker.shutdown.store(true, Relaxed);
+    maker.watch_service.shutdown();
+}
+
 /// The taker's refund can spread over many outputs, each to its own
 /// address, so reading what spends from it touches as many scripts. The
 /// sweep still replaces it and a child of one of its outputs, on Core and on
