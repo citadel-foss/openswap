@@ -30,7 +30,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use super::{storage::Requires, Destination, WalletError};
+use super::{
+    spend::{Change, SpendTarget},
+    storage::Requires,
+    WalletError,
+};
 
 // To (strongly) disincentivize Sybil behavior, the value assessment of the bond
 // is based on the (time value of the bond)^x here x is the bond_value_exponent,
@@ -844,25 +848,47 @@ impl Wallet {
         feerate: f64,
         change_address_type: AddressType,
     ) -> Result<(u32, Txid), WalletError> {
-        self.create_fidelity_replacing(
+        self.create_bond(
             amount,
             locktime,
             maker_address,
             feerate,
-            change_address_type,
+            Change::New(change_address_type),
             &[],
         )
     }
 
     /// [`Self::create_fidelity`] spending every coin in `conflicts`, which
-    /// [`Self::plan_bond_replacement`] picks from the bonds it replaces.
+    /// [`Self::plan_bond_replacement`] picks from the bonds it replaces, with
+    /// its change paid to `change`. A caller retrying until the backend takes
+    /// a bond passes the same address each time, so refused attempts don't
+    /// use up internal addresses past the restore gap.
     pub fn create_fidelity_replacing(
         &mut self,
         amount: Amount,
         locktime: LockTime,
         maker_address: Option<&str>,
         feerate: f64,
-        change_address_type: AddressType,
+        change: &Address,
+        conflicts: &[OutPoint],
+    ) -> Result<(u32, Txid), WalletError> {
+        self.create_bond(
+            amount,
+            locktime,
+            maker_address,
+            feerate,
+            Change::To(change.clone()),
+            conflicts,
+        )
+    }
+
+    fn create_bond(
+        &mut self,
+        amount: Amount,
+        locktime: LockTime,
+        maker_address: Option<&str>,
+        feerate: f64,
+        change: Change,
         conflicts: &[OutPoint],
     ) -> Result<(u32, Txid), WalletError> {
         let (index, fidelity_addr, fidelity_pubkey) = self.get_next_fidelity_address(locktime)?;
@@ -883,13 +909,13 @@ impl Wallet {
             None => None,
         };
 
-        let destination = Destination::Multi {
+        let target = SpendTarget::Multi {
             outputs,
             op_return_data,
-            change_address_type,
+            change,
         };
 
-        let tx = self.spend_coins(&coins, destination, feerate)?;
+        let tx = self.spend_coins_to(&coins, target, feerate)?;
 
         let bond = FidelityBond {
             outpoint: OutPoint::new(tx.compute_txid(), 0),

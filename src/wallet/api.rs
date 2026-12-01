@@ -8713,6 +8713,63 @@ mod mempool_deferral_tests {
         assert!(on_disk.is_empty());
     }
 
+    /// Retrying a refused bond with the same change address uses up no
+    /// internal address, so a maker stuck below the relay fee never pushes its
+    /// later change past the restore gap.
+    #[test]
+    fn a_refused_bond_retried_with_one_change_address_keeps_the_internal_index() {
+        let chain = StubChain::with(&[]);
+        chain.lock().unwrap().reject_broadcast = true;
+        let url = start_electrum_stub(chain);
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = stub_wallet(&temp_dir.path().join("wallet.cbor"), electrum(&url));
+        let coin = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+        let entry = ListUnspentResultEntry {
+            txid: coin.txid,
+            vout: 0,
+            address: None,
+            label: None,
+            redeem_script: None,
+            witness_script: None,
+            script_pub_key: ScriptBuf::new(),
+            amount: Amount::from_sat(200_000),
+            confirmations: 1,
+            spendable: true,
+            solvable: true,
+            descriptor: None,
+            safe: true,
+        };
+        let spend = UTXOSpendInfo::SeedCoin {
+            path: "m/0/1".to_string(),
+            input_value: entry.amount,
+            address_type: AddressType::P2WPKH,
+        };
+        wallet.store.utxo_cache.insert(coin, (entry, spend));
+
+        let change = wallet
+            .get_next_internal_addresses(1, AddressType::P2TR)
+            .unwrap()
+            .remove(0);
+        let index = wallet.store.internal_index;
+        for _ in 0..3 {
+            let result = wallet.create_fidelity_replacing(
+                Amount::from_sat(100_000),
+                LockTime::from_height(700).unwrap(),
+                None,
+                2.0,
+                &change,
+                &[],
+            );
+            assert!(
+                matches!(result, Err(WalletError::Electrum(_))),
+                "{:?}",
+                result
+            );
+            assert!(wallet.store.fidelity_bond.is_empty());
+        }
+        assert_eq!(wallet.store.internal_index, index);
+    }
+
     /// A refused bond kept because its lookup failed must not hold a restart
     /// forever: resending the stored tx is refused again, and that refusal is
     /// reported as final so startup skips the bond instead of waiting on it.

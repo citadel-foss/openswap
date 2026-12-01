@@ -1399,11 +1399,15 @@ impl MakerServer {
 
     /// Setup fidelity bond for this maker.
     pub fn setup_fidelity_bond(&self, maker_address: &str) -> Result<FidelityProof, MakerError> {
-        // One deposit address for the whole setup, across every pass, so a
-        // pass that starts over doesn't burn and watch a new one.
+        // One deposit and one change address for the whole setup, across
+        // every pass, so a pass that starts over doesn't burn and watch new
+        // ones.
         let mut deposit = None;
+        let mut change = None;
         loop {
-            if let Some(proof) = self.try_setup_fidelity_bond(maker_address, &mut deposit)? {
+            if let Some(proof) =
+                self.try_setup_fidelity_bond(maker_address, &mut deposit, &mut change)?
+            {
                 return Ok(proof);
             }
         }
@@ -1411,12 +1415,14 @@ impl MakerServer {
 
     /// One pass of [`Self::setup_fidelity_bond`]. `None` means a bond the
     /// backend refused needs another look, so setup starts over.
-    /// `deposit` is the address the funds wait asks for, allocated by the
-    /// first pass that needs one.
+    /// `deposit` is the address the funds wait asks for, and `change` the one
+    /// each bond attempt pays its change to, both allocated by the first pass
+    /// that needs them.
     fn try_setup_fidelity_bond(
         &self,
         maker_address: &str,
         deposit: &mut Option<bitcoin::Address>,
+        change: &mut Option<bitcoin::Address>,
     ) -> Result<Option<FidelityProof>, MakerError> {
         use bitcoin::absolute::LockTime;
 
@@ -1568,16 +1574,27 @@ impl MakerServer {
                     }
                 };
 
-                let fidelity_result = lock_debug!(self.wallet.write())
-                    .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                    .create_fidelity_replacing(
-                        amount,
-                        locktime,
-                        Some(maker_address),
-                        self.config.fidelity_feerate,
-                        AddressType::P2TR,
-                        &conflicts,
-                    );
+                let mut wallet = lock_debug!(self.wallet.write())
+                    .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+                let change_addr = match change {
+                    Some(addr) => addr.clone(),
+                    None => {
+                        let addr = wallet
+                            .get_next_internal_addresses(1, AddressType::P2TR)
+                            .map_err(MakerError::Wallet)?
+                            .remove(0);
+                        change.insert(addr).clone()
+                    }
+                };
+                let fidelity_result = wallet.create_fidelity_replacing(
+                    amount,
+                    locktime,
+                    Some(maker_address),
+                    self.config.fidelity_feerate,
+                    &change_addr,
+                    &conflicts,
+                );
+                drop(wallet);
 
                 match fidelity_result {
                     Err(e) => {
