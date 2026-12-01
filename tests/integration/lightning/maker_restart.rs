@@ -22,7 +22,7 @@ use bitcoind::{bitcoincore_rpc::RpcApi, BitcoinD};
 use openswap::{
     lightning::{
         invoice::verify_invoice,
-        swap_out::{hold_cltv_delta, POST_REFUND_SETTLE_WINDOW},
+        swap_out::{hold_cltv_delta, CLAIM_CONF_BUDGET, POST_REFUND_SETTLE_WINDOW},
         InvoiceParams, LightningBackend, LnEvent, MockLightningBackend, PaymentId, PaymentOutcome,
         Preimage, SwapHtlc,
     },
@@ -33,7 +33,7 @@ use openswap::{
             watchdog_finish_swap_in_snapshot, watchdog_resolve_swap_out_snapshot, LnDirection,
             LnMakerPhase, LnMakerSwap, SwapSwitch, HIDE_HTLC_SPENDS,
         },
-        MakerBehavior, MakerError, MakerServer,
+        AuthenticatedRpcRequest, MakerBehavior, MakerError, MakerServer, RpcMsgReq, RpcMsgResp,
     },
     protocol::{
         common_messages::{Hello, MakerToTakerMessage, TakerToMakerMessage},
@@ -42,6 +42,7 @@ use openswap::{
             LnSwapOutAuthRequest, LnSwapOutPaid, LnSwapOutRequest,
         },
     },
+    utill::{read_message, send_message},
     wallet::AddressType,
 };
 
@@ -530,6 +531,120 @@ fn lightning_maker_restart_refunds_unclaimed_swap_out(
     assert!(
         ln.claim_held_payment(&preimage).is_err(),
         "the refunded swap's held payment must be failed back"
+    );
+    framework.set_block_gen_paused(false);
+}
+
+/// `maker-cli ln-recover` must act on a swap the background watchdog would
+/// still leave alone. The watchdog skips swaps touched within
+/// `WATCHDOG_MIN_IDLE`, and a swap restored at startup counts as just
+/// touched, so an operator nudging a stuck swap needs the manual pass to
+/// skip nothing. Driven through an authenticated RPC request, so the
+/// dispatch to the pass is covered too, not just the pass.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_cli_recover_refunds_a_swap_the_watchdog_would_skip(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 30;
+    let payment_hash = Preimage([0x79; 32]).payment_hash();
+    let swap_id = payment_hash.to_string();
+    let funded = fund_swap_out(
+        &maker,
+        &ln,
+        payment_hash,
+        Amount::from_sat(40_000),
+        locktime,
+    );
+
+    // Restart so the RPC server runs; the restored swap is fresh again.
+    let mut config = maker.config.clone();
+    config.password = Some("integration-test".to_string());
+    maker.shutdown.store(true, Relaxed);
+    maker.watch_service.shutdown();
+    drop(maker);
+    world.drop_makers();
+    let mut restarted = MakerServer::init(config).expect("maker restarts");
+    restarted.set_lightning_backend(ln.clone() as Arc<dyn LightningBackend>);
+    world.adopt_makers([Arc::new(restarted)]);
+    world.start_makers(120);
+    let maker = world.makers()[0].inner().clone();
+
+    pause_block_generation(&framework);
+    let confirmed_at = confirmation_height(bitcoind, &funded.outpoint.txid);
+    mine_to(bitcoind, confirmed_at + locktime as u64 + 1);
+
+    let cookie = std::fs::read_to_string(maker.config.data_dir.join("rpc_cookie"))
+        .expect("makerd writes an RPC cookie");
+    let port = maker.config.rpc_port;
+    let call = |request: RpcMsgReq| -> RpcMsgResp {
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("maker RPC is listening");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        send_message(
+            &mut stream,
+            &AuthenticatedRpcRequest {
+                token: cookie.clone(),
+                request,
+            },
+        )
+        .expect("sending the RPC request");
+        serde_cbor::from_slice(&read_message(&mut stream).expect("reading the RPC response"))
+            .expect("decoding the RPC response")
+    };
+
+    // Retried only until the maker's chain view reaches the blocks just
+    // mined; each request is one full pass.
+    let mut refund_txid = None;
+    wait_until!(
+        Duration::from_secs(120),
+        every Duration::from_secs(1),
+        "ln-recover to refund the matured swap-out",
+        {
+            let swap = maker.ln_swaps.lock().unwrap().get(&swap_id).cloned();
+            let swap = swap.expect("the swap is held until its refund is final");
+            // Still inside the background watchdog's idle window: only the
+            // manual pass can be what refunds it.
+            assert!(
+                swap.updated_at.elapsed() < Duration::from_secs(300),
+                "the swap aged past the watchdog's idle window; the test proves nothing"
+            );
+            match call(RpcMsgReq::LnRecover) {
+                RpcMsgResp::LnRecoverResp(examined) => {
+                    assert!(examined >= 1, "ln-recover examined no swaps")
+                }
+                other => panic!("expected LnRecoverResp, got {:?}", other),
+            }
+            refund_txid = maker
+                .ln_swaps
+                .lock()
+                .unwrap()
+                .get(&swap_id)
+                .and_then(|swap| swap.refund_txid);
+            refund_txid.is_some()
+        }
+    );
+    let refund = raw_tx_with_retry(bitcoind, &refund_txid.unwrap());
+    assert_eq!(
+        refund
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .collect::<Vec<_>>(),
+        vec![funded.outpoint],
+        "ln-recover's refund must spend exactly the swap's HTLC"
     );
     framework.set_block_gen_paused(false);
 }
@@ -1711,6 +1826,103 @@ fn lightning_maker_authorization_keeps_a_refund_recorded_meanwhile(
     let stored = maker.get_ln_swap(&swap_id).unwrap().unwrap();
     assert_eq!(stored.authorized_height, Some(500));
     assert_eq!(stored.hold_claim_deadline, Some(12_345));
+}
+
+/// Once the refund branch is within `CLAIM_CONF_BUDGET` blocks of opening, a
+/// claim released now would race the maker's refund with `P` already public,
+/// so the secret is withheld. Two swaps confirmed in the same block pin the
+/// boundary: one block before it authorizes, at it refuses.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_withholds_authorization_once_its_refund_is_near(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 30;
+    pause_block_generation(&framework);
+    let early = Preimage([0x68; 32]).payment_hash();
+    let late = Preimage([0x69; 32]).payment_hash();
+    let funded_early = fund_swap_out(&maker, &ln, early, Amount::from_sat(40_000), locktime);
+    let funded_late = fund_swap_out(&maker, &ln, late, Amount::from_sat(40_000), locktime);
+    generate_blocks(bitcoind, 1);
+    let confirmed_at = confirmation_height(bitcoind, &funded_early.outpoint.txid);
+    assert_eq!(
+        confirmation_height(bitcoind, &funded_late.outpoint.txid),
+        confirmed_at,
+        "both fundings must share a block for the boundary to be exact"
+    );
+    let refund_opens = confirmed_at + locktime as u64;
+    let boundary = refund_opens - CLAIM_CONF_BUDGET as u64;
+
+    let ask = |payment_hash: sha256::Hash| {
+        let mut state = ConnectionState::default();
+        handle_message(
+            &maker,
+            &mut state,
+            TakerToMakerMessage::Hello(Hello::default()),
+        )
+        .unwrap();
+        expect_ln(
+            handle_message(
+                &maker,
+                &mut state,
+                ln_message(LightningTakerMessage::SwapOutAuthRequest(
+                    LnSwapOutAuthRequest {
+                        swap_id: payment_hash.to_string(),
+                    },
+                )),
+            )
+            .unwrap(),
+        )
+    };
+    // The maker reads the tip from its own wallet backend; retry until it
+    // has caught up with the block just mined.
+    let ask_at = |height: u64, payment_hash: sha256::Hash| {
+        mine_to(bitcoind, height);
+        let mut answer = None;
+        wait_until!(
+            Duration::from_secs(60),
+            every Duration::from_millis(500),
+            "the maker to see the mined tip",
+            maker.get_current_height().ok() == Some(height as u32) && {
+                answer = Some(ask(payment_hash));
+                true
+            }
+        );
+        answer.unwrap()
+    };
+
+    match ask_at(boundary - 1, early) {
+        LightningMakerMessage::SwapOutAuthorized(auth) => {
+            assert_eq!(auth.swap_id, early.to_string())
+        }
+        other => panic!(
+            "a refund {} blocks away must still be authorized, got {}",
+            CLAIM_CONF_BUDGET + 1,
+            other
+        ),
+    }
+    match ask_at(boundary, late) {
+        LightningMakerMessage::Reject(reject) => assert!(
+            reject.reason.contains("could not reliably beat"),
+            "unexpected refusal: {}",
+            reject.reason
+        ),
+        other => panic!(
+            "a refund {} blocks away must not be authorized, got {}",
+            CLAIM_CONF_BUDGET, other
+        ),
+    }
+    framework.set_block_gen_paused(false);
 }
 
 /// A swap-out record from before authorized claims has no secret to give.
