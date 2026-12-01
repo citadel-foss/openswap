@@ -224,11 +224,19 @@ Lightning swap state lives in your wallet file. A build without the `lightning` 
 
 ## Current limitations
 
-- Every swap direction is exercised only against `MockLightningBackend`. The
-  mock shares a ledger between its nodes and emits real signed bolt11, so the
-  protocol and verification code run for real, but no automated test drives
-  `LdkServerBackend` against a live node. Treat the suite as covering the
-  swap logic, not the sidecar integration.
+- By default, every swap direction is exercised only against
+  `MockLightningBackend`. The mock shares a ledger between its nodes and
+  emits real signed bolt11, so the protocol and verification code run for
+  real, but it never routes a payment. The `live_ldk` integration tests
+  drive `LdkServerBackend` against real `ldk-server` sidecars (a routed swap
+  and the `maker-cli` Lightning commands), but only when `LDK_SERVER_EXEC`
+  names a sidecar built from the patched branch; unset, they skip, and CI
+  does not build one yet:
+
+  ```bash
+  LDK_SERVER_EXEC=/path/to/ldk-server \
+    cargo nextest run --all-features --test integration -E 'test(live_ldk)'
+  ```
 
   The construction that could cost a maker the swap amount on late funding
   ([#1239](https://github.com/citadel-foss/openswap/issues/1239)) is fixed,

@@ -63,8 +63,8 @@ fn outbound_only_node() -> Arc<MockLightningBackend> {
     setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
 )]
 fn maker_serves_only_the_direction_it_has_capacity_for(world: &mut World) {
-    // Capacity and the duplicate-id guard are what decide a swap-out now
-    // that the blanket admission block is gone.
+    // Admission depends on this direction's capacity and the duplicate-id
+    // guard, which is what this test pins.
     let maker = world.makers()[0].inner().clone();
     let amount = Amount::from_sat(40_000);
     let preimage = Preimage([0x55; 32]);
