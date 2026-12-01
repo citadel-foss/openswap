@@ -59,6 +59,9 @@ tar = {version = "0.4.43"}
 electrsd = "0.28"
 openswap-test-macros = { path = "tests/macros" }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+rustix = { version = "1.1", features = ["fs", "pty", "termios"] }
+
 #Empty default feature set, (helpful to generalise in github actions)
 [features]
 default = []

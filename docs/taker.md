@@ -540,7 +540,7 @@ $ taker backup
 
 Use `-w` to select another wallet. If the wallet file is missing, the command exits with an error.
 
-The backup is created in the current working directory as `<wallet_name>-backup.json`. Backups contain the master key and are always encrypted. The command asks for two passphrases at hidden prompts. First it asks for your current wallet passphrase, even though the wallet is already unlocked: that fresh entry authorizes putting the seed phrase into the backup. Then it asks for a backup passphrase, which encrypts only the backup file.
+The backup is created in the current working directory as `<wallet_name>-backup.json`. Backups contain the master key and are always encrypted. If you omit `--password-file` and `-p`, the command asks for the wallet passphrase to open the wallet. It then asks for the current wallet passphrase to authorize the export, followed by a separate passphrase to encrypt the backup file. All prompts hide your input.
 
 Backup and restore both need your Bitcoin Core or Electrum backend running and reachable. They stop with an error if it is not.
 
