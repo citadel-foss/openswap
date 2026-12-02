@@ -1421,9 +1421,11 @@ fn handle_swap_out_paid<M: Maker>(
 /// broadcast then would race our refund with `P` already in the mempool, and
 /// a taker that lost the race would have revealed `P` for nothing.
 ///
-/// Idempotent: a reconnecting taker gets the same secret back. Re-publishing
-/// a secret the taker already has costs nothing, whereas refusing would
-/// strand a swap whose authorization reply was lost.
+/// Idempotent while the swap is safe: a reconnecting taker gets the same
+/// secret back. Re-publishing a secret the taker already has costs nothing,
+/// whereas refusing would strand a swap whose authorization reply was lost.
+/// Once a refund is recorded every release is refused, a repeat included:
+/// the taker may never have received the first one.
 fn handle_swap_out_auth_request<M: Maker>(
     maker: &Arc<M>,
     swap_id: &str,
@@ -1456,7 +1458,18 @@ fn handle_swap_out_auth_request<M: Maker>(
             }),
         ))))
     };
-    if swap.authorized_height.is_some() {
+    if let Some(height) = swap.authorized_height {
+        // A repeat. The deadline check still holds (the refund opening is
+        // fixed by the funding's height), but a refund may have been recorded
+        // since: the first reply may never have arrived, and handing the
+        // secret over now would let a claim race that refund. The store
+        // re-checks under its locks, as for a first release.
+        if !maker.authorize_ln_swap_out(swap_id, height)? {
+            return Ok(reject(
+                swap_id,
+                "refusing to repeat the authorization: our refund is under way",
+            ));
+        }
         return authorized(auth_secret);
     }
 
