@@ -99,6 +99,16 @@ pub const FUNDING_CONF_BUDGET: u32 = 24;
 
 /// Blocks allowed for a broadcast claim, or the maker's competing refund, to
 /// confirm.
+///
+/// This is an assumed mining latency, not a guarantee, like
+/// `REFUND_MINING_BUDGET` in the maker's admission check. Once the secret is
+/// out, the claim branch closes only when the maker's refund confirms, and
+/// that refund pays a fixed fee and is only rebroadcast, never fee-bumped. A
+/// fee spike that holds it back past this budget can let the held payment's
+/// deadline pass while a claim is still possible, and a claim then would cost
+/// the maker the swap amount. Closing that gap (fee bumping, or a longer hold
+/// in exchange for locking the taker's payment longer) is a design change of
+/// its own.
 pub const CLAIM_CONF_BUDGET: u32 = 12;
 
 /// Confirmations the maker's refund needs before the claim branch is treated

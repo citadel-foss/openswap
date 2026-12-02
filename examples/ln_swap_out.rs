@@ -166,10 +166,16 @@ fn main() {
         .expect("claim address")
         .assume_checked()
         .script_pubkey();
-    // The maker authorizes once the funding has confirmed: until it releases
-    // this secret the claim branch cannot be satisfied at all, which is what
-    // stops a late-confirming output from being claimable after the maker's
-    // held payment has failed back.
+    // The maker authorizes only once the funding is AUTH_FUNDING_DEPTH deep:
+    // until it releases this secret the claim branch cannot be satisfied at
+    // all, and a shallower funding could still be reorged to a later height,
+    // opening the refund after the held payment's deadline. A real maker also
+    // checks that deadline against the refund window before releasing; this
+    // demo leaves that to the maker server (`handle_swap_out_auth_request`).
+    let depth = openswap::lightning::swap_out::AUTH_FUNDING_DEPTH;
+    if confirmations < depth {
+        mine(u64::from(depth - confirmations));
+    }
     let auth_secret = maker.authorize().expect("maker authorizes the claim");
     let claim_tx = taker
         .claim_tx(outpoint, funding_output.value, &auth_secret, claim_spk)
