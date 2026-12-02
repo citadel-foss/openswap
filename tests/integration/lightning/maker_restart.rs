@@ -530,9 +530,11 @@ fn lightning_maker_restart_refunds_unclaimed_swap_out(
 ///
 /// The eviction is real: unwinding the chain below the refund's CSV height
 /// makes bitcoind drop it as no longer final, and restoring the chain does
-/// not bring it back. The market has risen meanwhile: with nothing pending,
-/// the refund goes out again at the new rate under a new txid, and the one
-/// it supersedes stays on record.
+/// not bring it back. The market has risen meanwhile. While the lookup of
+/// what spends the HTLC fails, nothing is rebuilt and the refund the watcher
+/// saw goes out again as it is; once the lookup works, that pending refund
+/// is bumped to the new rate under a new txid, and the one it supersedes
+/// stays on record.
 #[world_test(
     backend = BitcoindBackend,
     bind = [ln = maker_node()],
@@ -611,19 +613,15 @@ fn lightning_maker_rebroadcasts_an_evicted_refund(
     // The watcher still names the evicted refund as the spend.
     assert_eq!(recorded_spend(), Some(refund_txid));
 
-    // ---- While the lookup of what spends the HTLC fails, nothing is sent ----
+    // ---- While the lookup fails, the refund goes out again as it is ----
     let _market = SpendFeerate::set(40.0);
     {
         let _failing = Switch::on(&FAIL_PENDING_SPEND_LOOKUP);
         ln_watchdog_tick_now(&maker);
     }
     assert!(
-        bitcoind
-            .client
-            .get_tx_out(&funded.outpoint.txid, funded.outpoint.vout, Some(true))
-            .unwrap()
-            .is_some(),
-        "a failed lookup must send nothing"
+        in_mempool(&refund_txid),
+        "a failed lookup must send the refund the watcher saw, as it is"
     );
     let swap = maker
         .get_ln_swap(&swap_id)
@@ -632,7 +630,7 @@ fn lightning_maker_rebroadcasts_an_evicted_refund(
     assert_eq!(swap.refund_txid, Some(refund_txid));
     assert!(swap.earlier_refund_txids.is_empty());
 
-    // ---- The watchdog sends it again, at the risen rate ----
+    // ---- With the lookup back, it is bumped to the risen rate ----
     ln_watchdog_tick_now(&maker);
     let swap = maker
         .get_ln_swap(&swap_id)
