@@ -164,15 +164,14 @@ pub struct LnMakerSwap {
     /// maker broadcast its funding, or, if that read failed, the block that
     /// confirmed it.
     pub funding_height: Option<u32>,
-    /// Backend deadline for claiming the held payment (swap-out only).
+    /// Swap-out only: the height by which the held payment must be settled,
+    /// as the node reported it. Gates the release of `auth_secret`.
     pub claim_deadline: Option<u32>,
     /// Swap-out only: the authorization secret the HTLC's claim branch
     /// commits to. The taker cannot claim without it.
     pub auth_secret: Option<[u8; 32]>,
     /// Swap-out only: the height at which `auth_secret` was released.
     pub authorized_height: Option<u32>,
-    /// Swap-out only: the height by which the held payment must be settled.
-    pub hold_claim_deadline: Option<u32>,
     /// Last phase-change time; the watchdog only touches idle states.
     pub updated_at: Instant,
 }
@@ -210,7 +209,6 @@ impl LnMakerSwap {
             claim_deadline: self.claim_deadline,
             auth_secret: self.auth_secret,
             authorized_height: self.authorized_height,
-            hold_claim_deadline: self.hold_claim_deadline,
         }
     }
 
@@ -238,7 +236,6 @@ impl LnMakerSwap {
             claim_deadline: record.claim_deadline,
             auth_secret: record.auth_secret,
             authorized_height: record.authorized_height,
-            hold_claim_deadline: record.hold_claim_deadline,
             updated_at: Instant::now(),
         }
     }
@@ -746,7 +743,6 @@ fn handle_swap_in_request<M: Maker>(
             // Swap-in's claim is the maker's own and needs no authorization.
             auth_secret: None,
             authorized_height: None,
-            hold_claim_deadline: None,
             updated_at: Instant::now(),
         },
     )?;
@@ -1181,7 +1177,6 @@ fn handle_swap_out_request<M: Maker>(
             // secret the funded script commits to.
             auth_secret: Some(auth_secret),
             authorized_height: None,
-            hold_claim_deadline: None,
             updated_at: Instant::now(),
         },
     )?;
@@ -1309,7 +1304,6 @@ fn handle_swap_out_paid<M: Maker>(
             ));
         }
     }
-    swap.hold_claim_deadline = claim_deadline;
 
     // Fund the HTLC from the wallet with exactly `amount` (the fee is
     // collected on the Lightning side).
@@ -1466,7 +1460,7 @@ fn handle_swap_out_auth_request<M: Maker>(
             "funding is not confirmed on the active chain yet",
         ));
     };
-    let Some(deadline) = swap.hold_claim_deadline else {
+    let Some(deadline) = swap.claim_deadline else {
         return Ok(reject(
             swap_id,
             "the held payment's claim deadline is unknown, so releasing the secret \
@@ -2639,7 +2633,6 @@ mod tests {
             claim_deadline: None,
             auth_secret: None,
             authorized_height: None,
-            hold_claim_deadline: None,
             updated_at: Instant::now(),
         }
     }

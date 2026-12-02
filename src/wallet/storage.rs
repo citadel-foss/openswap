@@ -484,8 +484,15 @@ pub struct LnMakerSwapRecord {
     /// taker's CSV refund window starts. Swap-out: the chain tip when the
     /// maker broadcast its funding.
     pub funding_height: Option<u32>,
-    /// Hold-invoice claim deadline, retained for recovery warnings after restart.
-    /// Older records lack it. This field does not authorize financial actions.
+    /// Swap-out only: the block height by which the held Lightning payment
+    /// must be settled, as the node reported when the payment arrived.
+    ///
+    /// It decides whether the authorization secret may be released, and
+    /// drives the recovery warnings after a restart. Persisted because it is
+    /// delivered once, in an at-most-once event: a maker that restarted
+    /// between funding and authorizing would otherwise have no way to tell
+    /// whether releasing the secret is still safe. Older records lack it; a
+    /// swap-out without it is never authorized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_deadline: Option<u32>,
     /// Swap-out only: the authorization secret committed in the HTLC's claim
@@ -505,15 +512,6 @@ pub struct LnMakerSwapRecord {
     /// must not assume the output is still exclusively the maker's.
     #[serde(default)]
     pub authorized_height: Option<u32>,
-    /// Swap-out only: the block height by which the held Lightning payment
-    /// must be settled, as the node reported when the payment arrived.
-    ///
-    /// Persisted because the authorization decision needs it, and it is
-    /// delivered once, in an at-most-once event: a maker that restarted
-    /// between funding and authorizing would otherwise have no way to tell
-    /// whether releasing the secret is still safe.
-    #[serde(default)]
-    pub hold_claim_deadline: Option<u32>,
 }
 
 /// Redacted like [`LnPendingSwap`]: `Wallet` formats its store.
@@ -614,7 +612,6 @@ impl Requires for LnMakerSwapRecord {
             // the secret, held or not: see `LnPendingSwap`.
             auth_secret,
             authorized_height: _,
-            hold_claim_deadline: _,
         } = self;
         out.insert(match direction {
             LnMakerDirection::SwapIn => "ln-swap-in",
@@ -1282,7 +1279,6 @@ pub(crate) mod compat_support {
                     claim_deadline: None,
                     auth_secret: None,
                     authorized_height: None,
-                    hold_claim_deadline: None,
                 },
             );
         }
@@ -2059,7 +2055,6 @@ mod tests {
                     claim_deadline: None,
                     auth_secret: None,
                     authorized_height: None,
-                    hold_claim_deadline: None,
                 };
                 let mut names = BTreeSet::new();
                 record.requires(&mut names);
@@ -2136,8 +2131,7 @@ mod tests {
             funding_height: Some(43),
             auth_secret: Some([7; 32]),
             authorized_height: Some(44),
-            hold_claim_deadline: Some(300),
-            claim_deadline: None,
+            claim_deadline: Some(300),
         };
         let taker = LnPendingSwap {
             is_swap_in: false,
@@ -2941,7 +2935,6 @@ mod tests {
             claim_deadline: None,
             auth_secret: None,
             authorized_height: None,
-            hold_claim_deadline: None,
         };
         let debug = format!("{record:?}");
         assert!(debug.contains("preimage: Some(\"<redacted>\")"));
