@@ -1617,11 +1617,18 @@ pub(crate) fn ln_watchdog_tick(maker: &Arc<MakerServer>) {
 /// connection in progress to nudge one swap. This is what `maker-cli
 /// ln-recover` calls.
 ///
-/// Safe to call at any time: a pass acts only where the recorded phase says
-/// there is something to do, and each step is idempotent — a sweep or refund
-/// already broadcast is recognised and rebroadcast rather than duplicated.
+/// It still leaves alone a swap touched within `INLINE_EVENT_TIMEOUT`: the
+/// longest an inline handler waits for its Lightning event, so a swap that
+/// recent may have a handler waiting on the very event this pass would
+/// consume. A swap stuck long enough for an operator to notice is past it.
+///
+/// Safe to call at any time: passes never overlap (see
+/// `MakerServer::ln_watchdog_pass`), a pass acts only where the recorded
+/// phase says there is something to do, and each step is idempotent — a
+/// sweep or refund already broadcast is recognised and rebroadcast rather
+/// than duplicated.
 pub fn ln_recover_now(maker: &Arc<MakerServer>) -> usize {
-    ln_watchdog_pass(maker, None)
+    ln_watchdog_pass(maker, Some(INLINE_EVENT_TIMEOUT))
 }
 
 /// Runs one watchdog pass over every swap, however recently it was touched.
@@ -1640,6 +1647,14 @@ fn ln_watchdog_pass(maker: &Arc<MakerServer>, min_idle: Option<Duration>) -> usi
     let (Some(ctx_ln), Some(router)) = (maker.lightning.clone(), maker.ln_router.clone()) else {
         return 0;
     };
+    // One pass at a time. Two passes snapshotting the same matured swap-out
+    // would each derive their own refund and record their own txid, and the
+    // swap could then wait forever on the losing one. A poisoned lock only
+    // means a previous pass panicked; the next must still run.
+    let _pass = maker
+        .ln_watchdog_pass
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let ctx = LnContext { ln: ctx_ln, router };
 
     let swaps: Vec<(String, LnMakerSwap)> = match maker.ln_swaps.lock() {
