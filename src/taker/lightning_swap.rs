@@ -70,11 +70,12 @@ const DEFAULT_LOCKTIME_HEADROOM: u16 = 48;
 const DEFAULT_SWAP_OUT_LOCKTIME: u16 = 144;
 
 /// Extra blocks the first hop's refund gets in a routed swap, over the later
-/// of the second hop's refund and the Lightning hold the first maker pays
-/// into (plus [`CLTV_SAFETY_MARGIN`]). The hop we fund must stay locked until
-/// after the hop we claim from has resolved, or we could be refunded on one
-/// leg while still exposed on the other; the margin also covers the first
-/// maker's wait for our funding to confirm and the hops between the makers.
+/// of the second hop's refund and the route the first maker pays over (the
+/// second maker's hold plus a forwarding allowance, plus
+/// [`CLTV_SAFETY_MARGIN`]). The hop we fund must stay locked until after the
+/// hop we claim from has resolved, or we could be refunded on one leg while
+/// still exposed on the other; the margin also covers the first maker's wait
+/// for our funding to confirm, which eats into its payment budget.
 const ROUTED_HOP_TIMELOCK_MARGIN: u16 = 48;
 
 /// How long to listen for an early rejection from the first maker before
@@ -1059,17 +1060,25 @@ impl Taker {
         // Same hold-window check as a direct swap-out: maker 2 must be able
         // to authorize our claim, and must not hold maker 1's payment (and so
         // our hop-1 refund) longer than the swap needs.
-        swap_out_route_cltv_bound(raw_delta, out_locktime)
+        let route_bound = swap_out_route_cltv_bound(raw_delta, out_locktime)
             .map_err(|e| general(format!("second maker's invoice hold window: {e}")))?;
-        let cltv_delta = cltv_delta_blocks(raw_delta)?;
+        let route_bound =
+            <u16 as std::convert::TryFrom<u32>>::try_from(route_bound).map_err(|_| {
+                general(format!(
+                    "route CLTV budget {route_bound} exceeds a locktime"
+                ))
+            })?;
 
         // The hop we fund must outlive the hop we claim from, and must also
-        // clear the Lightning hold maker 1 pays into. That hold outlasts hop
-        // 2's refund window (see `hold_cltv_delta`), so it, not hop 2's
-        // locktime, sets the floor. The routed-hop margin covers maker 1's
-        // wait for our funding to confirm and the hops between the makers.
+        // cover the whole route maker 1 pays over: maker 2's hold, which
+        // outlasts hop 2's refund window (see `hold_cltv_delta`), plus the
+        // forwarding deltas of any nodes between the makers. Maker 1 bounds
+        // its payment at what is left of this locktime minus its safety
+        // margin, so anything less would fail the payment after we funded
+        // and leave our coins locked until this refund. The routed-hop
+        // margin covers maker 1's wait for our funding to confirm.
         let in_locktime = out_locktime
-            .max(cltv_delta.saturating_add(CLTV_SAFETY_MARGIN))
+            .max(route_bound.saturating_add(CLTV_SAFETY_MARGIN))
             .saturating_add(ROUTED_HOP_TIMELOCK_MARGIN);
 
         // ---- Hop 1: hand maker 2's invoice to maker 1 ----
