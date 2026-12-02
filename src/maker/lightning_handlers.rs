@@ -1291,24 +1291,32 @@ fn watchdog_finish_sweep<M: Maker>(
     // recorded sweep's output, as after a bump the node took and later
     // dropped while the older sweep came back: the recorded sweep replaces
     // it, whatever the market, since any other sweep leaves that swap's
-    // funding without its parent.
+    // funding without its parent. The hold the check takes is kept through
+    // planning, so no swap claims the recorded output meanwhile, and once
+    // the record moves off the recorded sweep, its output leaves the wallet.
+    let mut hold = ReplacementHold::new(maker, swap_id);
+    let mut abandoned = None;
     if let Some(older) = &pending {
         let recorded = build(built_at)?;
-        let mut hold = ReplacementHold::new(maker, swap_id);
-        if recorded.compute_txid() != older.compute_txid()
-            && replaces_for_a_holder(maker, &mut hold, &recorded, older, value)
-        {
-            let sent = maker.broadcast_transaction(&recorded);
-            match &sent {
-                Ok(txid) => log::info!("Swap-in {swap_id}: recorded sweep {txid} sent again"),
-                Err(e) => log::debug!("Swap-in {swap_id}: recorded sweep rejected: {e:?}"),
+        if recorded.compute_txid() != older.compute_txid() {
+            let Some(replaces) = replaces_for_a_holder(maker, &mut hold, &recorded, older, value)
+            else {
+                log::warn!("Swap-in {swap_id}: cannot read what spends the older sweep, sending nothing this pass");
+                return Ok(());
+            };
+            if replaces {
+                let sent = maker.broadcast_transaction(&recorded);
+                match &sent {
+                    Ok(txid) => log::info!("Swap-in {swap_id}: recorded sweep {txid} sent again"),
+                    Err(e) => log::debug!("Swap-in {swap_id}: recorded sweep rejected: {e:?}"),
+                }
+                settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
+                return Ok(());
             }
-            settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
-            return Ok(());
+            abandoned = Some(OutPoint::new(recorded.compute_txid(), 0));
         }
     }
     let had_pending = pending.is_some();
-    let mut hold = ReplacementHold::new(maker, swap_id);
     let (claim_tx, replaced) = match plan_spend(
         build,
         value,
@@ -1329,6 +1337,7 @@ fn watchdog_finish_sweep<M: Maker>(
         // but never sent: the record follows it, so a rebuild after an
         // eviction gives the same sweep and asks about its output.
         PlannedSpend::Resend(tx) => {
+            let mut moved = false;
             if had_pending && tx.compute_txid() != build(built_at)?.compute_txid() {
                 if let Some(rate) = rate_rebuilding(build, &tx, value) {
                     let mut next = swap.clone();
@@ -1336,9 +1345,17 @@ fn watchdog_finish_sweep<M: Maker>(
                     if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)? {
                         return Ok(());
                     }
+                    moved = true;
                 }
             }
-            (tx, false)
+            match abandoned.filter(|_| moved) {
+                Some(output) => {
+                    hold.keep(&OutPoint::new(tx.compute_txid(), 0));
+                    hold.include(&output);
+                    (tx, true)
+                }
+                None => (tx, false),
+            }
         }
         PlannedSpend::New { tx, rate, .. } => {
             let mut next = swap.clone();
@@ -1347,6 +1364,9 @@ fn watchdog_finish_sweep<M: Maker>(
                 return Ok(());
             }
             log::info!("Swap-in {swap_id}: sweep sent at {rate} sat/vB, up from {built_at}");
+            if let Some(output) = abandoned {
+                hold.include(&output);
+            }
             (tx, true)
         }
     };
@@ -2523,23 +2543,28 @@ pub(crate) fn outbid_refund<E>(
 /// older one's output is then held like any replaced output, settled once
 /// the recorded spend is sent, and must be unspent. Checked before
 /// `plan_spend`, so it decides whether a market-rate bump would also have.
+/// `None` when that last lookup fails: the record must not move on a lookup
+/// that failed, so the caller sends nothing that pass.
 fn replaces_for_a_holder<M: Maker>(
     maker: &Arc<M>,
     hold: &mut ReplacementHold<'_, M>,
     recorded: &bitcoin::Transaction,
     pending: &bitcoin::Transaction,
     value: Amount,
-) -> bool {
+) -> Option<bool> {
     let rate = |tx| fee_paid(tx, value).to_sat() as f64 / SPEND_TX_VSIZE as f64;
     if rate(recorded) < rate(pending) + maker.htlc_replacement_increment()
         || hold.take(&OutPoint::new(recorded.compute_txid(), 0))
     {
-        return false;
+        return Some(false);
     }
     // The hold comes first, as for any replacement, so a swap's funding
     // sent just before it still reads as a spend.
     let older = OutPoint::new(pending.compute_txid(), 0);
-    hold.take(&older) && maker.is_output_unspent(&older).unwrap_or(false)
+    if !hold.take(&older) {
+        return Some(false);
+    }
+    maker.is_output_unspent(&older).ok()
 }
 
 /// The rate at which `build` makes `tx` again, from the fee `tx` pays, or
@@ -2572,9 +2597,11 @@ fn rate_paid(tx: &bitcoin::Transaction, value: Amount, rate: f64) -> f64 {
 struct ReplacementHold<'a, M: Maker> {
     maker: &'a Arc<M>,
     key: String,
-    /// The output that leaves the wallet once the spend is replaced: held
-    /// under `key`, or displaced while a swap holds it.
-    output: Option<OutPoint>,
+    /// The outputs that leave the wallet once the spend is replaced: held
+    /// under `key`, or displaced while a swap holds them.
+    outputs: Vec<OutPoint>,
+    /// Whether anything is reserved under `key`, to release when dropped.
+    reserved: bool,
 }
 
 impl<'a, M: Maker> ReplacementHold<'a, M> {
@@ -2582,7 +2609,8 @@ impl<'a, M: Maker> ReplacementHold<'a, M> {
         Self {
             maker,
             key: format!("ln-replace:{swap_id}"),
-            output: None,
+            outputs: Vec::new(),
+            reserved: false,
         }
     }
 
@@ -2593,7 +2621,8 @@ impl<'a, M: Maker> ReplacementHold<'a, M> {
             .hold_for_replacement(&self.key, output)
             .unwrap_or(false);
         if held {
-            self.output = Some(*output);
+            self.outputs.push(*output);
+            self.reserved = true;
         }
         held
     }
@@ -2602,24 +2631,41 @@ impl<'a, M: Maker> ReplacementHold<'a, M> {
     /// spend that created it is replaced, as a held output does. The swap
     /// keeps its reservation.
     fn displace(&mut self, output: &OutPoint) {
-        self.output = Some(*output);
+        self.outputs.push(*output);
+    }
+
+    /// Adds `output` to what leaves the wallet: held when no swap holds it,
+    /// displaced otherwise.
+    fn include(&mut self, output: &OutPoint) {
+        if !self.outputs.contains(output) && !self.take(output) {
+            self.displace(output);
+        }
+    }
+
+    /// Keeps `output` in the wallet, as the output of the spend that stays
+    /// pending. It stays held until the hold is released.
+    fn keep(&mut self, output: &OutPoint) {
+        self.outputs.retain(|held| held != output);
     }
 
     /// Releases the hold once the spend that created the output was
     /// replaced, taking the output out of the wallet in the same step, and
     /// keeping it out across syncs once the replacement was `accepted`.
     fn release_replaced(mut self, accepted: bool) {
-        if let Some(output) = self.output.take() {
+        let outputs = std::mem::take(&mut self.outputs);
+        if self.reserved || !outputs.is_empty() {
+            self.reserved = false;
             self.maker
-                .release_replacement_hold(&self.key, Some(&output), accepted);
+                .release_replacement_hold(&self.key, &outputs, accepted);
         }
     }
 }
 
 impl<M: Maker> Drop for ReplacementHold<'_, M> {
     fn drop(&mut self) {
-        if self.output.take().is_some() {
-            self.maker.release_replacement_hold(&self.key, None, false);
+        if self.reserved {
+            self.outputs.clear();
+            self.maker.release_replacement_hold(&self.key, &[], false);
         }
     }
 }
@@ -2761,13 +2807,19 @@ fn resend_refund(
     };
     // As for the sweep: while a swap builds on the recorded refund's output,
     // it replaces an older refund of ours that came back.
+    let mut hold = ReplacementHold::new(maker, swap_id);
+    let mut abandoned = None;
     if let Some(older) = &pending {
         let recorded = build(built_at).ok().filter(|r| {
             r.compute_txid() != older.compute_txid() && Some(r.compute_txid()) == swap.refund_txid
         });
         if let Some(recorded) = recorded {
-            let mut hold = ReplacementHold::new(maker, swap_id);
-            if replaces_for_a_holder(maker, &mut hold, &recorded, older, value) {
+            let Some(replaces) = replaces_for_a_holder(maker, &mut hold, &recorded, older, value)
+            else {
+                log::warn!("Swap-out {swap_id}: cannot read what spends the older refund, sending nothing this pass");
+                return Ok(());
+            };
+            if replaces {
                 let sent = maker.broadcast_transaction(&recorded);
                 match &sent {
                     Ok(txid) => log::info!("Swap-out {swap_id}: recorded refund {txid} sent again"),
@@ -2776,9 +2828,9 @@ fn resend_refund(
                 settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
                 return Ok(());
             }
+            abandoned = Some(OutPoint::new(recorded.compute_txid(), 0));
         }
     }
-    let mut hold = ReplacementHold::new(maker, swap_id);
     let had_pending = pending.is_some();
     let (refund, replaced) = match plan_spend(
         build,
@@ -2800,6 +2852,7 @@ fn resend_refund(
         // but never sent: the record follows it, as for the sweep.
         PlannedSpend::Resend(tx) => {
             let txid = tx.compute_txid();
+            let mut moved = false;
             if had_pending && swap.refund_txid != Some(txid) {
                 if let Some(rate) = rate_rebuilding(build, &tx, value) {
                     let mut next = swap.clone();
@@ -2813,9 +2866,17 @@ fn resend_refund(
                     if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutFunded, next)? {
                         return Ok(());
                     }
+                    moved = true;
                 }
             }
-            (tx, false)
+            match abandoned.filter(|_| moved) {
+                Some(output) => {
+                    hold.keep(&OutPoint::new(txid, 0));
+                    hold.include(&output);
+                    (tx, true)
+                }
+                None => (tx, false),
+            }
         }
         PlannedSpend::New { tx, rate, .. } => {
             let mut next = swap.clone();
@@ -2833,6 +2894,9 @@ fn resend_refund(
                 return Ok(());
             }
             log::info!("Swap-out {swap_id}: refund sent at {rate} sat/vB, up from {built_at}");
+            if let Some(output) = abandoned {
+                hold.include(&output);
+            }
             (tx, true)
         }
     };
