@@ -37,8 +37,8 @@ use crate::{
     lightning::{
         swap::SwapHtlc,
         swap_out::{
-            hold_cltv_delta, CLAIM_CONF_BUDGET, FUNDING_CONF_BUDGET, MAX_SWAP_OUT_LOCKTIME,
-            POST_REFUND_SETTLE_WINDOW, REFUND_FINALITY_DEPTH, SETTLE_MARGIN,
+            hold_cltv_delta, AUTH_FUNDING_DEPTH, CLAIM_CONF_BUDGET, FUNDING_CONF_BUDGET,
+            MAX_SWAP_OUT_LOCKTIME, POST_REFUND_SETTLE_WINDOW, REFUND_FINALITY_DEPTH, SETTLE_MARGIN,
         },
         ChannelInfo, LightningBackend, LnEvent, PaymentOutcome, Preimage,
     },
@@ -1404,12 +1404,16 @@ fn handle_swap_out_paid<M: Maker>(
 /// unwind: the taker's held payment fails back and the maker refunds through
 /// the timelock branch.
 ///
-/// Two things must hold before releasing it:
+/// Three things must hold before releasing it:
 ///
 /// 1. The funding must be confirmed on the **active chain**. A height from a
 ///    reorged-out block would let the maker authorize against a confirmation
 ///    that no longer exists.
-/// 2. The held payment must still be settleable after the **latest** claim
+/// 2. It must be [`AUTH_FUNDING_DEPTH`] deep. The checks below are judged
+///    against its confirmation height, and a released secret cannot be taken
+///    back: a funding reorged out and re-mined later would open the refund
+///    later too, possibly past the held payment's deadline.
+/// 3. The held payment must still be settleable after the **latest** claim
 ///    the secret makes possible. The claim branch never expires, so once the
 ///    secret is out the taker can wait for the held payment to fail back and
 ///    claim afterwards, any time until our refund is final. That needs
@@ -1421,11 +1425,10 @@ fn handle_swap_out_paid<M: Maker>(
 /// broadcast then would race our refund with `P` already in the mempool, and
 /// a taker that lost the race would have revealed `P` for nothing.
 ///
-/// Idempotent while the swap is safe: a reconnecting taker gets the same
-/// secret back. Re-publishing a secret the taker already has costs nothing,
-/// whereas refusing would strand a swap whose authorization reply was lost.
-/// Once a refund is recorded every release is refused, a repeat included:
-/// the taker may never have received the first one.
+/// A repeat request passes the same checks as the first, because the taker
+/// may be learning the secret for the first time: the first reply may never
+/// have arrived. While they hold it gets the same secret back, which costs
+/// nothing if it already had it; once they fail, a repeat is refused too.
 fn handle_swap_out_auth_request<M: Maker>(
     maker: &Arc<M>,
     swap_id: &str,
@@ -1450,28 +1453,6 @@ fn handle_swap_out_auth_request<M: Maker>(
             "this swap-out predates authorized claims and has no secret to release",
         ));
     };
-    let authorized = |secret: [u8; 32]| {
-        Ok(Some(MakerToTakerMessage::Lightning(Box::new(
-            LightningMakerMessage::SwapOutAuthorized(LnSwapOutAuthorized {
-                swap_id: swap_id.to_string(),
-                auth_secret: secret,
-            }),
-        ))))
-    };
-    if let Some(height) = swap.authorized_height {
-        // A repeat. The deadline check still holds (the refund opening is
-        // fixed by the funding's height), but a refund may have been recorded
-        // since: the first reply may never have arrived, and handing the
-        // secret over now would let a claim race that refund. The store
-        // re-checks under its locks, as for a first release.
-        if !maker.authorize_ln_swap_out(swap_id, height)? {
-            return Ok(reject(
-                swap_id,
-                "refusing to repeat the authorization: our refund is under way",
-            ));
-        }
-        return authorized(auth_secret);
-    }
 
     let Some((outpoint, _)) = swap.funding else {
         return Ok(reject(swap_id, "swap-out has no funding on record"));
@@ -1494,6 +1475,17 @@ fn handle_swap_out_auth_request<M: Maker>(
     };
 
     let tip = maker.get_current_height()?;
+    let depth = tip.saturating_sub(confirmed_at).saturating_add(1);
+    if depth < AUTH_FUNDING_DEPTH {
+        return Ok(reject(
+            swap_id,
+            format!(
+                "funding is {depth} confirmation(s) deep; the claim is authorized only at \
+                 {AUTH_FUNDING_DEPTH}, so a reorg cannot move the refund past the held \
+                 payment's deadline"
+            ),
+        ));
+    }
     let refund_opens = confirmed_at.saturating_add(swap.locktime as u32);
     if refund_opens <= tip.saturating_add(CLAIM_CONF_BUDGET) {
         return Ok(reject(
@@ -1525,25 +1517,35 @@ fn handle_swap_out_auth_request<M: Maker>(
     }
 
     // The checks ran on a snapshot; record the decision on the stored swap
-    // only if nothing has moved it on since (see `authorize_ln_swap_out`).
-    // The secret never changes after acceptance, so the one read above is
-    // the one the funded script commits to.
+    // only if nothing has moved it on since, such as a refund the watchdog
+    // recorded meanwhile (see `authorize_ln_swap_out`). A repeat keeps the
+    // first authorization's height. The secret never changes after
+    // acceptance, so the one read above is the one the script commits to.
+    let repeat = swap.authorized_height.is_some();
     if !maker.authorize_ln_swap_out(swap_id, tip)? {
         return Ok(reject(
             swap_id,
-            "refusing to authorize: the swap-out changed while being checked (a refund \
-             may be under way)",
+            "refusing to authorize: our refund is under way, or the swap-out changed while \
+             being checked",
         ));
     }
-    log::info!(
-        "[{}] Authorized swap-out {} claim at height {} (funding confirmed {}, hold deadline {})",
-        maker.network_port(),
-        swap_id,
-        tip,
-        confirmed_at,
-        deadline
-    );
-    authorized(auth_secret)
+    if !repeat {
+        log::info!(
+            "[{}] Authorized swap-out {} claim at height {} (funding confirmed {}, hold \
+             deadline {})",
+            maker.network_port(),
+            swap_id,
+            tip,
+            confirmed_at,
+            deadline
+        );
+    }
+    Ok(Some(MakerToTakerMessage::Lightning(Box::new(
+        LightningMakerMessage::SwapOutAuthorized(LnSwapOutAuthorized {
+            swap_id: swap_id.to_string(),
+            auth_secret,
+        }),
+    ))))
 }
 
 fn handle_swap_out_claimed<M: Maker>(

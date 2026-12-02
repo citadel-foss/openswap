@@ -22,7 +22,9 @@ use bitcoind::{bitcoincore_rpc::RpcApi, BitcoinD};
 use openswap::{
     lightning::{
         invoice::verify_invoice,
-        swap_out::{hold_cltv_delta, CLAIM_CONF_BUDGET, POST_REFUND_SETTLE_WINDOW},
+        swap_out::{
+            hold_cltv_delta, AUTH_FUNDING_DEPTH, CLAIM_CONF_BUDGET, POST_REFUND_SETTLE_WINDOW,
+        },
         InvoiceParams, LightningBackend, LnEvent, MockLightningBackend, PaymentId, PaymentOutcome,
         Preimage, SwapHtlc,
     },
@@ -1575,6 +1577,8 @@ fn lightning_maker_authorizes_only_a_confirmed_and_settleable_swap_out(
     let preimage = Preimage([0x64; 32]);
     let payment_hash = preimage.payment_hash();
     let swap_id = payment_hash.to_string();
+    // Depth is checked to the block, so the chain moves only when told.
+    pause_block_generation(&framework);
 
     let funded = fund_swap_out(
         &maker,
@@ -1621,9 +1625,40 @@ fn lightning_maker_authorizes_only_a_confirmed_and_settleable_swap_out(
     }
 
     generate_blocks(bitcoind, 1);
-    assert!(confirmations(bitcoind, &funded.outpoint.txid) >= 1);
+    assert_eq!(confirmations(bitcoind, &funded.outpoint.txid), 1);
 
-    // Confirmed, and the mock's hold window is generous: authorize.
+    // Confirmed but shallow: a reorg could still move the funding, and with
+    // it the refund, past the held payment's deadline after the secret is out.
+    match ask(&maker) {
+        LightningMakerMessage::Reject(reject) => assert!(
+            reject.reason.contains("confirmation(s) deep"),
+            "unexpected refusal: {}",
+            reject.reason
+        ),
+        other => panic!(
+            "a one-confirmation funding must not be authorized, got {}",
+            other
+        ),
+    }
+    generate_blocks(bitcoind, AUTH_FUNDING_DEPTH as u64 - 2);
+    match ask(&maker) {
+        LightningMakerMessage::Reject(reject) => assert!(
+            reject.reason.contains("confirmation(s) deep"),
+            "unexpected refusal: {}",
+            reject.reason
+        ),
+        other => panic!(
+            "a funding one block short of the depth must not be authorized, got {}",
+            other
+        ),
+    }
+    generate_blocks(bitcoind, 1);
+    assert_eq!(
+        confirmations(bitcoind, &funded.outpoint.txid),
+        AUTH_FUNDING_DEPTH
+    );
+
+    // Deep enough, and the mock's hold window is generous: authorize.
     let secret = match ask(&maker) {
         LightningMakerMessage::SwapOutAuthorized(auth) => {
             assert_eq!(auth.swap_id, swap_id);
@@ -1714,7 +1749,8 @@ fn lightning_maker_withholds_authorization_unless_the_hold_outlasts_the_refund(
     // The maker asked for a hold scaled to the locktime, not a fixed one.
     assert_eq!(ln.last_hold_cltv_delta(), Some(hold_cltv_delta(locktime)));
 
-    generate_blocks(bitcoind, 1);
+    // Deep enough to authorize, so only the deadline decides below.
+    generate_blocks(bitcoind, AUTH_FUNDING_DEPTH as u64);
     let confirmed_at = maker
         .tx_confirmation_height(&funded.outpoint.txid)
         .unwrap()
@@ -1941,6 +1977,150 @@ fn lightning_maker_withholds_authorization_once_its_refund_is_near(
         other => panic!(
             "a refund {} blocks away must not be authorized, got {}",
             CLAIM_CONF_BUDGET, other
+        ),
+    }
+    // A repeat for the early swap gets the same answer at the boundary: its
+    // first reply may never have arrived, and no refund is recorded yet to
+    // stop it any other way.
+    assert_eq!(
+        maker
+            .get_ln_swap(&early.to_string())
+            .unwrap()
+            .unwrap()
+            .refund_txid,
+        None
+    );
+    match ask(early) {
+        LightningMakerMessage::Reject(reject) => assert!(
+            reject.reason.contains("could not reliably beat"),
+            "unexpected refusal: {}",
+            reject.reason
+        ),
+        other => panic!(
+            "a repeat this close to the refund must not be answered, got {}",
+            other
+        ),
+    }
+    framework.set_block_gen_paused(false);
+}
+
+/// A funding reorged out and re-mined later moves the refund later too, so
+/// the authorization must wait until the funding is `AUTH_FUNDING_DEPTH`
+/// deep at its *new* height, and judge the hold deadline from there. Released
+/// against the first confirmation, the secret would outlive the held payment.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_authorizes_a_reorged_funding_only_at_its_new_height(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 30;
+    let payment_hash = Preimage([0x6a; 32]).payment_hash();
+    let swap_id = payment_hash.to_string();
+    pause_block_generation(&framework);
+    let funded = fund_swap_out(
+        &maker,
+        &ln,
+        payment_hash,
+        Amount::from_sat(40_000),
+        locktime,
+    );
+
+    let ask = || {
+        let mut state = ConnectionState::default();
+        handle_message(
+            &maker,
+            &mut state,
+            TakerToMakerMessage::Hello(Hello::default()),
+        )
+        .unwrap();
+        expect_ln(
+            handle_message(
+                &maker,
+                &mut state,
+                ln_message(LightningTakerMessage::SwapOutAuthRequest(
+                    LnSwapOutAuthRequest {
+                        swap_id: swap_id.clone(),
+                    },
+                )),
+            )
+            .unwrap(),
+        )
+    };
+    let expect_refusal = |what: &str, needle: &str| match ask() {
+        LightningMakerMessage::Reject(reject) => assert!(
+            reject.reason.contains(needle),
+            "{}: unexpected refusal: {}",
+            what,
+            reject.reason
+        ),
+        other => panic!("{} must not be authorized, got {}", what, other),
+    };
+
+    // First confirmation, then that block is reorged out.
+    generate_blocks(bitcoind, 1);
+    let first_height = confirmation_height(bitcoind, &funded.outpoint.txid);
+    let first_block = bitcoind.client.get_block_hash(first_height).unwrap();
+    bitcoind.client.invalidate_block(&first_block).unwrap();
+    expect_refusal("a reorged-out funding", "not confirmed on the active chain");
+
+    // Three blocks without it, then it is mined again, later.
+    let address = bitcoind
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .assume_checked();
+    for _ in 0..3 {
+        let _: serde_json::Value = bitcoind
+            .client
+            .call(
+                "generateblock",
+                &[
+                    serde_json::json!(address.to_string()),
+                    serde_json::json!([]),
+                ],
+            )
+            .unwrap();
+    }
+    generate_blocks(bitcoind, 1);
+    let new_height = confirmation_height(bitcoind, &funded.outpoint.txid);
+    assert!(
+        new_height > first_height,
+        "the funding was not re-mined later"
+    );
+    expect_refusal("a re-mined funding one block deep", "confirmation(s) deep");
+
+    // Deep at its new height. The deadline is judged from there: one block
+    // short of the refund's finality at the new height is refused, though it
+    // would have passed against the first confirmation.
+    mine_to(bitcoind, new_height + AUTH_FUNDING_DEPTH as u64 - 1);
+    let needed = new_height as u32 + locktime as u32 + POST_REFUND_SETTLE_WINDOW;
+    let set_deadline = |deadline: u32| {
+        let mut swap = maker.get_ln_swap(&swap_id).unwrap().unwrap();
+        swap.hold_claim_deadline = Some(deadline);
+        maker.store_ln_swap(&swap_id, swap).unwrap();
+    };
+    set_deadline(needed - 1);
+    assert!(needed > first_height as u32 + locktime as u32 + POST_REFUND_SETTLE_WINDOW);
+    expect_refusal(
+        "a deadline short at the new height",
+        "claim stays possible until our refund is final",
+    );
+    set_deadline(needed);
+    match ask() {
+        LightningMakerMessage::SwapOutAuthorized(auth) => assert_eq!(auth.swap_id, swap_id),
+        other => panic!(
+            "a deep, settleable funding must be authorized, got {}",
+            other
         ),
     }
     framework.set_block_gen_paused(false);
