@@ -1654,6 +1654,27 @@ fn lightning_maker_authorizes_only_a_confirmed_and_settleable_swap_out(
         }
         other => panic!("a repeat request must be answered, got {}", other),
     }
+
+    // Once a refund is recorded the secret must not go out again, even to a
+    // repeat: the first reply may never have arrived, and a claim made now
+    // would race the refund.
+    let mut refunding = maker.get_ln_swap(&swap_id).unwrap().unwrap();
+    refunding.refund_txid = Some({
+        use bitcoin::hashes::Hash as _;
+        Txid::from_byte_array([0x43; 32])
+    });
+    maker.store_ln_swap(&swap_id, refunding).unwrap();
+    match ask(&maker) {
+        LightningMakerMessage::Reject(reject) => assert!(
+            reject.reason.contains("refund is under way"),
+            "unexpected refusal: {}",
+            reject.reason
+        ),
+        other => panic!(
+            "a repeat after a refund started must be refused, got {}",
+            other
+        ),
+    }
 }
 
 /// The claim branch never expires, so once the secret is out a taker can
