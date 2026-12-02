@@ -443,7 +443,10 @@ fn maker_lightning_commands_report_a_live_node(world: &mut World) {
     );
     assert_eq!(channel.capacity_sat, CHANNEL_CAPACITY.to_sat());
     assert!(channel.is_outbound, "this node funded the channel");
-    assert!(channel.is_usable, "wait_for_usable_channel waits for usable");
+    assert!(
+        channel.is_usable,
+        "wait_for_usable_channel waits for usable"
+    );
     // The funder holds the outbound capacity, which is what bounds this
     // maker's swap-ins. Reporting the two the wrong way round would point an
     // operator at the wrong direction, which is the whole use of this list.

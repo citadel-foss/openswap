@@ -375,6 +375,31 @@ pub(crate) fn create_ln_swapout_redeemscript(
         .into_script()
 }
 
+/// Whether `redeemscript` has the shape [`create_ln_swapout_redeemscript`]
+/// builds: a claim branch that needs the maker's authorization secret as
+/// well as the preimage. It opens `OP_HASH160 <20 bytes> OP_EQUAL`; the
+/// older preimage-only contract opens `OP_SIZE OP_SWAP`.
+///
+/// Records do not say which construction their swap used, and a claim
+/// built for the wrong one is rejected by consensus after the preimage has
+/// already been handed to the backend, so callers check the script itself.
+///
+/// Not gated on `lightning`: the wallet store derives its requirements from
+/// it in every build.
+pub(crate) fn ln_swapout_claim_needs_auth(redeemscript: &Script) -> bool {
+    let mut instructions = redeemscript.instructions();
+    matches!(
+        (instructions.next(), instructions.next(), instructions.next()),
+        (
+            Some(Ok(Instruction::Op(first))),
+            Some(Ok(Instruction::PushBytes(hash))),
+            Some(Ok(Instruction::Op(third))),
+        ) if first == opcodes::all::OP_HASH160
+            && hash.len() == 20
+            && third == opcodes::all::OP_EQUAL
+    )
+}
+
 /// Read the hash value from a contract redeem script.
 pub(crate) fn read_hashvalue_from_contract(
     redeemscript: &Script,
@@ -1699,6 +1724,31 @@ mod test {
                 }
             })
             .collect()
+    }
+
+    /// Recovery picks the claim witness from the script itself, so the two
+    /// constructions must never be confused: a preimage-only claim on an
+    /// authorized script would hand `P` to the backend for nothing.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn ln_swapout_auth_scripts_are_told_apart_from_preimage_only_ones() {
+        let secp = Secp256k1::new();
+        let pubkey = |byte: u8| {
+            PrivateKey::from_slice(&[byte; 32], bitcoin::NetworkKind::Test)
+                .unwrap()
+                .public_key(&secp)
+        };
+        let hash_p = Hash160::hash(&[7u8; 32]);
+        let hash_s = Hash160::hash(&[9u8; 32]);
+        let authorized =
+            create_ln_swapout_redeemscript(&pubkey(1), &pubkey(2), &hash_p, &hash_s, &50);
+        let preimage_only = create_contract_redeemscript(&pubkey(1), &pubkey(2), &hash_p, &50);
+        assert!(ln_swapout_claim_needs_auth(&authorized));
+        assert!(!ln_swapout_claim_needs_auth(&preimage_only));
+        assert!(!ln_swapout_claim_needs_auth(&ScriptBuf::new()));
+        assert!(!ln_swapout_claim_needs_auth(&ScriptBuf::from_bytes(vec![
+            0xa9
+        ])));
     }
 
     /// The claim branch must demand both secrets and the refund branch must

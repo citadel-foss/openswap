@@ -17,13 +17,13 @@ use bitcoin::{hashes::sha256, Amount, Network, TxOut};
 use bitcoind::bitcoincore_rpc::{json::ScanTxOutRequest, RpcApi};
 use openswap::{
     blocklist::BlocklistError,
-    lightning::{LightningBackend, MockLightningBackend, PaymentOutcome},
+    lightning::{LightningBackend, MockLightningBackend, PaymentOutcome, Preimage, SwapHtlc},
     maker::{
         lightning_handlers::{ln_watchdog_tick_now, LnMakerPhase},
         MakerServer,
     },
     taker::{error::TakerError, lightning_swap::LnSwapParams},
-    wallet::AddressType,
+    wallet::{AddressType, LnPendingSwap},
 };
 
 use crate::test_framework::*;
@@ -469,4 +469,112 @@ fn lightning_swap_out_refuses_blocklisted_funding(world: &mut World) {
         "{:?}",
         outcomes
     );
+}
+
+/// A swap-out whose claim branch needs the maker's secret cannot be claimed
+/// with the preimage alone, and trying hands `P` to the wallet backend in a
+/// spend consensus rejects. So when the maker never released its secret,
+/// recovery must send nothing, keep the record, and forget it only once the
+/// maker's refund has confirmed.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_taker_recovery_never_claims_without_authorization(world: &mut World) {
+    use bitcoin::{
+        hashes::{hash160, Hash as _},
+        secp256k1::{Secp256k1, SecretKey},
+        OutPoint, PublicKey,
+    };
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let secp = Secp256k1::new();
+    let key = |byte: u8| {
+        let secret = SecretKey::from_slice(&[byte; 32]).unwrap();
+        (secret, PublicKey::new(secret.public_key(&secp)))
+    };
+    let (taker_sk, taker_pk) = key(0x21);
+    let (maker_sk, maker_pk) = key(0x22);
+    let preimage = Preimage([0x23; 32]);
+    let auth_hash = hash160::Hash::hash(&[0x24; 32]);
+    let locktime: u16 = 10;
+    let amount = Amount::from_sat(50_000);
+    let htlc = SwapHtlc::new_swap_out(
+        &taker_pk,
+        &maker_pk,
+        &preimage.payment_hash(),
+        &auth_hash,
+        locktime,
+    );
+
+    framework.set_block_gen_paused(true);
+    let txid = send_to_address(bitcoind, &htlc.address(Network::Regtest).unwrap(), amount);
+    generate_blocks(bitcoind, 1);
+    let funding = raw_tx_with_retry(bitcoind, &txid);
+    let spk = htlc.script_pubkey().unwrap();
+    let vout = funding
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == spk)
+        .expect("the HTLC output") as u32;
+    let outpoint = OutPoint { txid, vout };
+
+    let taker = world.taker_mut().inner_mut();
+    taker
+        .plant_pending_swap(
+            "unauthorized",
+            LnPendingSwap {
+                is_swap_in: false,
+                preimage: Some(preimage.0),
+                redeemscript: htlc.redeemscript().clone(),
+                locktime,
+                privkey: taker_sk,
+                outpoint: Some(outpoint),
+                value: Some(amount),
+                auth_secret: None,
+            },
+        )
+        .unwrap();
+
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("never authorized"),
+        "{:?}",
+        outcomes
+    );
+    // Nothing reached the node: the output is unspent even counting the
+    // mempool, so no claim carrying the preimage was accepted or relayed.
+    assert!(
+        bitcoind
+            .client
+            .get_tx_out(&txid, vout, Some(true))
+            .unwrap()
+            .is_some(),
+        "recovery spent the HTLC without the maker's secret"
+    );
+    assert_eq!(taker.list_lightning_swaps().unwrap().len(), 1);
+
+    // The maker refunds once the CSV matures; then the record goes.
+    generate_blocks(bitcoind, locktime as u64);
+    let destination = bitcoind
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .assume_checked()
+        .script_pubkey();
+    let refund = htlc
+        .create_timelock_spend(outpoint, amount, &maker_sk, destination)
+        .unwrap();
+    bitcoind.client.send_raw_transaction(&refund).unwrap();
+    generate_blocks(bitcoind, 1);
+
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("already resolved"),
+        "{:?}",
+        outcomes
+    );
+    assert!(taker.list_lightning_swaps().unwrap().is_empty());
+    framework.set_block_gen_paused(false);
 }

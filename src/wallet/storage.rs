@@ -7,7 +7,7 @@
 //! [`WalletStore::sealed_mnemonic`].
 
 use crate::{
-    protocol::features::LN_SWAP_OUT_AUTH,
+    protocol::{contract::ln_swapout_claim_needs_auth, features::LN_SWAP_OUT_AUTH},
     security::{
         decrypt_struct, decrypt_with_password, encrypt_struct, encrypt_struct_v2,
         is_versioned_container, load_sensitive_struct_from_slice, EncryptedData, EncryptedDataV2,
@@ -594,7 +594,7 @@ impl Requires for LnMakerSwapRecord {
             fee: _,
             locktime: _,
             min_confirmations: _,
-            redeemscript: _,
+            redeemscript,
             privkey: _,
             invoice: _,
             preimage: _,
@@ -610,7 +610,8 @@ impl Requires for LnMakerSwapRecord {
             // ours. That build would ignore these three fields and drop them
             // on its next save, losing the only copy of the secret the
             // funded script commits to, so a record holding one requires a
-            // name the older build refuses.
+            // name the older build refuses. So does one whose script needs
+            // the secret, held or not: see `LnPendingSwap`.
             auth_secret,
             authorized_height: _,
             hold_claim_deadline: _,
@@ -619,7 +620,9 @@ impl Requires for LnMakerSwapRecord {
             LnMakerDirection::SwapIn => "ln-swap-in",
             LnMakerDirection::SwapOut => "ln-swap-out",
         });
-        if auth_secret.is_some() {
+        if *direction == LnMakerDirection::SwapOut
+            && (auth_secret.is_some() || ln_swapout_claim_needs_auth(redeemscript))
+        {
             out.insert(LN_SWAP_OUT_AUTH);
         }
         match phase {
@@ -637,13 +640,16 @@ impl Requires for LnPendingSwap {
         let Self {
             is_swap_in,
             preimage: _,
-            redeemscript: _,
+            redeemscript,
             locktime: _,
             privkey: _,
             outpoint: _,
             value: _,
-            // See the note on `LnMakerSwapRecord`: an older build would drop
-            // the secret this taker needs to claim.
+            // An older build would drop the secret this taker needs to
+            // claim. Before the secret arrives it would do worse: it knows
+            // only the preimage-only claim, and would send `P` to its backend
+            // in a spend this script rejects, on every recovery run. So the
+            // script, not just a held secret, decides the requirement.
             auth_secret,
         } = self;
         out.insert(if *is_swap_in {
@@ -651,7 +657,7 @@ impl Requires for LnPendingSwap {
         } else {
             "ln-swap-out"
         });
-        if auth_secret.is_some() {
+        if !*is_swap_in && (auth_secret.is_some() || ln_swapout_claim_needs_auth(redeemscript)) {
             out.insert(LN_SWAP_OUT_AUTH);
         }
     }
@@ -2150,6 +2156,46 @@ mod tests {
         let mut names = BTreeSet::new();
         taker.requires(&mut names);
         assert_eq!(names, expected);
+
+        // Before the maker releases its secret the record holds none, but
+        // its script still needs one: an older build must stay out, or it
+        // would claim with the preimage alone and hand `P` to its backend.
+        let gated = bitcoin::script::Builder::new()
+            .push_opcode(bitcoin::opcodes::all::OP_HASH160)
+            .push_slice([0x11; 20])
+            .push_opcode(bitcoin::opcodes::all::OP_EQUAL)
+            .into_script();
+        for (script, needs_auth) in [(gated, true), (ScriptBuf::from_bytes(vec![0x51]), false)] {
+            let unauthorized_taker = LnPendingSwap {
+                redeemscript: script.clone(),
+                auth_secret: None,
+                ..taker.clone()
+            };
+            let unauthorized_maker = LnMakerSwapRecord {
+                redeemscript: script,
+                auth_secret: None,
+                authorized_height: None,
+                ..maker.clone()
+            };
+            for (who, names) in [
+                ("taker", {
+                    let mut names = BTreeSet::new();
+                    unauthorized_taker.requires(&mut names);
+                    names
+                }),
+                ("maker", {
+                    let mut names = BTreeSet::new();
+                    unauthorized_maker.requires(&mut names);
+                    names
+                }),
+            ] {
+                assert_eq!(
+                    names.contains(LN_SWAP_OUT_AUTH),
+                    needs_auth,
+                    "{who} record, script needs auth: {needs_auth}"
+                );
+            }
+        }
 
         for (maker, taker) in [(Some(maker), None), (None, Some(taker))] {
             store.ln_maker_swaps.clear();

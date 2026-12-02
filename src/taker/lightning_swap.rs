@@ -518,6 +518,17 @@ impl Taker {
         }
     }
 
+    /// Stores a recovery record as a swap would, so a test can put recovery
+    /// in a state a live swap reaches only through a peer misbehaving.
+    #[cfg(feature = "integration-test")]
+    pub fn plant_pending_swap(
+        &self,
+        swap_id: &str,
+        record: LnPendingSwap,
+    ) -> Result<(), TakerError> {
+        self.save_pending_swap(swap_id, record)
+    }
+
     fn save_pending_swap(&self, swap_id: &str, record: LnPendingSwap) -> Result<(), TakerError> {
         let mut wallet = self.write_wallet()?;
         wallet
@@ -1341,56 +1352,69 @@ impl Taker {
                 }
             };
             let htlc = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime);
-            let destination = self
-                .write_wallet()?
-                .get_next_external_address(AddressType::P2WPKH)?
-                .script_pubkey();
-            let spend = if record.is_swap_in {
-                // Our money, refund branch (CSV-gated).
-                htlc.create_timelock_spend(outpoint, value, &record.privkey, destination)
+            // A swap-out whose claim branch needs the maker's secret, which
+            // the maker never released (it refused, or we crashed before the
+            // reply): no witness we can build satisfies it. Building the
+            // preimage-only claim anyway would hand `P` to the backend in a
+            // spend consensus rejects, on every recovery run, and a maker that
+            // learned `P` could settle our payment and still refund. So send
+            // nothing; the maker refunds, our payment fails back, and the
+            // check below forgets the record once that refund confirms.
+            let awaiting_authorization = !record.is_swap_in
+                && record.auth_secret.is_none()
+                && crate::protocol::contract::ln_swapout_claim_needs_auth(&record.redeemscript);
+            let broadcast = if awaiting_authorization {
+                None
             } else {
-                // Claim with our own preimage.
-                let preimage = Preimage(
-                    record
-                        .preimage
-                        .ok_or_else(|| general("swap-out record without preimage"))?,
-                );
-                // Which witness the claim branch wants is decided by whether
-                // the maker ever authorized this swap. A record with no
-                // secret is either pre-authorization — in which case the
-                // branch is unspendable and the maker will refund — or from
-                // an older build whose script needed the preimage alone.
-                match record.auth_secret {
-                    Some(auth_secret) => htlc.create_authorized_hashlock_spend(
-                        outpoint,
-                        value,
-                        &record.privkey,
-                        &preimage,
-                        &auth_secret,
-                        destination,
-                    ),
-                    None => htlc.create_hashlock_spend(
-                        outpoint,
-                        value,
-                        &record.privkey,
-                        &preimage,
-                        destination,
-                    ),
+                let destination = self
+                    .write_wallet()?
+                    .get_next_external_address(AddressType::P2WPKH)?
+                    .script_pubkey();
+                let spend = if record.is_swap_in {
+                    // Our money, refund branch (CSV-gated).
+                    htlc.create_timelock_spend(outpoint, value, &record.privkey, destination)
+                } else {
+                    // Claim with our own preimage.
+                    let preimage = Preimage(
+                        record
+                            .preimage
+                            .ok_or_else(|| general("swap-out record without preimage"))?,
+                    );
+                    // With a secret, the authorized claim. Without one, only
+                    // the older preimage-only script reaches here.
+                    match record.auth_secret {
+                        Some(auth_secret) => htlc.create_authorized_hashlock_spend(
+                            outpoint,
+                            value,
+                            &record.privkey,
+                            &preimage,
+                            &auth_secret,
+                            destination,
+                        ),
+                        None => htlc.create_hashlock_spend(
+                            outpoint,
+                            value,
+                            &record.privkey,
+                            &preimage,
+                            destination,
+                        ),
+                    }
                 }
-            }
-            .map_err(|e| general(format!("recovery spend build: {e}")))?;
+                .map_err(|e| general(format!("recovery spend build: {e}")))?;
 
-            // A record is the only copy of the key that reaches this HTLC, so
-            // it is dropped on one condition alone: the outpoint has a
-            // *confirmed* spend. Neither a successful broadcast nor an
-            // ambiguous backend error qualifies — a mempool spend can still
-            // be evicted or reorged out, and deleting on one strands the
-            // HTLC for good.
-            let broadcast = self.read_wallet()?.send_tx(&spend);
-            match &broadcast {
-                Ok(txid) => log::info!("{swap_id}: recovery spend broadcast in {txid}"),
-                Err(e) => log::debug!("{swap_id}: recovery spend not accepted: {e:?}"),
-            }
+                // A record is the only copy of the key that reaches this
+                // HTLC, so it is dropped on one condition alone: the outpoint
+                // has a *confirmed* spend. Neither a successful broadcast nor
+                // an ambiguous backend error qualifies — a mempool spend can
+                // still be evicted or reorged out, and deleting on one
+                // strands the HTLC for good.
+                let broadcast = self.read_wallet()?.send_tx(&spend);
+                match &broadcast {
+                    Ok(txid) => log::info!("{swap_id}: recovery spend broadcast in {txid}"),
+                    Err(e) => log::debug!("{swap_id}: recovery spend not accepted: {e:?}"),
+                }
+                Some(broadcast)
+            };
 
             let script = htlc
                 .script_pubkey()
@@ -1405,19 +1429,23 @@ impl Taker {
                 Ok(true) => {
                     self.remove_pending_swap(&swap_id)?;
                     outcomes.push(match broadcast {
-                        Ok(txid) => format!("{swap_id}: recovered via {txid}"),
-                        Err(_) => format!("{swap_id}: already resolved on-chain"),
+                        Some(Ok(txid)) => format!("{swap_id}: recovered via {txid}"),
+                        _ => format!("{swap_id}: already resolved on-chain"),
                     });
                 }
                 Ok(false) => outcomes.push(match broadcast {
-                    Ok(txid) => {
+                    None => format!(
+                        "{swap_id}: maker never authorized the claim; waiting for its refund \
+                         and for our Lightning payment to fail back"
+                    ),
+                    Some(Ok(txid)) => {
                         format!("{swap_id}: recovery {txid} broadcast, awaiting confirmation")
                     }
-                    Err(e) if format!("{e:?}").contains("non-BIP68-final") => format!(
+                    Some(Err(e)) if format!("{e:?}").contains("non-BIP68-final") => format!(
                         "{swap_id}: refund not yet mature (locktime {}); retry later",
                         record.locktime
                     ),
-                    Err(e) => format!("{swap_id}: not yet recovered: {e:?}"),
+                    Some(Err(e)) => format!("{swap_id}: not yet recovered: {e:?}"),
                 }),
                 // The chain query itself failed, which says nothing about the
                 // outpoint. Keep the record and retry later.
