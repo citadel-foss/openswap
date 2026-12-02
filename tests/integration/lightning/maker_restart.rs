@@ -1780,7 +1780,7 @@ fn lightning_maker_withholds_authorization_unless_the_hold_outlasts_the_refund(
     };
     let set_deadline = |deadline: Option<u32>| {
         let mut swap = maker.get_ln_swap(&swap_id).unwrap().unwrap();
-        swap.hold_claim_deadline = deadline;
+        swap.claim_deadline = deadline;
         maker.store_ln_swap(&swap_id, swap).unwrap();
     };
     let expect_refusal = |what: &str, needle: &str| match ask(&maker) {
@@ -1876,13 +1876,13 @@ fn lightning_maker_authorization_keeps_a_refund_recorded_meanwhile(
     // finds it already done and keeps the first height.
     let mut clean = stored;
     clean.refund_txid = None;
-    clean.hold_claim_deadline = Some(12_345);
+    clean.claim_deadline = Some(12_345);
     maker.store_ln_swap(&swap_id, clean).unwrap();
     assert!(maker.authorize_ln_swap_out(&swap_id, 500).unwrap());
     assert!(maker.authorize_ln_swap_out(&swap_id, 501).unwrap());
     let stored = maker.get_ln_swap(&swap_id).unwrap().unwrap();
     assert_eq!(stored.authorized_height, Some(500));
-    assert_eq!(stored.hold_claim_deadline, Some(12_345));
+    assert_eq!(stored.claim_deadline, Some(12_345));
 }
 
 /// Once the refund branch is within `CLAIM_CONF_BUDGET` blocks of opening, a
@@ -2106,7 +2106,7 @@ fn lightning_maker_authorizes_a_reorged_funding_only_at_its_new_height(
     let needed = new_height as u32 + locktime as u32 + POST_REFUND_SETTLE_WINDOW;
     let set_deadline = |deadline: u32| {
         let mut swap = maker.get_ln_swap(&swap_id).unwrap().unwrap();
-        swap.hold_claim_deadline = Some(deadline);
+        swap.claim_deadline = Some(deadline);
         maker.store_ln_swap(&swap_id, swap).unwrap();
     };
     set_deadline(needed - 1);
@@ -2613,7 +2613,6 @@ fn accepted_swap_in_with_locktime(preimage: &Preimage, locktime: u16) -> LnMaker
         claim_deadline: None,
         auth_secret: None,
         authorized_height: None,
-        hold_claim_deadline: None,
         updated_at: Instant::now(),
     }
 }

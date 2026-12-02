@@ -1021,7 +1021,6 @@ mod tests {
                 claim_deadline: None,
                 auth_secret: None,
                 authorized_height: None,
-                hold_claim_deadline: None,
             },
         );
         assert_eq!(

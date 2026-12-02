@@ -115,7 +115,6 @@ openswap maker::lightning_handlers::tests::compat_lightning_pins_require_exact_d
 openswap maker::lightning_handlers::tests::directions_are_bounded_by_opposite_channel_sides
 openswap maker::lightning_handlers::tests::electrum_lookup_failure_leaves_the_refund_to_the_utxo_check
 openswap maker::lightning_handlers::tests::offer_advertises_both_directions_on_their_capacity
-openswap maker::lightning_handlers::tests::offer_withholds_swap_out_while_admission_is_closed
 openswap maker::lightning_handlers::tests::old_core_can_refund_an_unspent_swap_out
 openswap maker::lightning_handlers::tests::only_a_rejection_leaves_the_connection_unpromoted
 openswap maker::lightning_handlers::tests::only_the_recorded_refund_is_ours
@@ -839,7 +838,6 @@ openswap::integration lightning::maker_restart::swap_out_refuses_a_hold_covering
 openswap::integration lightning::maker_restart::swap_out_refuses_a_hold_one_block_short_of_refund_finality
 openswap::integration lightning::maker_restart::swap_out_refuses_a_hold_without_a_claim_deadline
 openswap::integration lightning::maker_restart::swap_switch_is_scoped_and_resets_on_panic
-openswap::integration lightning::maker_restart::switch_resets_on_panic
 openswap::integration lightning::maker_restart::watchdog_keeps_swap_in_while_funding_height_is_unknown
 openswap::integration lightning::maker_restart::watchdog_keeps_swap_in_while_payment_is_in_flight
 openswap::integration lightning::maker_restart::watchdog_keeps_swap_in_without_payment_record_until_refunded
