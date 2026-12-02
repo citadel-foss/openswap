@@ -4782,13 +4782,34 @@ impl Wallet {
         &mut self,
         shutdown: &std::sync::atomic::AtomicBool,
     ) -> Result<(), WalletError> {
+        self.sync_and_save_with(shutdown, Self::sync_no_fail)
+    }
+
+    /// [`Self::sync_and_save`] with one sync attempt instead of retrying
+    /// until one succeeds: for callers that treat the sync as best-effort
+    /// and must not retry against a backend that stays down. The attempt's
+    /// backend calls keep their own timeouts, including a Core rescan's. A
+    /// failed sync returns its error before the save.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn sync_and_save_once(
+        &mut self,
+        shutdown: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), WalletError> {
+        self.sync_and_save_with(shutdown, Self::sync)
+    }
+
+    fn sync_and_save_with(
+        &mut self,
+        shutdown: &std::sync::atomic::AtomicBool,
+        sync: fn(&mut Self, &std::sync::atomic::AtomicBool) -> Result<(), WalletError>,
+    ) -> Result<(), WalletError> {
         log::info!("Sync Started for {:?}", self.store.file_name);
-        self.sync_no_fail(shutdown)?;
+        sync(self, shutdown)?;
         // A seed carries no bond records. Rebuild them, then rescan from the
         // birthday so Core finds their coins.
         if self.store.pending_restore.is_some() && self.recover_fidelity_bonds()? {
             self.store.last_synced_height = None;
-            self.sync_no_fail(shutdown)?;
+            sync(self, shutdown)?;
         }
         self.store.pending_restore = None;
         self.save_to_disk()?;
@@ -5249,6 +5270,37 @@ pub(crate) mod test_support {
             locked_utxos: HashSet::new(),
             _in_use: None,
         }
+    }
+
+    /// Puts a confirmed seed coin of `value` at `outpoint` in the wallet's
+    /// UTXO cache, for tests that spend without a sync. Nothing checks its
+    /// script, so neither does this.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn add_seed_coin(wallet: &mut Wallet, outpoint: OutPoint, value: Amount) {
+        let entry = ListUnspentResultEntry {
+            txid: outpoint.txid,
+            vout: outpoint.vout,
+            address: None,
+            label: None,
+            redeem_script: None,
+            witness_script: None,
+            script_pub_key: ScriptBuf::from_bytes(vec![0x51]),
+            amount: value,
+            confirmations: 6,
+            spendable: true,
+            solvable: true,
+            descriptor: None,
+            safe: true,
+        };
+        let spend_info = UTXOSpendInfo::SeedCoin {
+            path: "m/0/0".into(),
+            input_value: value,
+            address_type: AddressType::P2WPKH,
+        };
+        wallet
+            .store
+            .utxo_cache
+            .insert(outpoint, (entry, spend_info));
     }
 }
 

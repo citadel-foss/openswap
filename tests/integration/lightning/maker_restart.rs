@@ -43,6 +43,7 @@ use openswap::{
     wallet::AddressType,
 };
 
+use super::pause_block_generation;
 use crate::test_framework::*;
 
 use std::sync::atomic::{
@@ -2067,22 +2068,6 @@ fn swap_in_funded_handler_yields_to_swap_paid_during_wait(
 /// Blocks past the taker's refund maturity before the maker drops a swap-in
 /// it never settled. Mirrors the maker's `REFUND_GRACE_BLOCKS`.
 const REFUND_GRACE_BLOCKS: u64 = 12;
-
-/// Stops the framework's block generation and waits out a round that may
-/// already be mining, so the heights a test reads stay put.
-fn pause_block_generation(framework: &TestFramework) {
-    framework.set_block_gen_paused(true);
-    let bitcoind = &framework.bitcoind;
-    let mut height = bitcoind.client.get_block_count().unwrap();
-    loop {
-        thread::sleep(Duration::from_secs(1));
-        let now = bitcoind.client.get_block_count().unwrap();
-        if now == height {
-            return;
-        }
-        height = now;
-    }
-}
 
 /// Mines until the tip is exactly `height`.
 fn mine_to(bitcoind: &BitcoinD, height: u64) {

@@ -1,6 +1,8 @@
 //! The OpenSwap Wallet (unsecured). Used by both the Taker and Maker.
 
 mod api;
+#[cfg(all(test, feature = "lightning"))]
+pub(crate) use api::test_support::add_seed_coin;
 #[cfg(test)]
 pub(crate) use api::test_support::test_wallet;
 mod backup;
@@ -42,7 +44,9 @@ pub use report::{
 };
 pub use seed::SecretMnemonic;
 pub use spend::Destination;
-pub use storage::{AddressType, LnMakerDirection, LnMakerPhase, LnMakerSwapRecord, LnPendingSwap};
+pub use storage::{
+    AddressType, LnFundingResume, LnMakerDirection, LnMakerPhase, LnMakerSwapRecord, LnPendingSwap,
+};
 
 #[cfg(test)]
 pub(crate) use backup::compat_backup;

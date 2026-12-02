@@ -218,9 +218,54 @@ node running — or re-run `recover` later — until it reports the swap as
 resolved. A maker restarting mid-swap recovers the same way: its records are
 restored into the live swap map on startup so it can still sweep or refund.
 
+`recover` keeps a swap's record until a confirmed spend of its HTLC is 6
+blocks deep, the reorg depth the Lightning node itself assumes. Until then
+each pass sends the claim or refund again if it is allowed to, so one that
+dropped out of the mempool or was removed by a reorg goes out again. Six
+blocks is not absolute finality: if a deeper reorg removes the spend after the
+record is gone, nothing is left to spend that HTLC again. Any confirmed spend
+ends the record. For a swap-out that is usually your claim, but a maker's
+refund ends it too, so the record's removal alone does not prove you were
+paid.
+
+If the maker's funding reply was lost after you paid, `recover` asks the maker
+for it again before claiming, using the resume data this release saves with
+each swap-out. Resent funding gets the same checks as in the swap itself. If
+it arrives less than 12 blocks before the maker can refund, it is recorded but
+not claimed, and the record stays until a spend is 6 deep. A swap-out without
+a funding outpoint is handled as follows:
+
+- A direct swap-out is dropped once your node reports its payment failed,
+  since the maker has nothing to fund.
+- A direct swap-out recorded by an older release without resume data is kept
+  until your node reports the payment failed.
+- A routed swap's second hop waits on its first hop instead. The maker is
+  asked only while the first hop is funded, unspent, has the agreed
+  confirmations, and our refund of it cannot be mined yet. Funding that
+  arrives after the first hop stops meeting these conditions is recorded
+  without a claim. The second hop is dropped if the first hop was never
+  funded, or once the first hop's record is gone.
+
+A swap-out recorded by this release whose first claim has not been sent is
+claimed only while these conditions hold: the funding has the agreed
+confirmations and is at least 12 blocks from the maker's refund, a routed
+second hop's first hop meets the conditions above, and a direct swap-out's
+payment has not failed. A claim that was already sent is always sent again,
+whatever the payment or the first hop shows. A swap-out recorded by an older
+release is claimed without these checks.
+
+A routed swap that completes normally removes its first hop's record as soon
+as the second hop's claim is broadcast: maker 1 claims the first hop with the
+preimage that claim reveals. Its second hop's record stays until a spend is 6
+deep. If `recover` refunds the first hop of a routed swap whose second hop was
+never claimed, it keeps the first hop's record until the refund is 6 deep. The
+second hop's record is kept with it, and dropped on the next pass after the
+first hop's record goes, unless it holds recorded funding, which is kept until
+a spend of it is 6 deep.
+
 ## Upgrading and downgrading
 
-Lightning swap state lives in your wallet file. A build without the `lightning` feature refuses a wallet that holds Lightning swaps and names the missing feature. Build with `--features lightning` to open it. The upgrade steps for the wallet itself are in the [maker doc](makerd.md#upgrading-and-downgrading) and the [taker doc](taker.md#upgrading-and-downgrading).
+Lightning swap state lives in your wallet file. A build without the `lightning` feature refuses a wallet that holds Lightning swaps and names the missing feature. Build with `--features lightning` to open it. A taker wallet holding a swap-out recorded with resume data by this release needs `ln-funding-resume` for as long as the record is kept. An older build refuses such a wallet. Otherwise it would drop the record while it has no funding outpoint, claim without the checks above, or drop it at the first confirmation of a spend. Swap-in records, a routed swap's first hop and swap-outs recorded by an older release need no new feature. An older build opens a wallet that holds only those, and drops each at the first confirmation of its spend, not at 6. The upgrade steps for the wallet itself are in the [maker doc](makerd.md#upgrading-and-downgrading) and the [taker doc](taker.md#upgrading-and-downgrading).
 
 ## Current limitations
 
