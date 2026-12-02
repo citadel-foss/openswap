@@ -1287,6 +1287,26 @@ fn watchdog_finish_sweep<M: Maker>(
             return Ok(());
         }
     };
+    // A pending sweep that is not the record's while a swap builds on the
+    // recorded sweep's output, as after a bump the node took and later
+    // dropped while the older sweep came back: the recorded sweep replaces
+    // it, whatever the market, since any other sweep leaves that swap's
+    // funding without its parent.
+    if let Some(older) = &pending {
+        let recorded = build(built_at)?;
+        let mut hold = ReplacementHold::new(maker, swap_id);
+        if recorded.compute_txid() != older.compute_txid()
+            && replaces_for_a_holder(maker, &mut hold, &recorded, older, value)
+        {
+            let sent = maker.broadcast_transaction(&recorded);
+            match &sent {
+                Ok(txid) => log::info!("Swap-in {swap_id}: recorded sweep {txid} sent again"),
+                Err(e) => log::debug!("Swap-in {swap_id}: recorded sweep rejected: {e:?}"),
+            }
+            settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
+            return Ok(());
+        }
+    }
     let had_pending = pending.is_some();
     let mut hold = ReplacementHold::new(maker, swap_id);
     let (claim_tx, replaced) = match plan_spend(
@@ -1307,32 +1327,18 @@ fn watchdog_finish_sweep<M: Maker>(
     )? {
         // A pending sweep that is not the record's, as after a bump saved
         // but never sent: the record follows it, so a rebuild after an
-        // eviction gives the same sweep and asks about its output. The
-        // recorded sweep replaces it instead when a swap builds on it.
+        // eviction gives the same sweep and asks about its output.
         PlannedSpend::Resend(tx) => {
-            let recorded = if had_pending {
-                Some(build(built_at)?)
-            } else {
-                None
-            };
-            match recorded.filter(|r| r.compute_txid() != tx.compute_txid()) {
-                Some(recorded)
-                    if replaces_for_a_holder(maker, &mut hold, &recorded, &tx, value) =>
-                {
-                    (recorded, true)
-                }
-                Some(_) => {
-                    if let Some(rate) = rate_rebuilding(build, &tx, value) {
-                        let mut next = swap.clone();
-                        next.sweep_feerate = Some(rate);
-                        if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)? {
-                            return Ok(());
-                        }
+            if had_pending && tx.compute_txid() != build(built_at)?.compute_txid() {
+                if let Some(rate) = rate_rebuilding(build, &tx, value) {
+                    let mut next = swap.clone();
+                    next.sweep_feerate = Some(rate);
+                    if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)? {
+                        return Ok(());
                     }
-                    (tx, false)
                 }
-                None => (tx, false),
             }
+            (tx, false)
         }
         PlannedSpend::New { tx, rate, .. } => {
             let mut next = swap.clone();
@@ -2515,8 +2521,8 @@ pub(crate) fn outbid_refund<E>(
 /// the recorded spend's output, so its funding needs that spend, and the
 /// recorded one pays more than the older one by the replacement step. The
 /// older one's output is then held like any replaced output, settled once
-/// the recorded spend is sent, and must be unspent. Otherwise the record
-/// follows the pending spend.
+/// the recorded spend is sent, and must be unspent. Checked before
+/// `plan_spend`, so it decides whether a market-rate bump would also have.
 fn replaces_for_a_holder<M: Maker>(
     maker: &Arc<M>,
     hold: &mut ReplacementHold<'_, M>,
@@ -2531,11 +2537,9 @@ fn replaces_for_a_holder<M: Maker>(
         return false;
     }
     // The hold comes first, as for any replacement, so a swap's funding
-    // sent just before it still reads as a spend. `plan_spend` may have
-    // taken it already.
+    // sent just before it still reads as a spend.
     let older = OutPoint::new(pending.compute_txid(), 0);
-    (hold.output == Some(older) || hold.take(&older))
-        && maker.is_output_unspent(&older).unwrap_or(false)
+    hold.take(&older) && maker.is_output_unspent(&older).unwrap_or(false)
 }
 
 /// The rate at which `build` makes `tx` again, from the fee `tx` pays, or
@@ -2755,6 +2759,25 @@ fn resend_refund(
             return Ok(());
         }
     };
+    // As for the sweep: while a swap builds on the recorded refund's output,
+    // it replaces an older refund of ours that came back.
+    if let Some(older) = &pending {
+        let recorded = build(built_at).ok().filter(|r| {
+            r.compute_txid() != older.compute_txid() && Some(r.compute_txid()) == swap.refund_txid
+        });
+        if let Some(recorded) = recorded {
+            let mut hold = ReplacementHold::new(maker, swap_id);
+            if replaces_for_a_holder(maker, &mut hold, &recorded, older, value) {
+                let sent = maker.broadcast_transaction(&recorded);
+                match &sent {
+                    Ok(txid) => log::info!("Swap-out {swap_id}: recorded refund {txid} sent again"),
+                    Err(e) => log::debug!("Swap-out {swap_id}: recorded refund rejected: {e:?}"),
+                }
+                settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
+                return Ok(());
+            }
+        }
+    }
     let mut hold = ReplacementHold::new(maker, swap_id);
     let had_pending = pending.is_some();
     let (refund, replaced) = match plan_spend(
@@ -2774,21 +2797,10 @@ fn resend_refund(
         },
     )? {
         // A pending refund that is not the record's, as after a bump saved
-        // but never sent: the record follows it, as for the sweep, unless a
-        // swap builds on the recorded refund and it can replace that one.
+        // but never sent: the record follows it, as for the sweep.
         PlannedSpend::Resend(tx) => {
             let txid = tx.compute_txid();
-            let recorded = if had_pending {
-                build(built_at).ok()
-            } else {
-                None
-            };
-            if let Some(recorded) = recorded
-                .filter(|r| r.compute_txid() != txid && Some(r.compute_txid()) == swap.refund_txid)
-                .filter(|r| replaces_for_a_holder(maker, &mut hold, r, &tx, value))
-            {
-                (recorded, true)
-            } else if had_pending && swap.refund_txid != Some(txid) {
+            if had_pending && swap.refund_txid != Some(txid) {
                 if let Some(rate) = rate_rebuilding(build, &tx, value) {
                     let mut next = swap.clone();
                     if let Some(earlier) = next.refund_txid {
@@ -2802,10 +2814,8 @@ fn resend_refund(
                         return Ok(());
                     }
                 }
-                (tx, false)
-            } else {
-                (tx, false)
             }
+            (tx, false)
         }
         PlannedSpend::New { tx, rate, .. } => {
             let mut next = swap.clone();

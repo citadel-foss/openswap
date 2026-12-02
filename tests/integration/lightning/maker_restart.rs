@@ -1457,11 +1457,32 @@ fn a_held_bump_replaces_an_older_sweep_that_came_back(
     ln: Arc<MockLightningBackend>,
 ) {
     let _ = &ln;
+    held_bump_replaces_an_older_sweep(world, 5.0);
+}
+
+/// The same with the market at 10 sat/vB, where the older sweep would be
+/// bumped to the market rate: the held bump goes out instead.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn a_held_bump_replaces_an_older_sweep_above_the_market(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let _ = &ln;
+    held_bump_replaces_an_older_sweep(world, 10.0);
+}
+
+fn held_bump_replaces_an_older_sweep(world: &mut World, market: f64) {
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
     pause_block_generation(&framework);
-    let _market = SpendFeerate::set(5.0);
+    let _market = SpendFeerate::set(market);
 
     let preimage = Preimage([0xba; 32]);
     let id = preimage.payment_hash().to_string();
