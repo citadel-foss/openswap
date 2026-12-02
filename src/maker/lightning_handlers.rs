@@ -637,23 +637,6 @@ fn validate_terms<M: Maker>(
             super::handlers::MIN_CONTRACT_REACTION_TIME
         ));
     }
-    // A swap-out claim is authorized only once the funding is
-    // AUTH_FUNDING_DEPTH deep (or `min_confirmations`, if more), and only
-    // while the refund is more than CLAIM_CONF_BUDGET blocks from opening.
-    // A locktime that leaves no room between the two can never be
-    // authorized: the swap would be funded and then only unwind. Leave the
-    // taker AUTH_REQUEST_ALLOWANCE blocks to ask once the depth is reached.
-    if !swap_in {
-        let depth = min_confirmations.max(AUTH_FUNDING_DEPTH);
-        let floor = CLAIM_CONF_BUDGET + depth - 1 + AUTH_REQUEST_ALLOWANCE;
-        if (locktime as u32) <= floor {
-            return Err(format!(
-                "swap-out locktime {locktime} leaves no time to authorize the claim: it must \
-                 exceed {floor} ({CLAIM_CONF_BUDGET} near-refund cutoff + {depth} \
-                 confirmations - 1 + {AUTH_REQUEST_ALLOWANCE} blocks for the request)"
-            ));
-        }
-    }
     // A swap-out's hold scales with its locktime. Past this the hold plus a
     // route's hops exceeds what a default node will pay, and the taker would
     // only see an opaque routing failure after we had created the invoice.
@@ -675,6 +658,28 @@ fn validate_terms<M: Maker>(
     }
     // Every confirmation we wait for spends part of the CSV window we later
     // need to sweep in, so the locktime has to cover both.
+    // A swap-out claim is authorized only once the funding is
+    // AUTH_FUNDING_DEPTH deep (or `min_confirmations`, if more), and only
+    // while the refund is more than CLAIM_CONF_BUDGET blocks from opening.
+    // A locktime that leaves no room between the two can never be
+    // authorized: the swap would be funded and then only unwind. Leave the
+    // taker AUTH_REQUEST_ALLOWANCE blocks to ask once the depth is reached.
+    if !swap_in {
+        let depth = min_confirmations.max(AUTH_FUNDING_DEPTH);
+        // Saturating, so the floor is safe to compute whatever the peer sent;
+        // the range check above has already bounded `min_confirmations`.
+        let floor = CLAIM_CONF_BUDGET
+            .saturating_add(depth)
+            .saturating_sub(1)
+            .saturating_add(AUTH_REQUEST_ALLOWANCE);
+        if (locktime as u32) <= floor {
+            return Err(format!(
+                "swap-out locktime {locktime} leaves no time to authorize the claim: it must \
+                 exceed {floor} ({CLAIM_CONF_BUDGET} near-refund cutoff + {depth} \
+                 confirmations - 1 + {AUTH_REQUEST_ALLOWANCE} blocks for the request)"
+            ));
+        }
+    }
     if (locktime as u32) < min_confirmations + MIN_REMAINING_LOCKTIME {
         return Err(format!(
             "locktime {locktime} leaves under {MIN_REMAINING_LOCKTIME} blocks \
@@ -3393,8 +3398,16 @@ mod tests {
         swap.auth_secret = Some([0xab; 32]);
         let preimage = swap.preimage.expect("the sample holds a preimage");
         let printed = format!("{swap:?}");
-        assert!(!printed.contains(&"ab".repeat(32)), "{}", printed);
-        assert!(!printed.contains(&preimage.to_hex()), "{}", printed);
+        // Checked against what a derived `Debug` would actually print for
+        // each secret, in either form, so the test fails if one leaks.
+        for leaked in [
+            format!("{:?}", swap.auth_secret.unwrap()),
+            format!("{:?}", preimage),
+            format!("{:?}", preimage.0),
+            preimage.to_hex(),
+        ] {
+            assert!(!printed.contains(&leaked), "{} leaks {}", printed, leaked);
+        }
         assert!(printed.contains("<redacted>"), "{}", printed);
     }
 
@@ -3415,6 +3428,17 @@ mod tests {
         )
         .expect_err("a locktime at the floor must be refused");
         assert!(refusal.contains("no time to authorize"), "{}", refusal);
+        // A peer's confirmation count is untrusted: an absurd one is refused
+        // by the range check, never overflows the floor computed after it.
+        let refusal = validate_terms(
+            &maker,
+            LnDirection::SwapOut,
+            Amount::from_sat(50_000),
+            100,
+            u32::MAX,
+        )
+        .expect_err("an out-of-range confirmation count must be refused");
+        assert!(refusal.contains("min_confirmations"), "{}", refusal);
         maker.watch_service.shutdown();
     }
 
