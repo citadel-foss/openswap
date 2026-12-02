@@ -99,6 +99,9 @@ const SETTLE_MARGIN: u32 = 6;
 /// *confirms*, not after we build it. Measuring the on-chain window from the
 /// current tip would understate it by however long confirmation takes, and
 /// the taker's claim stays valid for that whole time.
+///
+/// Like [`REFUND_MINING_BUDGET`], this is an assumed latency, not a
+/// guarantee: nothing fee-bumps the funding if it confirms later.
 const FUNDING_CONF_BUDGET: u32 = 24;
 
 /// Confirmations the swap-out refund needs before the maker closes the swap.
@@ -107,10 +110,24 @@ const FUNDING_CONF_BUDGET: u32 = 24;
 /// the only copy of the refund key, and neither can be undone. A shallower
 /// refund can still be reorged out, and the taker's hashlock claim, which
 /// never expires, can confirm in its place; with the payment already failed
-/// the maker would lose both sides. Six matches LDK's `ANTI_REORG_DELAY`. If
-/// the payment's claim deadline comes first, the node fails it back itself,
-/// as closing at one confirmation would have.
+/// the maker would lose both sides. Six matches LDK's `ANTI_REORG_DELAY`.
+/// Swap-out admission leaves room for this depth before the payment's claim
+/// deadline, at which the node would fail the payment back itself.
 const REFUND_FINALITY_DEPTH: u32 = 6;
+
+/// Assumed blocks for the swap-out refund to be mined once its CSV opens.
+///
+/// The refund can be mined no earlier than `locktime` blocks after the
+/// funding confirms, and a busy mempool can hold it back further. Admission
+/// budgets this delay so the refund can still reach [`REFUND_FINALITY_DEPTH`]
+/// before the held payment's claim deadline.
+///
+/// This is an assumed mining latency, not a guarantee. The refund pays a
+/// fixed fee and is only rebroadcast, never fee-bumped, so a fee spike after
+/// the CSV opens can keep it unmined past this budget. If the tip then
+/// reaches the claim deadline, the node fails the held payment back while
+/// the taker can still claim the funding by hashlock.
+const REFUND_MINING_BUDGET: u32 = 6;
 
 /// Direction of a swap and how far it has progressed. Defined alongside the
 /// wallet's persisted record so the live state and the on-disk state cannot
@@ -167,6 +184,8 @@ pub struct LnMakerSwap {
     /// maker broadcast its funding, or, if that read failed, the block that
     /// confirmed it.
     pub funding_height: Option<u32>,
+    /// Backend deadline for claiming the held payment (swap-out only).
+    pub claim_deadline: Option<u32>,
     /// Last phase-change time; the watchdog only touches idle states.
     pub updated_at: Instant,
 }
@@ -204,6 +223,7 @@ impl LnMakerSwap {
             funding_outpoint,
             funding_value,
             funding_height: self.funding_height,
+            claim_deadline: self.claim_deadline,
         }
     }
 
@@ -231,6 +251,7 @@ impl LnMakerSwap {
             payout_script: record.payout_script,
             funding: record.funding_outpoint.zip(record.funding_value),
             funding_height: record.funding_height,
+            claim_deadline: record.claim_deadline,
             updated_at: Instant::now(),
         }
     }
@@ -779,6 +800,7 @@ fn handle_swap_in_request<M: Maker>(
             payout_script: None,
             funding: None,
             funding_height: None,
+            claim_deadline: None,
             updated_at: Instant::now(),
         },
     )?;
@@ -1434,6 +1456,7 @@ fn handle_swap_out_request<M: Maker>(
             payout_script: None,
             funding: None,
             funding_height: None,
+            claim_deadline: None,
             updated_at: Instant::now(),
         },
     )?;
@@ -1513,21 +1536,42 @@ fn handle_swap_out_paid<M: Maker>(
     let claim_window_ends = tip
         .saturating_add(FUNDING_CONF_BUDGET)
         .saturating_add(swap.locktime as u32);
+    // If the taker never claims, our refund opens when its claim window
+    // closes. The payment must outlive the refund reaching finality: once the
+    // node fails it back, a reorg that swaps the refund for the taker's claim
+    // leaves us with neither side. A refund mined at height R is
+    // REFUND_FINALITY_DEPTH deep at R + REFUND_FINALITY_DEPTH - 1, and the
+    // node fails the payment when the tip reaches the deadline, so the
+    // deadline must be past that.
+    let refund_final_by = claim_window_ends
+        .saturating_add(REFUND_MINING_BUDGET)
+        .saturating_add(REFUND_FINALITY_DEPTH);
+    let required = claim_window_ends
+        .saturating_add(SETTLE_MARGIN)
+        .max(refund_final_by);
+    // A refused swap-out must not keep the taker's payment held until the
+    // watchdog's timer runs out. The record stays, so the watchdog retries
+    // the cancellation if this one fails.
     match claim_deadline {
-        Some(deadline) if deadline >= claim_window_ends.saturating_add(SETTLE_MARGIN) => {}
+        Some(deadline) if deadline >= required => {}
         Some(deadline) => {
+            let _ = ctx.ln.fail_held_payment(swap.payment_hash);
             return Ok(reject(
                 swap_id,
                 format!(
-                    "lightning claim deadline {deadline} is before the on-chain claim \
-                     window closes at {claim_window_ends} (tip {tip} + {FUNDING_CONF_BUDGET} \
-                     confirmation budget + {} locktime + {SETTLE_MARGIN} margin); the node's \
-                     hold window is too narrow for this locktime",
+                    "lightning claim deadline {deadline} is before {required}: the on-chain \
+                     claim window closes at {claim_window_ends} (tip {tip} + \
+                     {FUNDING_CONF_BUDGET} confirmation budget + {} locktime), and the hold \
+                     must outlast both a {SETTLE_MARGIN}-block settle margin and our refund \
+                     being mined within {REFUND_MINING_BUDGET} blocks and reaching \
+                     {REFUND_FINALITY_DEPTH} confirmations; the node's hold window is too \
+                     narrow for this locktime",
                     swap.locktime
                 ),
             ));
         }
         None => {
+            let _ = ctx.ln.fail_held_payment(swap.payment_hash);
             return Ok(reject(
                 swap_id,
                 "backend reported no claim deadline, so the hold window cannot be checked",
@@ -1565,6 +1609,7 @@ fn handle_swap_out_paid<M: Maker>(
     let value = output.value;
     swap.funding = Some((outpoint, value));
     swap.funding_height = maker.get_current_height().ok();
+    swap.claim_deadline = claim_deadline;
     swap.phase = LnMakerPhase::OutFunded;
     swap.touch();
     store_swap(maker, swap_id, swap.clone())?;
@@ -1958,22 +2003,93 @@ fn watchdog_resolve_swap_out(
         .funding
         .ok_or(MakerError::General("OutFunded without funding"))?;
 
-    let answer = maker.watch_service.watch_request(outpoint).map_err(|e| {
-        // Logged rather than formatted into the error: MakerError::General
-        // holds a &'static str, and the watchdog reaches this on every
-        // tick for a persistently failing watch.
-        log::warn!("swap-out {swap_id}: watch request failed: {e:?}");
-        MakerError::General("watch request failed")
-    })?;
+    let answer = maker.watch_service.watch_request(outpoint);
     #[cfg(feature = "integration-test")]
     let answer = if HIDE_HTLC_SPENDS.load(std::sync::atomic::Ordering::SeqCst) {
-        WatcherEvent::UtxoSpent {
+        Ok(WatcherEvent::UtxoSpent {
             outpoint,
             spending_tx: None,
-        }
+        })
     } else {
         answer
     };
+    // A watch can miss a claim without noticing the notification loss, or
+    // stay stuck reconciling it. Re-arming does not force a chain read.
+    // Recover before the CSV gate, even with no saved funding height: the
+    // held Lightning payment has its own deadline and cannot wait for CSV.
+    let answer = match &answer {
+        Ok(WatcherEvent::UtxoSpent {
+            spending_tx: Some(tx),
+            ..
+        }) if swap.htlc.extract_preimage(tx).is_some() => answer,
+        // The watcher holds our recorded refund, and it is mined: no claim can
+        // confirm against it, so the lookup could only return this refund,
+        // and on Core it reads every block since funding to do so. Unmined,
+        // or if the check fails, the lookup still runs to find a rival claim.
+        Ok(WatcherEvent::UtxoSpent {
+            spending_tx: Some(tx),
+            ..
+        }) if is_our_refund(swap, tx)
+            && matches!(maker.tx_confirmations(&tx.compute_txid()), Ok(Some(_))) =>
+        {
+            answer
+        }
+        _ => {
+            warn_swap_out_claim_deadline(maker, swap_id, swap);
+            let spk = swap
+                .htlc
+                .script_pubkey()
+                .map_err(|_| MakerError::General("htlc script build failed"))?;
+            let spend = maker
+                .backend
+                .connect()
+                .and_then(|chain| chain.spending_transaction(&outpoint, &spk, None))
+                .map_err(|e| {
+                    log::warn!(
+                        "Swap-out {swap_id}: direct preimage recovery failed: {e:?}; \
+                        retrying before the held Lightning payment expires"
+                    );
+                    MakerError::Wallet(e)
+                });
+            match spend {
+                Ok(Some(tx)) => {
+                    if !tx
+                        .input
+                        .iter()
+                        .any(|input| input.previous_output == outpoint)
+                    {
+                        return Err(MakerError::General(
+                            "lookup returned a different HTLC spend",
+                        ));
+                    }
+                    Ok(WatcherEvent::UtxoSpent {
+                        outpoint,
+                        spending_tx: Some(tx),
+                    })
+                }
+                Ok(None) => answer,
+                // A failed lookup says nothing about the HTLC, so fall back
+                // to the watcher's answer and look again next pass. A refund
+                // still needs the chain to show the exact outpoint unspent,
+                // and closing still needs our refund final on the chain.
+                Err(_) => answer,
+            }
+        }
+    };
+    // Chain I/O may have outlived the swap. Never act on a removed record,
+    // a different funding outpoint, or a phase another handler advanced.
+    if !maker.get_ln_swap(swap_id)?.is_some_and(|current| {
+        current.direction == LnDirection::SwapOut
+            && current.phase == LnMakerPhase::OutFunded
+            && current.funding == swap.funding
+            && current.payment_hash == swap.payment_hash
+    }) {
+        return Ok(());
+    }
+    let answer = answer.map_err(|e| {
+        log::warn!("swap-out {swap_id}: watch request failed: {e:?}");
+        MakerError::General("watch request failed")
+    })?;
     match HtlcWatch::from_answer(answer)? {
         HtlcWatch::Spent(spending_tx) => {
             let spk = swap.htlc.script_pubkey().map_err(|e| {
@@ -2002,7 +2118,16 @@ fn watchdog_resolve_swap_out(
                 // the watcher keeps it on record. Nothing else would send it
                 // again, so do that here; a duplicate is harmless.
                 if is_our_refund(swap, &spending_tx) {
-                    resend_refund(maker, ctx, swap_id, swap, outpoint, value, &spk)?;
+                    resend_refund(
+                        maker,
+                        ctx,
+                        swap_id,
+                        swap,
+                        outpoint,
+                        value,
+                        &spk,
+                        &spending_tx,
+                    )?;
                 }
                 return Ok(());
             }
@@ -2078,7 +2203,8 @@ fn watchdog_resolve_swap_out(
                 UnspentHtlc::SpentUnseen => {
                     log::warn!(
                         "Swap-out {swap_id}: HTLC is spent on chain but the watcher has no \
-                         spend on record; waiting for it instead of refunding"
+                         spend on record and direct lookup has no transaction; preimage \
+                         recovery is urgent before the held Lightning payment expires"
                     );
                     return Ok(());
                 }
@@ -2194,6 +2320,35 @@ fn watchdog_resolve_swap_out(
             }
             stored
         }
+    }
+}
+
+/// Warn before a potentially slow lookup. This is observational only: neither
+/// an approaching deadline nor a failed height read authorizes a refund.
+fn warn_swap_out_claim_deadline(maker: &Arc<MakerServer>, swap_id: &str, swap: &LnMakerSwap) {
+    let Some(deadline) = swap.claim_deadline else {
+        // Runs on every pass, healthy or not. A failed lookup or an unseen
+        // spend warns on its own path; without a deadline there is nothing
+        // more to warn about here.
+        log::debug!(
+            "Swap-out {swap_id}: held Lightning claim deadline is unknown in this legacy \
+            record; checking the chain for the claim without a deadline estimate"
+        );
+        return;
+    };
+    match maker.get_current_height() {
+        Ok(current) if current.saturating_add(SETTLE_MARGIN) >= deadline => {
+            log::warn!(
+                "Swap-out {swap_id}: preimage unrecovered; hold-invoice claim deadline \
+                is height {deadline}, current height {current}, {} blocks remaining",
+                deadline.saturating_sub(current)
+            );
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!(
+            "Swap-out {swap_id}: preimage unrecovered; hold-invoice claim \
+            deadline is height {deadline}, current height unavailable: {e:?}"
+        ),
     }
 }
 
@@ -2544,6 +2699,11 @@ fn plan_spend(
 /// rate when that is higher. A new refund is recorded before it can reach
 /// the network, keeping the txid it supersedes, so whichever confirms is
 /// still ours. A spend of the HTLC that is not our refund is left alone.
+/// Without a working lookup, or a payout script to rebuild with, only
+/// `seen`, the refund the watcher saw spend the HTLC, goes out again as it
+/// is: nothing is rebuilt, since the record can be ahead of what is
+/// pending, and a duplicate is harmless.
+#[allow(clippy::too_many_arguments)]
 fn resend_refund(
     maker: &Arc<MakerServer>,
     ctx: &LnContext,
@@ -2552,8 +2712,14 @@ fn resend_refund(
     outpoint: OutPoint,
     value: Amount,
     spk: &bitcoin::ScriptBuf,
+    seen: &bitcoin::Transaction,
 ) -> Result<(), MakerError> {
+    let resend_seen = || match maker.broadcast_transaction(seen) {
+        Ok(txid) => log::info!("Swap-out {swap_id}: refund rebroadcast as {txid}"),
+        Err(e) => log::debug!("Swap-out {swap_id}: refund rebroadcast rejected: {e:?}"),
+    };
     let Some(destination) = swap.payout_script.clone() else {
+        resend_seen();
         return Ok(());
     };
     let built_at = swap.refund_feerate.unwrap_or(SPEND_FEE_RATE_FLOOR);
@@ -2580,11 +2746,12 @@ fn resend_refund(
         }
         Ok(None) => None,
         Err(e) => {
-            // As for the sweep: send nothing until a lookup works.
+            // As for the sweep, nothing is rebuilt until a lookup works.
             log::warn!(
                 "Swap-out {swap_id}: cannot read what spends the HTLC, \
-                 sending nothing this pass: {e:?}"
+                 resending the refund the watcher saw: {e:?}"
             );
+            resend_seen();
             return Ok(());
         }
     };
@@ -2740,6 +2907,162 @@ mod tests {
     use super::*;
     use crate::maker::api::tests::compat_test_maker;
     use bitcoin::{hashes::Hash, ScriptBuf};
+
+    /// Exercise the real watchdog and Core lookup with a watcher that never
+    /// learns the spend. A missing transaction or RPC error must keep the
+    /// held invoice and durable swap available for the next pass.
+    #[test]
+    fn unseen_swap_out_claim_retries_and_settles_before_csv() {
+        use crate::{
+            lightning::{InvoiceParams, MockLightningBackend},
+            wallet::{blockchain::BackendConnector, BackendConfig, CoreRpcConfig},
+            watch_tower::{service::answering, watcher::tests::mock_core_rpc},
+        };
+        use bitcoin::consensus::encode::serialize_hex;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for answer in [
+            WatcherEvent::UtxoSpent {
+                outpoint: OutPoint::default(),
+                spending_tx: None,
+            },
+            WatcherEvent::Error("reconciliation pending".into()),
+            WatcherEvent::NoOutpoint,
+        ] {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let mut maker = compat_test_maker(dir.path(), vec![]);
+            let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+            let preimage = swap.preimage.unwrap();
+            let (outpoint, value) = swap.funding.unwrap();
+            let claim = swap
+                .htlc
+                .create_hashlock_spend(
+                    outpoint,
+                    value,
+                    &swap.privkey,
+                    &preimage,
+                    ScriptBuf::new(),
+                    SPEND_FEE_RATE_FLOOR,
+                )
+                .unwrap();
+            swap.preimage = None;
+            if matches!(answer, WatcherEvent::Error(_)) {
+                swap.funding_height = None;
+            }
+            let mode = Arc::new(AtomicUsize::new(0));
+            let (url, _) = mock_core_rpc({
+                let mode = mode.clone();
+                move |method, _| match method {
+                    "gettxspendingprevout" => match mode.load(Ordering::SeqCst) {
+                        0 => Ok(json!([])),
+                        1 => Err(json!({"code": -28, "message": "backend unavailable"})),
+                        _ => Ok(json!([{"txid": outpoint.txid, "vout": outpoint.vout,
+                            "spendingtxid": claim.compute_txid()}])),
+                    },
+                    "getrawtransaction" if mode.load(Ordering::SeqCst) == 0 => {
+                        Err(json!({"code": -5, "message": "transaction unavailable"}))
+                    }
+                    "getrawtransaction" => {
+                        let mut tx = claim.clone();
+                        match mode.load(Ordering::SeqCst) {
+                            2 => tx.input[0].previous_output.vout ^= 1,
+                            3 => {
+                                let witness: Vec<_> = tx.input[0].witness.iter().collect();
+                                tx.input[0].witness = bitcoin::Witness::from_slice(&[
+                                    witness[0],
+                                    &[0x55; 32],
+                                    witness[2],
+                                ]);
+                            }
+                            _ => {}
+                        }
+                        Ok(json!(serialize_hex(&tx)))
+                    }
+                    "gettxout" => Ok(json!(null)),
+                    "getblockcount" => Ok(json!(1)),
+                    other => panic!("unexpected RPC {}", other),
+                }
+            });
+            let watcher_fails = matches!(answer, WatcherEvent::Error(_));
+            let inner = Arc::get_mut(&mut maker).unwrap();
+            inner.watch_service.shutdown();
+            inner.watch_service = answering(answer);
+            let config = CoreRpcConfig {
+                url,
+                ..Default::default()
+            };
+            inner.wallet.write().unwrap().blockchain = crate::wallet::AnyBlockchain::CoreRPC(
+                crate::wallet::CoreRPC::new(&config).unwrap(),
+            );
+            inner.backend = BackendConnector::new(
+                BackendConfig::CoreRpc(config),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            let ln = Arc::new(MockLightningBackend::new());
+            ln.create_hold_invoice(swap.payment_hash, InvoiceParams::default())
+                .unwrap();
+            ln.simulate_htlc_arrival(swap.payment_hash, 40_000_000);
+            let ctx = LnContext {
+                ln: ln.clone(),
+                router: LnEventRouter::new(ln.clone()),
+            };
+            let id = swap.payment_hash.to_string();
+            maker.store_ln_swap(&id, swap.clone()).unwrap();
+            // Drain the arrival: only settlement should release a preimage.
+            while ln.poll_event().unwrap().is_some() {}
+            for state in [0, 1, 2, 3] {
+                mode.store(state, Ordering::SeqCst);
+                let result = watchdog_resolve_swap_out(&maker, &ctx, &id, &swap);
+                match state {
+                    // A failed lookup falls back to the watcher's answer,
+                    // which is an error only when the watcher failed.
+                    1 => assert_eq!(result.is_err(), watcher_fails, "state 1: {:?}", result),
+                    2 => assert!(
+                        matches!(&result, Err(MakerError::General(msg))
+                            if *msg == "lookup returned a different HTLC spend"),
+                        "state 2: {:?}",
+                        result
+                    ),
+                    3 => assert!(result.is_err(), "state 3: {:?}", result),
+                    _ => {}
+                }
+                assert!(maker.get_ln_swap(&id).unwrap().is_some());
+                assert!(ln.poll_event().unwrap().is_none());
+                assert!(maker
+                    .get_ln_swap(&id)
+                    .unwrap()
+                    .unwrap()
+                    .refund_txid
+                    .is_none());
+            }
+            mode.store(4, Ordering::SeqCst);
+            let mut changed = swap.clone();
+            changed.phase = LnMakerPhase::OutAccepted;
+            maker.store_ln_swap(&id, changed).unwrap();
+            watchdog_resolve_swap_out(&maker, &ctx, &id, &swap).unwrap();
+            assert!(ln.poll_event().unwrap().is_none());
+            assert_eq!(
+                maker.get_ln_swap(&id).unwrap().unwrap().phase,
+                LnMakerPhase::OutAccepted
+            );
+            maker.store_ln_swap(&id, swap.clone()).unwrap();
+            watchdog_resolve_swap_out(&maker, &ctx, &id, &swap).unwrap();
+            assert!(
+                maker.get_ln_swap(&id).unwrap().is_none(),
+                "unseen claim was never recovered"
+            );
+            assert!(
+                matches!(ln.poll_event().unwrap(), Some(LnEvent::PaymentSuccessful {
+                preimage: Some(p), .. }) if p == preimage)
+            );
+            while ln.poll_event().unwrap().is_some() {}
+            // The old snapshot cannot re-settle a removed swap.
+            watchdog_resolve_swap_out(&maker, &ctx, &id, &swap).unwrap();
+            assert!(ln.poll_event().unwrap().is_none());
+            maker.watch_service.shutdown();
+        }
+    }
 
     #[test]
     fn compat_lightning_pins_require_exact_direction_and_requirements() {
@@ -2912,6 +3235,7 @@ mod tests {
             payout_script: None,
             funding: Some((OutPoint::default(), Amount::from_sat(40_000))),
             funding_height: Some(812_345),
+            claim_deadline: None,
             updated_at: Instant::now(),
         }
     }
@@ -3429,6 +3753,7 @@ mod tests {
         swap.refund_feerate = Some(13.0);
         swap.sweep_feerate = Some(20.0);
         swap.earlier_refund_txids = vec![bitcoin::Txid::from_byte_array([0x43; 32])];
+        swap.claim_deadline = Some(812_435);
         let bytes = serde_cbor::to_vec(&swap.to_record()).unwrap();
         let restored = LnMakerSwap::from_record(serde_cbor::from_slice(&bytes).unwrap());
 
@@ -3447,6 +3772,15 @@ mod tests {
         assert_eq!(restored.refund_feerate, Some(13.0));
         assert_eq!(restored.sweep_feerate, Some(20.0));
         assert_eq!(restored.earlier_refund_txids, swap.earlier_refund_txids);
+        assert_eq!(restored.claim_deadline, swap.claim_deadline);
+
+        let mut legacy = swap.to_record();
+        legacy.claim_deadline = None;
+        let legacy = serde_cbor::value::to_value(legacy).unwrap();
+        assert!(!matches!(&legacy, serde_cbor::Value::Map(fields)
+            if fields.contains_key(&serde_cbor::Value::Text("claim_deadline".into()))));
+        let legacy: LnMakerSwapRecord = serde_cbor::value::from_value(legacy).unwrap();
+        assert_eq!(LnMakerSwap::from_record(legacy).claim_deadline, None);
 
         // The point of persisting at all: the refund still signs identically,
         // at the rate it was first built at.
@@ -3618,6 +3952,434 @@ mod tests {
         assert!(restored.funding.is_none());
         assert!(restored.funding_height.is_none());
         assert_eq!(restored.htlc, swap.htlc);
+    }
+    fn refund_after_lookup(close_during_height: bool, old_core: bool) {
+        use crate::{
+            lightning::MockLightningBackend,
+            wallet::{blockchain::BackendConnector, BackendConfig, CoreRpcConfig},
+            watch_tower::{service::answering, watcher::tests::mock_core_rpc},
+        };
+        use serde_json::json;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Weak,
+        };
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut maker = compat_test_maker(dir.path(), vec![]);
+        let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        swap.funding_height = Some(1);
+        swap.payout_script = Some(ScriptBuf::new());
+        let id = swap.payment_hash.to_string();
+        let holder = Arc::new(Mutex::new(None::<Weak<MakerServer>>));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (url, _) = mock_core_rpc({
+            let holder = holder.clone();
+            let closed = closed.clone();
+            let id = id.clone();
+            move |method, _| match method {
+                "gettxspendingprevout" if old_core => {
+                    Err(json!({"code": -32601, "message": "Method not found"}))
+                }
+                "gettxspendingprevout" => Ok(json!([])),
+                "gettxout" => Ok(json!({"bestblock": "00".repeat(32), "confirmations": 100,
+                    "value": 0.0004, "scriptPubKey": {"asm": "", "hex": "", "type": "nonstandard"},
+                    "coinbase": false})),
+                "getrawtransaction" => Err(json!({"code": -5, "message": "not indexed"})),
+                "getblockcount" => {
+                    // After the new guard, another handler can close the map
+                    // record while get_current_height holds the wallet read lock.
+                    // remove_ln_swap itself removes from this map first.
+                    if close_during_height && !closed.swap(true, Ordering::SeqCst) {
+                        let maker = holder.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+                        assert!(maker.ln_swaps.lock().unwrap().remove(&id).is_some());
+                    }
+                    Ok(json!(100))
+                }
+                "sendrawtransaction" => Err(json!({"code": -26, "message": "test rejection"})),
+                other => panic!("unexpected RPC {}", other),
+            }
+        });
+        let inner = Arc::get_mut(&mut maker).unwrap();
+        inner.watch_service.shutdown();
+        inner.watch_service = answering(WatcherEvent::UtxoSpent {
+            outpoint: swap.funding.unwrap().0,
+            spending_tx: None,
+        });
+        let config = CoreRpcConfig {
+            url,
+            ..Default::default()
+        };
+        inner.wallet.write().unwrap().blockchain =
+            crate::wallet::AnyBlockchain::CoreRPC(crate::wallet::CoreRPC::new(&config).unwrap());
+        inner.backend = BackendConnector::new(
+            BackendConfig::CoreRpc(config),
+            Arc::new(AtomicBool::new(false)),
+        );
+        *holder.lock().unwrap() = Some(Arc::downgrade(&maker));
+        let ln = Arc::new(MockLightningBackend::new());
+        let ctx = LnContext {
+            ln: ln.clone(),
+            router: LnEventRouter::new(ln),
+        };
+        maker.store_ln_swap(&id, swap.clone()).unwrap();
+        let result = watchdog_resolve_swap_out(&maker, &ctx, &id, &swap);
+        let resurrected = maker.get_ln_swap(&id).unwrap();
+        maker.watch_service.shutdown();
+        result.unwrap();
+        if close_during_height {
+            assert!(closed.load(Ordering::SeqCst));
+            assert!(resurrected.is_none(), "closed swap was recreated");
+        } else {
+            assert!(
+                resurrected.unwrap().refund_txid.is_some(),
+                "old Core could not refund"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_swap_out_is_not_recreated_after_the_lookup_guard() {
+        refund_after_lookup(true, false);
+    }
+
+    #[test]
+    fn old_core_can_refund_an_unspent_swap_out() {
+        refund_after_lookup(false, true);
+    }
+
+    /// On Electrum the direct spend lookup fails while the HTLC script's
+    /// history lists a transaction the server cannot serve, as anyone can pay
+    /// to that script. The failure says nothing about the HTLC, so the refund
+    /// decision falls to the live UTXO check of the exact outpoint: refund
+    /// only when it shows the outpoint unspent, no refund when it shows it
+    /// spent, and no decision when it fails. The held payment is untouched.
+    #[test]
+    fn electrum_lookup_failure_leaves_the_refund_to_the_utxo_check() {
+        use crate::{
+            lightning::{InvoiceParams, MockLightningBackend},
+            wallet::{
+                blockchain::{mock_electrum, BackendConnector},
+                AnyBlockchain, BackendConfig, Electrum, ElectrumConfig,
+            },
+            watch_tower::service::answering,
+        };
+        use bitcoin::{consensus::encode::serialize_hex, hashes::Hash, TxIn, TxOut, Txid};
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Utxo {
+            Unspent,
+            Spent,
+            Fails,
+        }
+        for utxo in [Utxo::Unspent, Utxo::Spent, Utxo::Fails] {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let mut maker = compat_test_maker(dir.path(), vec![]);
+            let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+            let preimage = swap.preimage.take().unwrap();
+            swap.payout_script = Some(ScriptBuf::new());
+            let value = swap.funding.unwrap().1;
+            let htlc_spk = swap.htlc.script_pubkey().unwrap();
+            let funding = bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn::default()],
+                output: vec![TxOut {
+                    value,
+                    script_pubkey: htlc_spk.clone(),
+                }],
+            };
+            let outpoint = OutPoint::new(funding.compute_txid(), 0);
+            // Past the CSV: funded at 10, locktime 60, tip 100.
+            swap.funding = Some((outpoint, value));
+            swap.funding_height = Some(10);
+            let deposit = bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([7; 32]), 0),
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: htlc_spk,
+                }],
+            };
+            let (funding_id, deposit_id) = (
+                funding.compute_txid().to_string(),
+                deposit.compute_txid().to_string(),
+            );
+            let broadcasts = Arc::new(AtomicUsize::new(0));
+            let server = mock_electrum({
+                let broadcasts = broadcasts.clone();
+                let funding_hex = serialize_hex(&funding);
+                move |method, params| match method {
+                    "blockchain.scripthash.get_history" => Ok(json!([
+                        { "tx_hash": funding_id, "height": 10 },
+                        { "tx_hash": deposit_id, "height": 0 },
+                    ])),
+                    "blockchain.scripthash.listunspent" => match utxo {
+                        Utxo::Unspent => Ok(json!([{
+                            "tx_hash": funding_id, "tx_pos": 0, "height": 10,
+                            "value": value.to_sat(),
+                        }])),
+                        Utxo::Spent => Ok(json!([])),
+                        Utxo::Fails => Err(json!({ "code": 1, "message": "daemon error" })),
+                    },
+                    "blockchain.transaction.get" if params[0] == json!(funding_id) => {
+                        Ok(json!(funding_hex))
+                    }
+                    // The deposit is listed but cannot be served.
+                    "blockchain.transaction.get" => {
+                        Err(json!({ "code": 1, "message": "daemon error" }))
+                    }
+                    "blockchain.transaction.broadcast" => {
+                        broadcasts.fetch_add(1, Ordering::SeqCst);
+                        Err(json!({ "code": 1, "message": "test rejection" }))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            });
+            server.set_tip(
+                100,
+                &bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header,
+            );
+            let config = ElectrumConfig {
+                url: server.url.clone(),
+                max_retries: 0,
+                ..Default::default()
+            };
+            let inner = Arc::get_mut(&mut maker).unwrap();
+            inner.watch_service.shutdown();
+            inner.watch_service = answering(WatcherEvent::UtxoSpent {
+                outpoint,
+                spending_tx: None,
+            });
+            inner.wallet.write().unwrap().blockchain =
+                AnyBlockchain::Electrum(Electrum::new(&config).unwrap());
+            inner.backend = BackendConnector::new(
+                BackendConfig::Electrum(config),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let ln = Arc::new(MockLightningBackend::new());
+            ln.create_hold_invoice(swap.payment_hash, InvoiceParams::default())
+                .unwrap();
+            ln.simulate_htlc_arrival(swap.payment_hash, 40_000_000);
+            while ln.poll_event().unwrap().is_some() {}
+            let ctx = LnContext {
+                ln: ln.clone(),
+                router: LnEventRouter::new(ln.clone()),
+            };
+            let id = swap.payment_hash.to_string();
+            maker.store_ln_swap(&id, swap.clone()).unwrap();
+
+            let result = watchdog_resolve_swap_out(&maker, &ctx, &id, &swap);
+
+            assert_eq!(
+                result.is_err(),
+                utxo == Utxo::Fails,
+                "{:?}: {:?}",
+                utxo,
+                result
+            );
+            let stored = maker
+                .get_ln_swap(&id)
+                .unwrap()
+                .expect("the swap was removed");
+            assert_eq!(
+                stored.refund_txid.is_some(),
+                utxo == Utxo::Unspent,
+                "{:?}: refund recorded",
+                utxo
+            );
+            assert_eq!(
+                broadcasts.load(Ordering::SeqCst) > 0,
+                utxo == Utxo::Unspent,
+                "{:?}: refund broadcast",
+                utxo
+            );
+            assert!(
+                ln.poll_event().unwrap().is_none(),
+                "{:?}: Lightning changed",
+                utxo
+            );
+            assert!(
+                ln.claim_held_payment(&preimage).is_ok(),
+                "{:?}: the held payment was not kept",
+                utxo
+            );
+            maker.watch_service.shutdown();
+        }
+    }
+    #[test]
+    fn recorded_refund_recovery_survives_direct_lookup_failure() {
+        use crate::{
+            lightning::{InvoiceParams, MockLightningBackend},
+            wallet::{blockchain::BackendConnector, BackendConfig, CoreRpcConfig},
+            watch_tower::{
+                service::answering,
+                watcher::tests::{mock_core_rpc, Node},
+            },
+        };
+        use bitcoin::{consensus::encode::serialize_hex, hashes::Hash, TxIn, TxOut, Txid};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Evicted refund, final refund, rival claim, failed proof, an
+        // unrelated watcher transaction, and our refund one block short of
+        // final. Only our final refund closes.
+        for case in 0..6 {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let mut maker = compat_test_maker(dir.path(), vec![]);
+            let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+            let preimage = swap.preimage.take().unwrap();
+            let value = swap.funding.unwrap().1;
+            let funding = bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([55; 32]), 1),
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value,
+                    script_pubkey: swap.htlc.script_pubkey().unwrap(),
+                }],
+            };
+            let outpoint = OutPoint::new(funding.compute_txid(), 0);
+            swap.funding = Some((outpoint, value));
+            let refund = swap
+                .htlc
+                .create_timelock_spend(
+                    outpoint,
+                    value,
+                    &swap.privkey,
+                    ScriptBuf::new(),
+                    SPEND_FEE_RATE_FLOOR,
+                )
+                .unwrap();
+            let refund_id = refund.compute_txid();
+            swap.refund_txid = Some(refund_id);
+            let mut node = Node::default();
+            node.mine(vec![]);
+            node.mine(vec![funding]);
+            if case == 2 {
+                let claim = swap
+                    .htlc
+                    .create_hashlock_spend(
+                        outpoint,
+                        value,
+                        &swap.privkey,
+                        &preimage,
+                        ScriptBuf::new(),
+                        SPEND_FEE_RATE_FLOOR,
+                    )
+                    .unwrap();
+                node.mine(vec![claim]);
+            } else if case != 0 {
+                node.mine(vec![refund.clone()]);
+            }
+            if case == 1 || case == 5 {
+                // Bury the refund to the depth at which the swap may close,
+                // or one block short of it.
+                let depth = REFUND_FINALITY_DEPTH - u32::from(case == 5);
+                for _ in 1..depth {
+                    node.mine(vec![]);
+                }
+            }
+            let broadcast = Arc::new(AtomicBool::new(false));
+            let (url, _) = mock_core_rpc({
+                let broadcast = broadcast.clone();
+                let refund_hex = serialize_hex(&refund);
+                move |method, params| match method {
+                    "gettxspendingprevout" => {
+                        Err(json!({"code": -28, "message": "spend lookup unavailable"}))
+                    }
+                    "gettxout" if case == 0 && params[2] == json!(false) => Ok(json!({
+                        "bestblock": "00".repeat(32), "confirmations": 1, "value": 0.0004,
+                        "scriptPubKey": {"asm": "", "hex": "", "type": "nonstandard"}, "coinbase": false
+                    })),
+                    "getrawtransaction" if case == 3 && params[0] == json!(refund_id) => {
+                        Err(json!({"code": -28, "message": "confirmation unavailable"}))
+                    }
+                    "sendrawtransaction" => {
+                        assert_eq!(params[0], json!(refund_hex));
+                        broadcast.store(true, Ordering::SeqCst);
+                        Err(json!({"code": -26, "message": "test rejection"}))
+                    }
+                    _ => node.answer(method, params),
+                }
+            });
+            let mut watched = refund;
+            if case == 4 {
+                watched.lock_time = bitcoin::absolute::LockTime::from_height(1).unwrap();
+            }
+            let inner = Arc::get_mut(&mut maker).unwrap();
+            inner.watch_service.shutdown();
+            inner.watch_service = answering(WatcherEvent::UtxoSpent {
+                outpoint,
+                spending_tx: Some(watched),
+            });
+            let config = CoreRpcConfig {
+                url,
+                ..Default::default()
+            };
+            inner.wallet.write().unwrap().blockchain = crate::wallet::AnyBlockchain::CoreRPC(
+                crate::wallet::CoreRPC::new(&config).unwrap(),
+            );
+            inner.backend = BackendConnector::new(
+                BackendConfig::CoreRpc(config),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let ln = Arc::new(MockLightningBackend::new());
+            ln.create_hold_invoice(swap.payment_hash, InvoiceParams::default())
+                .unwrap();
+            ln.simulate_htlc_arrival(swap.payment_hash, 40_000_000);
+            while ln.poll_event().unwrap().is_some() {}
+            let ctx = LnContext {
+                ln: ln.clone(),
+                router: LnEventRouter::new(ln.clone()),
+            };
+            let id = swap.payment_hash.to_string();
+            maker.store_ln_swap(&id, swap.clone()).unwrap();
+            if case == 1 || case == 5 {
+                // Closing also attempts a wallet sync; cancel those unrelated
+                // retries rather than requiring a full wallet RPC fixture.
+                // Case 5 must not close, but if it did it should fail, not hang.
+                maker.shutdown.store(true, Ordering::SeqCst);
+            }
+            if case == 1 || case == 5 {
+                assert_eq!(
+                    maker.tx_confirmations(&refund_id).unwrap(),
+                    Some(REFUND_FINALITY_DEPTH - u32::from(case == 5)),
+                    "case {}",
+                    case
+                );
+            }
+            let result = watchdog_resolve_swap_out(&maker, &ctx, &id, &swap);
+            assert_eq!(result.is_err(), case == 3, "case {}: {:?}", case, result);
+            assert_eq!(broadcast.load(Ordering::SeqCst), case == 0, "case {}", case);
+            assert_eq!(
+                maker.get_ln_swap(&id).unwrap().is_none(),
+                case == 1,
+                "case {}",
+                case
+            );
+            if case != 1 {
+                assert!(
+                    ln.poll_event().unwrap().is_none(),
+                    "case {} changed Lightning state",
+                    case
+                );
+            }
+            assert_eq!(
+                ln.claim_held_payment(&preimage).is_err(),
+                case == 1,
+                "case {}",
+                case
+            );
+            maker.watch_service.shutdown();
+        }
     }
 
     /// A maker on a mock node with a ready channel, half inbound and half
