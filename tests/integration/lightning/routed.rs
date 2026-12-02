@@ -15,7 +15,7 @@ use bitcoind::bitcoincore_rpc::RpcApi;
 use openswap::{
     blocklist::BlocklistError,
     lightning::{
-        swap_out::{hold_cltv_delta, LDK_INVOICE_DELTA_SLACK},
+        swap_out::{hold_cltv_delta, LDK_INVOICE_DELTA_SLACK, ROUTE_HOPS_CLTV_ALLOWANCE},
         LightningBackend, MockLightningBackend,
     },
     taker::{error::TakerError, lightning_swap::LnRoutedSwapParams},
@@ -110,10 +110,10 @@ fn lightning_routed_swap_e2e(world: &mut World, ln1: Arc<MockLightningBackend>) 
 
     // Maker 1 must have bounded the Lightning route's CLTV budget rather
     // than paying with LDK's 1008-block default: its own refund window is
-    // only `locktime` blocks away. Hop 1's locktime must clear maker 2's
-    // hold, which outlasts hop 2's 60-block refund window: the encoded
-    // invoice delta plus the taker's 12-block safety margin, plus its
-    // 48-block routed-hop margin. The maker budgets what is left of that
+    // only `locktime` blocks away. Hop 1's locktime must clear the route
+    // maker 1 pays over: maker 2's hold (which outlasts hop 2's 60-block
+    // refund window) plus the forwarding allowance, plus the taker's
+    // 12-block safety margin and its 48-block routed-hop margin. The maker budgets what is left of that
     // after the funding's age, minus its own 12-block safety margin. The age
     // at payment time lies between zero and the funding's age now.
     let bound = ln1
@@ -130,7 +130,9 @@ fn lightning_routed_swap_e2e(world: &mut World, ln1: Arc<MockLightningBackend>) 
         .height as u32;
     let age_now = bitcoind.client.get_block_count().unwrap() as u32 - funding_height;
     let invoice_delta = u32::from(hold_cltv_delta(60)) + LDK_INVOICE_DELTA_SLACK;
-    let in_locktime = invoice_delta + 12 + 48;
+    // The whole route maker 1 pays over: the hold plus the forwarding
+    // allowance for nodes between the makers.
+    let in_locktime = invoice_delta + ROUTE_HOPS_CLTV_ALLOWANCE + 12 + 48;
     assert!(
         in_locktime > 60 + 48,
         "hop 1 must outlast the hold, not just hop 2"
