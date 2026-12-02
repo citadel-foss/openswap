@@ -50,7 +50,14 @@ const CHANNEL_CONFIRMATIONS: u64 = 6;
 /// `min_final_cltv_expiry_delta`, which upstream cannot; point this at a
 /// build of the patched branch.
 pub(crate) fn ldk_server_exe() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var("LDK_SERVER_EXEC").ok()?);
+    ldk_server_exe_from(std::env::var_os("LDK_SERVER_EXEC"))
+}
+
+/// [`ldk_server_exe`] for a given value of `LDK_SERVER_EXEC`, so its rules
+/// can be tested without changing the process environment, which the live
+/// tests read concurrently under `cargo test`.
+fn ldk_server_exe_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let path = PathBuf::from(value?);
     assert!(
         path.is_file(),
         "LDK_SERVER_EXEC is set to {}, which is not a file; fix the path or unset it to skip \
@@ -409,5 +416,38 @@ pub(crate) fn wait_for_usable_channel(
         );
         generate_blocks(bitcoind, 1);
         thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unset_sidecar_path_skips_the_live_tests() {
+        assert_eq!(ldk_server_exe_from(None), None);
+    }
+
+    #[test]
+    fn a_sidecar_path_naming_a_file_is_used() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ldk-server");
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(ldk_server_exe_from(Some(exe.clone().into())), Some(exe));
+    }
+
+    /// A typo must fail the run, not pass it by skipping the live tests.
+    #[test]
+    #[should_panic(expected = "is not a file")]
+    fn a_sidecar_path_naming_nothing_fails_loudly() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        ldk_server_exe_from(Some(dir.path().join("missing").into()));
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a file")]
+    fn a_sidecar_path_naming_a_directory_fails_loudly() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        ldk_server_exe_from(Some(dir.path().as_os_str().to_owned()));
     }
 }
