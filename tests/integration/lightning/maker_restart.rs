@@ -398,7 +398,9 @@ fn lightning_maker_restart_refunds_unclaimed_swap_out(
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
-    let locktime: u16 = 30;
+    // Long enough that a slow maker startup, with the miner running, cannot
+    // mine past the CSV before the test pauses generation.
+    let locktime: u16 = 144;
     let amount = Amount::from_sat(40_000);
 
     // The taker pays but never claims, so the preimage stays private.
@@ -433,10 +435,10 @@ fn lightning_maker_restart_refunds_unclaimed_swap_out(
     // reads — the refund recorded but unconfirmed, then confirmed but not
     // yet final — is one the watchdog is actively trying to leave: once the
     // refund is REFUND_FINALITY_DEPTH deep it closes the swap and deletes
-    // the record. With the framework mining in the background that window
-    // was about four seconds wide, so the reads below raced the maker and
-    // lost about half the time under parallel load. Mining explicitly makes
-    // each step wait for this test, not for a timer.
+    // the record. Mining explicitly makes each step wait for this test, not
+    // for a timer. It cannot pause before the restart: the maker's startup
+    // waits on blocks. The locktime is long enough that startup cannot
+    // carry the tip past the CSV before this pause.
     pause_block_generation(&framework);
 
     // CSV counts from the funding's confirmation, so mine to that height
@@ -539,9 +541,9 @@ fn lightning_maker_restart_refunds_unclaimed_swap_out(
 
 /// `maker-cli ln-recover` must act on a swap the background watchdog would
 /// still leave alone. The watchdog skips swaps touched within
-/// `WATCHDOG_MIN_IDLE`, and a swap restored at startup counts as just
-/// touched, so an operator nudging a stuck swap needs the manual pass to
-/// skip nothing. Driven through an authenticated RPC request, so the
+/// `WATCHDOG_MIN_IDLE` (five minutes); the manual pass skips only those
+/// touched within `INLINE_EVENT_TIMEOUT` (two minutes), where a connection
+/// handler may still be waiting on the swap's event. Driven through an authenticated RPC request, so the
 /// dispatch to the pass is covered too, not just the pass.
 #[world_test(
     backend = BitcoindBackend,
@@ -558,7 +560,9 @@ fn lightning_maker_cli_recover_refunds_a_swap_the_watchdog_would_skip(
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
-    let locktime: u16 = 30;
+    // Long enough that a slow maker startup, with the miner running, cannot
+    // mine past the CSV before the test pauses generation.
+    let locktime: u16 = 144;
     let payment_hash = Preimage([0x79; 32]).payment_hash();
     let swap_id = payment_hash.to_string();
     let funded = fund_swap_out(
@@ -582,6 +586,8 @@ fn lightning_maker_cli_recover_refunds_a_swap_the_watchdog_would_skip(
     world.start_makers(120);
     let maker = world.makers()[0].inner().clone();
 
+    // Paused only now, since the maker's startup waits on blocks; the
+    // locktime is long enough that startup cannot carry the tip past the CSV.
     pause_block_generation(&framework);
     let confirmed_at = confirmation_height(bitcoind, &funded.outpoint.txid);
     mine_to(bitcoind, confirmed_at + locktime as u64 + 1);
@@ -607,22 +613,43 @@ fn lightning_maker_cli_recover_refunds_a_swap_the_watchdog_would_skip(
             .expect("decoding the RPC response")
     };
 
+    // A swap touched within the inline-wait window is left alone even by a
+    // manual pass: a connection handler may still be waiting on its event.
+    match call(RpcMsgReq::LnRecover) {
+        RpcMsgResp::LnRecoverResp(examined) => {
+            assert_eq!(examined, 0, "a just-restored swap must be left alone")
+        }
+        other => panic!("expected LnRecoverResp, got {:?}", other),
+    }
+    assert_eq!(
+        maker
+            .ln_swaps
+            .lock()
+            .unwrap()
+            .get(&swap_id)
+            .unwrap()
+            .refund_txid,
+        None
+    );
     // Retried only until the maker's chain view reaches the blocks just
-    // mined; each request is one full pass.
+    // mined; each request is one full pass. Before each, the swap is aged
+    // past the inline-wait window but kept well inside the background
+    // watchdog's five minutes, so only the manual pass can refund it.
     let mut refund_txid = None;
     wait_until!(
         Duration::from_secs(120),
         every Duration::from_secs(1),
         "ln-recover to refund the matured swap-out",
         {
-            let swap = maker.ln_swaps.lock().unwrap().get(&swap_id).cloned();
-            let swap = swap.expect("the swap is held until its refund is final");
-            // Still inside the background watchdog's idle window: only the
-            // manual pass can be what refunds it.
-            assert!(
-                swap.updated_at.elapsed() < Duration::from_secs(300),
-                "the swap aged past the watchdog's idle window; the test proves nothing"
-            );
+            maker
+                .ln_swaps
+                .lock()
+                .unwrap()
+                .get_mut(&swap_id)
+                .expect("the swap is held until its refund is final")
+                .updated_at = Instant::now()
+                .checked_sub(Duration::from_secs(150))
+                .expect("the monotonic clock reaches back 150 s");
             match call(RpcMsgReq::LnRecover) {
                 RpcMsgResp::LnRecoverResp(examined) => {
                     assert!(examined >= 1, "ln-recover examined no swaps")

@@ -906,6 +906,11 @@ pub struct MakerServer {
     /// Active Lightning swaps by swap_id (hex payment hash).
     #[cfg(feature = "lightning")]
     pub ln_swaps: Mutex<HashMap<String, super::lightning_handlers::LnMakerSwap>>,
+    /// Held for the whole of a Lightning watchdog pass, so a manual
+    /// `ln-recover` and the background watchdog never act on the same swap
+    /// from two snapshots at once.
+    #[cfg(feature = "lightning")]
+    pub(crate) ln_watchdog_pass: Mutex<()>,
     /// Test-only behavior override.
     #[cfg(feature = "integration-test")]
     pub behavior: MakerBehavior,
@@ -1195,6 +1200,8 @@ impl MakerServer {
             ln_offer_cache: Mutex::new(None),
             #[cfg(feature = "lightning")]
             ln_swaps: Mutex::new(restored_ln_swaps),
+            #[cfg(feature = "lightning")]
+            ln_watchdog_pass: Mutex::new(()),
             #[cfg(feature = "integration-test")]
             behavior: MakerBehavior::default(),
             #[cfg(feature = "integration-test")]
@@ -4691,6 +4698,8 @@ pub(crate) mod tests {
             ln_offer_cache: Mutex::new(None),
             #[cfg(feature = "lightning")]
             ln_swaps: Mutex::new(HashMap::new()),
+            #[cfg(feature = "lightning")]
+            ln_watchdog_pass: Mutex::new(()),
             #[cfg(feature = "integration-test")]
             behavior: MakerBehavior::default(),
             #[cfg(feature = "integration-test")]
