@@ -122,6 +122,8 @@ openswap maker::lightning_handlers::tests::persisted_record_survives_serializati
 openswap maker::lightning_handlers::tests::recorded_refund_recovery_survives_direct_lookup_failure
 openswap maker::lightning_handlers::tests::recorded_spend_stays_spent
 openswap maker::lightning_handlers::tests::refund_waits_for_the_chain_to_say_unspent
+openswap maker::lightning_handlers::tests::swap_debug_output_hides_its_secrets
+openswap maker::lightning_handlers::tests::swap_out_admission_refuses_a_locktime_that_cannot_be_authorized
 openswap maker::lightning_handlers::tests::swap_out_limit_leaves_inbound_room_for_the_fee
 openswap maker::lightning_handlers::tests::swap_out_request_is_refused_before_any_side_effect
 openswap maker::lightning_handlers::tests::unfunded_record_round_trips_without_funding

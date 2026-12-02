@@ -89,6 +89,10 @@ const MAX_MIN_CONFIRMATIONS: u32 = 12;
 /// confirmed after the preimage arrives.
 const MIN_REMAINING_LOCKTIME: u32 = 24;
 
+/// Blocks a swap-out taker is allowed, once the funding is deep enough, to
+/// ask for the authorization secret before the near-refund cutoff refuses it.
+const AUTH_REQUEST_ALLOWANCE: u32 = 6;
+
 /// Blocks past a taker's refund maturity before the maker gives up on a
 /// swap-in it never learned the preimage for. Generous: dropping too early
 /// would discard a sweep that could still land.
@@ -126,7 +130,12 @@ const REFUND_MINING_BUDGET: u32 = 6;
 pub use crate::wallet::{LnMakerDirection as LnDirection, LnMakerPhase};
 
 /// Maker-side state of one Lightning swap.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is written by hand: the derived one would print the timelock key,
+/// the preimage and the authorization secret, the last before it is ever
+/// released. As in `LnMakerSwapRecord`, the secrets show only whether they
+/// are held.
+#[derive(Clone)]
 pub struct LnMakerSwap {
     /// Direction of the swap.
     pub direction: LnDirection,
@@ -174,6 +183,28 @@ pub struct LnMakerSwap {
     pub authorized_height: Option<u32>,
     /// Last phase-change time; the watchdog only touches idle states.
     pub updated_at: Instant,
+}
+
+impl std::fmt::Debug for LnMakerSwap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LnMakerSwap")
+            .field("direction", &self.direction)
+            .field("phase", &self.phase)
+            .field("payment_hash", &self.payment_hash)
+            .field("amount", &self.amount)
+            .field("fee", &self.fee)
+            .field("locktime", &self.locktime)
+            .field("min_confirmations", &self.min_confirmations)
+            .field("preimage", &self.preimage.map(|_| "<redacted>"))
+            .field("auth_secret", &self.auth_secret.map(|_| "<redacted>"))
+            .field("authorized_height", &self.authorized_height)
+            .field("refund_txid", &self.refund_txid)
+            .field("accepted_height", &self.accepted_height)
+            .field("funding", &self.funding)
+            .field("funding_height", &self.funding_height)
+            .field("claim_deadline", &self.claim_deadline)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LnMakerSwap {
@@ -605,6 +636,23 @@ fn validate_terms<M: Maker>(
             locktime,
             super::handlers::MIN_CONTRACT_REACTION_TIME
         ));
+    }
+    // A swap-out claim is authorized only once the funding is
+    // AUTH_FUNDING_DEPTH deep (or `min_confirmations`, if more), and only
+    // while the refund is more than CLAIM_CONF_BUDGET blocks from opening.
+    // A locktime that leaves no room between the two can never be
+    // authorized: the swap would be funded and then only unwind. Leave the
+    // taker AUTH_REQUEST_ALLOWANCE blocks to ask once the depth is reached.
+    if !swap_in {
+        let depth = min_confirmations.max(AUTH_FUNDING_DEPTH);
+        let floor = CLAIM_CONF_BUDGET + depth - 1 + AUTH_REQUEST_ALLOWANCE;
+        if (locktime as u32) <= floor {
+            return Err(format!(
+                "swap-out locktime {locktime} leaves no time to authorize the claim: it must \
+                 exceed {floor} ({CLAIM_CONF_BUDGET} near-refund cutoff + {depth} \
+                 confirmations - 1 + {AUTH_REQUEST_ALLOWANCE} blocks for the request)"
+            ));
+        }
     }
     // A swap-out's hold scales with its locktime. Past this the hold plus a
     // route's hops exceeds what a default node will pay, and the taker would
@@ -1469,6 +1517,17 @@ fn handle_swap_out_auth_request<M: Maker>(
     };
 
     let tip = maker.get_current_height()?;
+    // The funding height and the tip are separate backend reads. A reorg
+    // between them would pair a stale height with a fresh tip, and every
+    // check below would be judged on a chain that no longer exists. Read the
+    // height again now that the tip is known: if it still matches, both
+    // describe one chain.
+    if maker.tx_confirmation_height(&outpoint.txid)? != Some(confirmed_at) {
+        return Ok(reject(
+            swap_id,
+            "the funding's confirmation changed while being checked; ask again",
+        ));
+    }
     let depth = tip.saturating_sub(confirmed_at).saturating_add(1);
     if depth < AUTH_FUNDING_DEPTH {
         return Ok(reject(
@@ -3323,6 +3382,39 @@ mod tests {
         // A second read inside LN_OFFER_TTL comes from the cache and must say
         // the same thing.
         assert_eq!(Maker::lightning_offer(maker.as_ref()), Some(offer));
+        maker.watch_service.shutdown();
+    }
+
+    /// The derived `Debug` would have printed the authorization secret before
+    /// it is ever released, and the preimage with it.
+    #[test]
+    fn swap_debug_output_hides_its_secrets() {
+        let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        swap.auth_secret = Some([0xab; 32]);
+        let preimage = swap.preimage.expect("the sample holds a preimage");
+        let printed = format!("{swap:?}");
+        assert!(!printed.contains(&"ab".repeat(32)), "{}", printed);
+        assert!(!printed.contains(&preimage.to_hex()), "{}", printed);
+        assert!(printed.contains("<redacted>"), "{}", printed);
+    }
+
+    /// A swap-out whose locktime leaves no room between the funding reaching
+    /// AUTH_FUNDING_DEPTH and the near-refund cutoff could be funded but never
+    /// authorized, so admission refuses it outright.
+    #[test]
+    fn swap_out_admission_refuses_a_locktime_that_cannot_be_authorized() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (maker, _ln) = maker_with_capacity(dir.path());
+        let floor = CLAIM_CONF_BUDGET + AUTH_FUNDING_DEPTH - 1 + AUTH_REQUEST_ALLOWANCE;
+        let refusal = validate_terms(
+            &maker,
+            LnDirection::SwapOut,
+            Amount::from_sat(50_000),
+            floor as u16,
+            1,
+        )
+        .expect_err("a locktime at the floor must be refused");
+        assert!(refusal.contains("no time to authorize"), "{}", refusal);
         maker.watch_service.shutdown();
     }
 
