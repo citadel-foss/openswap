@@ -531,8 +531,41 @@ impl Taker {
         min_confirmations: u32,
     ) -> Result<(), TakerError> {
         let depth = min_confirmations.max(crate::lightning::swap_out::AUTH_FUNDING_DEPTH);
-        self.read_wallet()?
-            .wait_for_tx_confirmation(&[*funding], depth, None, None)?;
+        self.wait_for_confirmations(&[*funding], depth)
+    }
+
+    /// Waits for `txids` to reach `depth` on a fresh backend connection, so
+    /// no wallet lock is held for a wait that can run for an hour: every
+    /// wallet writer would block behind it. The coinswap flows wait the same
+    /// way.
+    fn wait_for_confirmations(&self, txids: &[Txid], depth: u32) -> Result<(), TakerError> {
+        let chain = self.backend.connect()?;
+        crate::wallet::wait_for_tx_confirmation(
+            &chain,
+            txids,
+            depth,
+            crate::utill::TX_BROADCAST_TIMEOUT,
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Replaces a maker connection's socket with a fresh one.
+    ///
+    /// Waiting for the funding to reach [`AUTH_FUNDING_DEPTH`] takes about an
+    /// hour on mainnet, with nothing sent meanwhile, and a maker drops a
+    /// Lightning connection that has been quiet that long. The requests that
+    /// follow (authorization, then the claim notice) are answered by swap id
+    /// alone, so a bare handshake is enough: no offer or capacity check, which
+    /// could refuse a swap that is already funded.
+    ///
+    /// [`AUTH_FUNDING_DEPTH`]: crate::lightning::swap_out::AUTH_FUNDING_DEPTH
+    fn reconnect_ln_maker(&self, conn: &mut LnMakerConn) -> Result<(), TakerError> {
+        let (socket, _) = self
+            .net_connect_with(&conn.address, &["ln-swap-out".to_string()])
+            .map_err(|e| general(format!("reconnecting to maker failed: {e:?}")))?;
+        conn.socket = socket;
         Ok(())
     }
 
@@ -631,12 +664,7 @@ impl Taker {
         let _ = self.watch_service.register_watch_request(outpoint, spk);
 
         log::info!("HTLC funding broadcast: {outpoint}, waiting for {min_confirmations} conf");
-        self.read_wallet()?.wait_for_tx_confirmation(
-            &[outpoint.txid],
-            min_confirmations,
-            None,
-            None,
-        )?;
+        self.wait_for_confirmations(&[outpoint.txid], min_confirmations)?;
         Ok((outpoint, actual_value))
     }
 
@@ -891,12 +919,7 @@ impl Taker {
         }
 
         // Verify the funding against our own script derivation, then claim.
-        self.read_wallet()?.wait_for_tx_confirmation(
-            &[funded.outpoint.txid],
-            params.min_confirmations,
-            None,
-            None,
-        )?;
+        self.wait_for_confirmations(&[funded.outpoint.txid], params.min_confirmations)?;
         let funding_tx = {
             use crate::wallet::blockchain::Blockchain;
             self.read_wallet()?
@@ -931,6 +954,7 @@ impl Taker {
         // satisfied at all; a refusal means the swap unwinds through our
         // Lightning refund and the maker's timelock.
         self.wait_for_authorization_depth(&funded.outpoint.txid, params.min_confirmations)?;
+        self.reconnect_ln_maker(&mut conn)?;
         conn.send(LightningTakerMessage::SwapOutAuthRequest(
             LnSwapOutAuthRequest {
                 swap_id: swap_id.clone(),
@@ -1208,12 +1232,7 @@ impl Taker {
         if funded2.swap_id != swap_id {
             return Err(general("funding announced for a different swap"));
         }
-        self.read_wallet()?.wait_for_tx_confirmation(
-            &[funded2.outpoint.txid],
-            params.min_confirmations,
-            None,
-            None,
-        )?;
+        self.wait_for_confirmations(&[funded2.outpoint.txid], params.min_confirmations)?;
         let funding_tx = {
             use crate::wallet::blockchain::Blockchain;
             self.read_wallet()?
@@ -1249,6 +1268,7 @@ impl Taker {
         // refund paths; hop 1 is unaffected because the preimage stays
         // unpublished.
         self.wait_for_authorization_depth(&funded2.outpoint.txid, params.min_confirmations)?;
+        self.reconnect_ln_maker(&mut conn2)?;
         conn2.send(LightningTakerMessage::SwapOutAuthRequest(
             LnSwapOutAuthRequest {
                 swap_id: swap_id.clone(),
