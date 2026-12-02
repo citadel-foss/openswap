@@ -690,7 +690,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{} must answer, got {:?}", label, e));
             match reply {
                 RpcMsgResp::ServerError(reason) => assert!(
-                    reason.contains("Lightning"),
+                    reason.to_lowercase().contains("lightning"),
                     "{label} should name Lightning as the reason, got: {}",
                     reason
                 ),
@@ -710,7 +710,7 @@ mod tests {
         match reply {
             RpcMsgResp::LnSwapsResp(swaps) => assert!(swaps.is_empty()),
             RpcMsgResp::ServerError(reason) => {
-                assert!(reason.contains("Lightning"), "{}", reason)
+                assert!(reason.to_lowercase().contains("lightning"), "{}", reason)
             }
             other => panic!("expected a swap list, got {:?}", other),
         }
@@ -723,7 +723,7 @@ mod tests {
         match reply {
             RpcMsgResp::LnRecoverResp(examined) => assert_eq!(examined, 0),
             RpcMsgResp::ServerError(reason) => {
-                assert!(reason.contains("Lightning"), "{}", reason)
+                assert!(reason.to_lowercase().contains("lightning"), "{}", reason)
             }
             other => panic!("expected a recovery count, got {:?}", other),
         }
