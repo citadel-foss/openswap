@@ -106,6 +106,17 @@ pub const CLAIM_CONF_BUDGET: u32 = 12;
 /// taker's claim. Six matches LDK's `ANTI_REORG_DELAY`.
 pub const REFUND_FINALITY_DEPTH: u32 = 6;
 
+/// Confirmations the maker's HTLC funding needs before the maker releases its
+/// authorization secret, and so before a taker should ask for it.
+///
+/// The refund opens `locktime` blocks after the funding *confirms*, and the
+/// release is judged against that height. A secret cannot be taken back: if
+/// the funding were reorged out after release and re-mined later, the refund
+/// would open later too, possibly after the held payment's deadline, while
+/// the claim stayed spendable. So the funding must first be as deep as the
+/// maker already requires a refund to be before trusting it.
+pub const AUTH_FUNDING_DEPTH: u32 = REFUND_FINALITY_DEPTH;
+
 /// Blocks kept between the last moment a claim can confirm and the held
 /// payment's claim deadline: spotting `P` on-chain and settling.
 pub const SETTLE_MARGIN: u32 = 6;
@@ -445,7 +456,8 @@ impl SwapOutMaker {
     /// Releases the claim branch's authorization secret.
     ///
     /// A real maker calls this only once the funding is confirmed on the
-    /// active chain and the held payment's claim deadline is at least
+    /// active chain, [`AUTH_FUNDING_DEPTH`] deep, and the held payment's
+    /// claim deadline is at least
     /// [`POST_REFUND_SETTLE_WINDOW`] past `confirmation height + locktime`:
     /// after release the taker may claim at any moment until the refund is
     /// final. The decision itself lives in the maker server, not here. Until

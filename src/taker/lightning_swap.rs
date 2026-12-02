@@ -519,6 +519,23 @@ impl Taker {
         }
     }
 
+    /// Waits until a swap-out's funding is deep enough for the maker to
+    /// authorize the claim. The maker refuses below [`AUTH_FUNDING_DEPTH`],
+    /// and a refusal ends the swap, so asking at a shallower `min_confirmations`
+    /// would fail every swap-out.
+    ///
+    /// [`AUTH_FUNDING_DEPTH`]: crate::lightning::swap_out::AUTH_FUNDING_DEPTH
+    fn wait_for_authorization_depth(
+        &self,
+        funding: &Txid,
+        min_confirmations: u32,
+    ) -> Result<(), TakerError> {
+        let depth = min_confirmations.max(crate::lightning::swap_out::AUTH_FUNDING_DEPTH);
+        self.read_wallet()?
+            .wait_for_tx_confirmation(&[*funding], depth, None, None)?;
+        Ok(())
+    }
+
     /// Stores a recovery record as a swap would, so a test can put recovery
     /// in a state a live swap reaches only through a peer misbehaving.
     #[cfg(feature = "integration-test")]
@@ -913,6 +930,7 @@ impl Taker {
         // the authorization secret. Until it does, the claim branch cannot be
         // satisfied at all; a refusal means the swap unwinds through our
         // Lightning refund and the maker's timelock.
+        self.wait_for_authorization_depth(&funded.outpoint.txid, params.min_confirmations)?;
         conn.send(LightningTakerMessage::SwapOutAuthRequest(
             LnSwapOutAuthRequest {
                 swap_id: swap_id.clone(),
@@ -1230,6 +1248,7 @@ impl Taker {
         // release the secret. A refusal means hop 2 unwinds through its own
         // refund paths; hop 1 is unaffected because the preimage stays
         // unpublished.
+        self.wait_for_authorization_depth(&funded2.outpoint.txid, params.min_confirmations)?;
         conn2.send(LightningTakerMessage::SwapOutAuthRequest(
             LnSwapOutAuthRequest {
                 swap_id: swap_id.clone(),
