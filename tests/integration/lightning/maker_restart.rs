@@ -807,16 +807,26 @@ fn lightning_maker_rebroadcasts_an_evicted_refund(
 #[test]
 fn swap_switch_is_scoped_and_resets_on_panic() {
     static SWITCH: SwapSwitch = SwapSwitch::new();
-    let _ = std::panic::catch_unwind(|| {
-        let _on = SwapOn::on(&SWITCH, "mine");
-        assert!(SWITCH.is_on_for("mine"));
-        assert!(
-            !SWITCH.is_on_for("another test's swap"),
-            "the switch must not reach a swap it was not turned on for"
-        );
+    // Armed and checked outside the expected panic, so a failed check cannot
+    // pass for the deliberate unwind below.
+    let on = SwapOn::on(&SWITCH, "mine");
+    assert!(SWITCH.is_on_for("mine"), "arming must turn the switch on");
+    assert!(
+        !SWITCH.is_on_for("another test's swap"),
+        "the switch must not reach a swap it was not turned on for"
+    );
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        // The guard is dropped by this unwind, not by the end of a scope.
+        let _held = on;
         panic!("held");
-    });
-    assert!(!SWITCH.is_on_for("mine"));
+    }));
+    let payload = unwound.expect_err("the closure panics");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"held"),
+        "only the deliberate panic may end the closure"
+    );
+    assert!(!SWITCH.is_on_for("mine"), "the unwind must turn it off");
 
     // Two holders of one switch: the first to finish must not turn it off
     // for the other, which is what a shared boolean would have done.
@@ -1761,6 +1771,9 @@ fn lightning_maker_withholds_authorization_unless_the_hold_outlasts_the_refund(
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
+    // Only the deadline may decide the answers below: with the miner running
+    // the tip could reach the near-refund cutoff first.
+    pause_block_generation(&framework);
     let locktime: u16 = 30;
     let preimage = Preimage([0x65; 32]);
     let payment_hash = preimage.payment_hash();
