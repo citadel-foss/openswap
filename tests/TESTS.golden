@@ -169,6 +169,7 @@ openswap protocol::contract::test::calculate_swap_fee_normal
 openswap protocol::contract::test::claimed_amounts_above_the_cap_are_rejected_before_summing
 openswap protocol::contract::test::contract_tx_rejects_funding_below_the_fee
 openswap protocol::contract::test::hashvalue_reader_rejects_the_swapout_script
+openswap protocol::contract::test::ln_swapout_auth_scripts_are_told_apart_from_preimage_only_ones
 openswap protocol::contract::test::ln_swapout_redeemscript_requires_preimage_and_maker_auth
 openswap protocol::contract::test::sender_contract_rejects_dust_outputs
 openswap protocol::contract::test::short_multisig_redeemscript_is_rejected
@@ -794,6 +795,7 @@ openswap::integration lightning::e2e::lightning_submarine_swaps_e2e
 openswap::integration lightning::e2e::lightning_swap_in_refuses_announced_value_mismatch
 openswap::integration lightning::e2e::lightning_swap_in_refuses_blocklisted_funding
 openswap::integration lightning::e2e::lightning_swap_out_refuses_blocklisted_funding
+openswap::integration lightning::e2e::lightning_taker_recovery_never_claims_without_authorization
 openswap::integration lightning::live_ldk::lightning_routed_swap_against_live_ldk_servers
 openswap::integration lightning::live_ldk::maker_lightning_commands_report_a_live_node
 openswap::integration lightning::maker_restart::conditional_paid_store_refuses_stale_copy
