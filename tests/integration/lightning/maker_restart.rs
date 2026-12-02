@@ -838,7 +838,7 @@ fn lightning_maker_restart_recovers_an_interrupted_refund(
     let funded_at = bitcoind.client.get_block_count().unwrap()
         - confirmations(bitcoind, &funded.outpoint.txid) as u64
         + 1;
-    mine_to(bitcoind, funded_at + locktime as u64 + 1);
+    mine_to_at_least(bitcoind, funded_at + locktime as u64 + 1);
 
     // ---- The refund is interrupted, and the maker goes down ----
     let interrupted = SwapOn::on(&INTERRUPT_REFUND, &swap_id);
@@ -3054,15 +3054,31 @@ fn pause_block_generation(framework: &TestFramework) {
     }
 }
 
-/// Mines until the tip has reached `height`.
+/// Mines until the tip is exactly `height`.
 ///
-/// Deliberately not an exact-tip assertion: the framework mines on its own
-/// timer in the background (see `World`'s block generation thread), so a tick
-/// landing between the mine and the check would fail a test that got exactly
-/// what it asked for. Callers need the height reached, not the chain frozen.
+/// For tests that pinned the chain with [`pause_block_generation`]: they
+/// read exact heights (a boundary, a block either side of it), and an
+/// off-by-N tip would make them test the wrong thing without failing. A test
+/// that leaves the framework's miner running uses [`mine_to_at_least`].
 fn mine_to(bitcoind: &BitcoinD, height: u64) {
     let tip = bitcoind.client.get_block_count().unwrap();
     assert!(tip <= height, "the chain is already past height {}", height);
+    if tip < height {
+        generate_blocks(bitcoind, height - tip);
+    }
+    assert_eq!(
+        bitcoind.client.get_block_count().unwrap(),
+        height,
+        "the tip moved past {}: pause block generation, or use mine_to_at_least",
+        height
+    );
+}
+
+/// Mines until the tip has reached `height`, wherever the framework's
+/// background miner has taken it meanwhile. Only for tests that need a
+/// height passed (a CSV matured), not an exact tip.
+fn mine_to_at_least(bitcoind: &BitcoinD, height: u64) {
+    let tip = bitcoind.client.get_block_count().unwrap();
     if tip < height {
         generate_blocks(bitcoind, height - tip);
     }
