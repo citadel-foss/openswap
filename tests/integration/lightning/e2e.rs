@@ -592,3 +592,59 @@ fn lightning_taker_recovery_never_claims_without_authorization(world: &mut World
     assert!(taker.list_lightning_swaps().unwrap().is_empty());
     framework.set_block_gen_paused(false);
 }
+
+/// The taker waits for the maker's funding to reach `AUTH_FUNDING_DEPTH`
+/// before asking for the authorization secret, which on mainnet is about an
+/// hour with nothing sent. A maker drops a Lightning connection that quiet,
+/// so the request must not rely on it. The chain stalls here past the
+/// maker's idle cutoff (60 s in test builds) while the taker waits; the swap
+/// must still complete.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [maker_ln],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_out_survives_the_maker_dropping_a_quiet_connection(world: &mut World) {
+    let framework = world.framework().clone();
+    let maker = world.makers()[0].inner().clone();
+    let maker_address = world.makers()[0].address();
+    let taker = world.taker_mut().inner_mut();
+
+    let report = thread::scope(|scope| {
+        let swap = scope.spawn(|| {
+            taker.lightning_swap_out(LnSwapParams {
+                amount: Amount::from_sat(40_000),
+                maker_address: Some(maker_address),
+                locktime: Some(60),
+                min_confirmations: 1,
+            })
+        });
+        wait_until!(
+            Duration::from_secs(120),
+            every Duration::from_millis(200),
+            "the maker to fund the swap-out",
+            maker
+                .ln_swaps
+                .lock()
+                .unwrap()
+                .values()
+                .any(|swap| swap.phase == LnMakerPhase::OutFunded)
+        );
+        // No blocks, so the taker sits in its depth wait with nothing to
+        // send, past the point the maker gives up on the connection.
+        framework.set_block_gen_paused(true);
+        thread::sleep(Duration::from_secs(75));
+        framework.set_block_gen_paused(false);
+        swap.join().unwrap()
+    });
+    let report = report.expect("the swap-out must complete after the maker hung up");
+    assert!(report.claim_txid.is_some(), "{:?}", report);
+}

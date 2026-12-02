@@ -794,6 +794,7 @@ openswap::integration lightning::e2e::lightning_submarine_swaps_e2e
 openswap::integration lightning::e2e::lightning_swap_in_refuses_announced_value_mismatch
 openswap::integration lightning::e2e::lightning_swap_in_refuses_blocklisted_funding
 openswap::integration lightning::e2e::lightning_swap_out_refuses_blocklisted_funding
+openswap::integration lightning::e2e::lightning_swap_out_survives_the_maker_dropping_a_quiet_connection
 openswap::integration lightning::e2e::lightning_taker_recovery_never_claims_without_authorization
 openswap::integration lightning::live_ldk::lightning_routed_swap_against_live_ldk_servers
 openswap::integration lightning::live_ldk::maker_lightning_commands_report_a_live_node
