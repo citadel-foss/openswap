@@ -87,10 +87,15 @@ impl From<Destination> for SpendTarget {
 /// all, paying one output whose script is `spk_len` bytes. The same arithmetic
 /// the sweep in [`Wallet::spend_coins_to`] prices its fee with.
 pub(crate) fn sweep_vsize(inputs: usize, witness: usize, spk_len: usize) -> u64 {
+    sweep_weight(inputs, witness, spk_len).div_ceil(4) as u64
+}
+
+/// Weight of a sweep with the given input witnesses and destination script.
+fn sweep_weight(inputs: usize, witness: usize, spk_len: usize) -> usize {
     let varint = |n: usize| bitcoin::VarInt(n as u64).size();
     // version, input count, 41 bytes per input, output count, output, locktime
     let base = 4 + varint(inputs) + 41 * inputs + 1 + (8 + varint(spk_len) + spk_len) + 4;
-    (base * 4 + witness + 2).div_ceil(4) as u64
+    base * 4 + witness + 2
 }
 
 /// What a sweep spends, and what it leaves.
@@ -102,6 +107,8 @@ pub(crate) struct SweepPick {
     /// Coins left in either pool because they cost more to spend than they
     /// hold, or because including them would leave a dust output.
     pub uneconomic: usize,
+    /// Economic coins that exceed a single sweep's standard weight limit.
+    pub weight_limited: usize,
 }
 
 /// Keeps the coins worth more than their own input fee at `fee_rate`. An
@@ -130,21 +137,30 @@ fn sweep_value(
         .and_then(|fee| total.checked_sub(fee))
 }
 
-/// Keep all economic coins if the sweep pays. Otherwise find the largest
-/// payable subset before falling back to the other pool.
-fn payable_sweep_coins(pool: CoinPool, fee_rate: f64, spk_len: usize, dust: Amount) -> CoinPool {
+/// Find the largest payable subset within the standard weight limit. The
+/// second result counts economic coins that cannot fit in a single sweep.
+fn payable_sweep_coins(
+    pool: CoinPool,
+    fee_rate: f64,
+    spk_len: usize,
+    dust: Amount,
+) -> (CoinPool, usize) {
     if pool.is_empty() {
-        return pool;
+        return (pool, 0);
     }
+    let max_weight = Transaction::MAX_STANDARD_WEIGHT.to_wu() as usize;
     let dust = dust.to_sat();
     let total = pool.iter().map(|(utxo, _)| utxo.amount.to_sat()).sum();
     let witness = pool
         .iter()
         .map(|(_, info)| info.estimate_witness_size())
         .sum();
-    if sweep_value(pool.len(), witness, total, fee_rate, spk_len).is_some_and(|value| value >= dust)
+    let pool_count = pool.len();
+    if sweep_weight(pool_count, witness, spk_len) <= max_weight
+        && sweep_value(pool_count, witness, total, fee_rate, spk_len)
+            .is_some_and(|value| value >= dust)
     {
-        return pool;
+        return (pool, 0);
     }
 
     // The two spendable script types have fixed but different input weights.
@@ -169,23 +185,41 @@ fn payable_sweep_coins(pool: CoinPool, fee_rate: f64, spk_len: usize, dust: Amou
     let second_sums = prefix_sums(&mut second);
 
     let mut best = None;
+    let mut max_fit = 0;
     for (first_count, first_total) in first_sums.into_iter().enumerate() {
+        let first_witness = first_count * first_weight;
+        if sweep_weight(first_count, first_witness, spk_len) > max_weight {
+            break;
+        }
         // Within a CompactSize width and a weight remainder, adding four
-        // economic inputs cannot reduce the output. Check the largest count
-        // in each remainder class, including just below an encoding boundary.
-        let mut lower = 0;
-        for upper in [252, u16::MAX as usize, u32::MAX as usize, usize::MAX] {
+        // economic inputs cannot reduce the output. Only 1- and 3-byte
+        // counts can fit within the standard transaction weight.
+        for (lower, upper) in [(1usize, 252usize), (253, u16::MAX as usize)] {
             if first_count > upper {
-                lower = upper;
                 continue;
             }
+            let min_second = lower.saturating_sub(first_count);
             let max_second = second.len().min(upper - first_count);
-            for second_count in (0..=max_second).rev().take(4) {
+            if min_second > max_second {
+                continue;
+            }
+            let min_weight = sweep_weight(
+                first_count + min_second,
+                first_witness + min_second * second_weight,
+                spk_len,
+            );
+            if min_weight > max_weight {
+                continue;
+            }
+            // Beyond the first input count in this band, every additional
+            // input adds its weight and leaves the CompactSize width fixed.
+            let fit = min_second + (max_weight - min_weight) / (41 * 4 + second_weight);
+            let max_second = max_second.min(fit);
+            max_fit = max_fit.max(first_count + max_second);
+
+            for second_count in (min_second..=max_second).rev().take(4) {
                 let count = first_count + second_count;
-                if count <= lower {
-                    break;
-                }
-                let witness = first_count * first_weight + second_count * second_weight;
+                let witness = first_witness + second_count * second_weight;
                 let total = first_total + second_sums[second_count];
                 if let Some(value) = sweep_value(count, witness, total, fee_rate, spk_len)
                     .filter(|&value| value >= dust)
@@ -196,20 +230,19 @@ fn payable_sweep_coins(pool: CoinPool, fee_rate: f64, spk_len: usize, dust: Amou
                     }
                 }
             }
-            if max_second == second.len() {
-                break;
-            }
-            lower = upper;
         }
     }
 
     match best {
-        Some((_, _, first_count, second_count)) => first
-            .into_iter()
-            .take(first_count)
-            .chain(second.into_iter().take(second_count))
-            .collect(),
-        None => Vec::new(),
+        Some((_, _, first_count, second_count)) => {
+            let coins = first
+                .into_iter()
+                .take(first_count)
+                .chain(second.into_iter().take(second_count))
+                .collect();
+            (coins, pool_count - max_fit)
+        }
+        None => (Vec::new(), 0),
     }
 }
 
@@ -232,21 +265,24 @@ pub(crate) fn pick_sweep_pool(
     }
     let regular = economic_coins(regular, fee_rate);
     let swap = economic_coins(swap, fee_rate);
-    let regular = payable_sweep_coins(regular, fee_rate, spk_len, dust);
-    let swap = payable_sweep_coins(swap, fee_rate, spk_len, dust);
-    let skipped = spendable - regular.len() - swap.len();
+    let (regular, regular_weight_limited) = payable_sweep_coins(regular, fee_rate, spk_len, dust);
+    let (swap, swap_weight_limited) = payable_sweep_coins(swap, fee_rate, spk_len, dust);
+    let weight_limited = regular_weight_limited + swap_weight_limited;
+    let skipped = spendable - regular.len() - swap.len() - weight_limited;
 
     if !regular.is_empty() {
         Ok(SweepPick {
             coins: regular,
             left_behind: swap.len(),
             uneconomic: skipped,
+            weight_limited,
         })
     } else if !swap.is_empty() {
         Ok(SweepPick {
             coins: swap,
             left_behind: 0,
             uneconomic: skipped,
+            weight_limited,
         })
     } else {
         Err(WalletError::General(format!(
@@ -919,6 +955,24 @@ mod tests {
         let pick = pick_sweep_pool(coins, Vec::new(), 20.0, P2TR_SPK, DUST).unwrap();
         assert_eq!(pick.coins.len(), 252);
         assert_eq!(pick.uneconomic, 1);
+    }
+
+    #[test]
+    fn oversized_sweep_leaves_coins_for_another_transaction() {
+        let coins = (0..1_739)
+            .map(|vout| {
+                let (mut utxo, info) = seed(1, 10_000);
+                utxo.vout = vout;
+                (utxo, info)
+            })
+            .collect();
+        let pick = pick_sweep_pool(coins, Vec::new(), 1.0, P2TR_SPK, DUST).unwrap();
+        assert_eq!(pick.coins.len(), 1_738);
+        assert_eq!(pick.weight_limited, 1);
+        assert_eq!(pick.uneconomic, 0);
+        let max_weight = Transaction::MAX_STANDARD_WEIGHT.to_wu() as usize;
+        assert!(sweep_weight(1_738, 1_738 * 66, P2TR_SPK) <= max_weight);
+        assert!(sweep_weight(1_739, 1_739 * 66, P2TR_SPK) > max_weight);
     }
 
     #[test]

@@ -622,6 +622,7 @@ openswap wallet::spend::tests::exact_spend_refuses_inputs_below_the_spend
 openswap wallet::spend::tests::exact_spend_refuses_outputs_above_the_spend
 openswap wallet::spend::tests::exact_spend_with_no_change
 openswap wallet::spend::tests::exact_spend_with_the_smallest_change
+openswap wallet::spend::tests::oversized_sweep_leaves_coins_for_another_transaction
 openswap wallet::spend::tests::payable_regular_subset_takes_priority_over_swap_coins
 openswap wallet::spend::tests::payable_subset_can_cross_an_input_count_encoding_boundary
 openswap wallet::spend::tests::regular_coins_go_first_and_report_the_swap_coins_left

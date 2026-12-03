@@ -756,6 +756,12 @@ fn run() -> Result<(), TakerError> {
                         sweep.uneconomic
                     );
                 }
+                if sweep.weight_limited > 0 {
+                    eprintln!(
+                        "{} additional coin(s) would exceed the standard transaction weight limit. Run the command again for the remaining coins.",
+                        sweep.weight_limited
+                    );
+                }
                 if sweep.left_behind > 0 {
                     eprintln!(
                         "{} swap coin(s) were not sent, as they are never mixed with regular coins. Run the command again to send them, to a fresh address: reusing this one would link them to the coins just sent.",

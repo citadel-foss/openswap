@@ -347,6 +347,7 @@ impl Wallet {
             inputs,
             left_behind: pick.left_behind,
             uneconomic: pick.uneconomic,
+            weight_limited: pick.weight_limited,
         })
     }
 }
@@ -366,6 +367,8 @@ pub struct Sweep {
     /// Coins left in the wallet because they cost more to spend than they hold
     /// at this feerate, or because including them would leave a dust output.
     pub uneconomic: usize,
+    /// Economic coins that could not fit within the standard transaction weight limit.
+    pub weight_limited: usize,
 }
 
 #[cfg(test)]
