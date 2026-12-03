@@ -2164,7 +2164,22 @@ fn watchdog_resolve_swap_out(
                 }
             };
             let current = maker.get_current_height()?;
-            let refundable = current >= funded_at.saturating_add(swap.locktime as u32);
+            let mut refundable = current >= funded_at.saturating_add(swap.locktime as u32);
+            // `funding_height` is the tip when the funding was broadcast, and
+            // the CSV counts from its confirmation, which can be up to
+            // FUNDING_CONF_BUDGET blocks later. The refund record below makes
+            // the swap refuse to authorize its claim, so it must not be
+            // written for a refund that cannot be valid yet: with a short
+            // locktime and a late confirmation that would refuse a swap the
+            // authorization checks allow. Where the confirmation height is
+            // known it decides; where the lookup has no answer (an old Core
+            // without the index, say), the early attempt still fails
+            // non-BIP68-final harmlessly, as before.
+            if refundable {
+                if let Ok(Some(confirmed_at)) = maker.tx_confirmation_height(&outpoint.txid) {
+                    refundable = current >= confirmed_at.saturating_add(swap.locktime as u32);
+                }
+            }
             let unspent_on_chain = || {
                 maker
                     .htlc_unspent_and_age(&outpoint)

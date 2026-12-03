@@ -2166,6 +2166,118 @@ fn lightning_maker_authorizes_a_reorged_funding_only_at_its_new_height(
     framework.set_block_gen_paused(false);
 }
 
+/// A refund recorded before it can be valid would make the maker refuse to
+/// authorize a swap its own checks allow. With the shortest locktime and a
+/// funding that confirms late (inside the funding budget), the watchdog,
+/// timing from the broadcast height, used to record a refund before the
+/// claim was due, and every authorization after it was refused.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_does_not_record_an_immature_refund_against_a_late_funding(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    // The shortest locktime admission accepts at one confirmation.
+    let locktime: u16 = 25;
+    let payment_hash = Preimage([0x6b; 32]).payment_hash();
+    let swap_id = payment_hash.to_string();
+    pause_block_generation(&framework);
+    let funded = fund_swap_out(
+        &maker,
+        &ln,
+        payment_hash,
+        Amount::from_sat(40_000),
+        locktime,
+    );
+    let broadcast_at = maker
+        .get_ln_swap(&swap_id)
+        .unwrap()
+        .unwrap()
+        .funding_height
+        .unwrap();
+
+    // 21 blocks pass without the funding, then it confirms: late, but well
+    // inside the 24-block funding budget.
+    let address = bitcoind
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .assume_checked();
+    for _ in 0..21 {
+        let _: serde_json::Value = bitcoind
+            .client
+            .call(
+                "generateblock",
+                &[
+                    serde_json::json!(address.to_string()),
+                    serde_json::json!([]),
+                ],
+            )
+            .unwrap();
+    }
+    generate_blocks(bitcoind, 1);
+    let confirmed_at = confirmation_height(bitcoind, &funded.outpoint.txid) as u32;
+    assert!(
+        confirmed_at >= broadcast_at + 21,
+        "the funding confirmed early"
+    );
+
+    // At the authorization depth the broadcast-height clock says the refund
+    // is due (broadcast + 25 has passed); the real CSV is about 20 blocks off.
+    mine_to(
+        bitcoind,
+        confirmed_at as u64 + AUTH_FUNDING_DEPTH as u64 - 1,
+    );
+    let tip = bitcoind.client.get_block_count().unwrap() as u32;
+    assert!(tip >= broadcast_at + locktime as u32);
+    assert!(tip < confirmed_at + locktime as u32);
+    wait_until!(
+        Duration::from_secs(30),
+        every Duration::from_millis(500),
+        "the maker to see the tip",
+        maker.get_current_height().ok() == Some(tip)
+    );
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        maker.get_ln_swap(&swap_id).unwrap().unwrap().refund_txid,
+        None,
+        "the watchdog recorded a refund that cannot be valid yet"
+    );
+
+    let mut state = ConnectionState::default();
+    handle_message(
+        &maker,
+        &mut state,
+        TakerToMakerMessage::Hello(Hello::default()),
+    )
+    .unwrap();
+    match expect_ln(
+        handle_message(
+            &maker,
+            &mut state,
+            ln_message(LightningTakerMessage::SwapOutAuthRequest(
+                LnSwapOutAuthRequest {
+                    swap_id: swap_id.clone(),
+                },
+            )),
+        )
+        .unwrap(),
+    ) {
+        LightningMakerMessage::SwapOutAuthorized(auth) => assert_eq!(auth.swap_id, swap_id),
+        other => panic!("a late but valid funding must be authorized, got {}", other),
+    }
+    framework.set_block_gen_paused(false);
+}
+
 /// A swap-out record from before authorized claims has no secret to give.
 #[world_test(
     backend = BitcoindBackend,
