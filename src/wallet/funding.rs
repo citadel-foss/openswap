@@ -11,12 +11,16 @@ use bitcoind::bitcoincore_rpc::bitcoincore_rpc_json::ListUnspentResultEntry;
 use crate::{
     protocol::ProtocolVersion,
     utill::{fee_at_rate_sats, funding_fee_policy_sats, funding_tx_vsize},
-    wallet::{min_contract_value_sats, Destination},
+    wallet::min_contract_value_sats,
 };
 
 use super::Wallet;
 
-use super::{error::WalletError, spend::SpendTarget, AddressType};
+use super::{
+    error::WalletError,
+    spend::{Change, SpendTarget},
+    AddressType,
+};
 
 #[derive(Debug)]
 pub struct CreateFundingTxesResult {
@@ -720,11 +724,11 @@ impl Wallet {
                     spend: spends[i],
                     change_address_type: AddressType::P2TR,
                 },
-                None => SpendTarget::Destination(Destination::Multi {
+                None => SpendTarget::Multi {
                     outputs: vec![(address.clone(), split.value)],
                     op_return_data: None,
-                    change_address_type: AddressType::P2TR,
-                }),
+                    change: Change::New(AddressType::P2TR),
+                },
             };
 
             // Creates and Signs Transactions via the spend_coins API

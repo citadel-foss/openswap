@@ -35,8 +35,9 @@ use crate::{
         features::{choose_pins, supported, unmet_for_flow, KNOWN},
     },
     utill::{
-        funding_fee_policy_sats, generate_maker_keys, get_taker_dir, read_message, send_message,
-        set_config_key, sweep_fee_policy_sats, MAX_TX_COUNT, MIN_RELAY_FEE_RATE,
+        funding_fee_policy_sats, generate_maker_keys, get_taker_dir, read_message,
+        read_message_assembled_within, read_message_until, send_message, set_config_key,
+        sweep_fee_policy_sats, MAX_TX_COUNT, MESSAGE_ASSEMBLY_TIMEOUT, MIN_RELAY_FEE_RATE,
     },
     wallet::{
         blockchain::BackendConnector,
@@ -2841,15 +2842,15 @@ impl Taker {
     /// still list this hop's pins.
     pub(crate) fn net_connect(&self, address: &str) -> Result<TcpStream, TakerError> {
         let timeout = Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS);
-        self.net_connect_within(address, timeout, timeout)
+        self.net_connect_within(address, None, timeout)
     }
 
     /// [`net_connect`](Self::net_connect), waiting at most `hello_timeout` for
-    /// the maker's Hello and `read_timeout` for each later read.
+    /// the entire Hello when given, and `read_timeout` for each later read.
     fn net_connect_within(
         &self,
         address: &str,
-        hello_timeout: Duration,
+        hello_timeout: Option<Duration>,
         read_timeout: Duration,
     ) -> Result<TcpStream, TakerError> {
         let swap = self.swap_state()?;
@@ -2874,16 +2875,15 @@ impl Taker {
         needed: &[String],
     ) -> Result<(TcpStream, Vec<String>), TakerError> {
         let timeout = Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS);
-        self.connect_and_greet(address, needed, timeout, timeout)
+        self.connect_and_greet(address, needed, None, timeout)
     }
 
-    /// Connect, exchange Hellos within `hello_timeout`, then wait at most
-    /// `read_timeout` for each later read.
+    /// Connect and exchange Hellos, optionally with a whole-frame timeout.
     fn connect_and_greet(
         &self,
         address: &str,
         needed: &[String],
-        hello_timeout: Duration,
+        hello_timeout: Option<Duration>,
         read_timeout: Duration,
     ) -> Result<(TcpStream, Vec<String>), TakerError> {
         greet_maker(
@@ -2904,12 +2904,25 @@ pub(crate) fn handshake_with_maker(
     stream: &mut TcpStream,
     needed: &[String],
 ) -> Result<Vec<String>, TakerError> {
+    handshake_with_maker_within(stream, needed, None)
+}
+
+/// Exchange Hellos, optionally bounding the entire reply including its first byte.
+fn handshake_with_maker_within(
+    stream: &mut TcpStream,
+    needed: &[String],
+    hello_timeout: Option<Duration>,
+) -> Result<Vec<String>, TakerError> {
     let hello = Hello {
         features: supported().into_iter().map(String::from).collect(),
     };
     send_message(stream, &TakerToMakerMessage::Hello(hello))?;
 
-    let msg: MakerToTakerMessage = serde_cbor::from_slice(&read_message(stream)?)?;
+    let reply = match hello_timeout {
+        Some(timeout) => read_message_until(stream, Instant::now() + timeout)?,
+        None => read_message_assembled_within(stream, MESSAGE_ASSEMBLY_TIMEOUT)?,
+    };
+    let msg: MakerToTakerMessage = serde_cbor::from_slice(&reply)?;
     let features = match msg {
         MakerToTakerMessage::Hello(hello) => hello.features,
         MakerToTakerMessage::Unsupported(refusal) => {
@@ -2939,18 +2952,24 @@ pub(crate) fn handshake_with_maker(
     Ok(features)
 }
 
-/// Connect to a maker and exchange Hellos, waiting at most `hello_timeout` for
-/// the Hello reply. The stream then waits `read_timeout` for each later read.
+/// Connect to a maker and exchange Hellos. If supplied, `hello_timeout`
+/// covers the whole reply. Otherwise `read_timeout` bounds the first byte
+/// and the normal assembly limit applies. Later reads use `read_timeout`.
 fn greet_maker(
     address: &str,
     connection_type: ConnectionType,
     socks_port: u16,
     needed: &[String],
-    hello_timeout: Duration,
+    hello_timeout: Option<Duration>,
     read_timeout: Duration,
 ) -> Result<(TcpStream, Vec<String>), TakerError> {
-    let mut stream = connect_to_maker(address, connection_type, socks_port, hello_timeout)?;
-    let features = handshake_with_maker(&mut stream, needed)?;
+    let mut stream = connect_to_maker(
+        address,
+        connection_type,
+        socks_port,
+        hello_timeout.unwrap_or(read_timeout),
+    )?;
+    let features = handshake_with_maker_within(&mut stream, needed, hello_timeout)?;
     stream
         .set_read_timeout(Some(read_timeout))
         .map_err(|e| TakerError::General(format!("Failed to set socket timeout: {}", e)))?;
@@ -3078,7 +3097,7 @@ impl Taker {
                         let maker_address = self.swap_state()?.makers[i].address.to_string();
                         let mut stream = self.net_connect_within(
                             &maker_address,
-                            HANDOVER_HELLO_TIMEOUT,
+                            Some(HANDOVER_HELLO_TIMEOUT),
                             HANDOVER_RESPONSE_TIMEOUT,
                         )?;
 
@@ -3088,7 +3107,10 @@ impl Taker {
                             Self::msg_build_handover(protocol, swap_id.clone(), &current_privkeys);
                         send_message(&mut stream, &msg)?;
 
-                        let msg_bytes = read_message(&mut stream)?;
+                        let msg_bytes = read_message_until(
+                            &mut stream,
+                            Instant::now() + HANDOVER_RESPONSE_TIMEOUT,
+                        )?;
                         let msg: MakerToTakerMessage = serde_cbor::from_slice(&msg_bytes)?;
 
                         match msg {
@@ -4119,7 +4141,7 @@ mod tests {
                 ConnectionType::Clearnet,
                 9050,
                 &[],
-                Duration::from_millis(300),
+                Some(Duration::from_millis(300)),
                 Duration::from_secs(60),
             );
             let _ = sender.send((result.is_err(), started.elapsed()));
@@ -4134,6 +4156,40 @@ mod tests {
             "gave up early: {:?}",
             took
         );
+    }
+
+    /// The Hello deadline covers bytes received before the body stalls.
+    #[test]
+    fn handover_hello_deadline_includes_a_partial_reply() {
+        use std::io::Write;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let maker = thread::spawn(move || {
+            read_message(&mut server).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            server.write_all(&1u32.to_be_bytes()).unwrap();
+            let _ = finished.recv();
+        });
+
+        let started = Instant::now();
+        let result =
+            handshake_with_maker_within(&mut client, &[], Some(Duration::from_millis(400)));
+        let took = started.elapsed();
+        assert!(matches!(
+            result,
+            Err(TakerError::Net(crate::error::NetError::IO(e)))
+                if e.kind() == std::io::ErrorKind::TimedOut
+        ));
+        assert!(took >= Duration::from_millis(400) && took < Duration::from_secs(2));
+        assert_eq!(client.read_timeout().unwrap(), Some(Duration::from_secs(3)));
+        done.send(()).unwrap();
+        maker.join().unwrap();
     }
 
     /// Once the Hello is answered, later reads get their own, longer timeout.
@@ -4155,7 +4211,7 @@ mod tests {
             ConnectionType::Clearnet,
             9050,
             &[],
-            Duration::from_millis(300),
+            Some(Duration::from_millis(300)),
             Duration::from_secs(60),
         )
         .expect("a maker that answers the Hello");
@@ -4233,6 +4289,48 @@ mod tests {
         assert_eq!(
             compat_hello_reply(reply, &[]).unwrap(),
             KNOWN.iter().map(|f| f.name).collect::<Vec<_>>()
+        );
+    }
+
+    /// A maker sending its Hello one byte every 3 s, inside the 5 s read
+    /// timeout, is given up on once the message assembly limit passes, not
+    /// when it chooses to finish. Takes about a minute.
+    #[test]
+    fn hello_sent_slowly_fails_within_the_assembly_limit() {
+        use std::io::Write as _;
+        let assembly = MESSAGE_ASSEMBLY_TIMEOUT;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let hello = MakerToTakerMessage::Hello(Hello {
+            features: vec!["x".repeat(40)],
+        });
+        let body = serde_cbor::to_vec(&hello).unwrap();
+        let frame = [&(body.len() as u32).to_be_bytes()[..], &body].concat();
+        let peer = thread::spawn(move || {
+            let (mut server, _) = listener.accept().unwrap();
+            read_message(&mut server).unwrap();
+            for (i, byte) in frame.iter().enumerate() {
+                if i > 0 {
+                    thread::sleep(Duration::from_secs(3));
+                }
+                if server.write_all(&[*byte]).is_err() {
+                    return;
+                }
+            }
+        });
+        let start = Instant::now();
+        let result = handshake_with_maker(&mut client, &[]);
+        let took = start.elapsed();
+        drop(client);
+        peer.join().unwrap();
+        assert!(result.is_err(), "{:?}", result);
+        assert!(
+            took >= assembly && took < assembly + Duration::from_secs(10),
+            "took {:?}",
+            took
         );
     }
 
