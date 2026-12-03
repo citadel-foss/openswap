@@ -1261,20 +1261,32 @@ fn watchdog_finish_sweep<M: Maker>(
             if let Err(e) = &sent {
                 log::warn!("Swap-in {swap_id}: sweep did not replace the taker's refund: {e:?}")
             }
-            if new_sweep {
-                settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
-            } else if sent.is_ok() {
-                read_new_output_in(maker.as_ref(), swap_id);
-            }
             // A bid on a family it could not read is recorded once the node
             // took it: it is then the pending sweep, and a rebuild after an
-            // eviction must give the same transaction.
-            if sent.is_ok() && !family_known && new_sweep {
+            // eviction must give the same transaction. Recorded before its
+            // output is read in, so no swap builds on an output the record
+            // does not name.
+            let stored = if sent.is_ok() && !family_known && new_sweep {
                 let mut next = swap.clone();
                 next.sweep_feerate = Some(rate);
-                maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)?;
+                maker
+                    .store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            // The replaced sweep's output leaves the wallet either way; the
+            // new one is read in only once its rate is on record.
+            if new_sweep {
+                if stored.is_ok() {
+                    settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
+                } else {
+                    hold.release_replaced(sent.is_ok());
+                }
+            } else if sent.is_ok() && stored.is_ok() {
+                read_new_output_in(maker.as_ref(), swap_id);
             }
-            return Ok(());
+            return stored;
         }
         Err(e) => {
             // The record can be ahead of what is pending, so resending it
@@ -1713,11 +1725,27 @@ fn handle_swap_out_claimed<M: Maker>(
     ))))
 }
 
-/// Settlement of a swap-out and the sending of its refund, one at a time:
-/// a refund goes out only while its swap is still open, and a claim settles
-/// the held payment only between refund sends, so a refund can never
-/// replace a claim whose preimage already settled it.
-static SWAP_OUT_SENDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The turn of swap-out `swap_id`: its settlement and the sending of its
+/// refund run one at a time. A refund goes out only while the swap is still
+/// open, and settlement checks the claim still spends the HTLC, so neither
+/// order leaves the maker both the payment and the coins. Each swap has its
+/// own turn, so a send stuck on the network holds up no other swap.
+fn swap_out_turn(swap_id: &str) -> Arc<std::sync::Mutex<()>> {
+    type Turns = Vec<(String, std::sync::Weak<std::sync::Mutex<()>>)>;
+    static TURNS: std::sync::Mutex<Turns> = std::sync::Mutex::new(Vec::new());
+    let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    turns.retain(|(_, turn)| turn.strong_count() > 0);
+    if let Some(turn) = turns
+        .iter()
+        .find(|(id, _)| id == swap_id)
+        .and_then(|(_, turn)| turn.upgrade())
+    {
+        return turn;
+    }
+    let turn = Arc::new(std::sync::Mutex::new(()));
+    turns.push((swap_id.to_string(), Arc::downgrade(&turn)));
+    turn
+}
 
 /// Sends `refund`, a refund of swap-out `swap_id`, if the swap is still
 /// open, in turn with settlement. `None` when settlement closed it first.
@@ -1726,7 +1754,8 @@ fn send_refund_while_open<M: Maker>(
     swap_id: &str,
     refund: &bitcoin::Transaction,
 ) -> Option<Result<bitcoin::Txid, MakerError>> {
-    let _turn = SWAP_OUT_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let turn = swap_out_turn(swap_id);
+    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "integration-test")]
     if SETTLE_BEFORE_REFUND_SEND.swap(false, std::sync::atomic::Ordering::SeqCst) {
         let _ = maker.remove_ln_swap(swap_id);
@@ -1752,13 +1781,42 @@ fn settle_swap_out_from_spend<M: Maker>(
     swap: &LnMakerSwap,
     spend_tx: &bitcoin::Transaction,
 ) -> Result<(), MakerError> {
-    let _turn = SWAP_OUT_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "integration-test")]
+    if let Some(refund) = REFUND_BEFORE_SETTLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = maker.broadcast_transaction(&refund);
+    }
+    let turn = swap_out_turn(swap_id);
+    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
     let preimage = swap
         .htlc
         .extract_preimage(spend_tx)
         .ok_or(MakerError::General("spend reveals no preimage"))?;
     if preimage.payment_hash() != swap.payment_hash {
         return Err(MakerError::General("revealed preimage does not match"));
+    }
+    // A refund sent while this waited for the turn may have replaced the
+    // claim, and settling then would leave the maker the payment and the
+    // coins. What is pending must still reveal the preimage; with nothing
+    // pending, or no answer, the claim must have confirmed. Otherwise nothing
+    // settles this time.
+    if let (Some((outpoint, _)), Ok(spk)) = (swap.funding, swap.htlc.script_pubkey()) {
+        let claim = spend_tx.compute_txid();
+        let stands = match maker.htlc_pending_spend(&outpoint, &spk) {
+            Ok(Some(pending)) => swap.htlc.extract_preimage(&pending).is_some(),
+            Ok(None) => maker.tx_confirmations(&claim)?.is_some(),
+            Err(e) => match maker.tx_confirmations(&claim) {
+                Ok(Some(_)) => true,
+                _ => return Err(e),
+            },
+        };
+        if !stands {
+            log::warn!("Swap-out {swap_id}: claim {claim} no longer spends the HTLC, not settling");
+            return Err(MakerError::General("the claim no longer spends the HTLC"));
+        }
     }
     ctx.ln.claim_held_payment(&preimage).map_err(|e| {
         log::warn!("lightning: claim_held_payment failed: {e:?}");
@@ -2439,6 +2497,12 @@ pub static INTERRUPT_REFUND: std::sync::atomic::AtomicBool =
 #[cfg(feature = "integration-test")]
 pub static HIDE_HTLC_SPENDS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Sends this refund just before settlement takes its turn, as a watchdog
+/// refund that wins the turn would. Set by tests, cleared once used.
+#[cfg(feature = "integration-test")]
+pub static REFUND_BEFORE_SETTLE: std::sync::Mutex<Option<bitcoin::Transaction>> =
+    std::sync::Mutex::new(None);
 
 /// Settles the swap-out, as a claim arriving then would, just before the
 /// watchdog sends its refund. Set by tests, cleared once used.

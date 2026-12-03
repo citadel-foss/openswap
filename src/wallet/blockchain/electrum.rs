@@ -850,15 +850,7 @@ impl Electrum {
         // A server that keeps reads alive can hold at most this many threads
         // and connections.
         const MAX_RUNNING: usize = 2;
-        let started = Instant::now();
-        let deadline = started + budget;
-        let addrs = match side_address(&config) {
-            Some(address) => side::resolve(&address, deadline)
-                .map_err(|e| electrum_err(format!("electrum: {e}")))?,
-            None => Vec::new(),
-        };
-        {
-            let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let refused = |running: &Vec<Txid>| -> Result<(), WalletError> {
             if running.contains(&txid) {
                 return Err(electrum_err(format!(
                     "electrum: an earlier read of what spends from {txid} is still running"
@@ -870,6 +862,20 @@ impl Electrum {
                      running, so {txid} is not read"
                 )));
             }
+            Ok(())
+        };
+        // A read that would be refused is refused before any lookup.
+        refused(&RUNNING.lock().unwrap_or_else(|e| e.into_inner()))?;
+        let started = Instant::now();
+        let deadline = started + budget;
+        let addrs = match side_address(&config) {
+            Some(address) => side::resolve(&address, deadline)
+                .map_err(|e| electrum_err(format!("electrum: {e}")))?,
+            None => Vec::new(),
+        };
+        {
+            let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+            refused(&running)?;
             running.push(txid);
         }
         let running = Running(txid);

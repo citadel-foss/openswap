@@ -37,7 +37,8 @@ use openswap::{
             ln_watchdog_tick_now, refuse_swap_in_after_wait, watchdog_expire_swap_in_snapshot,
             watchdog_finish_swap_in_snapshot, watchdog_resolve_swap_out_snapshot, LnDirection,
             LnMakerPhase, LnMakerSwap, ADMIT_NEW_SWAP_OUTS, FAIL_PENDING_SPEND_LOOKUP,
-            FAIL_REFUND_FAMILY_LOOKUP, HIDE_HTLC_SPENDS, SETTLE_BEFORE_REFUND_SEND,
+            FAIL_REFUND_FAMILY_LOOKUP, HIDE_HTLC_SPENDS, REFUND_BEFORE_SETTLE,
+            SETTLE_BEFORE_REFUND_SEND,
         },
         MakerBehavior, MakerError, MakerServer,
     },
@@ -1601,6 +1602,119 @@ fn a_refund_is_not_sent_once_a_claim_settles_the_swap(
         "a refund went out after the swap was settled"
     );
     assert!(maker.get_ln_swap(&swap_id).unwrap().is_none());
+
+    framework.set_block_gen_paused(false);
+    maker.shutdown.store(true, Relaxed);
+    maker.watch_service.shutdown();
+}
+
+/// The other order: the refund wins the turn and replaces the taker's
+/// pending claim before settlement runs. Settlement then finds the claim no
+/// longer spends the HTLC and leaves the held payment alone, so the maker
+/// never ends up with both the payment and the coins.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn a_claim_a_refund_replaced_does_not_settle(world: &mut World, ln: Arc<MockLightningBackend>) {
+    use openswap::watch_tower::watcher::WatcherEvent;
+
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 30;
+    pause_block_generation(&framework);
+
+    let preimage = Preimage([0x7c; 32]);
+    let swap_id = preimage.payment_hash().to_string();
+    let funded = fund_swap_out(
+        &maker,
+        &ln,
+        preimage.payment_hash(),
+        Amount::from_sat(40_000),
+        locktime,
+    );
+    generate_blocks(bitcoind, 1);
+    let funded_at = bitcoind.client.get_block_count().unwrap()
+        - confirmations(bitcoind, &funded.outpoint.txid) as u64
+        + 1;
+    // Past the CSV, so the maker's refund is final and can race the claim.
+    mine_to(bitcoind, funded_at + locktime as u64 + 1);
+
+    let swap = maker
+        .get_ln_swap(&swap_id)
+        .unwrap()
+        .expect("the swap is open");
+    let (_, value) = swap.funding.expect("the swap is funded");
+    let to = || {
+        bitcoind
+            .client
+            .get_new_address(None, None)
+            .unwrap()
+            .require_network(Network::Regtest)
+            .unwrap()
+            .script_pubkey()
+    };
+    // The taker's claim at the floor rate, pending.
+    let claim = swap
+        .htlc
+        .create_hashlock_spend(
+            funded.outpoint,
+            value,
+            &SecretKey::from_slice(&[0x31; 32]).unwrap(),
+            &preimage,
+            to(),
+            SPEND_FEE_RATE_FLOOR,
+        )
+        .unwrap();
+    let claim_txid = bitcoind.client.send_raw_transaction(&claim).unwrap();
+    wait_until!(
+        Duration::from_secs(30),
+        every Duration::from_millis(200),
+        "the watcher to record the claim",
+        matches!(
+            maker.watch_service.watch_request(funded.outpoint),
+            Ok(WatcherEvent::UtxoSpent { spending_tx: Some(ref tx), .. })
+                if tx.compute_txid() == claim_txid
+        )
+    );
+    // The maker's refund at 20 sat/vB wins the turn and replaces the claim.
+    let refund = swap
+        .htlc
+        .create_timelock_spend(funded.outpoint, value, &swap.privkey, to(), 20.0)
+        .unwrap();
+    let refund_txid = refund.compute_txid();
+    *REFUND_BEFORE_SETTLE.lock().unwrap() = Some(refund);
+
+    ln_watchdog_tick_now(&maker);
+    assert!(
+        bitcoind.client.get_mempool_entry(&refund_txid).is_ok(),
+        "the refund must have replaced the claim"
+    );
+    let mut settled = false;
+    while let Some(event) = ln.poll_event().unwrap() {
+        if matches!(
+            event,
+            LnEvent::PaymentSuccessful {
+                preimage: Some(_),
+                ..
+            }
+        ) {
+            settled = true;
+        }
+    }
+    assert!(
+        !settled,
+        "the held payment was settled from a claim the refund replaced"
+    );
+    assert!(
+        maker.get_ln_swap(&swap_id).unwrap().is_some(),
+        "the swap must stay open"
+    );
 
     framework.set_block_gen_paused(false);
     maker.shutdown.store(true, Relaxed);
