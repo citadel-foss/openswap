@@ -611,18 +611,25 @@ start_stack() {
     start_makerd
 }
 
-# Let makerd finish the swaps in progress, then wait for it to exit (an hour at
-# most, and five more minutes for it to shut down). Docker starts a container again when it exits by itself, so the caller
-# must stop the container right after this returns. Returns at once when makerd
-# is not running or does not accept a graceful stop.
+# Let makerd finish its swaps (an hour at most), with five more minutes for
+# shutdown. Docker may restart it on exit, so stop the container on return.
 drain_makerd() {
-    local name="openswap-makerd" limit=3900 waited=0 started rpc_port state fails=0
-    [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = "true" ] || return 0
-    if ! started=$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null); then
+    local name="openswap-makerd" limit=3900 timeout_cmd
+    local started rpc_port state fails=0 start elapsed remaining inspect_wait next_report=60
+    if command -v timeout >/dev/null; then
+        timeout_cmd=timeout
+    elif command -v gtimeout >/dev/null; then
+        timeout_cmd=gtimeout
+    else
+        print_error "Graceful stop needs timeout (gtimeout on macOS). Install GNU coreutils or use --now."
+        return 1
+    fi
+    [ "$("$timeout_cmd" -s KILL 5 docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = "true" ] || return 0
+    if ! started=$("$timeout_cmd" -s KILL 5 docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null); then
         print_warning "Cannot read makerd's state from Docker. Stopping it at once."
         return 0
     fi
-    print_info "Asking makerd to finish its swaps in progress (an hour at most)..."
+    print_info "Asking makerd to finish its swaps. Waiting up to 65 minutes including shutdown..."
     print_info "Press Ctrl+C to stop waiting. makerd keeps draining on its own."
     # makerd saves the RPC port it really bound in its config file. The saved
     # settings can differ from it (a busy port, or `configure` after the start).
@@ -632,12 +639,14 @@ drain_makerd() {
         print_warning "makerd did not accept a graceful stop. Stopping it at once."
         return 0
     fi
-    while [ "$waited" -lt "$limit" ]; do
-        # A failed inspect says nothing about makerd, so it must not read as
-        # "makerd has exited". Keep waiting, and give up after a few in a row.
-        if state=$(docker inspect -f '{{.State.Running}}|{{.State.StartedAt}}' "$name" 2>/dev/null); then
+    start=$SECONDS
+    while (( (remaining = limit - (SECONDS - start)) > 0 )); do
+        inspect_wait=$((remaining < 5 ? remaining : 5))
+        # A failed or timed-out inspect says nothing about whether makerd exited.
+        if state=$("$timeout_cmd" -s KILL "$inspect_wait" docker inspect \
+            -f '{{.State.Running}}|{{.State.StartedAt}}' "$name" 2>/dev/null); then
             fails=0
-            # A new StartedAt means Docker already started makerd again after it exited.
+            # A new StartedAt means Docker already restarted makerd after it exited.
             if [ "${state%%|*}" != "true" ] || [ "${state#*|}" != "$started" ]; then
                 print_info "makerd has exited."
                 return 0
@@ -649,13 +658,18 @@ drain_makerd() {
                 return 0
             fi
         fi
-        sleep 5
-        waited=$((waited + 5))
-        if [ $((waited % 60)) -eq 0 ]; then
-            print_info "Still waiting for makerd ($((waited / 60)) min)..."
+        elapsed=$((SECONDS - start))
+        remaining=$((limit - elapsed))
+        if (( remaining <= 0 )); then
+            break
         fi
+        if (( elapsed >= next_report )); then
+            print_info "Still waiting for makerd ($((elapsed / 60)) min)..."
+            next_report=$(( (elapsed / 60 + 1) * 60 ))
+        fi
+        sleep "$((remaining < 5 ? remaining : 5))"
     done
-    print_warning "makerd is still running after more than an hour. Stopping it at once."
+    print_warning "makerd is still running after 65 minutes. Stopping it at once."
 }
 
 # The --now flag of stop, restart, show-seed and attach-seed: skip the drain.
@@ -814,15 +828,20 @@ run_seed_command() {
     [[ "$COMPOSE_PROFILES" != *"internal-tor"* ]] || service="makerd-internal"
 
     # Start the maker again even if the operator interrupts us.
-    seed_restart_service="" seed_pid="" seed_container="openswap-seed-$$"
+    seed_restart_service="" seed_drain_pending="" seed_pid="" seed_container="openswap-seed-$$"
     trap 'seed_interrupted 130' INT
     trap 'seed_interrupted 143' TERM
     trap 'seed_interrupted 129' HUP
     trap 'restart_after_seed || true' EXIT
     if [ -n "$(docker compose ps -q --status running "$service")" ]; then
-        seed_restart_service="$service"
         print_info "Stopping makerd so $cmd can save the wallet..."
-        [ "$drain" -eq 0 ] || drain_makerd
+        if [ "$drain" -eq 1 ]; then
+            seed_drain_pending=1
+            drain_makerd
+            seed_drain_pending=""
+        fi
+        # Until now Docker owns the restart of a maker that is still draining.
+        seed_restart_service="$service"
         docker compose stop "$service"
     fi
 
@@ -854,6 +873,9 @@ seed_interrupted() {
         docker rm -f "$seed_container" >/dev/null 2>&1 || true
     fi
     [ "$status" -ne 0 ] || status="$1"
+    if [ -n "$seed_drain_pending" ]; then
+        print_info "Seed command cancelled. If makerd is draining, Docker will restart it when it exits."
+    fi
     restart_after_seed || true
     exit "$status"
 }
@@ -909,7 +931,7 @@ show_help() {
     echo "                   Options:"
     echo "                     -d, --default   Use default configuration without prompting"
     echo "  stop [--now]     Stop the OpenSwap stack. makerd first finishes the swaps"
-    echo "                   in progress (an hour at most); --now stops it at once"
+    echo "                   in progress (up to 65 minutes including shutdown). --now stops it at once"
     echo "  restart [--now]  Restart the OpenSwap stack, the same way"
     echo "  logs [service]   Show logs (optionally for specific service)"
     echo "                   Services: bitcoind, tor, makerd-internal (bundled Tor), makerd (your own Tor)"
