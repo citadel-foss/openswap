@@ -154,11 +154,11 @@ pub(crate) const REFUND_LOCKTIME_STEP: u16 = 75;
 /// taker's own funding-transaction mining fees.
 pub(super) const FUNDING_FEE_BUFFER: Amount = Amount::from_sat(10_000);
 
-/// Maximum number of finalization retry attempts before triggering recovery.
+/// Maximum number of finalization attempts before triggering recovery.
 #[cfg(not(feature = "integration-test"))]
-const MAX_FINALIZE_RETRIES: u32 = 3;
+pub(crate) const MAX_FINALIZE_ATTEMPTS: u32 = 3;
 #[cfg(feature = "integration-test")]
-const MAX_FINALIZE_RETRIES: u32 = 2;
+pub(crate) const MAX_FINALIZE_ATTEMPTS: u32 = 2;
 
 /// Delay between finalization retry attempts.
 #[cfg(not(feature = "integration-test"))]
@@ -3139,7 +3139,7 @@ impl Taker {
                                 "Finalization with maker {} attempt {}/{} failed: {:?}",
                                 i,
                                 attempt,
-                                MAX_FINALIZE_RETRIES,
+                                MAX_FINALIZE_ATTEMPTS,
                                 e
                             );
                             if self
@@ -3154,7 +3154,7 @@ impl Taker {
                                     "Contract broadcast detected during finalization".to_string(),
                                 ));
                             }
-                            if attempt >= MAX_FINALIZE_RETRIES {
+                            if attempt >= MAX_FINALIZE_ATTEMPTS {
                                 return Err(e);
                             }
                             log::info!("Retrying maker {} in {:?}...", i, FINALIZE_RETRY_DELAY);
