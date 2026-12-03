@@ -614,20 +614,40 @@ start_stack() {
 # Let makerd finish its swaps (an hour at most), with five more minutes for
 # shutdown. Docker may restart it on exit, so stop the container on return.
 drain_makerd() {
-    local name="openswap-makerd" limit=3900 timeout_cmd
-    local started rpc_port state fails=0 start elapsed remaining inspect_wait next_report=60
+    local name="openswap-makerd" limit=3900 timeout_cmd="" format='{{.State.Running}}|{{.State.StartedAt}}'
+    local started rpc_port state containers attempt fails=0 start elapsed remaining inspect_wait next_report=60
+    local -a docker_probe=(docker)
     if command -v timeout >/dev/null; then
         timeout_cmd=timeout
     elif command -v gtimeout >/dev/null; then
         timeout_cmd=gtimeout
-    else
+    fi
+    if [ -n "$timeout_cmd" ]; then
+        docker_probe=("$timeout_cmd" -s KILL 5 docker)
+    fi
+
+    # A failed inspect can be a transient daemon error. Confirm absence with
+    # a successful listing, or retry the snapshot before stopping immediately.
+    for ((attempt = 1; attempt <= 5; attempt++)); do
+        if state=$("${docker_probe[@]}" container inspect -f "$format" "$name" 2>/dev/null); then
+            [ "${state%%|*}" = "true" ] || return 0
+            started=${state#*|}
+            break
+        fi
+        if containers=$("${docker_probe[@]}" container ls -aq --filter "name=^/$name$" 2>/dev/null) &&
+            [ -z "$containers" ]; then
+            return 0
+        fi
+        if [ "$attempt" -eq 5 ]; then
+            print_warning "Cannot read makerd's state from Docker. Stopping it at once."
+            return 0
+        fi
+        sleep 1
+    done
+
+    if [ -z "$timeout_cmd" ]; then
         print_error "Graceful stop needs timeout (gtimeout on macOS). Install GNU coreutils or use --now."
         return 1
-    fi
-    [ "$("$timeout_cmd" -s KILL 5 docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = "true" ] || return 0
-    if ! started=$("$timeout_cmd" -s KILL 5 docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null); then
-        print_warning "Cannot read makerd's state from Docker. Stopping it at once."
-        return 0
     fi
     print_info "Asking makerd to finish its swaps. Waiting up to 65 minutes including shutdown..."
     print_info "Press Ctrl+C to stop waiting. makerd keeps draining on its own."
@@ -643,8 +663,8 @@ drain_makerd() {
     while (( (remaining = limit - (SECONDS - start)) > 0 )); do
         inspect_wait=$((remaining < 5 ? remaining : 5))
         # A failed or timed-out inspect says nothing about whether makerd exited.
-        if state=$("$timeout_cmd" -s KILL "$inspect_wait" docker inspect \
-            -f '{{.State.Running}}|{{.State.StartedAt}}' "$name" 2>/dev/null); then
+        if state=$("$timeout_cmd" -s KILL "$inspect_wait" docker container inspect \
+            -f "$format" "$name" 2>/dev/null); then
             fails=0
             # A new StartedAt means Docker already restarted makerd after it exited.
             if [ "${state%%|*}" != "true" ] || [ "${state#*|}" != "$started" ]; then
