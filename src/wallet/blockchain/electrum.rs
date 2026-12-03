@@ -126,6 +126,25 @@ const PING: &str = "server.ping";
 /// they are not counted.
 const LOCAL: &str = "local";
 
+/// The `host:port` a side connection for `cfg` connects to first: the
+/// SOCKS5 proxy when there is one, else the server. `None` for an onion
+/// server with no proxy, which has nothing to look up.
+#[cfg(feature = "lightning")]
+fn side_address(cfg: &ElectrumConfig) -> Option<String> {
+    if let Some(proxy) = &cfg.socks5 {
+        return Some(proxy.clone());
+    }
+    if url_host(&cfg.url).ends_with(".onion") {
+        return None;
+    }
+    let target = cfg
+        .url
+        .strip_prefix("ssl://")
+        .or_else(|| cfg.url.strip_prefix("tcp://"))
+        .unwrap_or(&cfg.url);
+    Some(target.to_string())
+}
+
 /// Host portion of an Electrum URL, without scheme or port.
 fn url_host(url: &str) -> &str {
     let no_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
@@ -795,7 +814,10 @@ impl Electrum {
     /// and write on that connection, its handshakes included, also ends by
     /// then and its replies are capped in size (see [`side`]), so a server
     /// that trickles or pads its reply cannot hold the thread the caller gave
-    /// up on past the budget. Only a name lookup can. The family is found
+    /// up on past the budget. The server's or proxy's name is looked up first,
+    /// on a thread of its own and one lookup per name at a time, before the
+    /// read counts as running: a lookup that hangs holds that one thread, not
+    /// a read, and the caller waits for it within the budget. The family is found
     /// through the mempool entries the server lists for each script, or full
     /// histories on a server without that call, read for all of a
     /// transaction's outputs in one round trip, and each fee is worked out
@@ -828,6 +850,13 @@ impl Electrum {
         // A server that keeps reads alive can hold at most this many threads
         // and connections.
         const MAX_RUNNING: usize = 2;
+        let started = Instant::now();
+        let deadline = started + budget;
+        let addrs = match side_address(&config) {
+            Some(address) => side::resolve(&address, deadline)
+                .map_err(|e| electrum_err(format!("electrum: {e}")))?,
+            None => Vec::new(),
+        };
         {
             let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
             if running.contains(&txid) {
@@ -844,8 +873,6 @@ impl Electrum {
             running.push(txid);
         }
         let running = Running(txid);
-        let started = Instant::now();
-        let deadline = started + budget;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
         let (answer, wait) = std::sync::mpsc::channel();
@@ -861,30 +888,31 @@ impl Electrum {
                 {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                let fee = Self::side_connection(&config, shutdown, deadline).and_then(|side| {
-                    // The transaction's own fee first: it needs only what the
-                    // transaction spends, so a family that cannot be read
-                    // still leaves it.
-                    let in_time = || {
-                        if Instant::now() > deadline || cancelled.load(Ordering::SeqCst) {
-                            return Err(electrum_err(format!(
-                                "electrum: reading what {txid} pays ran out of time"
-                            )));
+                let fee =
+                    Self::side_connection(&config, shutdown, deadline, &addrs).and_then(|side| {
+                        // The transaction's own fee first: it needs only what the
+                        // transaction spends, so a family that cannot be read
+                        // still leaves it.
+                        let in_time = || {
+                            if Instant::now() > deadline || cancelled.load(Ordering::SeqCst) {
+                                return Err(electrum_err(format!(
+                                    "electrum: reading what {txid} pays ran out of time"
+                                )));
+                            }
+                            Ok(())
+                        };
+                        let own = in_time()
+                            .and_then(|()| side.transaction_get_validating(&txid))
+                            .and_then(|tx| side.fee_from_inputs(&tx, &in_time));
+                        if let Ok(own) = own {
+                            let _ = first.send(own);
                         }
-                        Ok(())
-                    };
-                    let own = in_time()
-                        .and_then(|()| side.transaction_get_validating(&txid))
-                        .and_then(|tx| side.fee_from_inputs(&tx, &in_time));
-                    if let Ok(own) = own {
-                        let _ = first.send(own);
-                    }
-                    side.package_fee_until(
-                        &txid,
-                        budget.saturating_sub(started.elapsed()),
-                        &cancelled,
-                    )
-                });
+                        side.package_fee_until(
+                            &txid,
+                            budget.saturating_sub(started.elapsed()),
+                            &cancelled,
+                        )
+                    });
                 // Done before answering, so a caller that asks again right
                 // after the answer finds no read running.
                 drop(running);
@@ -893,12 +921,14 @@ impl Electrum {
             .map_err(|e| {
                 electrum_err(format!("electrum: cannot start the package fee read: {e}"))
             })?;
-        let fees = wait.recv_timeout(budget).unwrap_or_else(|_| {
-            cancel.store(true, Ordering::SeqCst);
-            Err(electrum_err(format!(
-                "electrum: reading what spends from {txid} took more than {budget:?}"
-            )))
-        });
+        let fees = wait
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| {
+                cancel.store(true, Ordering::SeqCst);
+                Err(electrum_err(format!(
+                    "electrum: reading what spends from {txid} took more than {budget:?}"
+                )))
+            });
         match fees {
             Ok(fees) => Ok(fees.map(|(family, own)| (Some(family), own))),
             Err(e) => match own_read.try_recv() {
@@ -1291,6 +1321,7 @@ impl Electrum {
         cfg: &ElectrumConfig,
         shutdown: Arc<AtomicBool>,
         deadline: Instant,
+        addrs: &[std::net::SocketAddr],
     ) -> Result<Self, WalletError> {
         // One attempt, never reconnected: a retry would sleep past the
         // deadline, and a reconnect would open an unguarded connection.
@@ -1301,6 +1332,7 @@ impl Electrum {
             side::connect(
                 &cfg.url,
                 cfg.socks5.as_deref(),
+                addrs,
                 !url_host(&cfg.url).ends_with(".onion"),
                 deadline,
                 idle,
@@ -2804,8 +2836,8 @@ mod side {
     use std::{
         convert::TryFrom,
         io::{self, Read, Write},
-        net::{TcpStream, ToSocketAddrs},
-        sync::Arc,
+        net::{SocketAddr, TcpStream, ToSocketAddrs},
+        sync::{Arc, Condvar, Mutex},
         time::{Duration, Instant},
     };
 
@@ -2819,6 +2851,78 @@ mod side {
     #[cfg(test)]
     pub(super) static HELD: std::sync::Mutex<Vec<bitcoin::Txid>> =
         std::sync::Mutex::new(Vec::new());
+
+    /// Test-only: lookups of these names wait, as a resolver that hangs.
+    #[cfg(test)]
+    pub(super) static HELD_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// A name lookup's answer once it is in.
+    type Lookup = Arc<(Mutex<Option<Result<Vec<SocketAddr>, String>>>, Condvar)>;
+
+    /// The addresses `address`, `host:port`, looks up to. The lookup runs on
+    /// a thread of its own, one per name at a time, since the system resolver
+    /// takes no deadline: a lookup that hangs holds that thread, and a caller
+    /// waits for it only until `deadline`.
+    pub(super) fn resolve(address: &str, deadline: Instant) -> io::Result<Vec<SocketAddr>> {
+        static LOOKUPS: Mutex<Vec<(String, Lookup)>> = Mutex::new(Vec::new());
+        let lookup = {
+            let mut lookups = LOOKUPS.lock().unwrap_or_else(|e| e.into_inner());
+            match lookups.iter().find(|(name, _)| name == address) {
+                Some((_, lookup)) => lookup.clone(),
+                None => {
+                    let lookup: Lookup = Arc::new((Mutex::new(None), Condvar::new()));
+                    let (name, done) = (address.to_string(), lookup.clone());
+                    // Registered under the lock, so the thread removes it
+                    // only after it is there.
+                    std::thread::Builder::new()
+                        .name("electrum-lookup".to_string())
+                        .spawn(move || {
+                            #[cfg(test)]
+                            while HELD_NAMES
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .contains(&name)
+                            {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            let found = name
+                                .to_socket_addrs()
+                                .map(Iterator::collect)
+                                .map_err(|e| format!("cannot look up {name}: {e}"));
+                            LOOKUPS
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .retain(|(looked_up, _)| *looked_up != name);
+                            *done.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+                            done.1.notify_all();
+                        })
+                        .map_err(|e| failed(format!("cannot look up {address}: {e}")))?;
+                    lookups.push((address.to_string(), lookup.clone()));
+                    lookup
+                }
+            }
+        };
+        let (found, ready) = &*lookup;
+        let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(found) = found.as_ref() {
+                return found.clone().map_err(failed);
+            }
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("looking up {address} ran out of time"),
+                    )
+                })?;
+            found = ready
+                .wait_timeout(found, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
 
     /// A socket that gives up at `deadline` and after reading `left` more
     /// bytes.
@@ -2920,6 +3024,7 @@ mod side {
     pub(super) fn connect(
         url: &str,
         socks5: Option<&str>,
+        addrs: &[SocketAddr],
         validate_domain: bool,
         deadline: Instant,
         idle: Duration,
@@ -2935,11 +3040,11 @@ mod side {
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let stream = match socks5 {
             Some(proxy) => {
-                let mut stream = open(proxy, deadline, idle)?;
+                let mut stream = open(proxy, addrs, deadline, idle)?;
                 socks5_connect(&mut stream, host, port)?;
                 stream
             }
-            None => open(target, deadline, idle)?,
+            None => open(target, addrs, deadline, idle)?,
         };
         if !tls {
             return Ok(GuardedStream::Plain(stream));
@@ -2955,17 +3060,22 @@ mod side {
         ))))
     }
 
-    /// A socket to `address`, trying each address the name resolves to while
-    /// the deadline lasts.
-    fn open(address: &str, deadline: Instant, idle: Duration) -> io::Result<Guarded> {
+    /// A socket to `address`, trying each of `addrs`, the addresses it was
+    /// looked up to, while the deadline lasts.
+    fn open(
+        address: &str,
+        addrs: &[SocketAddr],
+        deadline: Instant,
+        idle: Duration,
+    ) -> io::Result<Guarded> {
         let mut last = None;
-        for resolved in address.to_socket_addrs()? {
+        for resolved in addrs {
             // Past the deadline, the last address's own failure says more.
             let time = match time_left(deadline) {
                 Ok(time) => time.min(idle),
                 Err(e) => return Err(last.unwrap_or(e)),
             };
-            match TcpStream::connect_timeout(&resolved, time) {
+            match TcpStream::connect_timeout(resolved, time) {
                 Ok(stream) => {
                     return Ok(Guarded {
                         stream,
@@ -4144,6 +4254,49 @@ pub(crate) mod tests {
         thread::sleep(Duration::from_millis(300));
         let fee = side_read(&url, third, budget);
         assert!(fee.is_err() && !refused(&fee), "{:?}", fee);
+    }
+
+    /// A name lookup that hangs holds no read: each read gives up on the
+    /// lookup within its budget, and one lookup serves them all, so a third
+    /// refund is still read rather than refused as two reads already running.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn a_hung_name_lookup_holds_no_read() {
+        let _turn = SIDE_READS.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "hung-lookup.invalid:50001".to_string();
+        struct Hold(String);
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                side::HELD_NAMES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|held| *held != self.0);
+            }
+        }
+        side::HELD_NAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(name.clone());
+        let _hold = Hold(name.clone());
+        let url = format!("tcp://{name}");
+        for n in 0..3u8 {
+            let started = Instant::now();
+            let fee = side_read(
+                &url,
+                Txid::from_byte_array([20 + n; 32]),
+                Duration::from_millis(200),
+            );
+            assert!(
+                matches!(&fee, Err(e) if format!("{:?}", e).contains("looking up")),
+                "read {n}: {:?}",
+                fee
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "read {n} waited {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     /// An Electrum server listing `entries` as every script's history and

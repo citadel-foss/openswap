@@ -37,7 +37,7 @@ use openswap::{
             ln_watchdog_tick_now, refuse_swap_in_after_wait, watchdog_expire_swap_in_snapshot,
             watchdog_finish_swap_in_snapshot, watchdog_resolve_swap_out_snapshot, LnDirection,
             LnMakerPhase, LnMakerSwap, ADMIT_NEW_SWAP_OUTS, FAIL_PENDING_SPEND_LOOKUP,
-            FAIL_REFUND_FAMILY_LOOKUP, HIDE_HTLC_SPENDS,
+            FAIL_REFUND_FAMILY_LOOKUP, HIDE_HTLC_SPENDS, SETTLE_BEFORE_REFUND_SEND,
         },
         MakerBehavior, MakerError, MakerServer,
     },
@@ -1544,6 +1544,63 @@ fn held_bump_replaces_an_older_sweep(world: &mut World, market: f64) {
         Some(20.0),
         "the record must keep naming the bump"
     );
+
+    framework.set_block_gen_paused(false);
+    maker.shutdown.store(true, Relaxed);
+    maker.watch_service.shutdown();
+}
+
+/// A claim can settle the swap-out while the watchdog prepares its refund.
+/// The refund then goes out only if the swap is still open when it is sent,
+/// so it can never replace a claim whose preimage already settled the held
+/// payment.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn a_refund_is_not_sent_once_a_claim_settles_the_swap(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 30;
+    pause_block_generation(&framework);
+
+    let preimage = Preimage([0x7b; 32]);
+    let swap_id = preimage.payment_hash().to_string();
+    let funded = fund_swap_out(
+        &maker,
+        &ln,
+        preimage.payment_hash(),
+        Amount::from_sat(40_000),
+        locktime,
+    );
+    generate_blocks(bitcoind, 1);
+    let funded_at = bitcoind.client.get_block_count().unwrap()
+        - confirmations(bitcoind, &funded.outpoint.txid) as u64
+        + 1;
+    // Past the CSV with a block to spare, so a refund would be final.
+    mine_to(bitcoind, funded_at + locktime as u64 + 1);
+
+    {
+        let _settling = Switch::on(&SETTLE_BEFORE_REFUND_SEND);
+        ln_watchdog_tick_now(&maker);
+    }
+    assert!(
+        bitcoind
+            .client
+            .get_tx_out(&funded.outpoint.txid, funded.outpoint.vout, Some(true))
+            .unwrap()
+            .is_some(),
+        "a refund went out after the swap was settled"
+    );
+    assert!(maker.get_ln_swap(&swap_id).unwrap().is_none());
 
     framework.set_block_gen_paused(false);
     maker.shutdown.store(true, Relaxed);

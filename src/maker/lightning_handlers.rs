@@ -1367,6 +1367,8 @@ fn watchdog_finish_sweep<M: Maker>(
             if let Some(output) = abandoned {
                 hold.include(&output);
             }
+            // The bump can be the recorded sweep itself, whose output stays.
+            hold.keep(&OutPoint::new(tx.compute_txid(), 0));
             (tx, true)
         }
     };
@@ -1711,8 +1713,38 @@ fn handle_swap_out_claimed<M: Maker>(
     ))))
 }
 
+/// Settlement of a swap-out and the sending of its refund, one at a time:
+/// a refund goes out only while its swap is still open, and a claim settles
+/// the held payment only between refund sends, so a refund can never
+/// replace a claim whose preimage already settled it.
+static SWAP_OUT_SENDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Sends `refund`, a refund of swap-out `swap_id`, if the swap is still
+/// open, in turn with settlement. `None` when settlement closed it first.
+fn send_refund_while_open<M: Maker>(
+    maker: &Arc<M>,
+    swap_id: &str,
+    refund: &bitcoin::Transaction,
+) -> Option<Result<bitcoin::Txid, MakerError>> {
+    let _turn = SWAP_OUT_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "integration-test")]
+    if SETTLE_BEFORE_REFUND_SEND.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = maker.remove_ln_swap(swap_id);
+    }
+    match maker.get_ln_swap(swap_id) {
+        Ok(Some(swap)) if swap.phase == LnMakerPhase::OutFunded => {
+            Some(maker.broadcast_transaction(refund))
+        }
+        Ok(_) => {
+            log::info!("Swap-out {swap_id}: settled or closed meanwhile, refund not sent");
+            None
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
 /// Extracts the preimage from a spend of the swap-out HTLC and settles the
-/// held Lightning payment with it.
+/// held Lightning payment with it, in turn with refund sends.
 fn settle_swap_out_from_spend<M: Maker>(
     maker: &Arc<M>,
     ctx: &LnContext,
@@ -1720,6 +1752,7 @@ fn settle_swap_out_from_spend<M: Maker>(
     swap: &LnMakerSwap,
     spend_tx: &bitcoin::Transaction,
 ) -> Result<(), MakerError> {
+    let _turn = SWAP_OUT_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     let preimage = swap
         .htlc
         .extract_preimage(spend_tx)
@@ -2323,7 +2356,9 @@ fn watchdog_resolve_swap_out(
             // is final, and until then this record holds the only key that
             // can rebuild it. The confirmed-spend branch above closes the
             // swap and fails the held payment on a later tick.
-            let sent = maker.broadcast_transaction(&refund_tx);
+            let Some(sent) = send_refund_while_open(maker, swap_id, &refund_tx) else {
+                return Ok(());
+            };
             let stored = match &sent {
                 Ok(txid) => {
                     log::info!(
@@ -2403,6 +2438,12 @@ pub static INTERRUPT_REFUND: std::sync::atomic::AtomicBool =
 /// notifications is still pending. Set by tests.
 #[cfg(feature = "integration-test")]
 pub static HIDE_HTLC_SPENDS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Settles the swap-out, as a claim arriving then would, just before the
+/// watchdog sends its refund. Set by tests, cleared once used.
+#[cfg(feature = "integration-test")]
+pub static SETTLE_BEFORE_REFUND_SEND: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Fails the watchdog's lookup of what spends an HTLC, as a backend error
@@ -2764,9 +2805,10 @@ fn resend_refund(
     spk: &bitcoin::ScriptBuf,
     seen: &bitcoin::Transaction,
 ) -> Result<(), MakerError> {
-    let resend_seen = || match maker.broadcast_transaction(seen) {
-        Ok(txid) => log::info!("Swap-out {swap_id}: refund rebroadcast as {txid}"),
-        Err(e) => log::debug!("Swap-out {swap_id}: refund rebroadcast rejected: {e:?}"),
+    let resend_seen = || match send_refund_while_open(maker, swap_id, seen) {
+        Some(Ok(txid)) => log::info!("Swap-out {swap_id}: refund rebroadcast as {txid}"),
+        Some(Err(e)) => log::debug!("Swap-out {swap_id}: refund rebroadcast rejected: {e:?}"),
+        None => {}
     };
     let Some(destination) = swap.payout_script.clone() else {
         resend_seen();
@@ -2820,7 +2862,9 @@ fn resend_refund(
                 return Ok(());
             };
             if replaces {
-                let sent = maker.broadcast_transaction(&recorded);
+                let Some(sent) = send_refund_while_open(maker, swap_id, &recorded) else {
+                    return Ok(());
+                };
                 match &sent {
                     Ok(txid) => log::info!("Swap-out {swap_id}: recorded refund {txid} sent again"),
                     Err(e) => log::debug!("Swap-out {swap_id}: recorded refund rejected: {e:?}"),
@@ -2897,10 +2941,14 @@ fn resend_refund(
             if let Some(output) = abandoned {
                 hold.include(&output);
             }
+            // The bump can be the recorded refund itself, whose output stays.
+            hold.keep(&OutPoint::new(tx.compute_txid(), 0));
             (tx, true)
         }
     };
-    let sent = maker.broadcast_transaction(&refund);
+    let Some(sent) = send_refund_while_open(maker, swap_id, &refund) else {
+        return Ok(());
+    };
     match &sent {
         Ok(txid) => log::info!("Swap-out {swap_id}: refund sent as {txid}"),
         Err(e) => log::debug!("Swap-out {swap_id}: refund rebroadcast rejected: {e:?}"),
