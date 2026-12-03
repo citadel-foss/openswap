@@ -502,6 +502,7 @@ impl Wallet {
             store,
             store_enc_material: restored_enc_material,
             locked_utxos: std::collections::HashSet::new(),
+            sweep_needs_sync: false,
             _in_use: Some(in_use),
         })
     }
@@ -1017,6 +1018,7 @@ mod tests {
                 funding_outpoint: None,
                 funding_value: None,
                 funding_height: None,
+                claim_deadline: None,
             },
         );
         assert_eq!(

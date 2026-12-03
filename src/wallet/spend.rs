@@ -36,9 +36,26 @@ pub enum Destination {
     },
 }
 
-/// What a spend pays: a public [`Destination`], or a crate-only exact spend.
+/// Where a spend's change goes.
+pub(crate) enum Change {
+    /// A new internal address of this type.
+    New(AddressType),
+    /// This address, so a spend retried until the backend takes it keeps one
+    /// change address instead of using up a new one each attempt.
+    To(Address),
+}
+
+/// What a spend pays: a public [`Destination`], with its change sent where
+/// the caller chooses, or a crate-only exact spend.
 pub(crate) enum SpendTarget {
-    Destination(Destination),
+    /// See [`Destination::Sweep`].
+    Sweep(Address),
+    /// See [`Destination::Multi`], with its change sent as `change` says.
+    Multi {
+        outputs: Vec<(Address, Amount)>,
+        op_return_data: Option<Box<[u8]>>,
+        change: Change,
+    },
     /// Spend exactly `spend` of the inputs: `outputs` are paid, the miner gets
     /// `spend` less the outputs, and the rest of the inputs returns as change.
     /// The fee must still meet the feerate on the tx's real size.
@@ -47,6 +64,23 @@ pub(crate) enum SpendTarget {
         spend: Amount,
         change_address_type: AddressType,
     },
+}
+
+impl From<Destination> for SpendTarget {
+    fn from(destination: Destination) -> Self {
+        match destination {
+            Destination::Sweep(address) => SpendTarget::Sweep(address),
+            Destination::Multi {
+                outputs,
+                op_return_data,
+                change_address_type,
+            } => SpendTarget::Multi {
+                outputs,
+                op_return_data,
+                change: Change::New(change_address_type),
+            },
+        }
+    }
 }
 
 /// Virtual size of a sweep of `inputs` coins holding `witness` witness bytes in
@@ -66,41 +100,117 @@ pub(crate) struct SweepPick {
     /// Coins of the other pool that a second sweep can send.
     pub left_behind: usize,
     /// Coins left in either pool because they cost more to spend than they
-    /// hold, or because their pool is too small to send.
+    /// hold, or because including them would leave a dust output.
     pub uneconomic: usize,
 }
 
-/// Splits `pool` into the coins worth more than their own input fee at
-/// `fee_rate`, and a count of the rest. An input is priced by its exact
+/// Keeps the coins worth more than their own input fee at `fee_rate`. An
+/// input is priced by its exact
 /// weight, a fraction of a vbyte included: only the whole sweep rounds up, as
 /// it does when the fee is paid, so many small coins that pay off together are
 /// not dropped one by one.
-fn economic_coins(pool: CoinPool, fee_rate: f64) -> (CoinPool, usize) {
-    let total = pool.len();
-    let kept: CoinPool = pool
-        .into_iter()
+fn economic_coins(pool: CoinPool, fee_rate: f64) -> CoinPool {
+    pool.into_iter()
         .filter(|(utxo, info)| {
             let input_weight = (41 * 4 + info.estimate_witness_size()) as f64;
             utxo.amount.to_sat() as f64 > fee_rate * input_weight / 4.0
         })
-        .collect();
-    let skipped = total - kept.len();
-    (kept, skipped)
+        .collect()
 }
 
-/// Whether sweeping all of `pool` leaves an output of at least `dust`.
-fn sweep_pays(pool: &CoinPool, fee_rate: f64, spk_len: usize, dust: Amount) -> bool {
+/// The output value after the same rounded fee that will be paid on the sweep.
+fn sweep_value(
+    inputs: usize,
+    witness: usize,
+    total: u64,
+    fee_rate: f64,
+    spk_len: usize,
+) -> Option<u64> {
+    fee_at_rate_sats(sweep_vsize(inputs, witness, spk_len), fee_rate)
+        .and_then(|fee| total.checked_sub(fee))
+}
+
+/// Keep all economic coins if the sweep pays. Otherwise find the largest
+/// payable subset before falling back to the other pool.
+fn payable_sweep_coins(pool: CoinPool, fee_rate: f64, spk_len: usize, dust: Amount) -> CoinPool {
     if pool.is_empty() {
-        return false;
+        return pool;
     }
-    let total: u64 = pool.iter().map(|(utxo, _)| utxo.amount.to_sat()).sum();
-    let witness: usize = pool
+    let dust = dust.to_sat();
+    let total = pool.iter().map(|(utxo, _)| utxo.amount.to_sat()).sum();
+    let witness = pool
         .iter()
         .map(|(_, info)| info.estimate_witness_size())
         .sum();
-    fee_at_rate_sats(sweep_vsize(pool.len(), witness, spk_len), fee_rate)
-        .and_then(|fee| total.checked_sub(fee))
-        .is_some_and(|left| left >= dust.to_sat())
+    if sweep_value(pool.len(), witness, total, fee_rate, spk_len).is_some_and(|value| value >= dust)
+    {
+        return pool;
+    }
+
+    // The two spendable script types have fixed but different input weights.
+    // For a given number of inputs of either type, its highest-value prefix
+    // covers every other choice of those same input counts.
+    let first_weight = pool[0].1.estimate_witness_size();
+    let (mut first, mut second): (CoinPool, CoinPool) = pool
+        .into_iter()
+        .partition(|(_, info)| info.estimate_witness_size() == first_weight);
+    let second_weight = second
+        .first()
+        .map_or(0, |(_, info)| info.estimate_witness_size());
+    let prefix_sums = |coins: &mut CoinPool| {
+        coins.sort_unstable_by_key(|(utxo, _)| std::cmp::Reverse(utxo.amount));
+        let mut sums = vec![0];
+        for (utxo, _) in coins {
+            sums.push(sums.last().unwrap() + utxo.amount.to_sat());
+        }
+        sums
+    };
+    let first_sums = prefix_sums(&mut first);
+    let second_sums = prefix_sums(&mut second);
+
+    let mut best = None;
+    for (first_count, first_total) in first_sums.into_iter().enumerate() {
+        // Within a CompactSize width and a weight remainder, adding four
+        // economic inputs cannot reduce the output. Check the largest count
+        // in each remainder class, including just below an encoding boundary.
+        let mut lower = 0;
+        for upper in [252, u16::MAX as usize, u32::MAX as usize, usize::MAX] {
+            if first_count > upper {
+                lower = upper;
+                continue;
+            }
+            let max_second = second.len().min(upper - first_count);
+            for second_count in (0..=max_second).rev().take(4) {
+                let count = first_count + second_count;
+                if count <= lower {
+                    break;
+                }
+                let witness = first_count * first_weight + second_count * second_weight;
+                let total = first_total + second_sums[second_count];
+                if let Some(value) = sweep_value(count, witness, total, fee_rate, spk_len)
+                    .filter(|&value| value >= dust)
+                {
+                    let candidate = (count, value, first_count, second_count);
+                    if best.is_none_or(|best| candidate > best) {
+                        best = Some(candidate);
+                    }
+                }
+            }
+            if max_second == second.len() {
+                break;
+            }
+            lower = upper;
+        }
+    }
+
+    match best {
+        Some((_, _, first_count, second_count)) => first
+            .into_iter()
+            .take(first_count)
+            .chain(second.into_iter().take(second_count))
+            .collect(),
+        None => Vec::new(),
+    }
 }
 
 /// Picks the pool a sweep spends. Regular coins go first and swap coins never
@@ -120,28 +230,23 @@ pub(crate) fn pick_sweep_pool(
             "No spendable coins in the wallet".to_string(),
         ));
     }
-    let (regular, regular_skipped) = economic_coins(regular, fee_rate);
-    let (swap, swap_skipped) = economic_coins(swap, fee_rate);
-    let regular_pays = sweep_pays(&regular, fee_rate, spk_len, dust);
-    let swap_pays = sweep_pays(&swap, fee_rate, spk_len, dust);
-    let skipped = regular_skipped + swap_skipped;
+    let regular = economic_coins(regular, fee_rate);
+    let swap = economic_coins(swap, fee_rate);
+    let regular = payable_sweep_coins(regular, fee_rate, spk_len, dust);
+    let swap = payable_sweep_coins(swap, fee_rate, spk_len, dust);
+    let skipped = spendable - regular.len() - swap.len();
 
-    if regular_pays {
-        let (left_behind, stuck) = if swap_pays {
-            (swap.len(), 0)
-        } else {
-            (0, swap.len())
-        };
+    if !regular.is_empty() {
         Ok(SweepPick {
             coins: regular,
-            left_behind,
-            uneconomic: skipped + stuck,
+            left_behind: swap.len(),
+            uneconomic: skipped,
         })
-    } else if swap_pays {
+    } else if !swap.is_empty() {
         Ok(SweepPick {
             coins: swap,
             left_behind: 0,
-            uneconomic: skipped + regular.len(),
+            uneconomic: skipped,
         })
     } else {
         Err(WalletError::General(format!(
@@ -260,7 +365,7 @@ impl Wallet {
         destination: Destination,
         feerate: f64,
     ) -> Result<Transaction, WalletError> {
-        self.spend_coins_to(coins, SpendTarget::Destination(destination), feerate)
+        self.spend_coins_to(coins, destination.into(), feerate)
     }
 
     /// [`Self::spend_coins`] to any [`SpendTarget`], including an exact spend.
@@ -382,7 +487,7 @@ impl Wallet {
 
         let exact_spend = matches!(target, SpendTarget::ExactSpend { .. });
         match target {
-            SpendTarget::Destination(Destination::Sweep(addr)) => {
+            SpendTarget::Sweep(addr) => {
                 // Send Max Amount case
                 let txout = TxOut {
                     script_pubkey: addr.script_pubkey(),
@@ -408,11 +513,11 @@ impl Wallet {
                     addr.script_pubkey().minimal_non_dust(),
                 )?;
             }
-            SpendTarget::Destination(Destination::Multi {
+            SpendTarget::Multi {
                 outputs,
                 op_return_data,
-                change_address_type,
-            }) => {
+                change,
+            } => {
                 let mut total_output_value = Amount::ZERO;
                 for (address, amount) in outputs {
                     total_output_value += amount;
@@ -436,10 +541,12 @@ impl Wallet {
                     };
                     tx.output.push(txout);
                 }
-                // Use specified change address type, default to P2WPKH
-                let change_type = change_address_type;
-                let internal_spk =
-                    self.get_next_internal_addresses(1, change_type)?[0].script_pubkey();
+                let internal_spk = match change {
+                    Change::New(address_type) => {
+                        self.get_next_internal_addresses(1, address_type)?[0].script_pubkey()
+                    }
+                    Change::To(address) => address.script_pubkey(),
+                };
                 let minimal_nondust = internal_spk.minimal_non_dust();
 
                 let mut tx_wchange = tx.clone();
@@ -785,6 +892,33 @@ mod tests {
         let pick = pick_sweep_pool(coins, Vec::new(), 20.0, P2TR_SPK, DUST).unwrap();
         assert_eq!(pick.coins.len(), 200);
         assert_eq!(pick.uneconomic, 0);
+    }
+
+    #[test]
+    fn payable_regular_subset_takes_priority_over_swap_coins() {
+        let pick = pick_sweep_pool(
+            vec![seed(1, 2_550), seed(2, 1_151)],
+            vec![swept(3, 100_000)],
+            20.0,
+            P2TR_SPK,
+            DUST,
+        )
+        .unwrap();
+        assert_eq!(amounts(&pick.coins), [2_550]);
+        assert_eq!(pick.left_behind, 1);
+        assert_eq!(pick.uneconomic, 1);
+    }
+
+    #[test]
+    fn payable_subset_can_cross_an_input_count_encoding_boundary() {
+        // 252 inputs leave exactly 330 sats. The 253rd adds one sat of
+        // fractional value but expands the input count from 1 to 3 bytes.
+        let mut coins: CoinPool = (0..252).map(|n| seed(n as u8, 1_151)).collect();
+        coins[0] = seed(0, 2_309);
+        coins.push(seed(252, 1_151));
+        let pick = pick_sweep_pool(coins, Vec::new(), 20.0, P2TR_SPK, DUST).unwrap();
+        assert_eq!(pick.coins.len(), 252);
+        assert_eq!(pick.uneconomic, 1);
     }
 
     #[test]

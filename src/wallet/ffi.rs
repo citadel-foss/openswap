@@ -285,14 +285,12 @@ impl Wallet {
         Ok(txid)
     }
 
-    /// Sends every spendable coin of one pool to an external address, with the
-    /// fee taken from the total: one input set, one output, no change.
+    /// Sweeps one pool of coins to an address, with the fee taken from the total.
     ///
-    /// Regular coins go first. Swap coins go only when the wallet has no
-    /// regular ones, because a spend never mixes the two pools. Coins that are
-    /// locked or reserved by a swap stay put. [`Sweep::left_behind`] counts
-    /// the coins of the other pool. The caller should send those to a fresh
-    /// address: the same one would link the two pools on-chain.
+    /// A payable subset of regular coins takes priority over swap coins. Locked
+    /// coins and coins reserved by a swap stay put. [`Sweep::left_behind`]
+    /// counts swap coins a second sweep can send to a fresh address. The first
+    /// sweep after opening a wallet refreshes its coins unless it has synced.
     pub fn sweep_to_address(
         &mut self,
         address: String,
@@ -309,6 +307,7 @@ impl Wallet {
 
         let fee_rate = checked_fee_rate(fee_rate)?;
 
+        self.sync_before_sweep()?;
         let (regular, swap) = self.spendable_pools(&Default::default());
         let script = addr.script_pubkey();
         let pick = pick_sweep_pool(
@@ -319,21 +318,24 @@ impl Wallet {
             script.minimal_non_dust(),
         )?;
 
-        let tx = self.spend_from_wallet(fee_rate, Destination::Sweep(addr), &pick.coins)?;
+        let tx = self.spend_from_wallet(fee_rate, Destination::Sweep(addr.clone()), &pick.coins)?;
+        let own_output = self.sweep_output_path(&script).unwrap_or_else(|e| {
+            log::warn!("Could not check sweep destination ownership: {e:?}");
+            None
+        });
         let amount = tx.output[0].value;
         let inputs = tx.input.len();
 
         self.send_tx(&tx)?;
         // Named by the transaction we built: the backend's reply is not used.
         let txid = tx.compute_txid();
-        // The broadcast is accepted, so the caller gets the txid whatever
-        // happens next. The wallet is not synced: a sweep has one external
-        // output and no change, so the spent coins are all there is to learn,
-        // and they leave the cache here. No network call can then hold the
-        // wallet lock or delay the result, and a retry cannot pick the coins
-        // again. The next sync of the wallet confirms the spend.
+        // Update the cache locally so backend calls cannot delay reporting an
+        // accepted broadcast. The next sync refreshes confirmation metadata.
         for input in &tx.input {
             self.store.utxo_cache.remove(&input.previous_output);
+        }
+        if let Some(path) = own_output {
+            self.cache_sweep_output(txid, addr, amount, path);
         }
         if let Err(e) = self.save_to_disk() {
             log::error!("Wallet save failed after broadcasting {txid}: {e:?}");
@@ -362,7 +364,7 @@ pub struct Sweep {
     /// second send can move.
     pub left_behind: usize,
     /// Coins left in the wallet because they cost more to spend than they hold
-    /// at this feerate, or because their pool is too small to send.
+    /// at this feerate, or because including them would leave a dust output.
     pub uneconomic: usize,
 }
 

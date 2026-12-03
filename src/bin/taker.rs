@@ -134,12 +134,10 @@ enum Commands {
         /// Amount to send in sats
         #[clap(long, short = 'a', required_unless_present = "max")]
         amount: Option<u64>,
-        /// Send everything instead of an amount, with the fee taken from it.
-        /// Spends all regular coins. If the wallet has none, or they are too
-        /// small to pay for an output at the feerate, it spends all swap
-        /// coins instead. The two kinds are never sent together, so run it
-        /// again for the other, to a fresh address. Coins held by a swap
-        /// stay, and so do coins that cost more to spend than they hold.
+        /// Sweep coins from one pool and take the fee from the amount sent.
+        /// Tries regular coins first, then swap coins if no regular sweep can
+        /// pay for an output at the feerate. Use a fresh address for a second
+        /// sweep. Reserved coins and coins too costly to spend stay put.
         #[clap(long, conflicts_with = "amount")]
         max: bool,
         /// Feerate in sats/vByte. Defaults to 1 sat/vByte; values below the
@@ -754,7 +752,7 @@ fn run() -> Result<(), TakerError> {
                 );
                 if sweep.uneconomic > 0 {
                     eprintln!(
-                        "{} coin(s) were left in the wallet: they cost more to spend than they hold at this feerate, or their kind is too small to send.",
+                        "{} coin(s) were left in the wallet: they cost more to spend than they hold, or including them would leave a dust output at this feerate.",
                         sweep.uneconomic
                     );
                 }

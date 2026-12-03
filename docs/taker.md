@@ -305,9 +305,9 @@ To send everything instead, use `--max` in place of `--amount`:
 $ taker send-to-address --address <ADDRESS> --max --feerate 2
 ```
 
-`--max` spends every regular coin in one transaction with one output. The fee comes out of the total, at exactly the feerate you gave, and nothing is left behind. It prints the txid on standard output, and what it sent on standard error. It refuses if nothing is spendable or if the result would be dust. A coin that costs more to spend than it holds at your feerate stays in the wallet, and the command says how many it left.
+`--max` sends coins from one pool in a single transaction with one output. The fee comes out of the total at the requested feerate. The command prints the transaction ID on standard output and the amount and coin counts on standard error. Coins that cost more to spend than they hold, or that would make the output too small, stay in the wallet.
 
-Coins that a swap holds are never sent. Swap coins are never sent together with regular coins either, because that would link them on-chain. If the wallet has no regular coins, or its regular coins together are too small to pay for an output at your feerate, `--max` sends the swap coins. If it has both, it sends the regular ones and tells you how many swap coins are left. Run it again to send those, and give it a fresh address from the receiving wallet. Sending both to the same address would link them on-chain.
+A payable sweep of regular coins takes priority. If no subset of regular coins can pay for an output, the command tries the swap coins. It refuses the send if neither pool can pay. Coins locked or reserved by a swap stay in the wallet. If swap coins can be sent in a second sweep, use a fresh receiving address for it. Reusing an address links the two pools on-chain.
 
 ### Fetch Available Offers
 
