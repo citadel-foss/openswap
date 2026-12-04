@@ -31,7 +31,7 @@ use openswap::{
             watchdog_finish_swap_in_snapshot, watchdog_resolve_swap_out_snapshot, LnDirection,
             LnMakerPhase, LnMakerSwap, ADMIT_NEW_SWAP_OUTS, HIDE_HTLC_SPENDS,
         },
-        MakerBehavior, MakerError, MakerServer,
+        start_server, MakerBehavior, MakerError, MakerServer,
     },
     protocol::{
         common_messages::{Hello, MakerToTakerMessage, TakerToMakerMessage},
@@ -500,6 +500,212 @@ fn lightning_maker_restart_refunds_unclaimed_swap_out(
         ln.claim_held_payment(&preimage).is_err(),
         "the refunded swap's held payment must be failed back"
     );
+}
+
+/// A maker whose setup fails runs recovery-only and stops with the setup
+/// error once nothing is left to recover. A Lightning swap still on record
+/// is left to recover: the maker must keep its watchdog running until the
+/// swap closes, and only then stop.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_with_failed_setup_stops_after_its_swap_closes(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 30;
+    let amount = Amount::from_sat(40_000);
+
+    let preimage = Preimage([0x7a; 32]);
+    let payment_hash = preimage.payment_hash();
+    let swap_id = payment_hash.to_string();
+    let funded = fund_swap_out(&maker, &ln, payment_hash, amount, locktime);
+    log::info!("maker funded the HTLC at {}", funded.outpoint);
+
+    // ---- Restart with a bond setup that fails ----
+    let mut config = maker.config.clone();
+    config.password = Some("integration-test".to_string());
+    maker.shutdown.store(true, Relaxed);
+    maker.watch_service.shutdown();
+    drop(maker);
+    world.drop_makers();
+
+    let mut restarted = MakerServer::init(config).expect("maker restarts");
+    restarted.set_lightning_backend(ln.clone() as Arc<dyn LightningBackend>);
+    restarted.behavior = MakerBehavior::FailFidelitySetup;
+    assert!(
+        restarted.ln_swaps.lock().unwrap().contains_key(&swap_id),
+        "the in-flight swap must be restored from the wallet"
+    );
+    backdate_past_watchdog_idle(&restarted, &swap_id);
+    let port = restarted.config.network_port;
+    let log_path = world.taker_log_path();
+    let restarted = Arc::new(restarted);
+    world.adopt_makers([Arc::clone(&restarted)]);
+    // Run here to read its result: the harness expects every maker to end
+    // cleanly, and this one reports its setup error.
+    let server = {
+        let restarted = Arc::clone(&restarted);
+        thread::spawn(move || start_server(restarted))
+    };
+    let maker = restarted;
+
+    wait_for_log(
+        &log_path,
+        "recovery-only mode: not ready for new swaps",
+        Duration::from_secs(120),
+    );
+    // No reboot recovery is running, so only the swap keeps the maker up.
+    // Give the accept loop many turns to stop early if it would.
+    thread::sleep(Duration::from_secs(3));
+    assert!(
+        !server.is_finished(),
+        "a recovery-only maker must stay up while a Lightning swap is on record"
+    );
+
+    // ---- The watchdog refunds the swap, then the maker stops ----
+    // CSV counts from the funding's confirmation.
+    generate_blocks(bitcoind, locktime as u64 + 2);
+    wait_for_log(
+        &log_path,
+        &format!("Swap-out {swap_id} refund broadcast"),
+        Duration::from_secs(180),
+    );
+    let mut refund_txid = None;
+    wait_until!(
+        Duration::from_secs(30),
+        every Duration::from_secs(1),
+        "the maker to record its refund txid",
+        {
+            refund_txid = maker
+                .ln_swaps
+                .lock()
+                .unwrap()
+                .get(&swap_id)
+                .and_then(|swap| swap.refund_txid);
+            refund_txid.is_some()
+        }
+    );
+    let refund_txid = refund_txid.unwrap();
+    wait_until!(
+        Duration::from_secs(60),
+        every Duration::from_secs(1),
+        "the maker's refund to confirm",
+        confirmations(bitcoind, &refund_txid) >= 1
+    );
+    assert!(
+        !server.is_finished(),
+        "a recovery-only maker must stay up until its swap closes"
+    );
+
+    // The refund must reach finality depth before the swap closes.
+    generate_blocks(bitcoind, 6);
+    backdate_past_watchdog_idle(&maker, &swap_id);
+    wait_until!(
+        Duration::from_secs(120),
+        every Duration::from_secs(1),
+        "the maker to close the refunded swap",
+        !maker.ln_swaps.lock().unwrap().contains_key(&swap_id)
+    );
+    wait_for_log(
+        &log_path,
+        &format!("[{port}] Recovery finished; stopping on the setup error"),
+        Duration::from_secs(60),
+    );
+    match server.join().unwrap() {
+        Err(e) => assert!(
+            format!("{:?}", e).contains("fidelity bond setup failed"),
+            "the maker stopped with another error: {:?}",
+            e
+        ),
+        Ok(()) => panic!("a maker whose setup failed must report it once its swap closes"),
+    }
+}
+
+/// Without a Lightning backend no watchdog runs, so a swap restored from the
+/// wallet can never close. A maker whose setup failed must not wait on it:
+/// it stops with the setup error and leaves the swap persisted for a restart
+/// that has a backend.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_with_failed_setup_and_no_backend_stops_keeping_its_swap(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 30;
+    let amount = Amount::from_sat(40_000);
+
+    let preimage = Preimage([0x7b; 32]);
+    let payment_hash = preimage.payment_hash();
+    let swap_id = payment_hash.to_string();
+    let funded = fund_swap_out(&maker, &ln, payment_hash, amount, locktime);
+    log::info!("maker funded the HTLC at {}", funded.outpoint);
+
+    // ---- Restart with a failing bond setup and no Lightning backend ----
+    let mut config = maker.config.clone();
+    config.password = Some("integration-test".to_string());
+    maker.shutdown.store(true, Relaxed);
+    maker.watch_service.shutdown();
+    drop(maker);
+    world.drop_makers();
+
+    let mut restarted = MakerServer::init(config.clone()).expect("maker restarts");
+    restarted.behavior = MakerBehavior::FailFidelitySetup;
+    assert!(restarted.ln_router.is_none(), "no backend was set");
+    assert!(
+        restarted.ln_swaps.lock().unwrap().contains_key(&swap_id),
+        "the in-flight swap must be restored from the wallet"
+    );
+    let port = restarted.config.network_port;
+    let log_path = world.taker_log_path();
+    let restarted = Arc::new(restarted);
+    world.adopt_makers([Arc::clone(&restarted)]);
+    let server = {
+        let restarted = Arc::clone(&restarted);
+        thread::spawn(move || start_server(restarted))
+    };
+
+    // ---- It stops on the setup error instead of waiting on the swap ----
+    wait_for_log(
+        &log_path,
+        &format!("[{port}] Recovery finished; stopping on the setup error"),
+        Duration::from_secs(120),
+    );
+    match server.join().unwrap() {
+        Err(e) => assert!(
+            format!("{:?}", e).contains("fidelity bond setup failed"),
+            "the maker stopped with another error: {:?}",
+            e
+        ),
+        Ok(()) => panic!("a maker whose setup failed must report it"),
+    }
+
+    // ---- The swap stays persisted for a restart with a backend ----
+    restarted.watch_service.shutdown();
+    drop(restarted);
+    world.drop_makers();
+    let reloaded = MakerServer::init(config).expect("maker restarts again");
+    assert!(
+        reloaded.ln_swaps.lock().unwrap().contains_key(&swap_id),
+        "stopping must leave the swap persisted"
+    );
+    reloaded.shutdown.store(true, Relaxed);
+    reloaded.watch_service.shutdown();
 }
 
 /// The maker's refund can leave the mempool while the watcher still has it
