@@ -335,6 +335,24 @@ fn stop_request(now: bool) -> RpcMsgReq {
     }
 }
 
+/// How long most requests may take to answer.
+const RPC_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long `ln-recover` may take to answer. The pass runs before makerd
+/// replies: it may first wait for a background pass to finish, and then
+/// makes several Lightning backend calls per swap, each allowed its own
+/// timeout. Giving up sooner would report a failure while the pass carried on
+/// and broadcast, with its result never reaching the operator.
+const LN_RECOVER_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long `request` may take to answer.
+fn reply_timeout(request: &RpcMsgReq) -> Duration {
+    match request {
+        RpcMsgReq::LnRecover => LN_RECOVER_REPLY_TIMEOUT,
+        _ => RPC_REPLY_TIMEOUT,
+    }
+}
+
 /// Sends one request and prints the reply. An error reply goes to stderr and
 /// fails the command.
 fn send_rpc_req(
@@ -342,8 +360,8 @@ fn send_rpc_req(
     rpc_cookie: &str,
     request: RpcMsgReq,
 ) -> Result<(), MakerError> {
-    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(20)))?;
+    stream.set_read_timeout(Some(reply_timeout(&request)))?;
+    stream.set_write_timeout(Some(RPC_REPLY_TIMEOUT))?;
 
     send_message(
         &mut stream,
@@ -393,5 +411,18 @@ mod tests {
             stop_request_for(&["maker-cli", "stop", "--now"]),
             RpcMsgReq::Stop
         ));
+    }
+
+    /// `ln-recover` answers only after a whole recovery pass, which can far
+    /// outlast the 20 seconds a quick request gets; giving up early would
+    /// report failure while the pass carries on.
+    #[test]
+    fn ln_recover_waits_longer_for_its_reply_than_quick_requests() {
+        assert_eq!(reply_timeout(&RpcMsgReq::Ping), RPC_REPLY_TIMEOUT);
+        assert_eq!(
+            reply_timeout(&RpcMsgReq::LnRecover),
+            LN_RECOVER_REPLY_TIMEOUT
+        );
+        assert!(LN_RECOVER_REPLY_TIMEOUT >= Duration::from_secs(300));
     }
 }
