@@ -810,6 +810,17 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
+    /// Confirmations of the unspent output at `outpoint`, mempool included
+    /// (`0` while unconfirmed), or `None` when it is not unspent. Read from
+    /// the UTXO set, so it needs no transaction index.
+    #[cfg(feature = "lightning")]
+    fn htlc_output_confirmations(
+        &self,
+        _outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<u32>, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
     /// Whether `outpoint` is still unspent (mempool included), and how many
     /// blocks have passed since its transaction confirmed.
     ///

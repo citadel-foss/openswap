@@ -4178,6 +4178,20 @@ impl MakerTrait for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
+    fn htlc_output_confirmations(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<u32>, MakerError> {
+        use crate::wallet::Blockchain;
+        Ok(lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .blockchain
+            .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))
+            .map_err(MakerError::Wallet)?
+            .map(|out| out.confirmations))
+    }
+
+    #[cfg(feature = "lightning")]
     fn htlc_unspent_and_age(
         &self,
         outpoint: &bitcoin::OutPoint,

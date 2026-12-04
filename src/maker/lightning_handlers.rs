@@ -656,8 +656,6 @@ fn validate_terms<M: Maker>(
              [{required}, {MAX_MIN_CONFIRMATIONS}]"
         ));
     }
-    // Every confirmation we wait for spends part of the CSV window we later
-    // need to sweep in, so the locktime has to cover both.
     // A swap-out claim is authorized only once the funding is
     // AUTH_FUNDING_DEPTH deep (or `min_confirmations`, if more), and only
     // while the refund is more than CLAIM_CONF_BUDGET blocks from opening.
@@ -680,6 +678,8 @@ fn validate_terms<M: Maker>(
             ));
         }
     }
+    // Every confirmation we wait for spends part of the CSV window we later
+    // need to sweep in, so the locktime has to cover both.
     if (locktime as u32) < min_confirmations + MIN_REMAINING_LOCKTIME {
         return Err(format!(
             "locktime {locktime} leaves under {MIN_REMAINING_LOCKTIME} blocks \
@@ -1533,6 +1533,17 @@ fn handle_swap_out_auth_request<M: Maker>(
             "the funding's confirmation changed while being checked; ask again",
         ));
     }
+    // And the tip again: blocks above the funding can be disconnected while
+    // the funding block survives, which leaves the height above unchanged
+    // but makes the tip read before it too high, overstating the depth.
+    // Funding height and tip read the same on both sides of the re-read, so
+    // the checks below see one chain.
+    if maker.get_current_height()? != tip {
+        return Ok(reject(
+            swap_id,
+            "the chain tip moved while the funding was being checked; ask again",
+        ));
+    }
     let depth = tip.saturating_sub(confirmed_at).saturating_add(1);
     if depth < AUTH_FUNDING_DEPTH {
         return Ok(reject(
@@ -2164,22 +2175,7 @@ fn watchdog_resolve_swap_out(
                 }
             };
             let current = maker.get_current_height()?;
-            let mut refundable = current >= funded_at.saturating_add(swap.locktime as u32);
-            // `funding_height` is the tip when the funding was broadcast, and
-            // the CSV counts from its confirmation, which can be up to
-            // FUNDING_CONF_BUDGET blocks later. The refund record below makes
-            // the swap refuse to authorize its claim, so it must not be
-            // written for a refund that cannot be valid yet: with a short
-            // locktime and a late confirmation that would refuse a swap the
-            // authorization checks allow. Where the confirmation height is
-            // known it decides; where the lookup has no answer (an old Core
-            // without the index, say), the early attempt still fails
-            // non-BIP68-final harmlessly, as before.
-            if refundable {
-                if let Ok(Some(confirmed_at)) = maker.tx_confirmation_height(&outpoint.txid) {
-                    refundable = current >= confirmed_at.saturating_add(swap.locktime as u32);
-                }
-            }
+            let refundable = current >= funded_at.saturating_add(swap.locktime as u32);
             let unspent_on_chain = || {
                 maker
                     .htlc_unspent_and_age(&outpoint)
@@ -2196,6 +2192,17 @@ fn watchdog_resolve_swap_out(
                     return Ok(());
                 }
                 UnspentHtlc::Refund => {}
+            }
+            // `funding_height` is the tip when the funding was broadcast, but
+            // the CSV counts from its confirmation, which can come up to
+            // FUNDING_CONF_BUDGET blocks later. The record written below
+            // makes the swap refuse to authorize its claim, so it must not be
+            // written for a refund that cannot be valid yet: with a short
+            // locktime and a late confirmation that would refuse a swap the
+            // authorization checks allow. Only the record is gated here; the
+            // decision above, and its unseen-spend warning, are unchanged.
+            if !refund_can_be_valid(maker, &outpoint, current, swap.locktime) {
+                return Ok(());
             }
             let mut swap = swap.clone();
             // Stored below with the refund, so it must not carry the
@@ -2388,6 +2395,34 @@ enum UnspentHtlc {
     SpentUnseen,
     /// Unspent on chain, mempool included, past the CSV window.
     Refund,
+}
+
+/// Whether a CSV refund of the swap-out HTLC at `outpoint` can be valid at
+/// `tip`: its funding has `locktime` confirmations.
+///
+/// Read from the funding's confirmation height where the backend knows it,
+/// and otherwise from the output's own confirmation count (`gettxout`),
+/// which a Core without the transaction index still answers. When neither
+/// read gives an answer the refund waits: the swap stays recoverable, and no
+/// record is written for a refund that might not be valid yet.
+fn refund_can_be_valid<M: Maker>(
+    maker: &Arc<M>,
+    outpoint: &OutPoint,
+    tip: u32,
+    locktime: u16,
+) -> bool {
+    let locktime = locktime as u32;
+    if let Ok(Some(confirmed_at)) = maker.tx_confirmation_height(&outpoint.txid) {
+        return tip >= confirmed_at.saturating_add(locktime);
+    }
+    match maker.htlc_output_confirmations(outpoint) {
+        Ok(Some(confirmations)) => confirmations >= locktime,
+        Ok(None) => false,
+        Err(e) => {
+            log::debug!("swap-out refund maturity unreadable for {outpoint}: {e:?}");
+            false
+        }
+    }
 }
 
 impl UnspentHtlc {
@@ -3002,6 +3037,129 @@ mod tests {
                 resurrected.unwrap().refund_txid.is_some(),
                 "old Core could not refund"
             );
+        }
+    }
+
+    /// Authorization reads the funding's height, the tip, then both again,
+    /// and refuses unless the second reads match the first. A reorg between
+    /// the reads (the funding moving, or blocks above it disconnected while
+    /// it survives) would otherwise mix two chains: a stale height or a
+    /// stale, too-high tip could pass the depth and deadline checks. Driven
+    /// by a scripted Core RPC so each read answers exactly as the case needs.
+    #[test]
+    fn swap_out_authorization_refuses_when_the_chain_moves_between_reads() {
+        use crate::{wallet::CoreRpcConfig, watch_tower::watcher::tests::mock_core_rpc};
+        use bitcoin::{
+            consensus::encode::serialize_hex, hashes::Hash, BlockHash, Transaction, TxIn,
+        };
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // (funding heights per read, tips per read, expected refusal text)
+        let cases: [([u64; 2], [u64; 2], Option<&str>); 3] = [
+            ([102, 103], [110, 110], Some("confirmation changed")),
+            ([102, 102], [110, 105], Some("tip moved")),
+            ([102, 102], [110, 110], None),
+        ];
+        for (heights, tips, refusal) in cases {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let mut maker = compat_test_maker(dir.path(), vec![]);
+            let tx = Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn::default()],
+                output: Vec::new(),
+            };
+            let (header_reads, tip_reads) =
+                (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let (url, _) = mock_core_rpc({
+                let (header_reads, tip_reads) = (header_reads.clone(), tip_reads.clone());
+                move |method, _| match method {
+                    "getrawtransaction" => Ok(json!({
+                        "hex": serialize_hex(&tx),
+                        "txid": tx.compute_txid(),
+                        "hash": tx.compute_wtxid(),
+                        "size": tx.total_size(),
+                        "vsize": tx.vsize(),
+                        "version": 2,
+                        "locktime": 0,
+                        "vin": [{ "txid": tx.input[0].previous_output.txid, "vout": 0,
+                                  "sequence": tx.input[0].sequence.0 }],
+                        "vout": [],
+                        "blockhash": BlockHash::from_byte_array([7; 32]),
+                        "confirmations": 1,
+                    })),
+                    "getblockheader" => {
+                        let read = header_reads.fetch_add(1, Ordering::SeqCst).min(1);
+                        Ok(json!({
+                            "hash": BlockHash::from_byte_array([7; 32]),
+                            "confirmations": 1,
+                            "height": heights[read],
+                            "version": 0x2000_0000,
+                            "merkleroot": tx.compute_txid(),
+                            "time": 0,
+                            "mediantime": 0,
+                            "nonce": 0,
+                            "bits": "207fffff",
+                            "difficulty": 1.0,
+                            "chainwork": "00",
+                            "nTx": 1,
+                        }))
+                    }
+                    "getblockcount" => {
+                        let read = tip_reads.fetch_add(1, Ordering::SeqCst).min(1);
+                        Ok(json!(tips[read]))
+                    }
+                    other => {
+                        Err(json!({ "code": -32601, "message": format!("unexpected {other}") }))
+                    }
+                }
+            });
+            let config = CoreRpcConfig {
+                url,
+                ..Default::default()
+            };
+            Arc::get_mut(&mut maker)
+                .unwrap()
+                .wallet
+                .write()
+                .unwrap()
+                .blockchain = crate::wallet::AnyBlockchain::CoreRPC(
+                crate::wallet::CoreRPC::new(&config).unwrap(),
+            );
+
+            let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+            swap.auth_secret = Some([0x5a; 32]);
+            swap.claim_deadline = Some(1_000_000);
+            swap.locktime = 144;
+            let id = swap.payment_hash.to_string();
+            maker.store_ln_swap(&id, swap).unwrap();
+
+            let reply = handle_swap_out_auth_request(&maker, &id).unwrap();
+            let stored = maker.get_ln_swap(&id).unwrap().unwrap();
+            match (refusal, reply) {
+                (Some(expected), Some(MakerToTakerMessage::Lightning(msg)))
+                    if matches!(*msg, LightningMakerMessage::Reject(_)) =>
+                {
+                    let LightningMakerMessage::Reject(reject) = *msg else {
+                        unreachable!()
+                    };
+                    assert!(reject.reason.contains(expected), "{}", reject.reason);
+                    assert_eq!(
+                        stored.authorized_height, None,
+                        "a refusal recorded an authorization"
+                    );
+                }
+                (None, Some(MakerToTakerMessage::Lightning(msg))) => match *msg {
+                    LightningMakerMessage::SwapOutAuthorized(auth) => {
+                        assert_eq!(auth.auth_secret, [0x5a; 32]);
+                        assert_eq!(stored.authorized_height, Some(110));
+                    }
+                    other => panic!("an unchanged chain must authorize, got {}", other),
+                },
+                (expected, other) => panic!("case {:?}: unexpected reply {:?}", expected, other),
+            }
+            maker.watch_service.shutdown();
         }
     }
 
