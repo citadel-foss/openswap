@@ -569,6 +569,14 @@ impl Taker {
         Ok(())
     }
 
+    /// How many Lightning recovery spends this taker has handed to its
+    /// wallet backend, accepted or not.
+    #[cfg(feature = "integration-test")]
+    pub fn ln_recovery_submissions(&self) -> usize {
+        self.ln_recovery_submissions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Stores a recovery record as a swap would, so a test can put recovery
     /// in a state a live swap reaches only through a peer misbehaving.
     #[cfg(feature = "integration-test")]
@@ -1456,6 +1464,9 @@ impl Taker {
                 // an ambiguous backend error qualifies — a mempool spend can
                 // still be evicted or reorged out, and deleting on one
                 // strands the HTLC for good.
+                #[cfg(feature = "integration-test")]
+                self.ln_recovery_submissions
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let broadcast = self.read_wallet()?.send_tx(&spend);
                 match &broadcast {
                     Ok(txid) => log::info!("{swap_id}: recovery spend broadcast in {txid}"),

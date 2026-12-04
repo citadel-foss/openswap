@@ -520,7 +520,6 @@ fn lightning_taker_recovery_never_claims_without_authorization(world: &mut World
         .expect("the HTLC output") as u32;
     let outpoint = OutPoint { txid, vout };
 
-    let log_path = world.taker_log_path();
     let taker = world.taker_mut().inner_mut();
     taker
         .plant_pending_swap(
@@ -539,19 +538,14 @@ fn lightning_taker_recovery_never_claims_without_authorization(world: &mut World
         .unwrap();
 
     let outcomes = taker.recover_lightning_swaps().unwrap();
-    // No claim was handed to the backend at all. Recovery logs every
-    // `send_tx`, accepted or not, and a refused preimage-only claim would
-    // still have carried `P` there.
-    for line in [
-        "unauthorized: recovery spend broadcast",
-        "unauthorized: recovery spend not accepted",
-    ] {
-        assert!(
-            !log_contains(&log_path, line),
-            "recovery submitted a claim without the maker's secret: {}",
-            line
-        );
-    }
+    // No claim was handed to the backend at all, accepted or not: a refused
+    // preimage-only claim would still have carried `P` there. Counted at the
+    // `send_tx` call itself, so the check holds at any log level.
+    assert_eq!(
+        taker.ln_recovery_submissions(),
+        0,
+        "recovery submitted a claim without the maker's secret"
+    );
     assert!(
         outcomes.len() == 1 && outcomes[0].contains("never authorized"),
         "{:?}",
