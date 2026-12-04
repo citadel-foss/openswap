@@ -2278,6 +2278,279 @@ fn lightning_maker_does_not_record_an_immature_refund_against_a_late_funding(
     framework.set_block_gen_paused(false);
 }
 
+/// Mines `n` blocks that leave the mempool alone, so a funding broadcast
+/// stays unconfirmed while the chain moves.
+fn mine_empty_blocks(bitcoind: &BitcoinD, n: u32) {
+    let address = bitcoind
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .assume_checked();
+    for _ in 0..n {
+        let _: serde_json::Value = bitcoind
+            .client
+            .call(
+                "generateblock",
+                &[
+                    serde_json::json!(address.to_string()),
+                    serde_json::json!([]),
+                ],
+            )
+            .unwrap();
+    }
+}
+
+/// A funding still in the mempool when the broadcast-height estimate says
+/// the refund is due: the output looks unspent (mempool included), but no
+/// refund can be valid before the funding confirms, so none is recorded.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_does_not_record_a_refund_against_an_unconfirmed_funding(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 25;
+    let payment_hash = Preimage([0x6c; 32]).payment_hash();
+    let swap_id = payment_hash.to_string();
+    pause_block_generation(&framework);
+    let funded = fund_swap_out(
+        &maker,
+        &ln,
+        payment_hash,
+        Amount::from_sat(40_000),
+        locktime,
+    );
+    let broadcast_at = maker
+        .get_ln_swap(&swap_id)
+        .unwrap()
+        .unwrap()
+        .funding_height
+        .unwrap();
+
+    mine_empty_blocks(bitcoind, locktime as u32 + 1);
+    let tip = bitcoind.client.get_block_count().unwrap() as u32;
+    assert!(
+        tip >= broadcast_at + locktime as u32,
+        "the estimate must say the refund is due"
+    );
+    assert_eq!(
+        confirmations(bitcoind, &funded.outpoint.txid),
+        0,
+        "the funding must stay unconfirmed"
+    );
+    wait_until!(
+        Duration::from_secs(30),
+        every Duration::from_millis(500),
+        "the maker to see the tip",
+        maker.get_current_height().ok() == Some(tip)
+    );
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        maker.get_ln_swap(&swap_id).unwrap().unwrap().refund_txid,
+        None,
+        "the watchdog recorded a refund against an unconfirmed funding"
+    );
+    framework.set_block_gen_paused(false);
+}
+
+/// When the funding's confirmation height cannot be read, the output's own
+/// confirmation count decides: no refund record while it is short of the
+/// locktime, and the refund still goes ahead once it is not. A maker whose
+/// backend cannot look the height up (Core without the transaction index,
+/// say) must not be left unable to refund.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [FailFundingHeightLookup],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_reads_refund_maturity_from_the_output_when_the_height_lookup_fails(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 25;
+    let payment_hash = Preimage([0x6d; 32]).payment_hash();
+    let swap_id = payment_hash.to_string();
+    pause_block_generation(&framework);
+    let funded = fund_swap_out(
+        &maker,
+        &ln,
+        payment_hash,
+        Amount::from_sat(40_000),
+        locktime,
+    );
+    assert!(
+        maker.tx_confirmation_height(&funded.outpoint.txid).is_err(),
+        "this maker must fail the height lookup"
+    );
+    let broadcast_at = maker
+        .get_ln_swap(&swap_id)
+        .unwrap()
+        .unwrap()
+        .funding_height
+        .unwrap();
+
+    // The estimate says the refund is due; the funding confirmed late and
+    // has fewer than `locktime` confirmations.
+    mine_empty_blocks(bitcoind, 10);
+    generate_blocks(bitcoind, 1);
+    let confirmed_at = confirmation_height(bitcoind, &funded.outpoint.txid) as u32;
+    mine_to(bitcoind, (broadcast_at + locktime as u32) as u64);
+    let tick_at = |height: u64| {
+        mine_to(bitcoind, height);
+        wait_until!(
+            Duration::from_secs(30),
+            every Duration::from_millis(500),
+            "the maker to see the tip",
+            maker.get_current_height().ok() == Some(height as u32)
+        );
+        ln_watchdog_tick_now(&maker);
+        maker.get_ln_swap(&swap_id).unwrap().unwrap().refund_txid
+    };
+    assert!(
+        confirmed_at + (locktime as u32) - 1 > broadcast_at + locktime as u32,
+        "the funding must confirm late enough to separate the two clocks"
+    );
+    // One block short of the real CSV: still nothing recorded.
+    assert_eq!(
+        tick_at((confirmed_at + locktime as u32 - 2) as u64),
+        None,
+        "a refund was recorded before the output had `locktime` confirmations"
+    );
+    // The refund is valid in the next block: now it is recorded.
+    assert!(
+        tick_at((confirmed_at + locktime as u32 - 1) as u64).is_some(),
+        "the refund must still go ahead once the output is old enough"
+    );
+    framework.set_block_gen_paused(false);
+}
+
+/// A repeat request runs every check again, so a reorg after the first
+/// release can still stop a later one: the taker may never have received
+/// the first reply. Here the deadline is exactly what the first confirmation
+/// allows; the funding is then reorged out and re-mined later, where that
+/// deadline falls short, and the repeat is refused with the stored secret
+/// and the first authorization height left as they were.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_refuses_a_repeat_authorization_after_its_funding_reorgs_later(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 30;
+    let payment_hash = Preimage([0x6e; 32]).payment_hash();
+    let swap_id = payment_hash.to_string();
+    pause_block_generation(&framework);
+    let funded = fund_swap_out(
+        &maker,
+        &ln,
+        payment_hash,
+        Amount::from_sat(40_000),
+        locktime,
+    );
+
+    let ask = || {
+        let mut state = ConnectionState::default();
+        handle_message(
+            &maker,
+            &mut state,
+            TakerToMakerMessage::Hello(Hello::default()),
+        )
+        .unwrap();
+        expect_ln(
+            handle_message(
+                &maker,
+                &mut state,
+                ln_message(LightningTakerMessage::SwapOutAuthRequest(
+                    LnSwapOutAuthRequest {
+                        swap_id: swap_id.clone(),
+                    },
+                )),
+            )
+            .unwrap(),
+        )
+    };
+
+    generate_blocks(bitcoind, 1);
+    let first_height = confirmation_height(bitcoind, &funded.outpoint.txid);
+    let deadline = first_height as u32 + locktime as u32 + POST_REFUND_SETTLE_WINDOW;
+    let mut swap = maker.get_ln_swap(&swap_id).unwrap().unwrap();
+    swap.claim_deadline = Some(deadline);
+    maker.store_ln_swap(&swap_id, swap).unwrap();
+    mine_to(bitcoind, first_height + AUTH_FUNDING_DEPTH as u64 - 1);
+    let secret = match ask() {
+        LightningMakerMessage::SwapOutAuthorized(auth) => auth.auth_secret,
+        other => panic!("the first request must be authorized, got {}", other),
+    };
+    let authorized = maker.get_ln_swap(&swap_id).unwrap().unwrap();
+    let first_authorized_height = authorized.authorized_height.expect("recorded");
+
+    // The funding's block goes; three blocks without it; then it is mined
+    // again, later.
+    let first_block = bitcoind.client.get_block_hash(first_height).unwrap();
+    bitcoind.client.invalidate_block(&first_block).unwrap();
+    mine_empty_blocks(bitcoind, 3);
+    generate_blocks(bitcoind, 1);
+    let new_height = confirmation_height(bitcoind, &funded.outpoint.txid);
+    assert!(
+        new_height > first_height,
+        "the funding was not re-mined later"
+    );
+    mine_to(bitcoind, new_height + AUTH_FUNDING_DEPTH as u64 - 1);
+    let tip = bitcoind.client.get_block_count().unwrap() as u32;
+    wait_until!(
+        Duration::from_secs(30),
+        every Duration::from_millis(500),
+        "the maker to see the tip",
+        maker.get_current_height().ok() == Some(tip)
+    );
+
+    match ask() {
+        LightningMakerMessage::Reject(reject) => assert!(
+            reject
+                .reason
+                .contains("claim stays possible until our refund is final"),
+            "unexpected refusal: {}",
+            reject.reason
+        ),
+        other => panic!(
+            "a repeat whose deadline is short at the new height must be refused, got {}",
+            other
+        ),
+    }
+    let after = maker.get_ln_swap(&swap_id).unwrap().unwrap();
+    assert_eq!(after.auth_secret, Some(secret), "the stored secret changed");
+    assert_eq!(
+        after.authorized_height,
+        Some(first_authorized_height),
+        "the first authorization height changed"
+    );
+    framework.set_block_gen_paused(false);
+}
+
 /// A swap-out record from before authorized claims has no secret to give.
 #[world_test(
     backend = BitcoindBackend,
