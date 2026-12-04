@@ -547,15 +547,20 @@ fn stays_up_after_recovery(maker: &MakerServer) -> bool {
 
 /// Whether a recovery-only maker has nothing left to recover: no reboot
 /// recovery is running and, with Lightning, no swap is left for the watchdog.
+///
+/// Without a Lightning backend no watchdog runs, so swaps restored from the
+/// wallet would never clear. They stay persisted for a restart that has a
+/// backend, and the maker stops rather than wait on them.
 fn recovery_finished(maker: &MakerServer, reboot_recoveries_left: &AtomicUsize) -> bool {
     if reboot_recoveries_left.load(Relaxed) > 0 {
         return false;
     }
     #[cfg(feature = "lightning")]
-    if maker
-        .ln_swaps
-        .lock()
-        .map_or(true, |swaps| !swaps.is_empty())
+    if maker.ln_router.is_some()
+        && maker
+            .ln_swaps
+            .lock()
+            .map_or(true, |swaps| !swaps.is_empty())
     {
         return false;
     }
