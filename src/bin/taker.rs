@@ -764,7 +764,7 @@ fn run() -> Result<(), TakerError> {
                 }
                 if sweep.left_behind > 0 {
                     eprintln!(
-                        "{} swap coin(s) were not sent, as they are never mixed with regular coins. Run the command again to send them, to a fresh address: reusing this one would link them to the coins just sent.",
+                        "{} swap coin(s) remain. Sweeps send them once no payable regular coins remain. Use a fresh address for the swap coins to avoid linking the two pools.",
                         sweep.left_behind
                     );
                 }

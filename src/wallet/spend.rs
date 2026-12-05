@@ -102,7 +102,7 @@ fn sweep_weight(inputs: usize, witness: usize, spk_len: usize) -> usize {
 pub(crate) struct SweepPick {
     /// The coins to spend: one pool only.
     pub coins: CoinPool,
-    /// Coins of the other pool that a second sweep can send.
+    /// Swap coins eligible for a later sweep once no payable regular coins remain.
     pub left_behind: usize,
     /// Coins left in either pool because they cost more to spend than they
     /// hold, or because including them would leave a dust output.

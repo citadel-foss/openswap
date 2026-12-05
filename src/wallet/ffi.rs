@@ -289,8 +289,10 @@ impl Wallet {
     ///
     /// A payable subset of regular coins takes priority over swap coins. Locked
     /// coins and coins reserved by a swap stay put. [`Sweep::left_behind`]
-    /// counts swap coins a second sweep can send to a fresh address. The first
-    /// sweep after opening a wallet refreshes its coins unless it has synced.
+    /// counts swap coins eligible for a later sweep once no payable regular
+    /// coins remain. Use a fresh address for the swap coins to avoid linking
+    /// the pools. The first sweep after opening a wallet refreshes its coins
+    /// unless it has synced.
     pub fn sweep_to_address(
         &mut self,
         address: String,
@@ -361,8 +363,7 @@ pub struct Sweep {
     pub amount: Amount,
     /// How many coins were spent.
     pub inputs: usize,
-    /// Spendable coins of the other pool, which this send did not touch and a
-    /// second send can move.
+    /// Swap coins eligible for a later sweep once no payable regular coins remain.
     pub left_behind: usize,
     /// Coins left in the wallet because they cost more to spend than they hold
     /// at this feerate, or because including them would leave a dust output.
