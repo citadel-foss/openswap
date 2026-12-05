@@ -1717,7 +1717,9 @@ fn handle_swap_out_claimed<M: Maker>(
     };
 
     let claim_tx = maker.get_raw_transaction(&claim_txid)?;
-    settle_swap_out_from_spend(maker, ctx, swap_id, &swap, &claim_tx)?;
+    if settle_swap_out_from_spend(maker, ctx, swap_id, &swap, &claim_tx)? != Settlement::Settled {
+        return Err(MakerError::General("the claim no longer spends the HTLC"));
+    }
     Ok(Some(MakerToTakerMessage::Lightning(Box::new(
         LightningMakerMessage::SwapOutComplete(LnSwapOutComplete {
             swap_id: swap_id.to_string(),
@@ -1727,7 +1729,7 @@ fn handle_swap_out_claimed<M: Maker>(
 
 /// The turn of swap-out `swap_id`: its settlement and the sending of its
 /// refund run one at a time. A refund goes out only while the swap is still
-/// open, and settlement checks the claim still spends the HTLC, so neither
+/// open, and settlement holds back while a refund of ours may win, so neither
 /// order leaves the maker both the payment and the coins. Each swap has its
 /// own turn, so a send stuck on the network holds up no other swap.
 fn swap_out_turn(swap_id: &str) -> Arc<std::sync::Mutex<()>> {
@@ -1772,6 +1774,18 @@ fn send_refund_while_open<M: Maker>(
     }
 }
 
+/// What settling a swap-out from a claim came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Settlement {
+    /// The held payment is claimed, or the swap was already closed.
+    Settled,
+    /// This refund of ours is pending on the HTLC, so nothing is settled.
+    Refunded(bitcoin::Transaction),
+    /// The claim is neither pending nor mined while a refund of ours is on
+    /// record, and no other claim is mined. Nothing is settled.
+    ClaimGone,
+}
+
 /// Extracts the preimage from a spend of the swap-out HTLC and settles the
 /// held Lightning payment with it, in turn with refund sends.
 fn settle_swap_out_from_spend<M: Maker>(
@@ -1780,7 +1794,7 @@ fn settle_swap_out_from_spend<M: Maker>(
     swap_id: &str,
     swap: &LnMakerSwap,
     spend_tx: &bitcoin::Transaction,
-) -> Result<(), MakerError> {
+) -> Result<Settlement, MakerError> {
     #[cfg(feature = "integration-test")]
     if let Some(refund) = REFUND_BEFORE_SETTLE
         .lock()
@@ -1798,24 +1812,52 @@ fn settle_swap_out_from_spend<M: Maker>(
     if preimage.payment_hash() != swap.payment_hash {
         return Err(MakerError::General("revealed preimage does not match"));
     }
+    // Read again under the turn: the other settler may have closed it.
+    let Some(current) = maker.get_ln_swap(swap_id)?.filter(|current| {
+        current.phase == LnMakerPhase::OutFunded
+            && current.funding == swap.funding
+            && current.payment_hash == swap.payment_hash
+    }) else {
+        log::info!("Swap-out {swap_id}: already closed, not settling again");
+        return Ok(Settlement::Settled);
+    };
     // A refund sent while this waited for the turn may have replaced the
     // claim, and settling then would leave the maker the payment and the
-    // coins. What is pending must still reveal the preimage; with nothing
-    // pending, or no answer, the claim must have confirmed. Otherwise nothing
-    // settles this time.
+    // coins. So a pending spend must reveal the preimage. With nothing
+    // pending or no answer, settling is safe unless a refund of ours was
+    // ever built, since none can then take the coins back; if one was, a
+    // claim must be mined and none of our refunds.
     if let (Some((outpoint, _)), Ok(spk)) = (swap.funding, swap.htlc.script_pubkey()) {
         let claim = spend_tx.compute_txid();
-        let stands = match maker.htlc_pending_spend(&outpoint, &spk) {
-            Ok(Some(pending)) => swap.htlc.extract_preimage(&pending).is_some(),
-            Ok(None) => maker.tx_confirmations(&claim)?.is_some(),
-            Err(e) => match maker.tx_confirmations(&claim) {
-                Ok(Some(_)) => true,
-                _ => return Err(e),
-            },
-        };
-        if !stands {
-            log::warn!("Swap-out {swap_id}: claim {claim} no longer spends the HTLC, not settling");
-            return Err(MakerError::General("the claim no longer spends the HTLC"));
+        let refund_built =
+            current.refund_txid.is_some() || !current.earlier_refund_txids.is_empty();
+        match maker.htlc_pending_spend(&outpoint, &spk) {
+            Ok(Some(pending)) if swap.htlc.extract_preimage(&pending).is_none() => {
+                log::warn!("Swap-out {swap_id}: our refund spends the HTLC, not settling");
+                return Ok(Settlement::Refunded(pending));
+            }
+            Ok(Some(_)) => {}
+            pending if refund_built && maker.tx_confirmations(&claim)?.is_none() => {
+                // Any claim reveals this preimage, so a mined spend that is
+                // none of our refunds settles it too.
+                let mut refund_mined = false;
+                for txid in current
+                    .refund_txid
+                    .iter()
+                    .chain(&current.earlier_refund_txids)
+                {
+                    refund_mined |= maker.tx_confirmations(txid)?.is_some();
+                }
+                if refund_mined || !maker.is_htlc_spend_confirmed(&outpoint, &spk)? {
+                    pending?;
+                    log::warn!(
+                        "Swap-out {swap_id}: claim {claim} left the mempool unmined and a \
+                         refund of ours is on record, not settling"
+                    );
+                    return Ok(Settlement::ClaimGone);
+                }
+            }
+            Ok(None) | Err(_) => {}
         }
     }
     ctx.ln.claim_held_payment(&preimage).map_err(|e| {
@@ -1832,7 +1874,7 @@ fn settle_swap_out_from_spend<M: Maker>(
     }
     ctx.router.unsubscribe(&swap.payment_hash);
     maker.remove_ln_swap(swap_id)?;
-    Ok(())
+    Ok(Settlement::Settled)
 }
 
 // ---------------------------------------------------------------------------
@@ -2122,6 +2164,18 @@ fn watchdog_resolve_swap_out(
 
     let answer = maker.watch_service.watch_request(outpoint);
     #[cfg(feature = "integration-test")]
+    let answer = match WATCHER_KEEPS_SPEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        Some(tx) => Ok(WatcherEvent::UtxoSpent {
+            outpoint,
+            spending_tx: Some(tx),
+        }),
+        None => answer,
+    };
+    #[cfg(feature = "integration-test")]
     let answer = if HIDE_HTLC_SPENDS.load(std::sync::atomic::Ordering::SeqCst) {
         Ok(WatcherEvent::UtxoSpent {
             outpoint,
@@ -2207,22 +2261,41 @@ fn watchdog_resolve_swap_out(
         log::warn!("swap-out {swap_id}: watch request failed: {e:?}");
         MakerError::General("watch request failed")
     })?;
-    match HtlcWatch::from_answer(answer)? {
+    let mut watch = HtlcWatch::from_answer(answer)?;
+    // Settling on a preimage we can see is safe even before the spend
+    // confirms: learning it early only helps us. Settling removes the record
+    // once the Lightning side is settled; the on-chain side is the taker's.
+    let settlement = match &watch {
+        HtlcWatch::Spent(tx) if swap.htlc.extract_preimage(tx).is_some() => {
+            Some(settle_swap_out_from_spend(maker, ctx, swap_id, swap, tx)?)
+        }
+        _ => None,
+    };
+    match settlement {
+        None => {}
+        Some(Settlement::Settled) => return Ok(()),
+        // Handled below as the spend it is: resent, or closed once final.
+        Some(Settlement::Refunded(refund)) => watch = HtlcWatch::Spent(refund),
+        // The watcher keeps a claim that left the mempool on record. With
+        // nothing mined, the HTLC is unspent as far as we know, so the refund
+        // below goes out again; it asks the chain first. A mined refund of
+        // ours is closed below once final.
+        Some(Settlement::ClaimGone) => {
+            let spk = swap
+                .htlc
+                .script_pubkey()
+                .map_err(|_| MakerError::General("htlc script build failed"))?;
+            if !maker.is_htlc_spend_confirmed(&outpoint, &spk)? {
+                watch = HtlcWatch::Unspent;
+            }
+        }
+    }
+    match watch {
         HtlcWatch::Spent(spending_tx) => {
             let spk = swap.htlc.script_pubkey().map_err(|e| {
                 log::warn!("lightning: htlc script build failed: {e}");
                 MakerError::General("htlc script build failed")
             })?;
-            // Settling on a preimage we can see is safe even before the
-            // spend confirms — learning it early only helps us.
-            let reveals_preimage = swap.htlc.extract_preimage(&spending_tx).is_some();
-            if reveals_preimage {
-                settle_swap_out_from_spend(maker, ctx, swap_id, swap, &spending_tx)?;
-                // `settle_swap_out_from_spend` removes the record once the
-                // Lightning side is settled, which is the value we care
-                // about here; the on-chain side is the taker's.
-                return Ok(());
-            }
             // No preimage in the snapshot we were handed — but that snapshot
             // can be stale. The watcher may report our mempool refund while
             // the taker's claim is what actually confirms, and
@@ -2497,6 +2570,13 @@ pub static INTERRUPT_REFUND: std::sync::atomic::AtomicBool =
 #[cfg(feature = "integration-test")]
 pub static HIDE_HTLC_SPENDS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// The watcher reports this spend of the next swap-out HTLC it is asked
+/// about, as it keeps a claim on record after the claim left the mempool.
+/// Set by tests, cleared once used.
+#[cfg(feature = "integration-test")]
+pub static WATCHER_KEEPS_SPEND: std::sync::Mutex<Option<bitcoin::Transaction>> =
+    std::sync::Mutex::new(None);
 
 /// Sends this refund just before settlement takes its turn, as a watchdog
 /// refund that wins the turn would. Set by tests, cleared once used.
@@ -2891,7 +2971,7 @@ fn resend_refund(
         Ok(Some(tx)) if is_our_refund(swap, &tx) => Some(tx),
         // The taker's claim, pending: its preimage settles the swap now.
         Ok(Some(tx)) if swap.htlc.extract_preimage(&tx).is_some() => {
-            return settle_swap_out_from_spend(maker, ctx, swap_id, swap, &tx);
+            return settle_swap_out_from_spend(maker, ctx, swap_id, swap, &tx).map(|_| ());
         }
         Ok(Some(tx)) => {
             log::info!(

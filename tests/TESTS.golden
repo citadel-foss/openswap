@@ -827,6 +827,7 @@ openswap::integration lightning::e2e::lightning_swap_out_recovery_claims_at_the_
 openswap::integration lightning::e2e::lightning_swap_out_recovery_outbids_the_makers_pending_refund
 openswap::integration lightning::e2e::lightning_swap_out_refuses_blocklisted_funding
 openswap::integration lightning::maker_restart::a_claim_a_refund_replaced_does_not_settle
+openswap::integration lightning::maker_restart::a_claim_that_left_the_mempool_still_settles
 openswap::integration lightning::maker_restart::a_held_bump_replaces_an_older_sweep_above_the_market
 openswap::integration lightning::maker_restart::a_held_bump_replaces_an_older_sweep_that_came_back
 openswap::integration lightning::maker_restart::a_refund_is_not_sent_once_a_claim_settles_the_swap

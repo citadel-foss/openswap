@@ -2852,8 +2852,8 @@ mod side {
     /// the read hold, not a size an honest family needs.
     pub(super) const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
 
-    /// Test-only: reads of these txids wait before they connect, as a name
-    /// lookup that hangs would.
+    /// Test-only: reads of these txids wait before they connect, holding
+    /// their slot, as a server that stalls would.
     #[cfg(test)]
     pub(super) static HELD: std::sync::Mutex<Vec<bitcoin::Txid>> =
         std::sync::Mutex::new(Vec::new());
@@ -4215,7 +4215,7 @@ pub(crate) mod tests {
     }
 
     /// At most one read of a refund runs at a time, and two in all: while two
-    /// threads are held up, as a name lookup that hangs would hold them, the
+    /// threads are held up before they connect, as a stalled server would hold them, the
     /// same refund and any third one are refused at once, and once they end
     /// a read goes ahead again.
     #[cfg(feature = "lightning")]
