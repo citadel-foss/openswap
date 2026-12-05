@@ -1,33 +1,34 @@
 //! Mock-node channels and chain helpers for the Lightning tests.
 
-use std::{
-    sync::atomic::{AtomicBool, Ordering::SeqCst},
-    thread,
-    time::Duration,
-};
+use std::{thread, time::Duration};
 
 use bitcoin::{secp256k1::PublicKey, Amount, Txid};
 use bitcoind::{bitcoincore_rpc::RpcApi, BitcoinD};
 use openswap::{
     lightning::{LightningBackend, MockLightningBackend, OpenChannelRequest},
+    maker::lightning_handlers::SwapSwitch,
     taker::Taker,
 };
 
 use super::procs::bitcoind::{generate_blocks, send_to_address};
 
-/// Holds a maker test switch on until dropped, even if the test panics.
-pub(crate) struct Switch(&'static AtomicBool);
+/// Holds a maker test switch on for one swap until dropped, even if the test
+/// panics. The switch is per-swap rather than global precisely so that this
+/// guard's lifetime cannot reach a test running beside it: the suite is
+/// parallel, and a fault injected into another test's swap shows up there as
+/// an unexplained failure.
+pub(crate) struct SwapOn(&'static SwapSwitch, String);
 
-impl Switch {
-    pub(crate) fn on(switch: &'static AtomicBool) -> Self {
-        switch.store(true, SeqCst);
-        Self(switch)
+impl SwapOn {
+    pub(crate) fn on(switch: &'static SwapSwitch, swap_id: &str) -> Self {
+        switch.turn_on(swap_id);
+        Self(switch, swap_id.to_string())
     }
 }
 
-impl Drop for Switch {
+impl Drop for SwapOn {
     fn drop(&mut self) {
-        self.0.store(false, SeqCst);
+        self.0.turn_off(&self.1);
     }
 }
 

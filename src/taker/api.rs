@@ -620,6 +620,10 @@ pub struct Taker {
     /// Test behavior.
     #[cfg(feature = "integration-test")]
     pub behavior: TakerBehavior,
+    /// Lightning recovery spends handed to the wallet backend, accepted or
+    /// not, so a test can check none was sent without reading logs.
+    #[cfg(all(feature = "integration-test", feature = "lightning"))]
+    pub(crate) ln_recovery_submissions: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for Taker {
@@ -801,6 +805,8 @@ impl Taker {
             lightning: None,
             #[cfg(feature = "integration-test")]
             behavior: TakerBehavior::Normal,
+            #[cfg(all(feature = "integration-test", feature = "lightning"))]
+            ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
         };
         #[cfg(feature = "lightning")]
         {

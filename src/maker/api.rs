@@ -906,6 +906,11 @@ pub struct MakerServer {
     /// Active Lightning swaps by swap_id (hex payment hash).
     #[cfg(feature = "lightning")]
     pub ln_swaps: Mutex<HashMap<String, super::lightning_handlers::LnMakerSwap>>,
+    /// Held for the whole of a Lightning watchdog pass, so a manual
+    /// `ln-recover` and the background watchdog never act on the same swap
+    /// from two snapshots at once.
+    #[cfg(feature = "lightning")]
+    pub(crate) ln_watchdog_pass: Mutex<()>,
     /// Test-only behavior override.
     #[cfg(feature = "integration-test")]
     pub behavior: MakerBehavior,
@@ -1195,6 +1200,8 @@ impl MakerServer {
             ln_offer_cache: Mutex::new(None),
             #[cfg(feature = "lightning")]
             ln_swaps: Mutex::new(restored_ln_swaps),
+            #[cfg(feature = "lightning")]
+            ln_watchdog_pass: Mutex::new(()),
             #[cfg(feature = "integration-test")]
             behavior: MakerBehavior::default(),
             #[cfg(feature = "integration-test")]
@@ -2485,14 +2492,10 @@ impl MakerServer {
         // the sidecar each time. Capacity that goes stale within the window
         // only costs a later rejection, never safety — the funding and
         // payment steps fail closed on their own.
-        //
-        // The cache holds capacity only. Whether swap-out is admitted at all
-        // is applied on the way out, so it never waits on the cache.
-        let advertised = super::lightning_handlers::advertised_offer;
         if let Ok(cache) = lock_debug!(self.ln_offer_cache.lock()) {
             if let Some((computed_at, offer)) = cache.as_ref() {
                 if computed_at.elapsed() < LN_OFFER_TTL {
-                    return offer.and_then(advertised);
+                    return *offer;
                 }
             }
         }
@@ -2500,7 +2503,7 @@ impl MakerServer {
         if let Ok(mut cache) = lock_debug!(self.ln_offer_cache.lock()) {
             *cache = Some((Instant::now(), offer));
         }
-        offer.and_then(advertised)
+        offer
     }
 
     /// Derives the Lightning offer from live node and wallet state.
@@ -4057,6 +4060,49 @@ impl MakerTrait for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
+    fn authorize_ln_swap_out(&self, swap_id: &str, height: u32) -> Result<bool, MakerError> {
+        use super::lightning_handlers::LnMakerPhase;
+        // Same lock order as store_ln_swap_if_phase, so the check and the
+        // write are one step for every other writer.
+        let mut wallet = lock_debug!(self.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        let mut swaps = lock_debug!(self.ln_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        if !ln_swap_in_phase(&wallet, &swaps, swap_id, LnMakerPhase::OutFunded) {
+            return Ok(false);
+        }
+        let (Some(swap), Some(record)) =
+            (swaps.get(swap_id), wallet.store.ln_maker_swaps.get(swap_id))
+        else {
+            return Ok(false);
+        };
+        // A refund under way means the maker is reclaiming the output.
+        // Releasing the secret now would hand the taker a race against it.
+        if swap.refund_txid.is_some() || record.refund_txid.is_some() {
+            return Ok(false);
+        }
+        if swap.authorized_height.is_some() && record.authorized_height.is_some() {
+            return Ok(true);
+        }
+        // Persist first, as the other stores do. Only the authorization
+        // changes, on the records already stored, so nothing newer is lost.
+        let previous = record.authorized_height;
+        if let Some(record) = wallet.store.ln_maker_swaps.get_mut(swap_id) {
+            record.authorized_height.get_or_insert(height);
+        }
+        if let Err(e) = wallet.save_to_disk() {
+            if let Some(record) = wallet.store.ln_maker_swaps.get_mut(swap_id) {
+                record.authorized_height = previous;
+            }
+            return Err(MakerError::Wallet(e));
+        }
+        if let Some(swap) = swaps.get_mut(swap_id) {
+            swap.authorized_height.get_or_insert(height);
+            swap.touch();
+        }
+        Ok(true)
+    }
+
+    #[cfg(feature = "lightning")]
     fn tx_confirmations(&self, txid: &bitcoin::Txid) -> Result<Option<u32>, MakerError> {
         use crate::wallet::Blockchain;
         let wallet = lock_debug!(self.wallet.read())
@@ -4129,6 +4175,20 @@ impl MakerTrait for MakerServer {
             .blockchain
             .is_confirmed_spend(outpoint, script)
             .map_err(MakerError::Wallet)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn htlc_output_confirmations(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<u32>, MakerError> {
+        use crate::wallet::Blockchain;
+        Ok(lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .blockchain
+            .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))
+            .map_err(MakerError::Wallet)?
+            .map(|out| out.confirmations))
     }
 
     #[cfg(feature = "lightning")]
@@ -4310,6 +4370,43 @@ impl MakerRpc for MakerServer {
 
     fn rpc_client(&self) -> Option<&Mutex<Option<TcpStream>>> {
         Some(&self.thread_pool.rpc_client)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn lightning(&self) -> Option<std::sync::Arc<dyn crate::lightning::LightningBackend>> {
+        self.lightning.clone()
+    }
+
+    #[cfg(feature = "lightning")]
+    fn ln_recover(maker: &std::sync::Arc<Self>) -> usize {
+        super::lightning_handlers::ln_recover_now(maker)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn ln_swap_summaries(&self) -> Result<Vec<crate::maker::rpc::LnSwapSummary>, MakerError> {
+        // A poisoned lock means a handler panicked holding it. Say so: an
+        // empty list would tell the operator nothing is in flight.
+        let swaps = self.ln_swaps.lock().map_err(|e| {
+            log::warn!("ln swap list unavailable: {e}");
+            MakerError::MutexPossion
+        })?;
+        let mut summaries: Vec<_> = swaps
+            .iter()
+            .map(|(swap_id, swap)| crate::maker::rpc::LnSwapSummary {
+                swap_id: swap_id.clone(),
+                direction: format!("{:?}", swap.direction),
+                phase: format!("{:?}", swap.phase),
+                amount_sat: swap.amount.to_sat(),
+                fee_sat: swap.fee.to_sat(),
+                locktime: swap.locktime,
+                funding_outpoint: swap.funding.map(|(outpoint, _)| outpoint.to_string()),
+                funding_height: swap.funding_height,
+                refund_txid: swap.refund_txid.map(|txid| txid.to_string()),
+            })
+            .collect();
+        // A HashMap iterates arbitrarily; sort so repeated calls agree.
+        summaries.sort_by(|a, b| a.swap_id.cmp(&b.swap_id));
+        Ok(summaries)
     }
 
     #[cfg(feature = "integration-test")]
@@ -4615,6 +4712,8 @@ pub(crate) mod tests {
             ln_offer_cache: Mutex::new(None),
             #[cfg(feature = "lightning")]
             ln_swaps: Mutex::new(HashMap::new()),
+            #[cfg(feature = "lightning")]
+            ln_watchdog_pass: Mutex::new(()),
             #[cfg(feature = "integration-test")]
             behavior: MakerBehavior::default(),
             #[cfg(feature = "integration-test")]

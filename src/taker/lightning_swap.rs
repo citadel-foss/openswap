@@ -24,22 +24,25 @@ use std::{
 };
 
 use bitcoin::{
-    hashes::sha256,
+    hashes::{sha256, Hash as _},
     secp256k1::rand::{rngs::OsRng, RngCore},
     Amount, OutPoint, Txid,
 };
 
 use crate::{
     lightning::{
-        invoice::verify_invoice, swap::SwapHtlc, InvoiceParams, LightningBackend, LnEvent, Preimage,
+        invoice::verify_invoice, swap::SwapHtlc, swap_out::swap_out_route_cltv_bound,
+        InvoiceParams, LightningBackend, LnEvent, Preimage,
     },
     protocol::{
         common_messages::{GetOffer, MakerToTakerMessage, Offer, TakerToMakerMessage},
         features::{choose_pins, unmet_for_flow},
         lightning_messages::{
             LightningMakerMessage, LightningOffer, LightningTakerMessage, LnHtlcFunded,
-            LnSwapInRequest, LnSwapOutClaimed, LnSwapOutPaid, LnSwapOutRequest,
+            LnSwapInRequest, LnSwapOutAuthRequest, LnSwapOutClaimed, LnSwapOutPaid,
+            LnSwapOutRequest,
         },
+        Hash160,
     },
     utill::{
         generate_keypair, read_message_assembled_within, read_message_until, send_message,
@@ -66,10 +69,13 @@ const DEFAULT_LOCKTIME_HEADROOM: u16 = 48;
 /// Default swap-out refund locktime (maker's branch) in blocks.
 const DEFAULT_SWAP_OUT_LOCKTIME: u16 = 144;
 
-/// Extra blocks the first hop's refund gets over the second hop's in a
-/// routed swap. The hop we fund must stay locked until after the hop we
-/// claim from has resolved, or we could be refunded on one leg while still
-/// exposed on the other.
+/// Extra blocks the first hop's refund gets in a routed swap, over the later
+/// of the second hop's refund and the route the first maker pays over (the
+/// second maker's hold plus a forwarding allowance, plus
+/// [`CLTV_SAFETY_MARGIN`]). The hop we fund must stay locked until after the
+/// hop we claim from has resolved, or we could be refunded on one leg while
+/// still exposed on the other; the margin also covers the first maker's wait
+/// for our funding to confirm, which eats into its payment budget.
 const ROUTED_HOP_TIMELOCK_MARGIN: u16 = 48;
 
 /// How long to listen for an early rejection from the first maker before
@@ -126,11 +132,41 @@ pub struct LnRoutedSwapParams {
     /// Second maker: receives Lightning and funds the taker's on-chain
     /// payout. `None` picks one from the offerbook.
     pub second_maker: Option<String>,
-    /// Refund locktime of the second hop, in blocks. The first hop gets
-    /// `ROUTED_HOP_TIMELOCK_MARGIN` more.
+    /// Refund locktime of the second hop, in blocks. The first hop's is
+    /// longer: it must also outlast the second maker's Lightning hold, which
+    /// itself outlasts this locktime.
     pub locktime: Option<u16>,
     /// Confirmations required on each HTLC funding output.
     pub min_confirmations: u32,
+}
+
+/// One outstanding Lightning swap, as [`Taker::list_lightning_swaps`]
+/// reports it.
+///
+/// Carries no key material: the preimage and the maker's authorization
+/// secret appear only as whether they are held, since those are what decide
+/// whether recovery can claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LnSwapStatus {
+    /// The swap id. A routed swap keeps two records, suffixed `-in` and
+    /// `-out`, one per hop.
+    pub swap_id: String,
+    /// `swap-in` when we funded the HTLC and the refund branch is ours,
+    /// `swap-out` when we claim it with the preimage.
+    pub direction: String,
+    /// Relative locktime (blocks, CSV) of the refund branch.
+    pub locktime: u16,
+    /// The HTLC funding outpoint, once known. `None` means nothing was ever
+    /// committed on-chain for this record, so recovery can simply drop it.
+    pub funding_outpoint: Option<String>,
+    /// The HTLC funding value in satoshis, once known.
+    pub value_sat: Option<u64>,
+    /// Whether we hold the preimage, which a swap-out claim needs.
+    pub holds_preimage: bool,
+    /// Whether the maker has released its authorization secret. Without it a
+    /// swap-out claim cannot be built, so the swap can only end in the
+    /// maker's refund.
+    pub claim_authorized: bool,
 }
 
 /// Outcome of a completed routed swap.
@@ -241,6 +277,33 @@ fn cltv_delta_blocks(delta: u64) -> Result<u16, TakerError> {
         )));
     }
     Ok(delta as u16)
+}
+
+/// One status per recovery record, sorted by swap id.
+fn ln_swap_statuses(
+    records: &std::collections::HashMap<String, LnPendingSwap>,
+) -> Vec<LnSwapStatus> {
+    let mut swaps: Vec<_> = records
+        .iter()
+        .map(|(swap_id, record)| LnSwapStatus {
+            swap_id: swap_id.clone(),
+            direction: if record.is_swap_in {
+                "swap-in".to_string()
+            } else {
+                "swap-out".to_string()
+            },
+            locktime: record.locktime,
+            funding_outpoint: record.outpoint.map(|outpoint| outpoint.to_string()),
+            value_sat: record.value.map(|value| value.to_sat()),
+            // The secrets themselves stay in the wallet; what a caller
+            // needs is whether recovery can act, and on which branch.
+            holds_preimage: record.preimage.is_some(),
+            claim_authorized: record.auth_secret.is_some(),
+        })
+        .collect();
+    // A HashMap iterates arbitrarily; sort so repeated calls agree.
+    swaps.sort_by(|a, b| a.swap_id.cmp(&b.swap_id));
+    swaps
 }
 
 fn general(msg: impl Into<String>) -> TakerError {
@@ -456,6 +519,75 @@ impl Taker {
         }
     }
 
+    /// Waits until a swap-out's funding is deep enough for the maker to
+    /// authorize the claim. The maker refuses below [`AUTH_FUNDING_DEPTH`],
+    /// and a refusal ends the swap, so asking at a shallower `min_confirmations`
+    /// would fail every swap-out.
+    ///
+    /// [`AUTH_FUNDING_DEPTH`]: crate::lightning::swap_out::AUTH_FUNDING_DEPTH
+    fn wait_for_authorization_depth(
+        &self,
+        funding: &Txid,
+        min_confirmations: u32,
+    ) -> Result<(), TakerError> {
+        let depth = min_confirmations.max(crate::lightning::swap_out::AUTH_FUNDING_DEPTH);
+        self.wait_for_confirmations(&[*funding], depth)
+    }
+
+    /// Waits for `txids` to reach `depth` on a fresh backend connection, so
+    /// no wallet lock is held for a wait that can run for an hour: every
+    /// wallet writer would block behind it. The coinswap flows wait the same
+    /// way.
+    fn wait_for_confirmations(&self, txids: &[Txid], depth: u32) -> Result<(), TakerError> {
+        let chain = self.backend.connect()?;
+        crate::wallet::wait_for_tx_confirmation(
+            &chain,
+            txids,
+            depth,
+            crate::utill::TX_BROADCAST_TIMEOUT,
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Replaces a maker connection's socket with a fresh one.
+    ///
+    /// Waiting for the funding to reach [`AUTH_FUNDING_DEPTH`] takes about an
+    /// hour on mainnet, with nothing sent meanwhile, and a maker drops a
+    /// Lightning connection that has been quiet that long. The requests that
+    /// follow (authorization, then the claim notice) are answered by swap id
+    /// alone, so a bare handshake is enough: no offer or capacity check, which
+    /// could refuse a swap that is already funded.
+    ///
+    /// [`AUTH_FUNDING_DEPTH`]: crate::lightning::swap_out::AUTH_FUNDING_DEPTH
+    fn reconnect_ln_maker(&self, conn: &mut LnMakerConn) -> Result<(), TakerError> {
+        let (socket, _) = self
+            .net_connect_with(&conn.address, &["ln-swap-out".to_string()])
+            .map_err(|e| general(format!("reconnecting to maker failed: {e:?}")))?;
+        conn.socket = socket;
+        Ok(())
+    }
+
+    /// How many Lightning recovery spends this taker has handed to its
+    /// wallet backend, accepted or not.
+    #[cfg(feature = "integration-test")]
+    pub fn ln_recovery_submissions(&self) -> usize {
+        self.ln_recovery_submissions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stores a recovery record as a swap would, so a test can put recovery
+    /// in a state a live swap reaches only through a peer misbehaving.
+    #[cfg(feature = "integration-test")]
+    pub fn plant_pending_swap(
+        &self,
+        swap_id: &str,
+        record: LnPendingSwap,
+    ) -> Result<(), TakerError> {
+        self.save_pending_swap(swap_id, record)
+    }
+
     fn save_pending_swap(&self, swap_id: &str, record: LnPendingSwap) -> Result<(), TakerError> {
         let mut wallet = self.write_wallet()?;
         wallet
@@ -540,12 +672,7 @@ impl Taker {
         let _ = self.watch_service.register_watch_request(outpoint, spk);
 
         log::info!("HTLC funding broadcast: {outpoint}, waiting for {min_confirmations} conf");
-        self.read_wallet()?.wait_for_tx_confirmation(
-            &[outpoint.txid],
-            min_confirmations,
-            None,
-            None,
-        )?;
+        self.wait_for_confirmations(&[outpoint.txid], min_confirmations)?;
         Ok((outpoint, actual_value))
     }
 
@@ -572,6 +699,9 @@ impl Taker {
                     amount_msat: Some(msat(params.amount)?),
                     description: format!("swap-in {swap_id}"),
                     expiry_secs: 3600,
+                    // Swap-in: we generated `P`, so nothing delays our claim
+                    // and the backend's default window is enough.
+                    min_final_cltv_expiry_delta: None,
                 },
             )
             .map_err(|e| general(format!("hold invoice: {e:?}")))?;
@@ -639,6 +769,7 @@ impl Taker {
                 privkey: timelock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
             },
         )?;
         let funding_value = total_with_fee(params.amount, accept.fee)?;
@@ -730,17 +861,34 @@ impl Taker {
         // Never pay an invoice we did not verify: it must commit to OUR
         // payment hash and the agreed amount, or the maker could settle
         // instantly without funding anything.
-        verify_invoice(
+        let verified = verify_invoice(
             &accept.invoice,
             &payment_hash,
             msat(total_with_fee(params.amount, accept.fee)?)?,
         )
         .map_err(|e| general(format!("maker invoice failed verification: {e}")))?;
+        // The hold must be wide enough for the maker to authorize our claim,
+        // and no wider, so our payment is not locked longer than the swap
+        // needs.
+        let cltv_bound = swap_out_route_cltv_bound(verified.min_final_cltv_expiry_delta, locktime)
+            .map_err(|e| general(format!("maker invoice hold window: {e}")))?;
 
-        let htlc = SwapHtlc::new(
+        // A maker that commits to no authorization secret is offering the
+        // construction where a late-confirming funding output stays
+        // claimable after its held payment has failed back. We do not take
+        // that side of the trade even though it would be ours to profit
+        // from: it is the hole this flow was disabled for.
+        let auth_hashvalue = accept.auth_hashvalue.ok_or_else(|| {
+            general("maker offered a swap-out without an authorization commitment")
+        })?;
+        // The claim branch commits to the maker's authorization secret as
+        // well as our preimage: we cannot spend until the maker publishes it,
+        // which it only does once funding is safely confirmed.
+        let htlc = SwapHtlc::new_swap_out(
             &hashlock_pubkey,
             &accept.maker_timelock_pubkey,
             &payment_hash,
+            &auth_hashvalue,
             locktime,
         );
         self.save_pending_swap(
@@ -753,15 +901,18 @@ impl Taker {
                 privkey: hashlock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
             },
         )?;
 
         // Pay the hold invoice: the payment parks at the maker (it cannot
         // settle without our preimage) and prompts it to fund the HTLC.
-        // Keep the payment's worst-case resolution inside the on-chain
-        // window we are about to claim within, so a swap cannot straddle the
-        // HTLC's timelock.
-        let cltv_bound = (locktime as u32).saturating_sub(CLTV_SAFETY_MARGIN as u32);
+        //
+        // The hold deliberately outlives the HTLC's refund window, because
+        // the claim branch never expires and the maker must be able to
+        // settle after any claim we could make. That costs us only time: the
+        // maker can settle only with `P`, which only our own claim reveals,
+        // so a payment still held when the maker refunds fails back.
         ln.pay_invoice(&accept.invoice, None, Some(cltv_bound))
             .map_err(|e| general(format!("pay invoice: {e:?}")))?;
         conn.send(LightningTakerMessage::SwapOutPaid(LnSwapOutPaid {
@@ -776,12 +927,7 @@ impl Taker {
         }
 
         // Verify the funding against our own script derivation, then claim.
-        self.read_wallet()?.wait_for_tx_confirmation(
-            &[funded.outpoint.txid],
-            params.min_confirmations,
-            None,
-            None,
-        )?;
+        self.wait_for_confirmations(&[funded.outpoint.txid], params.min_confirmations)?;
         let funding_tx = {
             use crate::wallet::blockchain::Blockchain;
             self.read_wallet()?
@@ -811,16 +957,56 @@ impl Taker {
             wallet.save_to_disk()?;
         }
 
+        // The funding is confirmed and verified, so ask the maker to release
+        // the authorization secret. Until it does, the claim branch cannot be
+        // satisfied at all; a refusal means the swap unwinds through our
+        // Lightning refund and the maker's timelock.
+        self.wait_for_authorization_depth(&funded.outpoint.txid, params.min_confirmations)?;
+        self.reconnect_ln_maker(&mut conn)?;
+        conn.send(LightningTakerMessage::SwapOutAuthRequest(
+            LnSwapOutAuthRequest {
+                swap_id: swap_id.clone(),
+            },
+        ))?;
+        let auth_secret = match conn.read_ln()? {
+            LightningMakerMessage::SwapOutAuthorized(auth) if auth.swap_id == swap_id => {
+                auth.auth_secret
+            }
+            LightningMakerMessage::Reject(reject) => {
+                return Err(general(format!(
+                    "maker refused to authorize the claim: {}; the held payment will fail \
+                     back and the maker will refund on-chain",
+                    reject.reason
+                )))
+            }
+            other => return Err(general(format!("expected SwapOutAuthorized, got {other}"))),
+        };
+        // Never trust the echo: a wrong secret would build a claim the script
+        // rejects, and we would learn that only from a failed broadcast.
+        if Hash160::hash(&auth_secret) != auth_hashvalue {
+            return Err(general(
+                "maker released a secret that does not match the hash the HTLC commits to",
+            ));
+        }
+        {
+            let mut wallet = self.write_wallet()?;
+            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(&swap_id) {
+                record.auth_secret = Some(auth_secret);
+            }
+            wallet.save_to_disk()?;
+        }
+
         let destination = self
             .write_wallet()?
             .get_next_external_address(AddressType::P2WPKH)?
             .script_pubkey();
         let claim_tx = htlc
-            .create_hashlock_spend(
+            .create_authorized_hashlock_spend(
                 funded.outpoint,
                 output.value,
                 &hashlock_privkey,
                 &preimage,
+                &auth_secret,
                 destination,
             )
             .map_err(|e| general(format!("claim build: {e}")))?;
@@ -918,20 +1104,32 @@ impl Taker {
         // fee. Verified against the invoice we are about to hand over, since
         // maker 1 will check the same thing and reject a mismatch.
         let middle_amount = total_with_fee(params.amount, accept2.fee)?;
-        let cltv_delta = cltv_delta_blocks(
-            verify_invoice(&accept2.invoice, &payment_hash, msat(middle_amount)?)
-                .map_err(|e| general(format!("second maker's invoice failed verification: {e}")))?
-                .min_final_cltv_expiry_delta,
-        )?;
+        let raw_delta = verify_invoice(&accept2.invoice, &payment_hash, msat(middle_amount)?)
+            .map_err(|e| general(format!("second maker's invoice failed verification: {e}")))?
+            .min_final_cltv_expiry_delta;
+        // Same hold-window check as a direct swap-out: maker 2 must be able
+        // to authorize our claim, and must not hold maker 1's payment (and so
+        // our hop-1 refund) longer than the swap needs.
+        let route_bound = swap_out_route_cltv_bound(raw_delta, out_locktime)
+            .map_err(|e| general(format!("second maker's invoice hold window: {e}")))?;
+        let route_bound =
+            <u16 as std::convert::TryFrom<u32>>::try_from(route_bound).map_err(|_| {
+                general(format!(
+                    "route CLTV budget {route_bound} exceeds a locktime"
+                ))
+            })?;
 
         // The hop we fund must outlive the hop we claim from, and must also
-        // clear the Lightning claim window maker 1 is exposed to.
-        let in_locktime = out_locktime.saturating_add(ROUTED_HOP_TIMELOCK_MARGIN);
-        if in_locktime < cltv_delta.saturating_add(CLTV_SAFETY_MARGIN) {
-            return Err(general(format!(
-                "first hop locktime {in_locktime} too short for invoice cltv delta {cltv_delta}"
-            )));
-        }
+        // cover the whole route maker 1 pays over: maker 2's hold, which
+        // outlasts hop 2's refund window (see `hold_cltv_delta`), plus the
+        // forwarding deltas of any nodes between the makers. Maker 1 bounds
+        // its payment at what is left of this locktime minus its safety
+        // margin, so anything less would fail the payment after we funded
+        // and leave our coins locked until this refund. The routed-hop
+        // margin covers maker 1's wait for our funding to confirm.
+        let in_locktime = out_locktime
+            .max(route_bound.saturating_add(CLTV_SAFETY_MARGIN))
+            .saturating_add(ROUTED_HOP_TIMELOCK_MARGIN);
 
         // ---- Hop 1: hand maker 2's invoice to maker 1 ----
         let address1 =
@@ -972,10 +1170,18 @@ impl Taker {
             &payment_hash,
             in_locktime,
         );
-        let htlc2 = SwapHtlc::new(
+        // Hop 2 is a swap-out, so maker 2 commits its claim branch to an
+        // authorization secret. Build the same script it funds, or our
+        // derived scriptPubKey would not match the output and the swap would
+        // fail verification.
+        let auth_hashvalue2 = accept2.auth_hashvalue.ok_or_else(|| {
+            general("second maker offered a swap-out without an authorization commitment")
+        })?;
+        let htlc2 = SwapHtlc::new_swap_out(
             &hashlock_pubkey,
             &accept2.maker_timelock_pubkey,
             &payment_hash,
+            &auth_hashvalue2,
             out_locktime,
         );
 
@@ -991,6 +1197,7 @@ impl Taker {
                 privkey: timelock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
             },
         )?;
         self.save_pending_swap(
@@ -1003,6 +1210,7 @@ impl Taker {
                 privkey: hashlock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
             },
         )?;
 
@@ -1032,12 +1240,7 @@ impl Taker {
         if funded2.swap_id != swap_id {
             return Err(general("funding announced for a different swap"));
         }
-        self.read_wallet()?.wait_for_tx_confirmation(
-            &[funded2.outpoint.txid],
-            params.min_confirmations,
-            None,
-            None,
-        )?;
+        self.wait_for_confirmations(&[funded2.outpoint.txid], params.min_confirmations)?;
         let funding_tx = {
             use crate::wallet::blockchain::Blockchain;
             self.read_wallet()?
@@ -1067,17 +1270,59 @@ impl Taker {
             wallet.save_to_disk()?;
         }
 
+        // ---- Authorize hop 2 ----
+        // Hop 2's funding is confirmed and verified, so ask maker 2 to
+        // release the secret. A refusal means hop 2 unwinds through its own
+        // refund paths; hop 1 is unaffected because the preimage stays
+        // unpublished.
+        self.wait_for_authorization_depth(&funded2.outpoint.txid, params.min_confirmations)?;
+        self.reconnect_ln_maker(&mut conn2)?;
+        conn2.send(LightningTakerMessage::SwapOutAuthRequest(
+            LnSwapOutAuthRequest {
+                swap_id: swap_id.clone(),
+            },
+        ))?;
+        let auth_secret2 = match conn2.read_ln()? {
+            LightningMakerMessage::SwapOutAuthorized(auth) if auth.swap_id == swap_id => {
+                auth.auth_secret
+            }
+            LightningMakerMessage::Reject(reject) => {
+                return Err(general(format!(
+                    "second maker refused to authorize the claim: {}",
+                    reject.reason
+                )))
+            }
+            other => {
+                return Err(general(format!(
+                    "expected SwapOutAuthorized from the second maker, got {other}"
+                )))
+            }
+        };
+        if Hash160::hash(&auth_secret2) != auth_hashvalue2 {
+            return Err(general(
+                "second maker released a secret that does not match the hash its HTLC commits to",
+            ));
+        }
+        {
+            let mut wallet = self.write_wallet()?;
+            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(&out_key) {
+                record.auth_secret = Some(auth_secret2);
+            }
+            wallet.save_to_disk()?;
+        }
+
         // ---- Claim hop 2: publishes the preimage that unlocks hop 1 ----
         let destination = self
             .write_wallet()?
             .get_next_external_address(AddressType::P2WPKH)?
             .script_pubkey();
         let claim_tx = htlc2
-            .create_hashlock_spend(
+            .create_authorized_hashlock_spend(
                 funded2.outpoint,
                 output2.value,
                 &hashlock_privkey,
                 &preimage,
+                &auth_secret2,
                 destination,
             )
             .map_err(|e| general(format!("claim build: {e}")))?;
@@ -1111,6 +1356,34 @@ impl Taker {
         })
     }
 
+    /// Lists the Lightning swaps this taker still has records for, without
+    /// touching any of them.
+    ///
+    /// [`Self::recover_lightning_swaps`] is the other way to learn what is
+    /// outstanding, but it resolves what it finds — claiming, refunding or
+    /// forgetting each record — so it cannot answer "what is outstanding?"
+    /// without also changing the answer. This can.
+    pub fn list_lightning_swaps(&self) -> Result<Vec<LnSwapStatus>, TakerError> {
+        Ok(ln_swap_statuses(
+            &self.read_wallet()?.store.ln_pending_swaps,
+        ))
+    }
+
+    /// [`Taker::list_lightning_swaps`] read straight from the wallet file,
+    /// without starting a taker.
+    ///
+    /// Starting one runs coinswap recovery, which can broadcast claims and
+    /// refunds; a listing must not. The file is read without upgrading it,
+    /// so nothing is written either.
+    pub fn list_lightning_swaps_from_file(
+        path: &std::path::Path,
+        password: zeroize::Zeroizing<String>,
+    ) -> Result<Vec<LnSwapStatus>, TakerError> {
+        Ok(ln_swap_statuses(
+            &crate::wallet::Wallet::ln_pending_swaps_from_file(path, password)?,
+        ))
+    }
+
     /// Resolves persisted Lightning swap records: claims with the preimage
     /// where we hold it, refunds through the timelock otherwise. Returns a
     /// human-readable line per record describing what happened.
@@ -1135,35 +1408,72 @@ impl Taker {
                 }
             };
             let htlc = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime);
-            let destination = self
-                .write_wallet()?
-                .get_next_external_address(AddressType::P2WPKH)?
-                .script_pubkey();
-            let spend = if record.is_swap_in {
-                // Our money, refund branch (CSV-gated).
-                htlc.create_timelock_spend(outpoint, value, &record.privkey, destination)
+            // A swap-out whose claim branch needs the maker's secret, which
+            // the maker never released (it refused, or we crashed before the
+            // reply): no witness we can build satisfies it. Building the
+            // preimage-only claim anyway would hand `P` to the backend in a
+            // spend consensus rejects, on every recovery run, and a maker that
+            // learned `P` could settle our payment and still refund. So send
+            // nothing; the maker refunds, our payment fails back, and the
+            // check below forgets the record once that refund confirms.
+            let awaiting_authorization = !record.is_swap_in
+                && record.auth_secret.is_none()
+                && crate::protocol::contract::ln_swapout_claim_needs_auth(&record.redeemscript);
+            let broadcast = if awaiting_authorization {
+                None
             } else {
-                // Claim with our own preimage.
-                let preimage = Preimage(
-                    record
-                        .preimage
-                        .ok_or_else(|| general("swap-out record without preimage"))?,
-                );
-                htlc.create_hashlock_spend(outpoint, value, &record.privkey, &preimage, destination)
-            }
-            .map_err(|e| general(format!("recovery spend build: {e}")))?;
+                let destination = self
+                    .write_wallet()?
+                    .get_next_external_address(AddressType::P2WPKH)?
+                    .script_pubkey();
+                let spend = if record.is_swap_in {
+                    // Our money, refund branch (CSV-gated).
+                    htlc.create_timelock_spend(outpoint, value, &record.privkey, destination)
+                } else {
+                    // Claim with our own preimage.
+                    let preimage = Preimage(
+                        record
+                            .preimage
+                            .ok_or_else(|| general("swap-out record without preimage"))?,
+                    );
+                    // With a secret, the authorized claim. Without one, only
+                    // the older preimage-only script reaches here.
+                    match record.auth_secret {
+                        Some(auth_secret) => htlc.create_authorized_hashlock_spend(
+                            outpoint,
+                            value,
+                            &record.privkey,
+                            &preimage,
+                            &auth_secret,
+                            destination,
+                        ),
+                        None => htlc.create_hashlock_spend(
+                            outpoint,
+                            value,
+                            &record.privkey,
+                            &preimage,
+                            destination,
+                        ),
+                    }
+                }
+                .map_err(|e| general(format!("recovery spend build: {e}")))?;
 
-            // A record is the only copy of the key that reaches this HTLC, so
-            // it is dropped on one condition alone: the outpoint has a
-            // *confirmed* spend. Neither a successful broadcast nor an
-            // ambiguous backend error qualifies — a mempool spend can still
-            // be evicted or reorged out, and deleting on one strands the
-            // HTLC for good.
-            let broadcast = self.read_wallet()?.send_tx(&spend);
-            match &broadcast {
-                Ok(txid) => log::info!("{swap_id}: recovery spend broadcast in {txid}"),
-                Err(e) => log::debug!("{swap_id}: recovery spend not accepted: {e:?}"),
-            }
+                // A record is the only copy of the key that reaches this
+                // HTLC, so it is dropped on one condition alone: the outpoint
+                // has a *confirmed* spend. Neither a successful broadcast nor
+                // an ambiguous backend error qualifies — a mempool spend can
+                // still be evicted or reorged out, and deleting on one
+                // strands the HTLC for good.
+                #[cfg(feature = "integration-test")]
+                self.ln_recovery_submissions
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let broadcast = self.read_wallet()?.send_tx(&spend);
+                match &broadcast {
+                    Ok(txid) => log::info!("{swap_id}: recovery spend broadcast in {txid}"),
+                    Err(e) => log::debug!("{swap_id}: recovery spend not accepted: {e:?}"),
+                }
+                Some(broadcast)
+            };
 
             let script = htlc
                 .script_pubkey()
@@ -1178,19 +1488,23 @@ impl Taker {
                 Ok(true) => {
                     self.remove_pending_swap(&swap_id)?;
                     outcomes.push(match broadcast {
-                        Ok(txid) => format!("{swap_id}: recovered via {txid}"),
-                        Err(_) => format!("{swap_id}: already resolved on-chain"),
+                        Some(Ok(txid)) => format!("{swap_id}: recovered via {txid}"),
+                        _ => format!("{swap_id}: already resolved on-chain"),
                     });
                 }
                 Ok(false) => outcomes.push(match broadcast {
-                    Ok(txid) => {
+                    None => format!(
+                        "{swap_id}: maker never authorized the claim; waiting for its refund \
+                         and for our Lightning payment to fail back"
+                    ),
+                    Some(Ok(txid)) => {
                         format!("{swap_id}: recovery {txid} broadcast, awaiting confirmation")
                     }
-                    Err(e) if format!("{e:?}").contains("non-BIP68-final") => format!(
+                    Some(Err(e)) if format!("{e:?}").contains("non-BIP68-final") => format!(
                         "{swap_id}: refund not yet mature (locktime {}); retry later",
                         record.locktime
                     ),
-                    Err(e) => format!("{swap_id}: not yet recovered: {e:?}"),
+                    Some(Err(e)) => format!("{swap_id}: not yet recovered: {e:?}"),
                 }),
                 // The chain query itself failed, which says nothing about the
                 // outpoint. Keep the record and retry later.

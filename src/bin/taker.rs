@@ -269,6 +269,23 @@ enum Commands {
         min_confirmations: u32,
     },
 
+    /// List the Lightning swaps this wallet still has records for, without
+    /// resolving any of them. `ln-recover` is what acts on them.
+    ///
+    /// Reads the wallet file only: no chain sync and no recovery of any
+    /// kind, so it never broadcasts.
+    #[cfg(feature = "lightning")]
+    LnSwaps,
+    /// Resolve the Lightning swaps on record: claim where we hold the
+    /// preimage and the maker has authorized it, refund through the timelock
+    /// otherwise, and forget records with nothing on-chain behind them.
+    ///
+    /// `recover` does this too, alongside its full coinswap recovery. Like
+    /// every command that opens the wallet, this one first finishes any
+    /// coinswap recovery already pending at startup, which can broadcast;
+    /// beyond that it acts only on the Lightning records.
+    #[cfg(feature = "lightning")]
+    LnRecover,
     /// Swap Lightning balance for on-chain BTC via a maker (reverse submarine swap).
     #[cfg(feature = "lightning")]
     LnSwapOut {
@@ -376,6 +393,13 @@ impl Commands {
             Commands::LnSwapIn { .. }
             | Commands::LnSwapOut { .. }
             | Commands::LnSwapRouted { .. } => true,
+            // Reads the wallet's own records; talks to nobody.
+            #[cfg(feature = "lightning")]
+            Commands::LnSwaps => false,
+            // Recovery spends on-chain and talks to the backend, not to a
+            // maker over Tor.
+            #[cfg(feature = "lightning")]
+            Commands::LnRecover => false,
             Commands::ListUtxo
             | Commands::ListUtxoRegular
             | Commands::ListUtxoSwap
@@ -586,6 +610,41 @@ fn run() -> Result<(), TakerError> {
                 limit.map(|n| n as usize)
             )?
         );
+        return Ok(());
+    }
+    // Offline for the same reason, and more: starting a taker runs coinswap
+    // recovery, which can broadcast, and a listing must not change anything.
+    #[cfg(feature = "lightning")]
+    if let Commands::LnSwaps = &args.command {
+        let path = data_dir.join("wallets").join(&wallet_name);
+        if !path.exists() {
+            return Err(TakerError::General(format!("no wallet file at {path:?}")));
+        }
+        let password = match wallet_password {
+            Some(password) => password,
+            None => openswap::utill::prompt_password("Enter wallet passphrase: ".to_string())?,
+        };
+        let swaps = Taker::list_lightning_swaps_from_file(&path, password)?;
+        if swaps.is_empty() {
+            println!("No Lightning swaps on record");
+        }
+        for swap in swaps {
+            let funding = match (swap.funding_outpoint, swap.value_sat) {
+                (Some(outpoint), Some(value)) => format!("{outpoint} ({value} sats)"),
+                // No outpoint means nothing was committed on-chain, which is
+                // why recovery can drop such a record.
+                _ => "not funded".to_string(),
+            };
+            println!(
+                "{} {} locktime {} funding {} preimage {} authorized {}",
+                swap.swap_id,
+                swap.direction,
+                swap.locktime,
+                funding,
+                swap.holds_preimage,
+                swap.claim_authorized,
+            );
+        }
         return Ok(());
     }
     // Static settings live in the file (auto-created with defaults if missing).
@@ -1062,6 +1121,20 @@ fn run() -> Result<(), TakerError> {
             unreachable!()
         }
         Commands::ListSwaps { .. } => {
+            // Handled above before taker init
+            unreachable!()
+        }
+        #[cfg(feature = "lightning")]
+        Commands::LnRecover => {
+            // A failure must reach the exit status: scripts run this.
+            let outcomes = taker.recover_lightning_swaps()?;
+            if outcomes.is_empty() {
+                println!("No Lightning swaps to recover");
+            }
+            outcomes.iter().for_each(|outcome| println!("{outcome}"));
+        }
+        #[cfg(feature = "lightning")]
+        Commands::LnSwaps => {
             // Handled above before taker init
             unreachable!()
         }
