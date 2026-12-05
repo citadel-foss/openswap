@@ -3170,6 +3170,9 @@ mod side {
     /// TLS settings as `electrum_client` uses them: the web's root
     /// certificates, or, for an onion server, no certificate check.
     fn tls_config(validate_domain: bool) -> io::Result<rustls::ClientConfig> {
+        // ring is the provider this crate builds rustls with; rustls 0.23.48
+        // deprecates it only for lacking post-quantum key exchange.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
@@ -4764,6 +4767,7 @@ KOiigxkL6TvYwP19SOxz/UxxfMkGUpBfd/SGj8yBQfC9i2sTAVpsDL6A
             + 'static,
     ) -> String {
         use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
