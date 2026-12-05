@@ -653,9 +653,15 @@ drain_makerd() {
     print_info "Press Ctrl+C to stop waiting. makerd keeps draining on its own."
     # makerd saves the RPC port it really bound in its config file. The saved
     # settings can differ from it (a busy port, or `configure` after the start).
-    rpc_port=$(docker exec "$name" sed -n 's/^rpc_port *= *\([0-9]*\).*/\1/p' \
-        /home/openswap/.openswap/maker/config.toml 2>/dev/null | tail -n 1)
-    if ! docker exec "$name" maker-cli -p "127.0.0.1:${rpc_port:-$DEFAULT_MAKERD_RPC_PORT}" stop; then
+    if rpc_port=$("${docker_probe[@]}" exec "$name" sed -n 's/^rpc_port *= *\([0-9]*\).*/\1/p' \
+        /home/openswap/.openswap/maker/config.toml 2>/dev/null); then
+        rpc_port=${rpc_port##*$'\n'}
+    else
+        rpc_port=""
+    fi
+    # Allow the maker CLI's 20-second write and read budgets plus Docker startup.
+    if ! "$timeout_cmd" -s KILL 45 docker exec "$name" maker-cli \
+        -p "127.0.0.1:${rpc_port:-$DEFAULT_MAKERD_RPC_PORT}" stop; then
         print_warning "makerd did not accept a graceful stop. Stopping it at once."
         return 0
     fi
