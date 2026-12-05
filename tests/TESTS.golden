@@ -136,6 +136,7 @@ openswap maker::server::tests::compat_v023_taker_gets_readable_refusal_and_conne
 openswap maker::server::tests::established_connections_are_bounded
 openswap maker::server::tests::heartbeat_admission_rejects_throttles_and_promotes
 openswap maker::server::tests::heartbeat_socket_cannot_switch_swap_id
+openswap maker::server::tests::maker_hello_checks_features_while_wallet_is_write_locked
 openswap maker::server::tests::pending_connections_are_bounded
 openswap maker::server::tests::pending_deadline_stops_slow_reads
 openswap maker::server::tests::preimage_check_stops_on_an_unknown_answer
@@ -194,6 +195,7 @@ openswap security::tests::v2_container_is_refused_by_old_readers
 openswap security::tests::v2_container_refuses_unknown_versions_and_edited_headers
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
 openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_given_timeout
+openswap taker::api::tests::clearnet_connect_enforces_the_supplied_timeout
 openswap taker::api::tests::compat_hello_accepts_many_future_names_and_fields
 openswap taker::api::tests::compat_hello_keeps_recognized_names_bounded_by_registry
 openswap taker::api::tests::compat_hello_requires_exact_reconnect_pins_and_readable_reply

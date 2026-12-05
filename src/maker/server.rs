@@ -2314,6 +2314,33 @@ mod tests {
     }
 
     #[test]
+    fn maker_hello_checks_features_while_wallet_is_write_locked() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let required = "future-v1".to_string();
+        let maker = compat_test_maker(dir.path(), vec![required.clone()]);
+        let wallet = maker.wallet.write().unwrap();
+        for (features, accepted) in [(vec![], false), (vec![required], true)] {
+            let frame =
+                serde_cbor::to_vec(&TakerToMakerMessage::Hello(Hello { features })).unwrap();
+            let replies = compat_connection_replies(&maker, &[frame], true);
+            if accepted {
+                assert!(matches!(
+                    replies.as_slice(),
+                    [MakerToTakerMessage::Hello(_)]
+                ));
+            } else {
+                assert!(matches!(
+                    replies.as_slice(),
+                    [MakerToTakerMessage::Unsupported(refusal)]
+                        if refusal.reason.contains("future-v1")
+                ));
+            }
+        }
+        drop(wallet);
+        maker.watch_service.shutdown();
+    }
+
+    #[test]
     fn compat_maker_gate_requires_hello_before_heartbeat_and_handover() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let maker = compat_test_maker(dir.path(), vec![]);

@@ -2651,6 +2651,10 @@ impl MakerTrait for MakerServer {
             .ok_or(MakerError::General("No fidelity proof available"))
     }
 
+    fn required_hello_features(&self) -> Vec<String> {
+        self.config.require_features.clone()
+    }
+
     fn get_config(&self) -> MakerConfig {
         MakerConfig {
             base_fee: self.config.base_fee,

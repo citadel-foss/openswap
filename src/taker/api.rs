@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     convert::TryFrom,
     fs,
-    net::TcpStream,
+    net::{SocketAddr, TcpStream},
     path::PathBuf,
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread,
@@ -2976,6 +2976,17 @@ fn greet_maker(
     Ok((stream, features))
 }
 
+/// Dial a direct maker endpoint within the same TCP budget as Tor.
+fn connect_to_clearnet_maker(address: &str, timeout: Duration) -> Result<TcpStream, TakerError> {
+    // Clearnet endpoints use IP:port. Parsing also keeps DNS resolution
+    // outside the handover retry path.
+    let endpoint: SocketAddr = address.parse().map_err(|err| {
+        TakerError::General(format!("Invalid clearnet maker address {address}: {err}"))
+    })?;
+    TcpStream::connect_timeout(&endpoint, timeout)
+        .map_err(|err| TakerError::General(format!("Failed to connect to {address}: {err}")))
+}
+
 /// Connect to a maker directly or through Tor. Free of `Taker` so background
 /// threads can reconnect on their own.
 // The integration-test build connects directly and reads neither knob.
@@ -2991,14 +3002,11 @@ pub(crate) fn connect_to_maker(
         let timeout = Duration::from_secs(CONNECT_TIMEOUT_SECS);
 
         #[cfg(feature = "integration-test")]
-        let socket = TcpStream::connect(address)
-            .map_err(|e| TakerError::General(format!("Failed to connect to {}: {}", address, e)))?;
+        let socket = connect_to_clearnet_maker(address, timeout)?;
 
         #[cfg(not(feature = "integration-test"))]
         let socket = match connection_type {
-            ConnectionType::Clearnet => TcpStream::connect(address).map_err(|e| {
-                TakerError::General(format!("Failed to connect to {}: {}", address, e))
-            })?,
+            ConnectionType::Clearnet => connect_to_clearnet_maker(address, timeout)?,
             ConnectionType::Tor => {
                 use crate::protocol::common_messages::OPENSWAP_PORT;
 
@@ -4124,6 +4132,15 @@ pub enum TakerBehavior {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clearnet_connect_enforces_the_supplied_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        assert!(connect_to_clearnet_maker(&address, Duration::ZERO).is_err());
+        let stream = connect_to_clearnet_maker(&address, Duration::from_secs(1)).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+    }
+
     /// A maker that accepts the connection and never answers the Hello. The
     /// Hello reply is read with the Hello timeout the caller gave, not the
     /// long read timeout, so a stalled handover retry gives up in time.
