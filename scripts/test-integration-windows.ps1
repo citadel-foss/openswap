@@ -6,7 +6,6 @@ param(
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$zmqHeader = Join-Path $PSScriptRoot "zmq-windows-no-ipc.h"
 $bitcoinExe = Join-Path $repoRoot "bin\bitcoin-28.1\bin\bitcoind.exe"
 $bitcoinArchive = Join-Path $repoRoot "bin\bitcoin-28.1-win64.zip"
 
@@ -20,7 +19,6 @@ if ($Filter -and $FullSuite) {
 $envNames = @(
     "BITCOIND_TARBALL_FILE",
     "CARGO_NET_OFFLINE",
-    "CC_SHELL_ESCAPED_FLAGS",
     "CXXFLAGS",
     "ELECTRS_EXEC"
 )
@@ -54,11 +52,7 @@ try {
     # zeromq-src enables Windows IPC in its bundled libzmq build. This project
     # uses TCP endpoints only; undefining the IPC feature avoids a Windows poller
     # crash in libzmq 4.3.4.
-    # cc's default flag parser splits on spaces even inside quotes. Its shell
-    # parser keeps the header path together and single quotes preserve backslashes.
-    $escapedHeader = $zmqHeader.Replace("'", "'\''")
-    $env:CC_SHELL_ESCAPED_FLAGS = "true"
-    $env:CXXFLAGS = "/FI'$escapedHeader'"
+    $env:CXXFLAGS = "$env:CXXFLAGS /UZMQ_HAVE_IPC"
 
     Push-Location $repoRoot
     $pushedLocation = $true
