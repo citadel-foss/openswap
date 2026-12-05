@@ -103,6 +103,11 @@ pub struct Wallet {
     pub(crate) store_enc_material: KeyMaterial,
     /// Wallet-side set of outpoints excluded from coin selection.
     pub(crate) locked_utxos: HashSet<OutPoint>,
+    /// Outputs of spends a replacement took the place of. A backend can still
+    /// list one for a while, as Electrum does from a script answer it keeps
+    /// until the server's notification, so [`Self::update_utxo_cache`] keeps
+    /// each out of the wallet while a listing shows it unconfirmed.
+    pub(crate) retired_outputs: HashSet<OutPoint>,
     /// Shared for library wallets, exclusive for daemons, held for the
     /// wallet's lifetime. `None` only offline.
     pub(crate) _in_use: Option<WalletInUse>,
@@ -522,6 +527,7 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
+            retired_outputs: HashSet::new(),
             _in_use: Some(in_use),
         })
     }
@@ -649,6 +655,7 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
+            retired_outputs: HashSet::new(),
             _in_use: Some(in_use),
         };
         wallet.warn_if_seed_not_backed_up();
@@ -2568,6 +2575,54 @@ impl Wallet {
             .any(|locks| locks.outpoints.contains(outpoint))
     }
 
+    /// Holds `outpoint` under `key` unless a swap already holds it or it is
+    /// locked, so no swap can claim it until [`Self::release_swap_locks`]
+    /// drops `key`. For replacing the transaction that created `outpoint`.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn hold_for_replacement(&mut self, key: &str, outpoint: OutPoint) -> bool {
+        // A swap's funding sent from this output frees its reservation, but
+        // the swap still commits to that exact transaction and recovery sends
+        // it again, and an unconfirmed fidelity bond is sent again as signed
+        // too, so their parent must stay even once the node drops it.
+        let committed = self
+            .store
+            .outgoing_swapcoins
+            .values()
+            .filter_map(Self::own_funding)
+            .chain(
+                self.store
+                    .fidelity_bond
+                    .iter()
+                    .filter_map(|bond| bond.tx.as_ref()),
+            )
+            .any(|tx| {
+                tx.input
+                    .iter()
+                    .any(|input| input.previous_output == outpoint)
+            });
+        if self.locked_utxos.contains(&outpoint) || self.is_swap_reserved(&outpoint) || committed {
+            return false;
+        }
+        self.reserve_swap_locks(key, &[outpoint]);
+        true
+    }
+
+    /// Takes `outpoint`, the output of a spend a replacement took the place
+    /// of, out of the wallet while listings still show it unconfirmed.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn retire_output(&mut self, outpoint: OutPoint) {
+        self.store.utxo_cache.remove(&outpoint);
+        self.retired_outputs.insert(outpoint);
+    }
+
+    /// Test-only: drop `swap_key`'s reservation and persist it, as the end
+    /// of another swap would.
+    #[cfg(feature = "integration-test")]
+    pub fn release_swap_locks_for_test(&mut self, swap_key: &str) -> Result<(), WalletError> {
+        self.release_swap_locks(swap_key, None);
+        self.save_to_disk()
+    }
+
     /// Test-only: reserve `outpoints` for `swap_key` and persist it, as
     /// another swap's claim would be.
     #[cfg(feature = "integration-test")]
@@ -3169,10 +3224,27 @@ impl Wallet {
             })
             .collect();
 
+        // A retired output stays out while a listing shows it unconfirmed, as
+        // one read before the replacement does. Listed as confirmed, the
+        // replaced spend was mined after all and the output is live; gone from
+        // the listing, nothing is left to keep out. Either way it is forgotten.
+        let unconfirmed: std::collections::HashSet<OutPoint> = utxos
+            .iter()
+            .filter(|utxo| utxo.confirmations == 0)
+            .map(|utxo| OutPoint {
+                txid: utxo.txid,
+                vout: utxo.vout,
+            })
+            .collect();
+        self.retired_outputs
+            .retain(|outpoint| unconfirmed.contains(outpoint));
+
         // Identify UTXOs to be removed (present in store but missing in utxos parameter passed)
         let mut to_remove = Vec::new();
         for existing_outpoint in self.store.utxo_cache.keys().cloned().collect::<Vec<_>>() {
-            if !existing_outpoints.contains(&existing_outpoint) {
+            if !existing_outpoints.contains(&existing_outpoint)
+                || self.retired_outputs.contains(&existing_outpoint)
+            {
                 to_remove.push(existing_outpoint);
             }
         }
@@ -3190,6 +3262,9 @@ impl Wallet {
                 txid: utxo.txid,
                 vout: utxo.vout,
             };
+            if self.retired_outputs.contains(&outpoint) {
+                continue;
+            }
 
             if let Some((cached_utxo, _)) = self.store.utxo_cache.get_mut(&outpoint) {
                 let mut utxo = utxo;
@@ -4796,6 +4871,17 @@ impl Wallet {
         Ok(())
     }
 
+    /// One sync attempt, then a save, with no retry: a caller holding the
+    /// wallet's lock waits on one round of backend reads at most.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn sync_once_and_save(
+        &mut self,
+        shutdown: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), WalletError> {
+        self.sync(shutdown)?;
+        self.save_to_disk()
+    }
+
     /// Get all utxos tracked by the backend.
     ///
     /// Returns the full unspent set; coin locking is applied wallet-side at
@@ -5206,6 +5292,116 @@ mod utxo_corroboration_tests {
         assert_eq!(cached.script_pub_key, script);
         assert_eq!(cached.confirmations, 6);
     }
+
+    /// The output of a replaced spend stays out of the wallet while a listing
+    /// shows it unconfirmed, as one read before the replacement does. Listed
+    /// as confirmed, the replaced spend was mined after all and it comes back;
+    /// dropped from listings, it is forgotten.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn a_retired_output_stays_out_while_listed_unconfirmed() {
+        let dir = tempdir().unwrap();
+        let mut wallet = super::test_support::test_wallet(&dir.path().join("retire-test-wallet"));
+        let secp = Secp256k1::new();
+        let fingerprint = wallet
+            .with_account_key(AddressType::P2WPKH, |account| {
+                Ok(account.fingerprint(&secp).to_string())
+            })
+            .unwrap();
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        let amount = Amount::from_sat(40_000);
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut {
+                value: amount,
+                script_pubkey: script.clone(),
+            }],
+        };
+        let mut listed = entry_for(&tx, 0, script, amount);
+        listed.descriptor = Some(format!("wpkh([{fingerprint}/0/0])"));
+        listed.confirmations = 0;
+        let output = OutPoint::new(listed.txid, listed.vout);
+        wallet.update_utxo_cache(vec![listed.clone()]).unwrap();
+        assert!(
+            wallet.store.utxo_cache.contains_key(&output),
+            "the listing must read the coin in as the wallet's"
+        );
+
+        wallet.retire_output(output);
+        wallet.update_utxo_cache(vec![listed.clone()]).unwrap();
+        assert!(
+            !wallet.store.utxo_cache.contains_key(&output),
+            "a listing from before the replacement brought the output back"
+        );
+
+        let mut mined = listed;
+        mined.confirmations = 1;
+        wallet.update_utxo_cache(vec![mined]).unwrap();
+        assert!(
+            wallet.store.utxo_cache.contains_key(&output),
+            "a confirmed output stayed out"
+        );
+        assert!(wallet.retired_outputs.is_empty());
+
+        wallet.retire_output(output);
+        wallet.update_utxo_cache(Vec::new()).unwrap();
+        assert!(wallet.retired_outputs.is_empty());
+    }
+
+    /// The output of a replaced spend leaves the wallet even while another
+    /// swap holds it, as when the watchdog sends a sweep other than the
+    /// recorded one: released under a key that never held it, and retired,
+    /// it stays out of a listing from before the replacement, and the swap
+    /// keeps its reservation.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn a_displaced_output_leaves_while_another_swap_keeps_its_hold() {
+        let dir = tempdir().unwrap();
+        let mut wallet = super::test_support::test_wallet(&dir.path().join("displace-test-wallet"));
+        let secp = Secp256k1::new();
+        let fingerprint = wallet
+            .with_account_key(AddressType::P2WPKH, |account| {
+                Ok(account.fingerprint(&secp).to_string())
+            })
+            .unwrap();
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        let amount = Amount::from_sat(40_000);
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut {
+                value: amount,
+                script_pubkey: script.clone(),
+            }],
+        };
+        let mut listed = entry_for(&tx, 0, script, amount);
+        listed.descriptor = Some(format!("wpkh([{fingerprint}/0/0])"));
+        listed.confirmations = 0;
+        let output = OutPoint::new(listed.txid, listed.vout);
+        wallet.update_utxo_cache(vec![listed.clone()]).unwrap();
+        wallet.reserve_swap_locks("a-coinswap", &[output]);
+        assert!(
+            !wallet.hold_for_replacement("ln-replace:swap", output),
+            "a swap holds the output"
+        );
+
+        // What the watchdog's release does once the replacement was accepted.
+        wallet.release_swap_locks("ln-replace:swap", Some(&[output]));
+        wallet.retire_output(output);
+        wallet.release_swap_locks("ln-replace:swap", None);
+        wallet.update_utxo_cache(vec![listed]).unwrap();
+        assert!(
+            !wallet.store.utxo_cache.contains_key(&output),
+            "a listing from before the replacement brought the output back"
+        );
+        assert!(
+            wallet.is_swap_reserved(&output),
+            "the other swap lost its reservation"
+        );
+    }
 }
 
 /// Fixtures shared by unit tests that never reach the backend.
@@ -5247,6 +5443,7 @@ pub(crate) mod test_support {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            retired_outputs: HashSet::new(),
             _in_use: None,
         }
     }
@@ -5306,6 +5503,135 @@ mod swap_reservation_tests {
 
     fn outpoint(n: u8) -> OutPoint {
         OutPoint::new(Txid::from_slice(&[n; 32]).unwrap(), 0)
+    }
+
+    /// A Legacy swap's funding sent from an output keeps that output's
+    /// parent from being replaced, even though no reservation is left.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn an_output_a_swaps_funding_spends_is_not_held() {
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet.cbor"));
+        let sweep_output = outpoint(6);
+        let spending = |previous_output| Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output,
+                ..Default::default()
+            }],
+            output: vec![],
+        };
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[1; 32]).unwrap();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let pubkey =
+            bitcoin::PublicKey::new(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &key));
+        let mut coin = crate::wallet::swapcoin::OutgoingSwapCoin::new_legacy(
+            key,
+            pubkey,
+            spending(outpoint(7)),
+            ScriptBuf::new(),
+            key,
+            Amount::from_sat(40_000),
+            1,
+        );
+        coin.funding_tx = Some(spending(sweep_output));
+
+        assert!(wallet.hold_for_replacement("ln-replace:a", sweep_output));
+        wallet.release_swap_locks("ln-replace:a", None);
+        wallet.add_outgoing_swapcoin(&coin);
+        assert!(!wallet.hold_for_replacement("ln-replace:a", sweep_output));
+    }
+
+    /// An unconfirmed fidelity bond is sent again as signed, so the parent of
+    /// an output it spends is kept until the bond confirms.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn an_output_a_pending_fidelity_bond_spends_is_not_held() {
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet.cbor"));
+        let sweep_output = outpoint(8);
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[1; 32]).unwrap();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        wallet
+            .store
+            .fidelity_bond
+            .push(crate::wallet::FidelityBond {
+                outpoint: outpoint(9),
+                amount: Amount::from_sat(40_000),
+                lock_time: bitcoin::absolute::LockTime::from_height(800_000).unwrap(),
+                pubkey: bitcoin::PublicKey::new(bitcoin::secp256k1::PublicKey::from_secret_key(
+                    &secp, &key,
+                )),
+                conf_height: None,
+                is_spent: false,
+                bond_index: 0,
+                tx: Some(Transaction {
+                    version: bitcoin::transaction::Version::TWO,
+                    lock_time: bitcoin::absolute::LockTime::ZERO,
+                    input: vec![bitcoin::TxIn {
+                        previous_output: sweep_output,
+                        ..Default::default()
+                    }],
+                    output: vec![],
+                }),
+                extra: Default::default(),
+            });
+        assert!(!wallet.hold_for_replacement("ln-replace:a", sweep_output));
+
+        // Confirmed, the bond is not sent again.
+        wallet.store.fidelity_bond[0].tx = None;
+        assert!(wallet.hold_for_replacement("ln-replace:a", sweep_output));
+    }
+
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn a_replaced_output_leaves_the_wallet_with_its_hold() {
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet.cbor"));
+        let sweep_output = outpoint(5);
+        let amount = Amount::from_sat(40_000);
+        wallet.store.utxo_cache.insert(
+            sweep_output,
+            (
+                ListUnspentResultEntry {
+                    txid: sweep_output.txid,
+                    vout: sweep_output.vout,
+                    address: None,
+                    label: None,
+                    redeem_script: None,
+                    witness_script: None,
+                    script_pub_key: ScriptBuf::from_bytes(vec![0x51]),
+                    amount,
+                    confirmations: 0,
+                    spendable: true,
+                    solvable: true,
+                    descriptor: None,
+                    safe: true,
+                },
+                UTXOSpendInfo::SeedCoin {
+                    path: "m/0/0".into(),
+                    input_value: amount,
+                    address_type: AddressType::P2WPKH,
+                },
+            ),
+        );
+
+        assert!(wallet.hold_for_replacement("ln-replace:s", sweep_output));
+        assert!(
+            !wallet.claim_swap_inputs("swap-a", &[sweep_output]),
+            "held while its spend is replaced"
+        );
+
+        // The replacement was accepted, so the output is gone for good: it
+        // leaves the cache as the hold goes, whatever the next sync reads.
+        wallet.release_swap_locks("ln-replace:s", Some(&[sweep_output]));
+        assert!(!wallet.store.swap_locks.contains_key("ln-replace:s"));
+        assert!(!wallet.store.utxo_cache.contains_key(&sweep_output));
+        assert!(
+            !wallet.claim_swap_inputs("swap-a", &[sweep_output]),
+            "a swap cannot fund from a replaced output"
+        );
     }
 
     #[test]
@@ -5623,6 +5949,7 @@ mod restore_history_probe_tests {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            retired_outputs: HashSet::new(),
             _in_use: None,
         }
     }
@@ -6818,6 +7145,7 @@ mod timelock_reconcile_tests {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            retired_outputs: HashSet::new(),
             _in_use: None,
         }
     }

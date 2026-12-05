@@ -1054,6 +1054,9 @@ impl MakerServer {
         // Misconfiguration (no txindex, dead ZMQ) must fail here, not mid-swap.
         if let AnyBlockchain::CoreRPC(core) = &blockchain {
             core.check_node_requirements().map_err(MakerError::Wallet)?;
+            #[cfg(feature = "lightning")]
+            core.require_v24_for_lightning(config.ldk_server_url.is_some())
+                .map_err(MakerError::Wallet)?;
         }
         // Take the passphrase out of the config: the wallet keeps the derived
         // key material, so the cleartext passphrase must not linger in the
@@ -4115,6 +4118,110 @@ impl MakerTrait for MakerServer {
             .tx_block_height(txid)
             .map_err(MakerError::Wallet)?;
         Ok(height.map(|h| h as u32))
+    }
+
+    #[cfg(feature = "lightning")]
+    fn htlc_spend_feerate(&self) -> f64 {
+        match lock_debug!(self.wallet.read()) {
+            Ok(wallet) => crate::lightning::swap::htlc_spend_feerate(&wallet.blockchain),
+            Err(_) => {
+                log::warn!("lightning: wallet lock failed; spending the HTLC at the floor rate");
+                crate::lightning::swap::SPEND_FEE_RATE_FLOOR
+            }
+        }
+    }
+
+    #[cfg(feature = "lightning")]
+    fn htlc_replacement_increment(&self) -> f64 {
+        match lock_debug!(self.wallet.read()) {
+            Ok(wallet) => wallet.blockchain.replacement_increment_rate(),
+            Err(_) => crate::utill::MIN_RELAY_FEE_RATE,
+        }
+    }
+
+    #[cfg(feature = "lightning")]
+    fn htlc_pending_spend(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+        script: &bitcoin::ScriptBuf,
+    ) -> Result<Option<Transaction>, MakerError> {
+        #[cfg(feature = "integration-test")]
+        if crate::maker::lightning_handlers::FAIL_PENDING_SPEND_LOOKUP
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(MakerError::General("Test: pending spend lookup failed"));
+        }
+        let wallet = lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        crate::lightning::swap::pending_htlc_spend(&wallet.blockchain, outpoint, script.as_script())
+            .map_err(MakerError::Wallet)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn mempool_package_fee(
+        &self,
+        txid: &bitcoin::Txid,
+    ) -> Result<Option<crate::lightning::swap::SpendFees>, MakerError> {
+        #[cfg(feature = "integration-test")]
+        if crate::maker::lightning_handlers::FAIL_REFUND_FAMILY_LOOKUP
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(MakerError::General("Test: refund family lookup failed"));
+        }
+        crate::lightning::swap::pending_spend_fees(&self.wallet, txid).map_err(MakerError::Wallet)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn read_refund_input(&self, txid: &bitcoin::Txid) -> Option<Transaction> {
+        let reads = crate::lightning::swap::reads_refund_inputs(
+            &lock_debug!(self.wallet.read()).ok()?.blockchain,
+        );
+        reads.then(|| self.get_raw_transaction(txid).ok()).flatten()
+    }
+
+    #[cfg(feature = "lightning")]
+    fn hold_for_replacement(
+        &self,
+        key: &str,
+        outpoint: &bitcoin::OutPoint,
+    ) -> Result<bool, MakerError> {
+        Ok(lock_debug!(self.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .hold_for_replacement(key, *outpoint))
+    }
+
+    #[cfg(feature = "lightning")]
+    fn sync_wallet_once(&self) -> Result<(), MakerError> {
+        lock_debug!(self.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .sync_once_and_save(&self.shutdown)
+            .map_err(MakerError::Wallet)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn release_replacement_hold(&self, key: &str, replaced: &[bitcoin::OutPoint], retire: bool) {
+        if let Ok(mut wallet) = lock_debug!(self.wallet.write()) {
+            if !replaced.is_empty() {
+                wallet.release_swap_locks(key, Some(replaced));
+                if retire {
+                    for outpoint in replaced {
+                        wallet.retire_output(*outpoint);
+                    }
+                }
+            }
+            wallet.release_swap_locks(key, None);
+        }
+    }
+
+    #[cfg(feature = "lightning")]
+    fn is_output_unspent(&self, outpoint: &bitcoin::OutPoint) -> Result<bool, MakerError> {
+        use crate::wallet::Blockchain;
+        Ok(lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .blockchain
+            .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))
+            .map_err(MakerError::Wallet)?
+            .is_some())
     }
 
     #[cfg(feature = "lightning")]

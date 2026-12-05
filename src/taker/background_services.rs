@@ -823,6 +823,7 @@ mod tests {
                 privkey: key,
                 outpoint: None,
                 value: None,
+                claim_sent: false,
             },
         );
         wallet.store.ln_maker_swaps.insert(
@@ -840,6 +841,9 @@ mod tests {
                 invoice: "pending".into(),
                 preimage: None,
                 refund_txid: None,
+                refund_feerate: None,
+                earlier_refund_txids: Vec::new(),
+                sweep_feerate: None,
                 accepted_height: None,
                 payout_script: None,
                 funding_outpoint: None,
