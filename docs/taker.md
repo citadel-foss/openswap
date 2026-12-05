@@ -127,7 +127,7 @@ If you build the taker with `--features lightning`, it also has the `ln-swap-in`
 
 ### Key Points About Command Arguments
 
-- The wallet passphrase creates and opens the wallet file, which is always encrypted (see [wallet security](./wallet-security.md)). Give it with `--password-file <FILE>` (one trailing newline is dropped) or with `-p`/`--PASSWORD`, never both. Prefer the file: other users on the machine can see `-p` in the process list. One of the two is **required** every time a command opens the wallet; the passphrase is never saved. `restore` instead asks for the new wallet's passphrase at a prompt. `show-seed` and `attach-seed` refuse both options and ask only at a hidden prompt.
+- The wallet passphrase creates and opens the encrypted wallet file. Use either `--password-file <FILE>` (one trailing newline is dropped) or `-p`/`--PASSWORD`. Prefer the file because other users can see `-p` in the process list. Most commands that open a wallet require one of these flags. `backup` and `list-swaps` prompt for the passphrase if you omit both flags. `restore` prompts for the new wallet's passphrase. `show-seed` and `attach-seed` refuse both flags and ask at a hidden prompt. See [wallet security](./wallet-security.md).
 
 - The `-r` or `--ADDRESS:PORT` option specifies the Bitcoin Core RPC address and port. By default, this is set to `127.0.0.1:38332`.
 
@@ -150,7 +150,7 @@ If you build the taker with `--features lightning`, it also has the `ln-swap-in`
   $ ./taker -r 127.0.0.1:38332 -a myuser:mypass --password-file ./wallet.pass <SUBCOMMAND>
 ```
 
-> **Note:** Every `taker` command opens the encrypted wallet, so each invocation needs `--password-file` or `-p` (except `restore`, which prompts for the new wallet's passphrase, and `show-seed` and `attach-seed`, which prompt for the current one). The tutorial's bare `taker <SUBCOMMAND>` examples assume one is supplied.
+> **Note:** The tutorial's bare `taker <SUBCOMMAND>` examples assume `--password-file` or `-p` for commands that require it. `backup` and `list-swaps` prompt if you omit both flags. `restore` asks for the new wallet's passphrase. `show-seed` and `attach-seed` ask for the current one at a hidden prompt.
 
 > **Note:** Only the market commands need the Tor control port: `fetch-offers`, `list-offers`, `poll-maker`, `remove-maker`, `open-swap` and the `ln-swap-*` commands. Wallet commands such as `get-new-address`, `get-balances`, `send-to-address`, `recover` and `backup` need only the blockchain backend. With `--electrum-tor`, that backend uses the Tor SOCKS proxy, so Tor must run for these commands too.
 
@@ -532,13 +532,15 @@ A contract can stay locked on purpose. Once your node receives its coins from a 
 
 ### Backing Up the Wallet
 
-To back up the selected wallet (use `-w` to pick a non-default wallet), run:
+To back up an existing wallet, run:
 
 ```bash
 $ taker backup
 ```
 
-The backup is created in the current working directory as `<wallet_name>-backup.json`. Backups contain the master key and are always encrypted. The command asks for two passphrases at hidden prompts. First it asks for your current wallet passphrase, even though the wallet is already unlocked: that fresh entry authorizes putting the seed phrase into the backup. Then it asks for a backup passphrase, which encrypts only the backup file.
+Use `-w` to select another wallet. If the wallet file is missing, the command exits with an error.
+
+The backup is created in the current working directory as `<wallet_name>-backup.json`. Backups contain the master key and are always encrypted. If you omit `--password-file` and `-p`, the command asks for the wallet passphrase to open the wallet. It then asks for the current wallet passphrase to authorize the export, followed by a separate passphrase to encrypt the backup file. All prompts hide your input.
 
 Backup and restore both need your Bitcoin Core or Electrum backend running and reachable. They stop with an error if it is not.
 
