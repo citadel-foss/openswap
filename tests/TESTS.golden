@@ -193,6 +193,7 @@ openswap security::tests::sealed_secret_needs_the_password_on_every_open
 openswap security::tests::v2_container_is_refused_by_old_readers
 openswap security::tests::v2_container_refuses_unknown_versions_and_edited_headers
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
+openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_given_timeout
 openswap taker::api::tests::compat_hello_accepts_many_future_names_and_fields
 openswap taker::api::tests::compat_hello_keeps_recognized_names_bounded_by_registry
 openswap taker::api::tests::compat_hello_requires_exact_reconnect_pins_and_readable_reply
@@ -202,9 +203,11 @@ openswap taker::api::tests::compat_taker_cli_merge_refuses_bad_requirements_befo
 openswap taker::api::tests::compat_taker_cli_merge_skips_unchanged_values
 openswap taker::api::tests::compat_taker_requirements_survive_cli_merge_and_bind_pins
 openswap taker::api::tests::compat_v023_maker_hello_cannot_repin_a_new_taker
+openswap taker::api::tests::handover_hello_deadline_includes_a_partial_reply
 openswap taker::api::tests::hello_sent_slowly_fails_within_the_assembly_limit
 openswap taker::api::tests::init_taker_config_persists_lightning_settings
 openswap taker::api::tests::taker_config_debug_hides_wallet_password
+openswap taker::api::tests::the_read_timeout_applies_after_the_hello
 openswap taker::background_services::tests::abort_flag_clears_once_the_watcher_answers
 openswap taker::background_services::tests::compat_handover_save_failure_keeps_the_live_slot
 openswap taker::background_services::tests::compat_recovery_scope_excludes_live_coins_until_durable_handover
@@ -959,6 +962,7 @@ openswap::integration rejection::replay::maker_rejects_replayed_taproot_contract
 openswap::integration rejection::replay::maker_rejects_replayed_taproot_contract_data_electrum
 openswap::integration rejection::replay::maker_rejects_replayed_taproot_contract_data_in_flight
 openswap::integration rejection::replay::maker_rejects_replayed_taproot_contract_data_in_flight_electrum
+openswap::integration restart::drain_on_stop::drain_answers_a_taker_whose_handover_read_stalled
 openswap::integration restart::drain_on_stop::drain_does_not_wait_for_a_swap_that_went_into_recovery
 openswap::integration restart::drain_on_stop::drain_during_admission_rejects_the_swap_and_leaves_no_state
 openswap::integration restart::drain_on_stop::drain_gives_up_on_a_swap_held_open_without_funding
