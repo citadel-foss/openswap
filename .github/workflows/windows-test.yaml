@@ -127,7 +127,7 @@ jobs:
           OPENSWAP_TEST_LOG: info
           # libzmq 4.3.4's Windows IPC transport can crash in its poller even
           # though OpenSwap only uses TCP endpoints. Disable IPC for this build.
-          CXXFLAGS: /FI${{ github.workspace }}\scripts\zmq-windows-no-ipc.h
+          CXXFLAGS: /UZMQ_HAVE_IPC
         run: |
           set -euo pipefail
           cargo test --features integration-test --test integration \
