@@ -103,6 +103,8 @@ pub struct Wallet {
     pub(crate) store_enc_material: KeyMaterial,
     /// Wallet-side set of outpoints excluded from coin selection.
     pub(crate) locked_utxos: HashSet<OutPoint>,
+    /// The wallet loaded a persisted coin cache that a sweep must refresh.
+    pub(super) sweep_needs_sync: bool,
     /// Shared for library wallets, exclusive for daemons, held for the
     /// wallet's lifetime. `None` only offline.
     pub(crate) _in_use: Option<WalletInUse>,
@@ -175,6 +177,9 @@ impl KeychainKind {
         }
     }
 }
+
+/// Coins with the info needed to spend them.
+pub(crate) type CoinPool = Vec<(ListUnspentResultEntry, UTXOSpendInfo)>;
 
 /// Enum representing additional data needed to spend a UTXO, in addition to `ListUnspentResultEntry`.
 // data needed to find information  in addition to ListUnspentResultEntry
@@ -522,6 +527,7 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
+            sweep_needs_sync: false,
             _in_use: Some(in_use),
         })
     }
@@ -649,6 +655,7 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
+            sweep_needs_sync: true,
             _in_use: Some(in_use),
         };
         wallet.warn_if_seed_not_backed_up();
@@ -3155,6 +3162,93 @@ impl Wallet {
         })
     }
 
+    /// Find a sweep destination within the wallet's locally known HD window.
+    /// Use the same child derivation as the watch set, without a backend call.
+    pub(super) fn sweep_output_path(
+        &self,
+        script: &Script,
+    ) -> Result<Option<(AddressType, KeychainKind, u32)>, WalletError> {
+        let address_type = match (script.is_p2tr(), script.is_p2wpkh()) {
+            (true, _) => AddressType::P2TR,
+            (_, true) => AddressType::P2WPKH,
+            _ => return Ok(None),
+        };
+        let secp = crate::utill::global_secp();
+        let account =
+            self.with_account_key(address_type, |account| Ok(Xpub::from_priv(secp, account)))?;
+        let gap = self
+            .store
+            .pending_restore
+            .as_ref()
+            .map_or(ADDRESS_IMPORT_COUNT, |restore| restore.address_gap);
+        for (keychain, next) in [
+            (KeychainKind::External, self.store.external_index),
+            (KeychainKind::Internal, self.store.internal_index),
+        ] {
+            let end = next.saturating_add(gap).min(MAX_WATCH_WINDOW + 1);
+            for index in (0..end).rev() {
+                if derive_child_script(&account, address_type, keychain, index)?.as_script()
+                    == script
+                {
+                    return Ok(Some((address_type, keychain, index)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Cache a locally derived HD output after its sweep was broadcast.
+    pub(super) fn cache_sweep_output(
+        &mut self,
+        txid: Txid,
+        address: Address,
+        amount: Amount,
+        (address_type, keychain, index): (AddressType, KeychainKind, u32),
+    ) {
+        let next = match keychain {
+            KeychainKind::External => &mut self.store.external_index,
+            KeychainKind::Internal => &mut self.store.internal_index,
+        };
+        *next = (*next).max(index + 1);
+        let script_pub_key = address.script_pubkey();
+        let path = format!("m/{}/{index}", keychain.index_num());
+        let spend_info = if self
+            .store
+            .swept_incoming_swapcoins
+            .contains(&script_pub_key)
+        {
+            UTXOSpendInfo::SweptCoin {
+                path,
+                input_value: amount,
+                address_type,
+            }
+        } else {
+            UTXOSpendInfo::SeedCoin {
+                path,
+                input_value: amount,
+                address_type,
+            }
+        };
+        let utxo = ListUnspentResultEntry {
+            txid,
+            vout: 0,
+            address: Some(address.into_unchecked()),
+            label: None,
+            redeem_script: None,
+            witness_script: None,
+            script_pub_key,
+            amount,
+            confirmations: 0,
+            spendable: true,
+            solvable: true,
+            descriptor: None,
+            safe: true,
+        };
+        self.store
+            .utxo_cache
+            .insert(OutPoint::new(txid, 0), (utxo, spend_info));
+    }
+
     /// Refreshes the UTXO cache by adding only new UTXOs while preserving existing ones.
     pub(crate) fn update_utxo_cache(
         &mut self,
@@ -3456,6 +3550,29 @@ impl Wallet {
         Ok(())
     }
 
+    /// The coins a direct spend may use, as `(regular, swap)` pools: seed coins
+    /// and swept swap coins. Locked coins, coins a swap has reserved and
+    /// `excluded` ones are left out. The pools stay apart so a spend never links
+    /// a swap's coins to the rest of the wallet.
+    pub(crate) fn spendable_pools(&self, excluded: &HashSet<OutPoint>) -> (CoinPool, CoinPool) {
+        let locked_utxos = self.list_lock_unspent();
+        let filter_locked = |utxos: CoinPool| {
+            utxos
+                .into_iter()
+                .filter(|(utxo, _)| {
+                    let outpoint = OutPoint::new(utxo.txid, utxo.vout);
+                    !locked_utxos.contains(&outpoint)
+                        && !excluded.contains(&outpoint)
+                        && !self.is_swap_reserved(&outpoint)
+                })
+                .collect::<Vec<_>>()
+        };
+        (
+            filter_locked(self.list_descriptor_utxo_spend_info()),
+            filter_locked(self.list_swept_incoming_swap_utxos()),
+        )
+    }
+
     /// Performs coin selection to choose UTXOs that sum to a target amount.
     ///
     /// Uses the rust-coinselect library to implement Bitcoin Core's coin selection algorithm.
@@ -3524,24 +3641,10 @@ impl Wallet {
         let change_output_weight = (Amount::SIZE as u64 + 1 + 34u64) * 4;
 
         // 1. Drop locked, swap-reserved, and explicitly excluded UTXOs.
-        let locked_utxos = self.list_lock_unspent();
+        // 2. Segregate spendable UTXOs into two pools: regular and swap.
         let excluded: std::collections::HashSet<OutPoint> =
             excluded_outpoints.unwrap_or_default().into_iter().collect();
-        let filter_locked = |utxos: Vec<(ListUnspentResultEntry, UTXOSpendInfo)>| {
-            utxos
-                .into_iter()
-                .filter(|(utxo, _)| {
-                    let outpoint = OutPoint::new(utxo.txid, utxo.vout);
-                    !locked_utxos.contains(&outpoint)
-                        && !excluded.contains(&outpoint)
-                        && !self.is_swap_reserved(&outpoint)
-                })
-                .collect::<Vec<_>>()
-        };
-
-        // 2. Segregate spendable UTXOs into two pools: regular and swap.
-        let available_regular_utxos = filter_locked(self.list_descriptor_utxo_spend_info());
-        let available_swap_utxos = filter_locked(self.list_swept_incoming_swap_utxos());
+        let (available_regular_utxos, available_swap_utxos) = self.spendable_pools(&excluded);
 
         // Assert that no non-spendable UTXOs are included after filtering
         debug_assert!(
@@ -4796,6 +4899,15 @@ impl Wallet {
         Ok(())
     }
 
+    /// A prior sweep may have broadcast but failed to save its spent-input
+    /// removal. Refresh a reopened wallet before trusting its cached coins.
+    pub(super) fn sync_before_sweep(&mut self) -> Result<(), WalletError> {
+        if self.sweep_needs_sync {
+            self.sync(&crate::utill::NO_SHUTDOWN)?;
+        }
+        Ok(())
+    }
+
     /// Get all utxos tracked by the backend.
     ///
     /// Returns the full unspent set; coin locking is applied wallet-side at
@@ -5002,7 +5114,9 @@ impl Wallet {
         Self::check_shutdown(shutdown)?;
         let max_internal_index = self.find_hd_next_index(KeychainKind::Internal)?;
         self.store.internal_index = max_internal_index.max(self.store.internal_index);
-        self.refresh_offer_maxsize_cache()
+        self.refresh_offer_maxsize_cache()?;
+        self.sweep_needs_sync = false;
+        Ok(())
     }
 
     /// Retry sync until it succeeds; handles transient backend errors.
@@ -5247,6 +5361,7 @@ pub(crate) mod test_support {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            sweep_needs_sync: false,
             _in_use: None,
         }
     }
@@ -5402,6 +5517,104 @@ mod swap_reservation_tests {
             "a refused claim reserves nothing"
         );
         assert!(!wallet.store.swap_locks.contains_key("swap-b"));
+    }
+}
+
+#[cfg(test)]
+mod spendable_pool_tests {
+    use super::{test_support::test_wallet, *};
+    use bitcoin::hashes::Hash;
+    use bitcoind::tempfile::tempdir;
+
+    fn outpoint(n: u8) -> OutPoint {
+        OutPoint::new(Txid::from_slice(&[n; 32]).unwrap(), 0)
+    }
+
+    fn add(wallet: &mut Wallet, n: u8, spend_info: UTXOSpendInfo) {
+        let coin = outpoint(n);
+        wallet.store.utxo_cache.insert(
+            coin,
+            (
+                ListUnspentResultEntry {
+                    txid: coin.txid,
+                    vout: coin.vout,
+                    address: None,
+                    label: None,
+                    redeem_script: None,
+                    witness_script: None,
+                    script_pub_key: ScriptBuf::from_bytes(vec![0x51]),
+                    amount: Amount::from_sat(10_000),
+                    confirmations: 1,
+                    spendable: true,
+                    solvable: true,
+                    descriptor: None,
+                    safe: true,
+                },
+                spend_info,
+            ),
+        );
+    }
+
+    fn seed() -> UTXOSpendInfo {
+        UTXOSpendInfo::SeedCoin {
+            path: "m/0/0".into(),
+            input_value: Amount::from_sat(10_000),
+            address_type: AddressType::P2TR,
+        }
+    }
+
+    fn swept() -> UTXOSpendInfo {
+        UTXOSpendInfo::SweptCoin {
+            path: "m/0/1".into(),
+            input_value: Amount::from_sat(10_000),
+            address_type: AddressType::P2TR,
+        }
+    }
+
+    fn outpoints(pool: &[(ListUnspentResultEntry, UTXOSpendInfo)]) -> HashSet<OutPoint> {
+        pool.iter()
+            .map(|(utxo, _)| OutPoint::new(utxo.txid, utxo.vout))
+            .collect()
+    }
+
+    #[test]
+    fn pools_keep_seed_and_swept_coins_apart() {
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet.cbor"));
+        add(&mut wallet, 1, seed());
+        add(&mut wallet, 2, swept());
+        // A fidelity bond is never a direct-spend coin.
+        add(
+            &mut wallet,
+            3,
+            UTXOSpendInfo::FidelityBondCoin {
+                index: 0,
+                input_value: Amount::from_sat(10_000),
+            },
+        );
+
+        let (regular, swap) = wallet.spendable_pools(&HashSet::new());
+        assert_eq!(outpoints(&regular), HashSet::from([outpoint(1)]));
+        assert_eq!(outpoints(&swap), HashSet::from([outpoint(2)]));
+    }
+
+    #[test]
+    fn pools_leave_out_locked_reserved_and_excluded_coins() {
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet.cbor"));
+        for n in 1..=5 {
+            add(&mut wallet, n, seed());
+        }
+        wallet.store.swap_locks.entry("swap-a".into()).or_default();
+        wallet.reserve_swap_locks("swap-a", &[outpoint(2)]);
+        wallet.locked_utxos.insert(outpoint(3));
+
+        let (regular, swap) = wallet.spendable_pools(&HashSet::from([outpoint(4)]));
+        assert_eq!(
+            outpoints(&regular),
+            HashSet::from([outpoint(1), outpoint(5)])
+        );
+        assert!(swap.is_empty());
     }
 }
 
@@ -5623,6 +5836,7 @@ mod restore_history_probe_tests {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            sweep_needs_sync: false,
             _in_use: None,
         }
     }
@@ -6818,6 +7032,7 @@ mod timelock_reconcile_tests {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            sweep_needs_sync: false,
             _in_use: None,
         }
     }
