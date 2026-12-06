@@ -249,7 +249,7 @@ enum Commands {
     /// as the middle hop. Needs no Lightning node of your own: maker 1 takes
     /// the on-chain funds and forwards over Lightning to maker 2, which pays
     /// you back on-chain.
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     LnSwapRouted {
         /// On-chain amount in sats to receive back. Both makers' fees are
         /// funded on top of this.
@@ -274,7 +274,7 @@ enum Commands {
     ///
     /// Reads the wallet file only: no chain sync and no recovery of any
     /// kind, so it never broadcasts.
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     LnSwaps,
     /// Resolve the Lightning swaps on record: claim where we hold the
     /// preimage and the maker has authorized it, refund through the timelock
@@ -284,7 +284,7 @@ enum Commands {
     /// every command that opens the wallet, this one first finishes any
     /// coinswap recovery already pending at startup, which can broadcast;
     /// beyond that it acts only on the Lightning records.
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     LnRecover,
     /// Swap Lightning balance for on-chain BTC via a maker (reverse submarine swap).
     #[cfg(feature = "lightning")]
@@ -390,15 +390,15 @@ impl Commands {
             | Commands::RemoveMaker { .. }
             | Commands::OpenSwap { .. } => true,
             #[cfg(feature = "lightning")]
-            Commands::LnSwapIn { .. }
-            | Commands::LnSwapOut { .. }
-            | Commands::LnSwapRouted { .. } => true,
+            Commands::LnSwapIn { .. } | Commands::LnSwapOut { .. } => true,
+            #[cfg(feature = "lightning-core")]
+            Commands::LnSwapRouted { .. } => true,
             // Reads the wallet's own records; talks to nobody.
-            #[cfg(feature = "lightning")]
+            #[cfg(feature = "lightning-core")]
             Commands::LnSwaps => false,
             // Recovery spends on-chain and talks to the backend, not to a
             // maker over Tor.
-            #[cfg(feature = "lightning")]
+            #[cfg(feature = "lightning-core")]
             Commands::LnRecover => false,
             Commands::ListUtxo
             | Commands::ListUtxoRegular
@@ -614,7 +614,7 @@ fn run() -> Result<(), TakerError> {
     }
     // Offline for the same reason, and more: starting a taker runs coinswap
     // recovery, which can broadcast, and a listing must not change anything.
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     if let Commands::LnSwaps = &args.command {
         let path = data_dir.join("wallets").join(&wallet_name);
         if !path.exists() {
@@ -1033,7 +1033,7 @@ fn run() -> Result<(), TakerError> {
                 }
                 Err(e) => Err(e),
             };
-            #[cfg(feature = "lightning")]
+            #[cfg(feature = "lightning-core")]
             for outcome in taker.recover_lightning_swaps()? {
                 println!("{outcome}");
             }
@@ -1061,7 +1061,7 @@ fn run() -> Result<(), TakerError> {
                 report.funding_outpoint
             );
         }
-        #[cfg(feature = "lightning")]
+        #[cfg(feature = "lightning-core")]
         Commands::LnSwapRouted {
             amount,
             first_maker,
@@ -1124,7 +1124,7 @@ fn run() -> Result<(), TakerError> {
             // Handled above before taker init
             unreachable!()
         }
-        #[cfg(feature = "lightning")]
+        #[cfg(feature = "lightning-core")]
         Commands::LnRecover => {
             // A failure must reach the exit status: scripts run this.
             let outcomes = taker.recover_lightning_swaps()?;
@@ -1133,7 +1133,7 @@ fn run() -> Result<(), TakerError> {
             }
             outcomes.iter().for_each(|outcome| println!("{outcome}"));
         }
-        #[cfg(feature = "lightning")]
+        #[cfg(feature = "lightning-core")]
         Commands::LnSwaps => {
             // Handled above before taker init
             unreachable!()

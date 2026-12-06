@@ -111,7 +111,7 @@ impl Wallet {
     /// The taker's Lightning recovery records, read from a wallet file that
     /// is not open, on the same terms as [`Self::swap_list_json_from_file`]:
     /// no write, no lock, no backend, and so no recovery of any kind.
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     pub fn ln_pending_swaps_from_file(
         path: &Path,
         password: Zeroizing<String>,
@@ -1752,7 +1752,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     /// The Lightning recovery records read by path match the open wallet's,
     /// and reading them writes nothing: `taker ln-swaps` relies on this to
     /// list without starting a taker, whose startup recovery can broadcast.

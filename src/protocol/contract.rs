@@ -344,7 +344,7 @@ pub(crate) fn create_contract_redeemscript(
 /// claim branch only, so the refund branch still wastes no witness bytes. The
 /// branch is chosen by hashing, never by `OP_IF` on caller-supplied data, so
 /// the malleability-from-`OP_IF` attack does not apply.
-#[cfg(feature = "lightning")]
+#[cfg(feature = "lightning-core")]
 #[rustfmt::skip]
 pub(crate) fn create_ln_swapout_redeemscript(
     pub_hashlock: &PublicKey,
@@ -375,7 +375,7 @@ pub(crate) fn create_ln_swapout_redeemscript(
         .into_script()
 }
 
-/// Whether `redeemscript` has the shape [`create_ln_swapout_redeemscript`]
+/// Whether `redeemscript` has the shape `create_ln_swapout_redeemscript`
 /// builds: a claim branch that needs the maker's authorization secret as
 /// well as the preimage. It opens `OP_HASH160 <20 bytes> OP_EQUAL`; the
 /// older preimage-only contract opens `OP_SIZE OP_SWAP`.
@@ -1706,14 +1706,14 @@ mod test {
 
     /// One step of a parsed script, so a whole opcode sequence can be
     /// compared in one assertion.
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     #[derive(Debug, PartialEq, Eq)]
     enum Step {
         Op(bitcoin::opcodes::Opcode),
         Push(Vec<u8>),
     }
 
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     fn steps_of(script: &Script) -> Vec<Step> {
         script
             .instructions()
@@ -1729,7 +1729,7 @@ mod test {
     /// Recovery picks the claim witness from the script itself, so the two
     /// constructions must never be confused: a preimage-only claim on an
     /// authorized script would hand `P` to the backend for nothing.
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     #[test]
     fn ln_swapout_auth_scripts_are_told_apart_from_preimage_only_ones() {
         let secp = Secp256k1::new();
@@ -1757,7 +1757,7 @@ mod test {
     /// opcode sequence is what can be checked: a transposed or missing opcode
     /// is the realistic failure, and it would either lock the funds or let
     /// them go with only one secret.
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     #[test]
     fn ln_swapout_redeemscript_requires_preimage_and_maker_auth() {
         let secp = Secp256k1::new();
@@ -1814,7 +1814,7 @@ mod test {
     /// The old reader must not silently accept the new layout: the scripts
     /// put their hash in different places, so a mixed-up script would
     /// otherwise yield a plausible-looking wrong hash.
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     #[test]
     fn hashvalue_reader_rejects_the_swapout_script() {
         let secp = Secp256k1::new();

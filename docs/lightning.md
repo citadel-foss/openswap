@@ -25,14 +25,26 @@ you back on-chain.
 
 ## Building with Lightning enabled
 
-Lightning lives behind the `lightning` cargo feature:
+Lightning comes in two cargo features:
+
+| Feature | What it adds | Who needs it |
+|---|---|---|
+| `lightning` | Everything below, plus the `ldk-server` node client | Makers, and takers doing `ln-swap-in` / `ln-swap-out` |
+| `lightning-core` | `ln-swap-routed`, `ln-swaps`, `ln-recover`; no node client, no async runtime | Takers who only want routed swaps |
 
 ```bash
+# maker, or a taker with its own Lightning node
 $ cargo build --release --features lightning
+# a taker that never touches Lightning itself
+$ cargo build --release --features lightning-core
 ```
 
-This applies to both `taker` and `makerd`. Without the feature the three
-`ln-swap-*` subcommands do not exist.
+`lightning` includes `lightning-core`. Without either, the `ln-*`
+subcommands do not exist. A `lightning-core` taker ignores `ldk_server_url`
+(it logs a warning if one is set), and `ln-swap-in` / `ln-swap-out` do not
+exist in it. `makerd` needs the full `lightning` feature to serve any
+Lightning swap: a maker built with only `lightning-core` advertises no
+Lightning offer.
 
 ## The Lightning backend (`ldk-server`)
 
@@ -220,7 +232,7 @@ restored into the live swap map on startup so it can still sweep or refund.
 
 ## Upgrading and downgrading
 
-Lightning swap state lives in your wallet file. A build without the `lightning` feature refuses a wallet that holds Lightning swaps and names the missing feature. Build with `--features lightning` to open it. The upgrade steps for the wallet itself are in the [maker doc](makerd.md#upgrading-and-downgrading) and the [taker doc](taker.md#upgrading-and-downgrading).
+Lightning swap state lives in your wallet file. A build without Lightning refuses a wallet that holds Lightning swaps and names the missing feature. Build with `--features lightning-core` (or `lightning`) to open it. The upgrade steps for the wallet itself are in the [maker doc](makerd.md#upgrading-and-downgrading) and the [taker doc](taker.md#upgrading-and-downgrading).
 
 ## Current limitations
 
