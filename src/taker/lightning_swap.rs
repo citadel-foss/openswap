@@ -919,21 +919,39 @@ impl Taker {
             swap_id: swap_id.clone(),
             claim_txid,
         }));
-        match conn.read_ln() {
-            Ok(LightningMakerMessage::SwapOutComplete(_)) => {}
-            Ok(other) => log::warn!("unexpected closing message: {other}"),
-            Err(e) => log::debug!("no completion message from maker: {e:?}"),
-        }
+        let completed = match conn.read_ln() {
+            Ok(LightningMakerMessage::SwapOutComplete(_)) => true,
+            Ok(other) => {
+                log::warn!("unexpected closing message: {other}");
+                false
+            }
+            Err(e) => {
+                log::debug!("no completion message from maker: {e:?}");
+                false
+            }
+        };
 
         // Our Lightning payment settles when the maker uses the on-chain
-        // preimage; informational for the report.
-        if let Err(e) = self.wait_ln_event(
+        // preimage.
+        let settled = match self.wait_ln_event(
             &ln,
             &payment_hash,
             |event| matches!(event, LnEvent::PaymentSuccessful { .. }),
             "payment settlement",
         ) {
-            log::warn!("swap-out {swap_id}: settlement not observed: {e:?}");
+            Ok(_) => true,
+            Err(e) => {
+                log::warn!("swap-out {swap_id}: settlement not observed: {e:?}");
+                false
+            }
+        };
+        // A maker refund can still replace the claim, so the record, our way
+        // back to the HTLC, stays until the swap is seen to be settled;
+        // recovery removes it once the HTLC is resolved on chain.
+        if !completed && !settled {
+            return Err(general(format!(
+                "swap-out {swap_id}: the maker did not confirm settlement; the record is kept                  and recover_lightning_swaps finishes the swap"
+            )));
         }
 
         self.remove_pending_swap(&swap_id)?;
@@ -1181,10 +1199,24 @@ impl Taker {
             swap_id: swap_id.clone(),
             claim_txid,
         }));
-        match conn2.read_ln() {
-            Ok(LightningMakerMessage::SwapOutComplete(_)) => {}
-            Ok(other) => log::warn!("unexpected closing message: {other}"),
-            Err(e) => log::debug!("no completion message from second maker: {e:?}"),
+        let completed = match conn2.read_ln() {
+            Ok(LightningMakerMessage::SwapOutComplete(_)) => true,
+            Ok(other) => {
+                log::warn!("unexpected closing message: {other}");
+                false
+            }
+            Err(e) => {
+                log::debug!("no completion message from second maker: {e:?}");
+                false
+            }
+        };
+        // Without the second maker's word that it settled, its refund can
+        // still win hop 2, and then the first maker never sweeps hop 1: both
+        // records stay, so recovery can refund hop 1 or claim hop 2.
+        if !completed {
+            return Err(general(format!(
+                "routed swap {swap_id}: the second maker did not confirm settlement; the                  records are kept and recover_lightning_swaps finishes the swap"
+            )));
         }
 
         self.remove_pending_swap(&out_key)?;

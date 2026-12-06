@@ -1281,7 +1281,7 @@ fn watchdog_finish_sweep<M: Maker>(
                 if stored.is_ok() {
                     settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
                 } else {
-                    hold.release_replaced(sent.is_ok());
+                    hold.release_replaced();
                 }
             } else if sent.is_ok() && stored.is_ok() {
                 read_new_output_in(maker.as_ref(), swap_id);
@@ -1395,17 +1395,16 @@ fn watchdog_finish_sweep<M: Maker>(
     Ok(())
 }
 
-/// Once a replacement of our pending spend went out, the replaced spend's
-/// output leaves the wallet as the hold goes, so no swap funds from it.
-/// That happens on a failed broadcast too, since an error can hide a
-/// replacement the node took, as when its reply is lost: a still-live
-/// output is only out of the wallet until the next sync lists it again,
-/// while a dead one left in would let a swap sign funding the node can't
-/// accept. An accepted replacement's output is read in with one sync, and
-/// the output it replaced stays out while a listing shows it unconfirmed,
-/// since a listing can still show it for a while.
+/// Once a replacement of our pending spend was sent, the replaced spend's
+/// output leaves the wallet as the hold goes, so no swap funds from it, and
+/// stays out while a listing shows it unconfirmed. That holds on a failed
+/// broadcast too: an error can hide a replacement the node took, as when
+/// its reply is lost, and the record already names the replacement, which a
+/// later rebuild sends whatever spent the old output. A live output comes
+/// back once mined. An accepted replacement's output is read in with one
+/// sync.
 fn settle_replaced<M: Maker>(maker: &M, swap_id: &str, hold: ReplacementHold<'_, M>, sent: bool) {
-    hold.release_replaced(sent);
+    hold.release_replaced();
     if sent {
         read_new_output_in(maker, swap_id);
     }
@@ -1779,10 +1778,11 @@ fn send_refund_while_open<M: Maker>(
 enum Settlement {
     /// The held payment is claimed, or the swap was already closed.
     Settled,
-    /// This refund of ours is pending on the HTLC, so nothing is settled.
+    /// This refund of ours spends the HTLC, pending or mined, so nothing is
+    /// settled.
     Refunded(bitcoin::Transaction),
-    /// The claim is neither pending nor mined while a refund of ours is on
-    /// record, and no other claim is mined. Nothing is settled.
+    /// Nothing spends the HTLC, pending or mined, while a refund of ours is
+    /// on record. Nothing is settled.
     ClaimGone,
 }
 
@@ -1823,12 +1823,12 @@ fn settle_swap_out_from_spend<M: Maker>(
     };
     // A refund sent while this waited for the turn may have replaced the
     // claim, and settling then would leave the maker the payment and the
-    // coins. So a pending spend must reveal the preimage. With nothing
-    // pending or no answer, settling is safe unless a refund of ours was
-    // ever built, since none can then take the coins back; if one was, a
-    // claim must be mined and none of our refunds.
+    // coins. Only the maker can spend the HTLC without the preimage, so a
+    // spend that reveals none is our refund. A pending spend must reveal the
+    // preimage. With nothing pending or no answer, settling is safe unless a
+    // refund of ours was ever built, since none can then take the coins back;
+    // if one was, the mined spend is read once and must reveal it.
     if let (Some((outpoint, _)), Ok(spk)) = (swap.funding, swap.htlc.script_pubkey()) {
-        let claim = spend_tx.compute_txid();
         let refund_built =
             current.refund_txid.is_some() || !current.earlier_refund_txids.is_empty();
         match maker.htlc_pending_spend(&outpoint, &spk) {
@@ -1837,26 +1837,20 @@ fn settle_swap_out_from_spend<M: Maker>(
                 return Ok(Settlement::Refunded(pending));
             }
             Ok(Some(_)) => {}
-            pending if refund_built && maker.tx_confirmations(&claim)?.is_none() => {
-                // Any claim reveals this preimage, so a mined spend that is
-                // none of our refunds settles it too.
-                let mut refund_mined = false;
-                for txid in current
-                    .refund_txid
-                    .iter()
-                    .chain(&current.earlier_refund_txids)
-                {
-                    refund_mined |= maker.tx_confirmations(txid)?.is_some();
+            pending if refund_built => match maker.htlc_confirmed_spend(&outpoint, &spk)? {
+                Some(mined) if swap.htlc.extract_preimage(&mined).is_some() => {}
+                Some(mined) => {
+                    log::warn!("Swap-out {swap_id}: our refund is mined, not settling");
+                    return Ok(Settlement::Refunded(mined));
                 }
-                if refund_mined || !maker.is_htlc_spend_confirmed(&outpoint, &spk)? {
+                None => {
                     pending?;
                     log::warn!(
-                        "Swap-out {swap_id}: claim {claim} left the mempool unmined and a \
-                         refund of ours is on record, not settling"
+                        "Swap-out {swap_id}: no claim is pending or mined and a refund of ours                          is on record, not settling"
                     );
                     return Ok(Settlement::ClaimGone);
                 }
-            }
+            },
             Ok(None) | Err(_) => {}
         }
     }
@@ -2276,19 +2270,10 @@ fn watchdog_resolve_swap_out(
         Some(Settlement::Settled) => return Ok(()),
         // Handled below as the spend it is: resent, or closed once final.
         Some(Settlement::Refunded(refund)) => watch = HtlcWatch::Spent(refund),
-        // The watcher keeps a claim that left the mempool on record. With
-        // nothing mined, the HTLC is unspent as far as we know, so the refund
-        // below goes out again; it asks the chain first. A mined refund of
-        // ours is closed below once final.
-        Some(Settlement::ClaimGone) => {
-            let spk = swap
-                .htlc
-                .script_pubkey()
-                .map_err(|_| MakerError::General("htlc script build failed"))?;
-            if !maker.is_htlc_spend_confirmed(&outpoint, &spk)? {
-                watch = HtlcWatch::Unspent;
-            }
-        }
+        // The watcher keeps a claim that left the mempool on record. Nothing
+        // spends the HTLC as far as we know, so the refund below goes out
+        // again; it asks the chain first.
+        Some(Settlement::ClaimGone) => watch = HtlcWatch::Unspent,
     }
     match watch {
         HtlcWatch::Spent(spending_tx) => {
@@ -2834,14 +2819,14 @@ impl<'a, M: Maker> ReplacementHold<'a, M> {
     }
 
     /// Releases the hold once the spend that created the output was
-    /// replaced, taking the output out of the wallet in the same step, and
-    /// keeping it out across syncs once the replacement was `accepted`.
-    fn release_replaced(mut self, accepted: bool) {
+    /// replaced, taking the output out of the wallet in the same step and
+    /// keeping it out across syncs while it is listed unconfirmed.
+    fn release_replaced(mut self) {
         let outputs = std::mem::take(&mut self.outputs);
         if self.reserved || !outputs.is_empty() {
             self.reserved = false;
             self.maker
-                .release_replacement_hold(&self.key, &outputs, accepted);
+                .release_replacement_hold(&self.key, &outputs, true);
         }
     }
 }

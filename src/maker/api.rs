@@ -4239,6 +4239,19 @@ impl MakerTrait for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
+    fn htlc_confirmed_spend(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+        script: &bitcoin::ScriptBuf,
+    ) -> Result<Option<bitcoin::Transaction>, MakerError> {
+        lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .blockchain
+            .confirmed_spending_transaction(outpoint, script)
+            .map_err(MakerError::Wallet)
+    }
+
+    #[cfg(feature = "lightning")]
     fn htlc_unspent_and_age(
         &self,
         outpoint: &bitcoin::OutPoint,

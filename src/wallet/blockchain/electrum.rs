@@ -2862,6 +2862,11 @@ mod side {
     #[cfg(test)]
     pub(super) static HELD_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+    /// Test-only: lookup threads started so far.
+    #[cfg(test)]
+    pub(super) static LOOKUP_STARTS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
     /// A name lookup's answer once it is in.
     type Lookup = Arc<(Mutex<Option<Result<Vec<SocketAddr>, String>>>, Condvar)>;
 
@@ -2880,6 +2885,8 @@ mod side {
                     let (name, done) = (address.to_string(), lookup.clone());
                     // Registered under the lock, so the thread removes it
                     // only after it is there.
+                    #[cfg(test)]
+                    LOOKUP_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     std::thread::Builder::new()
                         .name("electrum-lookup".to_string())
                         .spawn(move || {
@@ -2894,7 +2901,7 @@ mod side {
                             let found = name
                                 .to_socket_addrs()
                                 .map(Iterator::collect)
-                                .map_err(|e| format!("cannot look up {name}: {e}"));
+                                .map_err(|e| format!("cannot look up the server's name: {e}"));
                             LOOKUPS
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -2902,7 +2909,7 @@ mod side {
                             *done.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
                             done.1.notify_all();
                         })
-                        .map_err(|e| failed(format!("cannot look up {address}: {e}")))?;
+                        .map_err(|e| failed(format!("cannot start the name lookup: {e}")))?;
                     lookups.push((address.to_string(), lookup.clone()));
                     lookup
                 }
@@ -2920,7 +2927,7 @@ mod side {
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::TimedOut,
-                        format!("looking up {address} ran out of time"),
+                        "looking up the server's name ran out of time",
                     )
                 })?;
             found = ready
@@ -3042,21 +3049,20 @@ mod side {
         let (host, port) = target
             .rsplit_once(':')
             .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
-            .ok_or_else(|| failed(format!("electrum: no port in {url}")))?;
+            .ok_or_else(|| failed("electrum: the server address has no port"))?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
-        let stream = match socks5 {
-            Some(proxy) => {
-                let mut stream = open(proxy, addrs, deadline, idle)?;
-                socks5_connect(&mut stream, host, port)?;
-                stream
-            }
-            None => open(target, addrs, deadline, idle)?,
-        };
+        let mut stream = open(addrs, deadline, idle)?;
+        if socks5.is_some() {
+            socks5_connect(&mut stream, host, port)?;
+        }
         if !tls {
             return Ok(GuardedStream::Plain(stream));
         }
-        let name = rustls::pki_types::ServerName::try_from(host.to_string())
-            .map_err(|e| failed(format!("electrum: {host} is not a server name: {e}")))?;
+        let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| {
+            failed(format!(
+                "electrum: the server's host is not a valid name: {e}"
+            ))
+        })?;
         let connection =
             rustls::ClientConnection::new(Arc::new(tls_config(validate_domain)?), name)
                 .map_err(|e| failed(format!("electrum: cannot start TLS: {e}")))?;
@@ -3066,14 +3072,9 @@ mod side {
         ))))
     }
 
-    /// A socket to `address`, trying each of `addrs`, the addresses it was
-    /// looked up to, while the deadline lasts.
-    fn open(
-        address: &str,
-        addrs: &[SocketAddr],
-        deadline: Instant,
-        idle: Duration,
-    ) -> io::Result<Guarded> {
+    /// A socket to the server or proxy, trying each of `addrs`, the
+    /// addresses its name was looked up to, while the deadline lasts.
+    fn open(addrs: &[SocketAddr], deadline: Instant, idle: Duration) -> io::Result<Guarded> {
         let mut last = None;
         for resolved in addrs {
             // Past the deadline, the last address's own failure says more.
@@ -3093,7 +3094,7 @@ mod side {
                 Err(e) => last = Some(e),
             }
         }
-        Err(last.unwrap_or_else(|| failed(format!("electrum: {address} resolves to nothing"))))
+        Err(last.unwrap_or_else(|| failed("electrum: the server's name resolves to nothing")))
     }
 
     /// The time to `deadline`, or an error once it has passed.
@@ -3138,7 +3139,7 @@ mod side {
             }
             Err(_) => {
                 let name = u8::try_from(host.len())
-                    .map_err(|_| failed(format!("electrum: {host} is too long for socks5")))?;
+                    .map_err(|_| failed("electrum: the server's host is too long for socks5"))?;
                 request.push(3);
                 request.push(name);
                 request.extend_from_slice(host.as_bytes());
