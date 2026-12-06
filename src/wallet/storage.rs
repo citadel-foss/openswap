@@ -327,6 +327,17 @@ pub(crate) struct WalletStore {
     #[serde(default)]
     pub(crate) ln_maker_swaps: HashMap<String, LnMakerSwapRecord>,
 
+    /// Fee-bumping state of the swap-out refunds in `ln_maker_swaps`, by the
+    /// same swap id: which refunds were sent and at what feerate.
+    ///
+    /// Kept beside the records rather than in them. An older build drops a
+    /// record field it does not know on its next save, but carries a
+    /// top-level store field it does not know through `extra`, so a
+    /// downgrade keeps the list of replaced refunds the maker must still
+    /// recognise as its own.
+    #[serde(default)]
+    pub(crate) ln_maker_refunds: HashMap<String, LnRefundBroadcast>,
+
     /// The seed phrase as [`SecretEntropy`], sealed under its own key from the
     /// wallet password. Load, save, sync and signing never open it.
     #[serde(default)]
@@ -370,6 +381,9 @@ impl Requires for WalletStore {
             swap_locks,
             ln_pending_swaps,
             ln_maker_swaps,
+            // Fee bookkeeping only. An older build that drops it still knows
+            // the latest refund from the record.
+            ln_maker_refunds: _,
             // The V2 container guards these; no separate seed feature name.
             sealed_mnemonic: _,
             seed_backed_up: _,
@@ -512,6 +526,47 @@ pub struct LnMakerSwapRecord {
     /// must not assume the output is still exclusively the maker's.
     #[serde(default)]
     pub authorized_height: Option<u32>,
+}
+
+/// The refunds a swap-out maker has built for one HTLC, so it can fee-bump
+/// the current one and still recognise an earlier one if that confirms.
+///
+/// Every refund spends the same output, so at most one of them confirms, but
+/// until one does any of them may: a replacement is not guaranteed to reach
+/// every miner, and an earlier refund can come back after a reorg.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LnRefundBroadcast {
+    /// The current refund. Matches the record's `refund_txid`; when it does
+    /// not (an older build rebuilt the refund), this entry is out of date
+    /// and its refund counts as replaced.
+    pub txid: bitcoin::Txid,
+    /// Feerate the current refund pays, in sat/vB of the assumed spend size.
+    pub feerate: f64,
+    /// Chain tip when the current refund was built, and again once it was
+    /// first accepted for broadcast. It is replaced only after a block past
+    /// this height leaves it unconfirmed.
+    pub height: u32,
+    /// Whether the current refund has been accepted for broadcast. One that
+    /// was recorded but never sent (a crash in between) has missed no block.
+    #[serde(default)]
+    pub sent: bool,
+    /// Height the confirmation budget runs from: where the refund branch
+    /// opened, or, if that was unknown, the tip when the first refund was
+    /// built. The fee schedule escalates against it.
+    pub budget_start: u32,
+    /// Earlier refunds the current one replaced, oldest first.
+    #[serde(default)]
+    pub replaced: Vec<bitcoin::Txid>,
+}
+
+impl LnRefundBroadcast {
+    /// Whether the current refund has had a block to confirm in and missed
+    /// it, so it is due a replacement. A replacement that was recorded but
+    /// not accepted (the node refused its fee) counts too, so a refused bump
+    /// is followed by a higher one rather than retried forever.
+    pub fn missed_a_block(&self, tip: u32) -> bool {
+        tip > self.height && (self.sent || !self.replaced.is_empty())
+    }
 }
 
 /// Redacted like [`LnPendingSwap`]: `Wallet` formats its store.
@@ -724,6 +779,7 @@ impl WalletStore {
             swap_locks: HashMap::new(),
             ln_pending_swaps: HashMap::new(),
             ln_maker_swaps: HashMap::new(),
+            ln_maker_refunds: HashMap::new(),
             sealed_mnemonic: None,
             seed_backed_up: false,
             reports: BTreeMap::new(),

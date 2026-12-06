@@ -259,7 +259,19 @@ Lightning swap state lives in your wallet file. A build without Lightning refuse
   allows. The claim branch never expires, so that is when the maker's refund
   becomes final: the hold invoice's delta therefore scales with the swap's
   locktime (about `locktime + 87` blocks), and swap-out locktimes above 774
-  are refused so the hold still fits a default route budget.
+  are refused so the hold still fits a default route budget. That delta
+  assumes the maker's refund confirms within 12 blocks of its branch opening
+  (`CLAIM_CONF_BUDGET`) and then reaches 6 confirmations before the held
+  payment must settle. The maker enforces this by fee-bumping its refund: the
+  refund signals BIP125 replaceability, and each block it misses unconfirmed
+  the maker replaces it at a higher feerate (at least the replacement
+  increment, and the backend's urgent estimate where it has one), escalating
+  to its cap, half the HTLC value and never a dust output, by the end of
+  those 12 blocks. Every replaced refund stays on record, so whichever one
+  confirms closes the swap. The remaining risk is a fee spike beyond that
+  cap, or miners otherwise holding the refund out for the whole budget: the
+  held payment's deadline can then pass while the taker can still claim
+  on-chain, costing the maker the swap amount.
   `swap_out_claim_without_authorization_is_rejected`
   executes the script on-chain, so bitcoind, not a unit test, is what rejects
   an unauthorized claim.
