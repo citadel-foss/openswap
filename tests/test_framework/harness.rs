@@ -34,7 +34,7 @@ use openswap::{
         error::TakerError, BanReason, BanRecord, MakerState, SwapParams, SwapSummary, Taker,
         TakerBehavior,
     },
-    utill::NO_SHUTDOWN,
+    utill::{ConnectionType, NO_SHUTDOWN},
     wallet::{AddressType, Balances, TakerReport},
 };
 
@@ -61,6 +61,7 @@ pub struct WorldBuilder<B> {
     taker_behaviors: Vec<TakerBehavior>,
     fee_overrides: Option<Vec<Option<MakerFeeOverride>>>,
     check_blocklist: bool,
+    connection_type: ConnectionType,
     #[cfg(feature = "lightning")]
     maker_lightning: Vec<Arc<dyn LightningBackend>>,
     #[cfg(feature = "lightning")]
@@ -103,6 +104,14 @@ impl<B: TestBackend> WorldBuilder<B> {
     /// `check_blocklist`.
     pub fn check_blocklist(mut self) -> Self {
         self.check_blocklist = true;
+        self
+    }
+
+    /// Every taker and maker talks over clearnet: makers announce a loopback
+    /// endpoint on Nostr and their bonds commit to an `npub`; `init`'s
+    /// `connection_type`.
+    pub fn clearnet(mut self) -> Self {
+        self.connection_type = ConnectionType::Clearnet;
         self
     }
 
@@ -170,6 +179,7 @@ impl<B: TestBackend> WorldBuilder<B> {
             self.taker_behaviors,
             self.maker_behaviors,
             self.check_blocklist,
+            self.connection_type,
             #[cfg(feature = "lightning")]
             self.maker_lightning,
         );
@@ -217,6 +227,7 @@ impl World {
             taker_behaviors: Vec::new(),
             fee_overrides: None,
             check_blocklist: false,
+            connection_type: ConnectionType::Tor,
             #[cfg(feature = "lightning")]
             maker_lightning: Vec::new(),
             #[cfg(feature = "lightning")]
@@ -678,9 +689,13 @@ impl MakerHandle {
         &self.server
     }
 
-    /// The address takers dial, and the key the offerbook files this maker under.
+    /// The key the offerbook files this maker under: its `npub` over
+    /// clearnet, else the loopback `ip:port` standing in for its onion.
     pub fn address(&self) -> String {
-        format!("127.0.0.1:{}", self.server.config.network_port)
+        match self.server.clearnet_identity() {
+            Some(identity) => identity.address(),
+            None => format!("127.0.0.1:{}", self.server.config.network_port),
+        }
     }
 
     /// Syncs the maker's wallet against the backend and saves it.

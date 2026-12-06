@@ -19,6 +19,7 @@ use bitcoin::{
 use crossbeam_channel::Sender as CbSender;
 
 use crate::{
+    maker::nostr::NostrRoute,
     utill::HEART_BEAT_INTERVAL,
     wallet::{blockchain::WatchEvent, AnyBlockchain, Blockchain, CoreRPC, Electrum},
     watch_tower::{
@@ -41,7 +42,8 @@ pub struct Watcher<R: Role> {
     registry: FileRegistry,
     rx_requests: StdReceiver<WatcherCommand>,
     nostr_relays: Vec<String>,
-    nostr_tor_config: Option<(u16, String)>,
+    /// How discovery reaches its relays; `None` runs no discovery.
+    nostr_route: Option<NostrRoute>,
     /// Watches whose script-subscribe failed; without a retry they stay
     /// undetected until restart. Retried on every event-loop pass.
     pending_subscribes: Vec<(OutPoint, ScriptBuf)>,
@@ -123,7 +125,7 @@ impl<R: Role> Watcher<R> {
         registry: FileRegistry,
         rx_requests: StdReceiver<WatcherCommand>,
         nostr_relays: Vec<String>,
-        nostr_tor_config: Option<(u16, String)>,
+        nostr_route: Option<NostrRoute>,
         shutdown: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -131,7 +133,7 @@ impl<R: Role> Watcher<R> {
             registry,
             rx_requests,
             nostr_relays,
-            nostr_tor_config,
+            nostr_route,
             pending_subscribes: Vec::new(),
             pending_block_discovery: Vec::new(),
             pending_reconcile: Vec::new(),
@@ -186,12 +188,12 @@ impl<R: Role> Watcher<R> {
         let discovery_shutdown = self.shutdown.clone();
         let registry = self.registry.clone();
         let nostr_relays = self.nostr_relays.clone();
-        let nostr_tor_config = self.nostr_tor_config.clone();
+        let nostr_route = self.nostr_route.clone();
         std::thread::scope(move |s| -> Result<(), WatcherError> {
             let shutdown_clone = discovery_shutdown.clone();
             let mut discovery_handle = None;
             if R::RUN_DISCOVERY {
-                if let Some(nostr_tor_config) = nostr_tor_config {
+                if let Some(nostr_route) = nostr_route {
                     // Discovery requires it's own dedicated backend to not overlap with regular watch requests.
                     let chain = self
                         .blockchain
@@ -206,7 +208,7 @@ impl<R: Role> Watcher<R> {
                             discovery_shutdown.clone(),
                             initial_sync_complete,
                             &nostr_relays,
-                            nostr_tor_config,
+                            nostr_route,
                         );
                         if let Err(e) = &result {
                             log::error!("Discovery thread failed: {e:?}");

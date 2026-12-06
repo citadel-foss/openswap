@@ -20,7 +20,7 @@ use crate::{
     lock_debug,
     protocol::common_messages::TakerToMakerMessage,
     taker::{
-        api::{connect_to_maker, handshake_with_maker, ConnectionType},
+        api::{connect_to_maker, handshake_with_maker, MakerDialer},
         error::TakerError,
     },
     utill::HEART_BEAT_INTERVAL,
@@ -515,17 +515,6 @@ const HEARTBEAT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(feature = "integration-test")]
 const HEARTBEAT_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How a heartbeat peer reaches its maker.
-#[derive(Clone, Copy)]
-pub(crate) struct PeerDial {
-    /// Clearnet or Tor, from the taker's config.
-    pub(crate) connection_type: ConnectionType,
-    /// Tor SOCKS port, ignored for clearnet.
-    pub(crate) socks_port: u16,
-    /// Network, for the BIP324 magic.
-    pub(crate) network: bitcoin::Network,
-}
-
 /// One maker in the route, with its keepalive stream and reconnect state.
 struct HeartbeatPeer {
     address: String,
@@ -556,7 +545,12 @@ impl HeartbeatPeer {
 
     /// Reconnect if needed, then send one keepalive. Never returns an error:
     /// a heartbeat must not become a failure path of the swap.
-    fn tick(&mut self, keepalive: &TakerToMakerMessage, dial: PeerDial, dial_timeout: Duration) {
+    fn tick(
+        &mut self,
+        keepalive: &TakerToMakerMessage,
+        dial: &MakerDialer,
+        dial_timeout: Duration,
+    ) {
         if self.stream.is_none() {
             if self.retry_in > 0 {
                 self.retry_in -= 1;
@@ -565,21 +559,15 @@ impl HeartbeatPeer {
             // One budget for connect, BIP324 and Hello: this thread serves
             // every route maker, so one stalled peer must not hold it longer.
             let deadline = std::time::Instant::now() + dial_timeout;
-            match connect_to_maker(
-                &self.address,
-                dial.connection_type,
-                dial.socks_port,
-                dial_timeout,
-                deadline,
-                dial.network,
-            )
-            .and_then(|mut stream| {
-                handshake_with_maker(&mut stream, &self.needed, Some(deadline))?;
-                if let Some(identity) = &self.identity {
-                    stream.authenticate(identity)?;
-                }
-                Ok(stream)
-            }) {
+            match connect_to_maker(&self.address, dial, dial_timeout, deadline).and_then(
+                |mut stream| {
+                    handshake_with_maker(&mut stream, &self.needed, Some(deadline))?;
+                    if let Some(identity) = &self.identity {
+                        stream.authenticate(identity)?;
+                    }
+                    Ok(stream)
+                },
+            ) {
                 Ok(stream) => {
                     log::debug!("route heartbeat: connected to {}", self.address);
                     self.stream = Some(stream);
@@ -638,7 +626,7 @@ impl RouteHeartbeat {
     pub(crate) fn start(
         swap_id: &str,
         peers: Vec<(String, Vec<String>, Option<PublicKey>)>,
-        dial: PeerDial,
+        dial: MakerDialer,
     ) -> std::io::Result<Self> {
         let (stop, stop_rx) = mpsc::channel();
         let keepalive =
@@ -655,7 +643,7 @@ impl RouteHeartbeat {
                         if stop_rx.try_recv().is_ok() {
                             return;
                         }
-                        peer.tick(&keepalive, dial, HEARTBEAT_DIAL_TIMEOUT);
+                        peer.tick(&keepalive, &dial, HEARTBEAT_DIAL_TIMEOUT);
                     }
                     match stop_rx.recv_timeout(super::api::ROUTE_HEARTBEAT_INTERVAL) {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -941,11 +929,12 @@ mod tests {
         HeartbeatPeer::new((address.to_string(), Vec::new(), None))
     }
 
-    fn test_dial() -> PeerDial {
-        PeerDial {
-            connection_type: ConnectionType::Clearnet,
+    fn test_dial() -> MakerDialer {
+        MakerDialer {
+            connection_type: crate::utill::ConnectionType::Clearnet,
             socks_port: 0,
             network: bitcoin::Network::Regtest,
+            endpoints: crate::watch_tower::registry_storage::FileRegistry::new(),
         }
     }
 
@@ -990,7 +979,7 @@ mod tests {
         });
         let point = PublicKey::new(SecpPublicKey::from_secret_key(&Secp256k1::new(), &expected));
         let mut peer = HeartbeatPeer::new((address, Vec::new(), Some(point)));
-        peer.tick(&keepalive(), test_dial(), HEARTBEAT_DIAL_TIMEOUT);
+        peer.tick(&keepalive(), &test_dial(), HEARTBEAT_DIAL_TIMEOUT);
         let authenticated = peer.stream.is_some();
         drop(peer);
         let received = maker.join().unwrap();
@@ -1022,7 +1011,7 @@ mod tests {
         let mut peer = peer_on(&format!("127.0.0.1:{port}"));
 
         // First tick attempts immediately and fails, arming one tick of backoff.
-        peer.tick(&keepalive(), test_dial(), HEARTBEAT_DIAL_TIMEOUT);
+        peer.tick(&keepalive(), &test_dial(), HEARTBEAT_DIAL_TIMEOUT);
         assert!(peer.stream.is_none());
         assert_eq!(peer.retry_in, RECONNECT_BACKOFF_MIN_TICKS);
 
@@ -1031,7 +1020,7 @@ mod tests {
         let mut attempts = 0;
         for _ in 0..200 {
             let retrying = peer.retry_in == 0;
-            peer.tick(&keepalive(), test_dial(), HEARTBEAT_DIAL_TIMEOUT);
+            peer.tick(&keepalive(), &test_dial(), HEARTBEAT_DIAL_TIMEOUT);
             attempts += u32::from(retrying);
             assert!(peer.stream.is_none());
             assert!(peer.backoff <= RECONNECT_BACKOFF_MAX_TICKS);
@@ -1061,7 +1050,7 @@ mod tests {
         let dial_timeout = Duration::from_millis(300);
         let mut peer = peer_on(&address);
         let started = std::time::Instant::now();
-        peer.tick(&keepalive(), test_dial(), dial_timeout);
+        peer.tick(&keepalive(), &test_dial(), dial_timeout);
         let elapsed = started.elapsed();
 
         assert!(
@@ -1100,7 +1089,7 @@ mod tests {
         let dial_timeout = Duration::from_millis(500);
         let mut peer = peer_on(&address);
         let started = std::time::Instant::now();
-        peer.tick(&keepalive(), test_dial(), dial_timeout);
+        peer.tick(&keepalive(), &test_dial(), dial_timeout);
         let elapsed = started.elapsed();
         drop(release);
         maker.join().unwrap();
@@ -1153,7 +1142,7 @@ mod tests {
             retry_in: 0,
             backoff: RECONNECT_BACKOFF_MAX_TICKS,
         };
-        peer.tick(&keepalive(), test_dial(), HEARTBEAT_DIAL_TIMEOUT);
+        peer.tick(&keepalive(), &test_dial(), HEARTBEAT_DIAL_TIMEOUT);
 
         assert!(peer.stream.is_none(), "dead stream must not be kept");
         assert_eq!(peer.retry_in, 0, "reconnect must not wait out a backoff");

@@ -95,6 +95,9 @@ Options:
   -t, --tor-auth <TOR_AUTH>
           
 
+      --clearnet
+          Reach makers and Nostr relays directly instead of through Tor. Only clearnet makers can be used. Overrides `connection_type` in config.toml for this run
+
       --electrum <ELECTRUM_URL>
           Electrum server URL (e.g. `tcp://localhost:50001`). When set, the wallet is initialised against an Electrum backend instead of Bitcoin Core. Mutually exclusive with the Bitcoin Core flags (-r/--ADDRESS:PORT, -z/--ZMQ, -a/--USER:PASSWORD). Electrum servers do not serve full blocks, so chain-based fidelity-bond discovery is unavailable — maker discovery relies on nostr relays only
 
@@ -659,12 +662,14 @@ The data directory contains the following files:
 control_port = 9051
 socks_port = 9050
 tor_auth_password = 
+connection_type = "tor"
 check_blocklist = false
 ```
  
 - `control_port`: The Tor Control Port. Check the [tor doc](tor.md) for more details.
 - `socks_port`: The Tor Socks Port. Check the [tor doc](tor.md) for more details.
 - `tor_auth_password`: Optional password for Tor control authentication; empty by default.
+- `connection_type`: How the taker reaches makers and the Nostr relays it finds them on. `tor` (the default) reaches every maker. `clearnet` needs no Tor, but uses only makers that run on clearnet: an onion maker cannot be reached without Tor. The `--clearnet` flag sets it for one run. Swaps are encrypted with BIP324 either way, but over clearnet a maker sees your IP.
 - `check_blocklist`: Set to `true` to refuse swaps funded from a listed address. Off by default. See the [blocklist doc](blocklist.md).
 - `ldk_server_url`, `ldk_api_key_path`, `ldk_tls_cert_path`: Optional keys that connect the taker to a Lightning node. They are absent by default. See the [Lightning doc](lightning.md).
 

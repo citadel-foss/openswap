@@ -24,7 +24,10 @@ use crate::{
     protocol::common_messages::{
         message_name, MakerToTakerMessage, ProtocolVersion, TakerToMakerMessage, UnsupportedMessage,
     },
-    utill::{now_secs, HEART_BEAT_INTERVAL, MIN_RELAY_FEE_RATE, UNBROADCAST_DISCARD_GRACE},
+    utill::{
+        now_secs, ConnectionType, HEART_BEAT_INTERVAL, MIN_RELAY_FEE_RATE,
+        UNBROADCAST_DISCARD_GRACE,
+    },
     wallet::{AnyBlockchain, Blockchain, RecoveryOutcome, RecoveryReport, SwapRole, Wallet},
     watch_tower::{service::WatchService, watcher::WatcherEvent},
 };
@@ -258,7 +261,7 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
         let reserved: Option<TcpListener> = None;
         let listener = match reserved {
             Some(listener) => listener,
-            None => TcpListener::bind(("127.0.0.1", maker.config.network_port)).map_err(|e| {
+            None => TcpListener::bind((listen_host(&maker), maker.config.network_port)).map_err(|e| {
                 log::warn!(
                     "Failed to bind network port {}: {}. Fidelity bond funds may be locked to this port.",
                     maker.config.network_port,
@@ -347,23 +350,7 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
     // or refuses the onion service must not fail it. Without an address the
     // maker cannot be reached or advertised, so it runs recovery-only, as it
     // does when the watchtower is down.
-    #[cfg(feature = "integration-test")]
-    let maker_address = listener
-        .is_some()
-        .then(|| format!("127.0.0.1:{}", maker.config.network_port));
-    #[cfg(not(feature = "integration-test"))]
-    let maker_address = match listener.as_ref().map(|_| maker.get_tor_hostname()) {
-        None => None,
-        Some(Ok(hostname)) => Some(hostname),
-        Some(Err(e)) => {
-            log::error!(
-                "[{}] Tor onion service unavailable: {:?}; recovery-only mode, restart makerd once Tor is reachable to take swaps again",
-                maker.config.network_port,
-                e
-            );
-            None
-        }
-    };
+    let maker_address = listener.as_ref().and_then(|_| advertised_address(&maker));
     let listener = listener.filter(|_| maker_address.is_some());
 
     // Spawn RPC server thread for maker-cli operations. Before the bond and
@@ -584,6 +571,43 @@ fn spawn_lightning_threads(maker: &Arc<MakerServer>) -> Result<(), MakerError> {
     Ok(())
 }
 
+/// Where the maker listens: on every interface over clearnet, where takers
+/// dial its public endpoint, and on loopback over Tor, which forwards to it.
+fn listen_host(maker: &MakerServer) -> &'static str {
+    match maker.config.connection_type {
+        ConnectionType::Clearnet => "0.0.0.0",
+        ConnectionType::Tor => "127.0.0.1",
+    }
+}
+
+/// The address the maker's bond commits to: its `npub` over clearnet, its
+/// onion over Tor. `None` when Tor cannot serve the onion.
+fn advertised_address(maker: &MakerServer) -> Option<String> {
+    if let Some(identity) = &maker.clearnet_identity {
+        log::info!(
+            "[{}] Clearnet maker {} at {}",
+            maker.config.network_port,
+            identity.address(),
+            identity.endpoint
+        );
+        return Some(identity.address());
+    }
+    #[cfg(feature = "integration-test")]
+    return Some(format!("127.0.0.1:{}", maker.config.network_port));
+    #[cfg(not(feature = "integration-test"))]
+    match maker.get_tor_hostname() {
+        Ok(hostname) => Some(hostname),
+        Err(e) => {
+            log::error!(
+                "[{}] Tor onion service unavailable: {:?}; recovery-only mode, restart makerd once Tor is reachable to take swaps again",
+                maker.config.network_port,
+                e
+            );
+            None
+        }
+    }
+}
+
 fn spawn_nostr_broadcast_thread(maker: &Arc<MakerServer>) -> Result<(), MakerError> {
     log::info!(
         "[{}] Spawning nostr background task",
@@ -618,6 +642,7 @@ fn spawn_nostr_broadcast_thread(maker: &Arc<MakerServer>) -> Result<(), MakerErr
                                 proof,
                                 &relays,
                                 &maker_clone.config,
+                                maker_clone.clearnet_identity.as_ref(),
                                 &maker_clone.shutdown,
                             ) {
                                 log::warn!("Nostr broadcast failed: {:?}", e);

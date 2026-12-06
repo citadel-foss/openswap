@@ -37,14 +37,12 @@ use crate::{
         contract::calculate_swap_fee,
         error::ProtocolError,
     },
+    utill::ConnectionType,
     wallet::{
         verify_fidelity_checks, AnyBlockchain, Blockchain, FidelityBond, FidelityError, WalletError,
     },
     watch_tower::{registry_storage::FileRegistry, utils::is_valid_maker_address},
 };
-
-#[cfg(not(feature = "integration-test"))]
-use crate::utill::socks5_connect;
 
 /// Maximum number of attempts to connect to a maker.
 const FIRST_CONNECT_ATTEMPTS: u32 = 2;
@@ -52,12 +50,18 @@ const FIRST_CONNECT_ATTEMPTS: u32 = 2;
 /// healthy makers unresponsive; this way Tor decides when it is unreachable.
 #[cfg(not(feature = "integration-test"))]
 const TOR_CONNECT_TIMEOUT_SEC: u64 = 120;
+/// Integration tests dial loopback, which connects at once or not at all.
+#[cfg(feature = "integration-test")]
+const TOR_CONNECT_TIMEOUT_SEC: u64 = 5;
 /// Timeout in seconds for each read and write once connected.
 const FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC: u64 = 30;
 /// Sleep delay in milliseconds between connection retry attempts.
 const FIRST_CONNECT_SLEEP_DELAY_SEC: u64 = 1000;
 
-use super::{api::handshake_with_maker, error::TakerError};
+use super::{
+    api::{handshake_with_maker, MakerDialer},
+    error::TakerError,
+};
 
 enum SyncCommand {
     SyncNow(mpsc::Sender<()>),
@@ -659,9 +663,8 @@ impl Drop for SyncGuard<'_> {
 pub struct OfferSyncService {
     offerbook: OfferBookHandle,
     registry: FileRegistry,
-    socks_port: u16,
-    /// Network, for the BIP324 magic.
-    network: Network,
+    /// Reaches makers, over Tor or clearnet as the taker is configured.
+    dialer: MakerDialer,
     /// Shared so per-maker offer-fetch workers can each hold a handle.
     blockchain: Arc<AnyBlockchain>,
     /// Set to `true` by Nostr discovery after the first EOSE is received.
@@ -830,9 +833,11 @@ fn group_live_fidelity_candidates(
 
 impl OfferSyncService {
     /// Constructor method
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         offerbook: OfferBookHandle,
         registry: FileRegistry,
+        connection_type: ConnectionType,
         socks_port: u16,
         network: Network,
         blockchain: Arc<AnyBlockchain>,
@@ -840,10 +845,14 @@ impl OfferSyncService {
         shutdown: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            dialer: MakerDialer {
+                connection_type,
+                socks_port,
+                network,
+                endpoints: registry.clone(),
+            },
             offerbook,
             registry,
-            socks_port,
-            network,
             blockchain,
             initial_sync_complete,
             shutdown,
@@ -881,6 +890,10 @@ impl OfferSyncService {
                     continue;
                 }
             };
+            if !self.dialer.can_reach(&address.0) {
+                log::debug!("Skipping maker {address}: reachable only over Tor");
+                continue;
+            }
             registry_candidates.insert((address.clone(), outpoint));
             match self
                 .blockchain
@@ -957,8 +970,7 @@ impl OfferSyncService {
     #[allow(clippy::too_many_arguments)]
     fn fetch_and_record_one(
         addr: MakerAddress,
-        socks_port: u16,
-        network: Network,
+        dialer: &MakerDialer,
         blockchain: &AnyBlockchain,
         offerbook: &Arc<RwLock<OfferBook>>,
         offerbook_path: &Path,
@@ -975,9 +987,7 @@ impl OfferSyncService {
                 return None;
             }
         };
-        let downloaded = addr
-            .clone()
-            .download_offer_with_retries(socks_port, network, shutdown);
+        let downloaded = addr.clone().download_offer_with_retries(dialer, shutdown);
         // Verify before taking the guard. The backend calls in here can block on a
         // slow server, which would serialize every worker in the pool behind it.
         let outcome = downloaded.map(|mut oa| {
@@ -1068,8 +1078,7 @@ impl OfferSyncService {
 
         Self::fetch_and_record_one(
             address,
-            self.socks_port,
-            self.network,
+            &self.dialer,
             &self.blockchain,
             &self.offerbook.inner,
             &self.offerbook.path,
@@ -1092,8 +1101,7 @@ impl OfferSyncService {
         let queue = Arc::new(Mutex::new(makers.into_iter()));
         let offerbook = self.offerbook.inner.clone();
         let offerbook_path = self.offerbook.path.clone();
-        let socks_port = self.socks_port;
-        let network = self.network;
+        let dialer = self.dialer.clone();
         let blockchain = self.blockchain.clone();
         let shutdown = self.shutdown.clone();
 
@@ -1105,6 +1113,7 @@ impl OfferSyncService {
             let offerbook_path = offerbook_path.clone();
             let blockchain = blockchain.clone();
             let shutdown = shutdown.clone();
+            let dialer = dialer.clone();
 
             let handle = match Builder::new()
                 .name(format!("offer-fetch-worker-{i}"))
@@ -1140,8 +1149,7 @@ impl OfferSyncService {
 
                         let _ = Self::fetch_and_record_one(
                             addr,
-                            socks_port,
-                            network,
+                            &dialer,
                             &backend,
                             &offerbook,
                             &offerbook_path,
@@ -2001,15 +2009,14 @@ impl TryFrom<String> for MakerAddress {
 impl MakerAddress {
     fn download_offer_with_retries(
         self,
-        socks_port: u16,
-        network: Network,
+        dialer: &MakerDialer,
         shutdown: &AtomicBool,
     ) -> Option<OfferAndAddress> {
         for attempt in 1..=FIRST_CONNECT_ATTEMPTS {
             if shutdown.load(Ordering::Relaxed) {
                 return None;
             }
-            match self.clone().download_offer_auto(socks_port, network) {
+            match self.clone().download_offer_auto(dialer) {
                 Ok(offer) => return Some(offer),
                 Err(e) if attempt < FIRST_CONNECT_ATTEMPTS => {
                     log::debug!(
@@ -2038,12 +2045,8 @@ impl MakerAddress {
         None
     }
 
-    fn download_offer_auto(
-        self,
-        socks_port: u16,
-        network: Network,
-    ) -> Result<OfferAndAddress, TakerError> {
-        let (offer, protocol, features) = self.fetch_offer(socks_port, network)?;
+    fn download_offer_auto(self, dialer: &MakerDialer) -> Result<OfferAndAddress, TakerError> {
+        let (offer, protocol, features) = self.fetch_offer(dialer)?;
         Ok(OfferAndAddress {
             offer,
             address: self,
@@ -2056,33 +2059,14 @@ impl MakerAddress {
     /// Download a single offer from a maker, with the features its Hello lists.
     fn fetch_offer(
         &self,
-        socks_port: u16,
-        network: Network,
+        dialer: &MakerDialer,
     ) -> Result<(Offer, MakerProtocol, Vec<String>), TakerError> {
         if !is_valid_maker_address(&self.0) {
             return Err(TakerError::General("invalid maker address".into()));
         }
         log::debug!("Downloading offer from maker: {}", self);
 
-        #[cfg(feature = "integration-test")]
-        let socket = {
-            let _ = socks_port;
-            // Integration test: self.0 is "ip:port"
-            TcpStream::connect(self.to_string())?
-        };
-        #[cfg(not(feature = "integration-test"))]
-        let socket = {
-            use crate::protocol::common_messages::OPENSWAP_PORT;
-
-            // Production: self.0 is a .onion hostname, connect via the Tor proxy
-            socks5_connect(
-                socks_port,
-                &self.0,
-                OPENSWAP_PORT,
-                None,
-                Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC),
-            )?
-        };
+        let socket = dialer.open(&self.0, Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC))?;
 
         socket.set_read_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
         socket.set_write_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
@@ -2091,7 +2075,7 @@ impl MakerAddress {
             std::time::Instant::now() + Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC);
         let mut socket = Bip324Stream::new(
             socket,
-            network,
+            dialer.network,
             bip324::Role::Initiator,
             Some(handshake_deadline),
         )?;
@@ -2966,6 +2950,7 @@ pub(crate) mod tests {
         let service = OfferSyncService::new(
             handle.clone(),
             registry.clone(),
+            ConnectionType::Tor,
             0,
             Network::Regtest,
             Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
@@ -3928,6 +3913,7 @@ pub(crate) mod tests {
         let service = OfferSyncService::new(
             offerbook.clone(),
             FileRegistry::new(),
+            ConnectionType::Tor,
             0,
             Network::Regtest,
             Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
@@ -3982,6 +3968,7 @@ pub(crate) mod tests {
         let service = OfferSyncService::new(
             offerbook,
             FileRegistry::new(),
+            ConnectionType::Tor,
             0,
             Network::Regtest,
             Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),

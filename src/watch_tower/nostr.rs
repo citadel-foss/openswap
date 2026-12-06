@@ -19,6 +19,7 @@ use nostr::{
     event::Kind,
     filter::Filter,
     message::{ClientMessage, RelayMessage, SubscriptionId},
+    nips::nip19::ToBech32,
     types::Timestamp,
     util::JsonUtil,
 };
@@ -27,7 +28,9 @@ use tungstenite::{stream::MaybeTlsStream, Message};
 
 use crate::{
     lock_debug,
-    maker::nostr::{connect_nostr_websocket, swap_kind, EXPIRATION_SECS},
+    maker::nostr::{
+        announced_endpoint, connect_nostr_websocket, swap_kind, NostrRoute, EXPIRATION_SECS,
+    },
     wallet::{AnyBlockchain, Blockchain},
     watch_tower::{
         registry_storage::FileRegistry,
@@ -52,7 +55,7 @@ pub fn run_discovery(
     shutdown: Arc<AtomicBool>,
     initial_sync_complete: Arc<AtomicBool>,
     relays: &[String],
-    nostr_tor_config: (u16, String),
+    route: NostrRoute,
 ) -> Result<(), WatcherError> {
     let kind = Kind::Custom(swap_kind(network));
     log::info!(
@@ -95,7 +98,7 @@ pub fn run_discovery(
         let relay = relay.to_string();
         let session_shutdown = shutdown.clone();
         let registry = Arc::clone(&registry);
-        let nostr_tor_config = nostr_tor_config.clone();
+        let route = route.clone();
         let session_tx = event_tx.clone();
         let tcp_slot = Arc::new(Mutex::new(None));
         tcp_slots.push(Arc::clone(&tcp_slot));
@@ -110,7 +113,7 @@ pub fn run_discovery(
                     session_shutdown,
                     session_tx,
                     &tcp_slot,
-                    (nostr_tor_config.0, nostr_tor_config.1.as_str()),
+                    &route,
                 );
             }) {
             Ok(handle) => handle,
@@ -244,7 +247,7 @@ fn run_nostr_session_for_relay(
     shutdown: Arc<AtomicBool>,
     event_tx: crossbeam_channel::Sender<(Arc<str>, RelayMessage<'static>)>,
     tcp_slot: &Mutex<Option<TcpStream>>,
-    nostr_tor_config: (u16, &str),
+    route: &NostrRoute,
 ) {
     let relay_url_arc: Arc<str> = Arc::from(relay_url);
     log::info!("Starting Nostr session | relay={relay_url}");
@@ -257,7 +260,7 @@ fn run_nostr_session_for_relay(
             shutdown.clone(),
             &event_tx,
             tcp_slot,
-            nostr_tor_config,
+            route,
         );
         // A finished connection's clone would otherwise keep its socket open.
         if let Ok(mut tcp) = lock_debug!(tcp_slot.lock()) {
@@ -293,9 +296,9 @@ fn connect_and_run_once(
     shutdown: Arc<AtomicBool>,
     event_tx: &crossbeam_channel::Sender<(Arc<str>, RelayMessage<'static>)>,
     tcp_slot: &Mutex<Option<TcpStream>>,
-    nostr_tor_config: (u16, &str),
+    route: &NostrRoute,
 ) -> Result<(), WatcherError> {
-    let mut socket = connect_nostr_websocket(relay_url, nostr_tor_config.0, nostr_tor_config.1)?;
+    let mut socket = connect_nostr_websocket(relay_url, route)?;
 
     let since = registry.load_nostr_cursor(relay_url)?.map(Timestamp::from);
 
@@ -420,6 +423,26 @@ fn cursor_for(created_at: u64, now: u64) -> Option<u64> {
     (created_at <= now.saturating_add(MAX_FUTURE_SKEW_SECS)).then_some(created_at.min(now))
 }
 
+/// Records the endpoint a clearnet maker put in its bond announcement. The
+/// event is signed by the identity the bond commits to, so the registry keeps
+/// it only for a bond whose address is the signer's `npub`.
+fn record_endpoint(
+    registry: &FileRegistry,
+    event: &nostr::Event,
+    relay_url: &str,
+) -> Result<(), WatcherError> {
+    let Some(endpoint) = announced_endpoint(event) else {
+        return Ok(());
+    };
+    let Ok(address) = event.pubkey.to_bech32();
+    if registry.record_endpoint(&address, endpoint, event.created_at.as_secs())? {
+        log::info!(
+            "Recorded clearnet maker endpoint | relay={relay_url} | maker_address={address} | endpoint={endpoint}"
+        );
+    }
+    Ok(())
+}
+
 /// Processes a single relay message. Returns `Ok(true)` when EOSE is received.
 fn handle_relay_message(
     registry: Arc<FileRegistry>,
@@ -501,6 +524,7 @@ fn handle_relay_message(
             // Claim the txid before any RPC work, so duplicate events across
             // relays don't repeat the fetch and validation.
             if !seen_txid.claim(txid) {
+                record_endpoint(&registry, &event, relay_url)?;
                 log::info!("Skipping already-seen txid {txid} via {relay_url}");
                 registry.save_nostr_cursor(relay_url, cursor)?;
                 return Ok(false);
@@ -579,6 +603,7 @@ fn handle_relay_message(
                     );
                 }
             }
+            record_endpoint(&registry, &event, relay_url)?;
             registry.save_nostr_cursor(relay_url, cursor)?;
         }
 
@@ -609,6 +634,55 @@ mod tests {
         key::Keys,
     };
     use std::{net::TcpListener, str::FromStr, time::Duration};
+
+    fn announcement_by(keys: &Keys, endpoint: &str) -> nostr::Event {
+        EventBuilder::new(Kind::Custom(37792), format!("{}:0", Txid::all_zeros()))
+            .tag(Tag::custom(
+                nostr::event::TagKind::custom(crate::maker::nostr::ENDPOINT_TAG),
+                [endpoint],
+            ))
+            .build(keys.public_key)
+            .sign_with_keys(keys)
+            .unwrap()
+    }
+
+    /// Only the key a bond commits to can say where its maker listens: an
+    /// event signed by anyone else names no endpoint for that bond.
+    #[test]
+    fn only_the_bond_identity_sets_its_endpoint() {
+        let maker = Keys::new(nostr::SecretKey::from_slice(&[3; 32]).unwrap());
+        let imposter = Keys::new(nostr::SecretKey::from_slice(&[4; 32]).unwrap());
+        let Ok(address) = maker.public_key.to_bech32();
+        let registry = FileRegistry::new();
+        registry
+            .insert_fidelity(
+                Txid::all_zeros(),
+                crate::watch_tower::utils::FidelityAnnouncement {
+                    onion: address.clone(),
+                    expires_at_height: 200,
+                },
+            )
+            .unwrap();
+
+        record_endpoint(
+            &registry,
+            &announcement_by(&imposter, "198.51.100.7:6102"),
+            "ws://relay",
+        )
+        .unwrap();
+        assert_eq!(registry.endpoint(&address).unwrap(), None);
+
+        record_endpoint(
+            &registry,
+            &announcement_by(&maker, "203.0.113.5:6102"),
+            "ws://relay",
+        )
+        .unwrap();
+        assert_eq!(
+            registry.endpoint(&address).unwrap().as_deref(),
+            Some("203.0.113.5:6102")
+        );
+    }
 
     #[test]
     fn future_dated_event_never_moves_the_cursor() {
@@ -828,7 +902,10 @@ mod tests {
                 discovery_shutdown,
                 Arc::new(AtomicBool::new(false)),
                 &[relay_url],
-                (0, String::new()),
+                NostrRoute::Tor {
+                    socks_port: 0,
+                    auth_password: String::new(),
+                },
             );
             done_tx.send(result.is_ok()).unwrap();
         });

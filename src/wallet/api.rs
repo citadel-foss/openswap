@@ -3136,6 +3136,26 @@ impl Wallet {
         tor_key
     }
 
+    /// The Nostr identity a clearnet maker's bonds commit to, derived from the
+    /// master key at `m/175'/3'`, so a restored wallet keeps it.
+    pub(crate) fn nostr_identity_keys(&self) -> Result<nostr::Keys, WalletError> {
+        let secp = Secp256k1::new();
+        self.with_master_key(|mk| {
+            let mut child = mk.derive_priv(
+                &secp,
+                &[
+                    ChildNumber::from_hardened_idx(175)?,
+                    ChildNumber::from_hardened_idx(3)?,
+                ],
+            )?;
+            let secret = nostr::SecretKey::from_slice(&child.private_key.secret_bytes());
+            child.private_key.non_secure_erase();
+            let secret =
+                secret.map_err(|e| WalletError::General(format!("nostr identity: {e}")))?;
+            Ok(nostr::Keys::new(secret))
+        })
+    }
+
     /// Gets a tweakable key pair from the master key of the wallet.
     pub(crate) fn get_tweakable_keypair(
         &self,

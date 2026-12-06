@@ -1015,6 +1015,39 @@ pub fn check_tor_status(control_port: u16, password: &str) -> Result<(), TorErro
     Ok(())
 }
 
+/// How a node reaches its peers: makers, and the Nostr relays used to find them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionType {
+    /// Direct TCP connection.
+    Clearnet,
+    /// Connection through Tor SOCKS proxy.
+    #[default]
+    Tor,
+}
+
+impl FromStr for ConnectionType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "tor" => Ok(Self::Tor),
+            "clearnet" => Ok(Self::Clearnet),
+            _ => Err(format!(
+                "unknown connection type {s:?}: expected \"tor\" or \"clearnet\""
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectionType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tor => "tor",
+            Self::Clearnet => "clearnet",
+        })
+    }
+}
+
 /// Connect to `target_host:target_port` through the local Tor SOCKS5 proxy,
 /// with connect and handshake bounded by `timeout`. The `socks` crate does an
 /// un-timed connect, so a wedged proxy would hang shutdown joins forever.

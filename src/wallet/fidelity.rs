@@ -1851,6 +1851,43 @@ mod test {
         }
     }
 
+    /// A clearnet maker's bond announces its `npub`. Restore reads the
+    /// locktime from it as from an onion, and a wallet restored from the same
+    /// seed derives the identity the bond commits to.
+    #[test]
+    fn restore_finds_a_clearnet_bond_and_keeps_its_identity() {
+        use nostr::nips::nip19::ToBech32;
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        let lock_time = LockTime::from_height(1000).unwrap();
+        let identity = wallet.nostr_identity_keys().unwrap().public_key;
+        let Ok(npub) = identity.to_bech32();
+
+        let mut tx = bond_tx(&wallet, 1, lock_time, false);
+        let data = wallet.encode_fidelity_op_return(&npub, lock_time).unwrap();
+        let mut script = vec![0x6a, data.len() as u8];
+        script.extend_from_slice(&data);
+        tx.output.push(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: script.into(),
+        });
+        wallet.store.pending_restore = Some(RestoreOptions {
+            bond_gap: 3,
+            ..Default::default()
+        });
+        let found = wallet.find_bonds(&[tx]).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].bond_index, found[0].lock_time), (1, lock_time));
+
+        let restored = test_wallet(&dir.path().join("restored"));
+        assert_eq!(restored.nostr_identity_keys().unwrap().public_key, identity);
+        let other = crate::wallet::api::test_support::test_wallet_with_key(
+            &dir.path().join("other"),
+            bitcoin::bip32::Xpriv::new_master(bitcoin::Network::Regtest, &[7; 32]).unwrap(),
+        );
+        assert_ne!(other.nostr_identity_keys().unwrap().public_key, identity);
+    }
+
     /// Bonds at 1 and 4 leave 0, 2 and 3 empty: a gap of 3 crosses both holes,
     /// a gap of 2 stops before 4. Bare bond 9 needs a hint with its locktime,
     /// and then counts as used, so the gap reaches 12. Every lookup must then

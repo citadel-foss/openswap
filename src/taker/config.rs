@@ -5,7 +5,7 @@
 
 use crate::{
     protocol::features::parse_require_features,
-    utill::{get_taker_dir, parse_field, parse_toml},
+    utill::{get_taker_dir, parse_field, parse_toml, ConnectionType},
 };
 use std::{io, io::Write, path::Path};
 
@@ -20,6 +20,9 @@ pub struct TakerConfig {
     pub socks_port: u16,
     /// Authentication password for Tor interface
     pub tor_auth_password: String,
+    /// How the taker reaches makers and Nostr relays (default: Tor). Over
+    /// clearnet it uses only makers that announce a clearnet endpoint.
+    pub connection_type: ConnectionType,
     /// Whether funding inputs should be checked against the address blocklist.
     pub check_blocklist: bool,
     /// Feature names every maker must support, each only in the swaps it applies to.
@@ -38,6 +41,7 @@ impl Default for TakerConfig {
             control_port: 9051,
             socks_port: 9050,
             tor_auth_password: "".to_string(),
+            connection_type: ConnectionType::Tor,
             check_blocklist: false,
             require_features: Vec::new(),
             ldk_server_url: None,
@@ -88,6 +92,11 @@ impl TakerConfig {
                 "tor_auth_password",
                 default_config.tor_auth_password,
             )?,
+            connection_type: parse_field(
+                &config_map,
+                "connection_type",
+                default_config.connection_type,
+            )?,
             check_blocklist: parse_field(
                 &config_map,
                 "check_blocklist",
@@ -111,6 +120,9 @@ control_port = {}
 socks_port = {}
 # Authentication password for Tor control interface
 tor_auth_password = {}
+# How to reach makers and Nostr relays: \"tor\" or \"clearnet\".
+# Over clearnet only makers that announce a clearnet endpoint are used.
+connection_type = \"{}\"
 # Check funding inputs against the address blocklist
 check_blocklist = {}
 # Features every maker must support in the swaps they apply to, on one line, e.g. [\"taproot\"]
@@ -118,6 +130,7 @@ require_features = [{}]",
             self.control_port,
             self.socks_port,
             self.tor_auth_password,
+            self.connection_type,
             self.check_blocklist,
             self.require_features
                 .iter()
@@ -480,6 +493,25 @@ mod tests {
 
         remove_temp_config(&path);
         remove_temp_config(&rewritten);
+    }
+
+    #[test]
+    fn connection_type_round_trips_through_the_config_file() {
+        let path = create_temp_config("connection_type = \"clearnet\"\n", "taker_clearnet.toml");
+        let loaded = TakerConfig::new(Some(&path)).unwrap();
+        assert_eq!(loaded.connection_type, ConnectionType::Clearnet);
+
+        let rewritten = PathBuf::from("taker_clearnet_rewritten.toml");
+        loaded.write_to_file(&rewritten).unwrap();
+        let reloaded = TakerConfig::new(Some(&rewritten)).unwrap();
+        assert_eq!(reloaded, loaded);
+        remove_temp_config(&path);
+        remove_temp_config(&rewritten);
+
+        let path = create_temp_config("connection_type = \"i2p\"\n", "taker_bad_connection.toml");
+        let error = TakerConfig::new(Some(&path)).unwrap_err().to_string();
+        remove_temp_config(&path);
+        assert!(error.contains("connection_type"), "{}", error);
     }
 
     /// A value the parser cannot read stops startup instead of becoming the

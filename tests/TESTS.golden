@@ -72,6 +72,7 @@ openswap maker::api::lightning_config_tests::lightning_settings_absent_by_defaul
 openswap maker::api::lightning_config_tests::lightning_settings_round_trip_through_the_config_file
 openswap maker::api::tests::advertised_min_swap_is_the_smallest_passing_round_amount
 openswap maker::api::tests::breach_query_without_an_answer_is_an_error
+openswap maker::api::tests::clearnet_settings_round_trip_and_need_a_public_endpoint
 openswap maker::api::tests::compat_maker_reservations_and_readmission_use_saved_coins
 openswap maker::api::tests::drain_gives_up_at_the_deadline_and_asking_again_does_not_extend_it
 openswap maker::api::tests::drain_keeps_a_replay_window_after_the_last_swap_settles
@@ -128,7 +129,11 @@ openswap maker::lightning_handlers::tests::unseen_swap_out_claim_retries_and_set
 openswap maker::lightning_handlers::tests::unusable_channels_and_dust_capacity_disable_a_direction
 openswap maker::lightning_handlers::tests::wallet_caps_only_the_swap_out_direction
 openswap maker::lightning_handlers::tests::watched_htlc_without_a_spend_is_unspent
+openswap maker::nostr::tests::an_unusable_endpoint_tag_is_ignored
+openswap maker::nostr::tests::clearnet_announcement_is_signed_by_the_bond_identity_and_names_the_endpoint
 openswap maker::nostr::tests::compat_nostr_kinds_are_frozen_and_separate_from_v023
+openswap maker::nostr::tests::endpoint_needs_a_dialable_host_and_a_port
+openswap maker::nostr::tests::tor_announcement_names_no_endpoint_and_uses_a_throwaway_key
 openswap maker::rpc::messages::tests::no_rpc_variant_carries_the_seed
 openswap maker::rpc::server::tests::compat_rpc_old_requests_and_future_envelope_fields_keep_working
 openswap maker::rpc::server::tests::compat_rpc_unknown_bodies_authenticate_before_request_decode
@@ -203,6 +208,8 @@ openswap security::tests::sealed_secret_needs_the_password_on_every_open
 openswap security::tests::v2_container_is_refused_by_old_readers
 openswap security::tests::v2_container_refuses_unknown_versions_and_edited_headers
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
+openswap taker::api::tests::a_clearnet_maker_is_dialed_at_its_announced_endpoint
+openswap taker::api::tests::a_clearnet_taker_reaches_only_clearnet_makers
 openswap taker::api::tests::compat_hello_accepts_many_future_names_and_fields
 openswap taker::api::tests::compat_hello_keeps_recognized_names_bounded_by_registry
 openswap taker::api::tests::compat_hello_requires_exact_reconnect_pins_and_readable_reply
@@ -232,6 +239,7 @@ openswap taker::config::tests::compat_configs_refuse_malformed_requirements_with
 openswap taker::config::tests::compat_requirements_round_trip_through_both_config_writers
 openswap taker::config::tests::compat_v023_configs_keep_values_and_default_to_no_requirements
 openswap taker::config::tests::compat_v023_readers_ignore_new_requirements
+openswap taker::config::tests::connection_type_round_trips_through_the_config_file
 openswap taker::config::tests::lightning_settings_absent_by_default
 openswap taker::config::tests::lightning_settings_round_trip_through_the_config_file
 openswap taker::config::tests::test_different_data
@@ -544,6 +552,7 @@ openswap wallet::fidelity::test::a_stale_advertised_confirmation_height_still_ve
 openswap wallet::fidelity::test::listing_marks_an_expired_bond_instead_of_failing
 openswap wallet::fidelity::test::listing_shows_an_expired_bond
 openswap wallet::fidelity::test::listing_shows_an_unconfirmed_bond
+openswap wallet::fidelity::test::restore_finds_a_clearnet_bond_and_keeps_its_identity
 openswap wallet::fidelity::test::restore_finds_bonds_past_missing_indexes_and_by_hint
 openswap wallet::fidelity::test::test_bond_maturity_time_for_a_height_locktime
 openswap wallet::fidelity::test::test_bond_maturity_time_refuses_a_seconds_locktime
@@ -670,9 +679,11 @@ openswap watch_tower::nostr::tests::duplicate_event_across_relays_skips_blockcha
 openswap watch_tower::nostr::tests::eose_message_returns_true
 openswap watch_tower::nostr::tests::future_dated_event_never_moves_the_cursor
 openswap watch_tower::nostr::tests::garbage_frame_is_skipped_not_fatal
+openswap watch_tower::nostr::tests::only_the_bond_identity_sets_its_endpoint
 openswap watch_tower::nostr::tests::shutdown_stops_discovery_without_waiting_for_a_silent_relay
 openswap watch_tower::nostr::tests::tampered_event_is_rejected_before_claiming_txid
 openswap watch_tower::nostr::tests::worker_handles_eose_and_exits_on_disconnect
+openswap watch_tower::registry_storage::tests::endpoint_is_kept_only_for_a_discovered_maker_and_the_newest_wins
 openswap watch_tower::registry_storage::tests::test_fidelity_insert_and_remove
 openswap watch_tower::registry_storage::tests::test_fidelity_rejects_invalid_address
 openswap watch_tower::registry_storage::tests::test_nostr_cursor_only_moves_forward
@@ -688,6 +699,8 @@ openswap watch_tower::service::tests::rebuild_error_reply_keeps_liveness
 openswap watch_tower::service::tests::rebuild_watches_returns_shutdown_without_reply
 openswap watch_tower::service::tests::shutdown_flag_cuts_wait_short
 openswap watch_tower::service::tests::slow_watcher_gets_one_request_and_can_reply_late
+openswap watch_tower::utils::tests::clearnet_bond_announces_its_npub_and_older_releases_skip_it
+openswap watch_tower::utils::tests::clearnet_identity_is_only_a_canonical_npub
 openswap watch_tower::utils::tests::compat_nostr_content_uses_only_two_fields_and_keeps_validation
 openswap watch_tower::utils::tests::test_confirmed_bond_spend_keeps_candidate_for_reconciliation
 openswap watch_tower::utils::tests::test_confirmed_spend_replaces_a_mempool_spend
@@ -1001,6 +1014,8 @@ openswap::integration restart::watchtower_liveness::funded_legacy_maker_reaches_
 openswap::integration restart::watchtower_liveness::funded_maker_restarts_recovery_only_without_watcher
 openswap::integration restart::watchtower_liveness::maker_rejects_new_swaps_after_watcher_exit
 openswap::integration restart::watchtower_liveness::taker_refuses_swap_before_funding_after_watcher_exit
+openswap::integration swap::clearnet::a_clearnet_taker_lists_no_tor_maker
+openswap::integration swap::clearnet::clearnet_makers_are_found_by_npub_and_complete_a_swap
 openswap::integration swap::concurrent_takers::funding_conflict_replans_onto_free_coins
 openswap::integration swap::concurrent_takers::funding_race_has_one_winner
 openswap::integration swap::concurrent_takers::legacy_limited_liquidity

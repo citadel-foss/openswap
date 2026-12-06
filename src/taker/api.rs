@@ -26,7 +26,7 @@ use crate::{
     bip324_stream::Bip324Stream,
     blocklist::{AddOutcome, AddressBlocklist, BlocklistEntry},
     lock_debug,
-    maker::nostr::NOSTR_RELAYS,
+    maker::nostr::{NostrRoute, NOSTR_RELAYS},
     protocol::{
         common_messages::{
             GetOffer, Hello, MakerToTakerMessage, Offer, PrivateKeyHandover, ProtocolVersion,
@@ -52,6 +52,7 @@ use crate::{
     watch_tower::{
         registry_storage::FileRegistry,
         service::WatchService,
+        utils::clearnet_identity,
         watcher::{Role, Watcher},
     },
 };
@@ -76,14 +77,7 @@ use crate::utill::socks5_connect;
 #[cfg(feature = "integration-test")]
 use crate::wallet::min_contract_value_sats;
 
-/// Connection type for the taker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionType {
-    /// Direct TCP connection.
-    Clearnet,
-    /// Connection through Tor SOCKS proxy.
-    Tor,
-}
+pub use crate::utill::ConnectionType;
 
 /// Timeout for connecting to makers.
 pub const CONNECT_TIMEOUT_SECS: u64 = 30;
@@ -596,14 +590,14 @@ pub struct Taker {
     pub(crate) require_features: Vec<String>,
     /// Wallet for managing funds.
     pub(crate) wallet: Arc<RwLock<Wallet>>,
-    /// The wallet's network, which also sets the BIP324 network magic.
-    pub(crate) network: bitcoin::Network,
     /// Opens backend connections without taking the wallet lock.
     pub(crate) backend: BackendConnector,
     /// Stops the role and every backend connection it owns.
     shutdown: Arc<AtomicBool>,
     /// Offer book for managing maker offers.
     pub(crate) offerbook: OfferBookHandle,
+    /// Reaches makers, over Tor or clearnet as configured.
+    pub(crate) dialer: MakerDialer,
     /// Watch service for transaction monitoring.
     pub(crate) watch_service: WatchService,
     /// Handle for offer sync background service.
@@ -778,9 +772,16 @@ impl Taker {
 
         // Init OfferBook Sync
         let offerbook = OfferBookHandle::load_or_create(&data_dir)?;
+        let dialer = MakerDialer {
+            connection_type: config.connection_type,
+            socks_port: config.socks_port,
+            network,
+            endpoints: registry.clone(),
+        };
         let offer_sync_handle = Self::init_offer_sync(
             &offerbook,
             registry,
+            config.connection_type,
             config.socks_port,
             network,
             Arc::new(connector.connect()?),
@@ -792,10 +793,10 @@ impl Taker {
             config,
             require_features,
             wallet: Arc::new(RwLock::new(wallet)),
-            network,
             backend: connector,
             shutdown,
             offerbook,
+            dialer,
             watch_service,
             offer_sync_handle,
             ongoing_swap: None,
@@ -936,9 +937,10 @@ impl Taker {
             registry,
             rx_requests,
             nostr_relays,
-            Some((
+            Some(NostrRoute::for_connection(
+                config.connection_type,
                 config.socks_port,
-                config.tor_auth_password.clone().unwrap_or_default(),
+                config.tor_auth_password.as_deref().unwrap_or_default(),
             )),
             shutdown.clone(),
         );
@@ -1028,9 +1030,11 @@ impl Taker {
     }
 
     /// Start the background offer sync service.
+    #[allow(clippy::too_many_arguments)]
     fn init_offer_sync(
         offerbook: &OfferBookHandle,
         registry: FileRegistry,
+        connection_type: ConnectionType,
         socks_port: u16,
         network: bitcoin::Network,
         chain: Arc<AnyBlockchain>,
@@ -1040,6 +1044,7 @@ impl Taker {
         OfferSyncService::new(
             offerbook.clone(),
             registry,
+            connection_type,
             socks_port,
             network,
             chain,
@@ -2910,14 +2915,7 @@ impl Taker {
     ) -> Result<(Bip324Stream, Vec<String>), TakerError> {
         let read_timeout = Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS);
         let deadline = Instant::now() + read_timeout;
-        let mut stream = connect_to_maker(
-            address,
-            self.config.connection_type,
-            self.config.socks_port,
-            read_timeout,
-            deadline,
-            self.network,
-        )?;
+        let mut stream = connect_to_maker(address, &self.dialer, read_timeout, deadline)?;
         let features = handshake_with_maker(&mut stream, needed, Some(deadline))?;
         Ok((stream, features))
     }
@@ -2972,40 +2970,112 @@ pub(crate) fn handshake_with_maker(
     Ok(features)
 }
 
+/// How the taker reaches makers. A clearnet maker's address is its `npub`;
+/// the endpoint it announced on Nostr is looked up in the discovery registry.
+#[derive(Clone)]
+pub(crate) struct MakerDialer {
+    /// Clearnet or Tor, from the taker's config.
+    pub(crate) connection_type: ConnectionType,
+    /// Tor SOCKS port, ignored for clearnet.
+    #[cfg_attr(feature = "integration-test", allow(dead_code))]
+    pub(crate) socks_port: u16,
+    /// The wallet's network, which also sets the BIP324 network magic.
+    pub(crate) network: bitcoin::Network,
+    /// Discovery registry holding clearnet makers' endpoints.
+    pub(crate) endpoints: FileRegistry,
+}
+
+impl MakerDialer {
+    /// Whether this taker can reach the maker at `address`: a clearnet taker
+    /// has no route to an onion.
+    pub(crate) fn can_reach(&self, address: &str) -> bool {
+        self.connection_type == ConnectionType::Tor || !is_onion(address)
+    }
+
+    /// Opens a TCP connection to the maker at `address`, bounded by `timeout`.
+    // The integration-test build connects directly and reads neither knob.
+    #[cfg_attr(feature = "integration-test", allow(unused_variables))]
+    pub(crate) fn open(&self, address: &str, timeout: Duration) -> Result<TcpStream, TakerError> {
+        let endpoint = match clearnet_identity(address) {
+            Some(_) => Some(self.endpoints.endpoint(address)?.ok_or_else(|| {
+                TakerError::General(format!(
+                    "clearnet maker {address} has announced no endpoint yet"
+                ))
+            })?),
+            None => None,
+        };
+        let failed =
+            |e: std::io::Error| TakerError::General(format!("Failed to connect to {address}: {e}"));
+
+        #[cfg(feature = "integration-test")]
+        return connect_direct(endpoint.as_deref().unwrap_or(address), timeout).map_err(failed);
+
+        #[cfg(not(feature = "integration-test"))]
+        match (endpoint, self.connection_type) {
+            (Some(endpoint), ConnectionType::Clearnet) => {
+                connect_direct(&endpoint, timeout).map_err(failed)
+            }
+            (Some(endpoint), ConnectionType::Tor) => {
+                let (host, port) = endpoint
+                    .rsplit_once(':')
+                    .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+                    .ok_or_else(|| TakerError::General(format!("bad endpoint {endpoint}")))?;
+                let host = host.trim_start_matches('[').trim_end_matches(']');
+                socks5_connect(self.socks_port, host, port, None, timeout).map_err(failed)
+            }
+            (None, ConnectionType::Tor) => {
+                use crate::protocol::common_messages::OPENSWAP_PORT;
+                socks5_connect(self.socks_port, address, OPENSWAP_PORT, None, timeout)
+                    .map_err(failed)
+            }
+            (None, ConnectionType::Clearnet) if is_onion(address) => Err(TakerError::General(
+                format!("maker {address} is reachable only over Tor, and this taker uses clearnet"),
+            )),
+            (None, ConnectionType::Clearnet) => connect_direct(address, timeout).map_err(failed),
+        }
+    }
+}
+
+/// Whether `address` is an onion, which only Tor reaches. Integration-test
+/// builds stand an `ip:port` in for the onion of a Tor maker.
+pub(crate) fn is_onion(address: &str) -> bool {
+    #[cfg(not(feature = "integration-test"))]
+    return address.ends_with(".onion");
+    #[cfg(feature = "integration-test")]
+    return clearnet_identity(address).is_none();
+}
+
+/// Connects straight to `endpoint`, trying each address it resolves to.
+fn connect_direct(endpoint: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut last = None;
+    for addr in endpoint.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(socket) => return Ok(socket),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{endpoint} resolves to no address"),
+        )
+    }))
+}
+
 /// Connect to a maker directly or through Tor and run the BIP324 handshake,
 /// which must finish before `deadline`. Later reads wait up to `read_timeout`.
 /// Free of `Taker` so background threads can reconnect on their own.
-// The integration-test build connects directly and reads neither knob.
-#[cfg_attr(feature = "integration-test", allow(unused_variables))]
 pub(crate) fn connect_to_maker(
     address: &str,
-    connection_type: ConnectionType,
-    socks_port: u16,
+    dialer: &MakerDialer,
     read_timeout: Duration,
     deadline: Instant,
-    network: bitcoin::Network,
 ) -> Result<Bip324Stream, TakerError> {
     {
         log::debug!("Connecting to maker at {}", address);
         let timeout = Duration::from_secs(CONNECT_TIMEOUT_SECS);
-
-        #[cfg(feature = "integration-test")]
-        let socket = TcpStream::connect(address)
-            .map_err(|e| TakerError::General(format!("Failed to connect to {}: {}", address, e)))?;
-
-        #[cfg(not(feature = "integration-test"))]
-        let socket = match connection_type {
-            ConnectionType::Clearnet => TcpStream::connect(address).map_err(|e| {
-                TakerError::General(format!("Failed to connect to {}: {}", address, e))
-            })?,
-            ConnectionType::Tor => {
-                use crate::protocol::common_messages::OPENSWAP_PORT;
-
-                socks5_connect(socks_port, address, OPENSWAP_PORT, None, timeout).map_err(|e| {
-                    TakerError::General(format!("Failed to connect to {} via Tor: {}", address, e))
-                })?
-            }
-        };
+        let socket = dialer.open(address, timeout)?;
 
         // Reads can block for minutes: a maker answers contract data only after
         // our contracts confirm, and that wait is block-bound, not message-bound.
@@ -3018,7 +3088,7 @@ pub(crate) fn connect_to_maker(
         // bytes cannot keep it open past the caller's deadline.
         Ok(Bip324Stream::new(
             socket,
-            network,
+            dialer.network,
             bip324::Role::Initiator,
             Some(deadline),
         )?)
@@ -3046,12 +3116,8 @@ impl Taker {
                 )
             })
             .collect();
-        let dial = super::background_services::PeerDial {
-            connection_type: self.config.connection_type,
-            socks_port: self.config.socks_port,
-            network: self.network,
-        };
-        match super::background_services::RouteHeartbeat::start(swap_id, peers, dial) {
+        match super::background_services::RouteHeartbeat::start(swap_id, peers, self.dialer.clone())
+        {
             Ok(heartbeat) => Some(heartbeat),
             Err(e) => {
                 log::warn!("route heartbeat failed to start: {e:?}");
@@ -4146,6 +4212,66 @@ mod tests {
     use super::*;
     use serde_cbor::{value::to_value, Value};
     use std::{collections::BTreeMap, net::TcpListener, thread};
+
+    fn dialer(connection_type: ConnectionType) -> MakerDialer {
+        MakerDialer {
+            connection_type,
+            socks_port: 0,
+            network: bitcoin::Network::Regtest,
+            endpoints: FileRegistry::new(),
+        }
+    }
+
+    fn discovered_npub(registry: &FileRegistry) -> String {
+        use nostr::nips::nip19::ToBech32;
+        let keys = nostr::Keys::new(nostr::SecretKey::from_slice(&[3; 32]).unwrap());
+        let Ok(address) = keys.public_key.to_bech32();
+        registry
+            .insert_fidelity(
+                bitcoin::Txid::from_byte_array([1; 32]),
+                crate::watch_tower::utils::FidelityAnnouncement {
+                    onion: address.clone(),
+                    expires_at_height: 200,
+                },
+            )
+            .unwrap();
+        address
+    }
+
+    #[test]
+    fn a_clearnet_maker_is_dialed_at_its_announced_endpoint() {
+        let dialer = dialer(ConnectionType::Clearnet);
+        let address = discovered_npub(&dialer.endpoints);
+        let err = dialer.open(&address, Duration::from_secs(1)).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("announced no endpoint"),
+            "{:?}",
+            err
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        assert!(dialer
+            .endpoints
+            .record_endpoint(&address, &endpoint, 1)
+            .unwrap());
+        let socket = dialer.open(&address, Duration::from_secs(1)).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert_eq!(socket.local_addr().unwrap(), accepted.peer_addr().unwrap());
+    }
+
+    #[test]
+    fn a_clearnet_taker_reaches_only_clearnet_makers() {
+        let onion = "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion";
+        let clearnet = dialer(ConnectionType::Clearnet);
+        let npub = discovered_npub(&clearnet.endpoints);
+        assert!(clearnet.can_reach(&npub));
+        assert!(!clearnet.can_reach(onion));
+
+        let tor = dialer(ConnectionType::Tor);
+        assert!(tor.can_reach(&npub));
+        assert!(tor.can_reach(onion));
+    }
 
     fn compat_hello_reply(reply: Value, needed: &[String]) -> Result<Vec<String>, TakerError> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
