@@ -2421,7 +2421,7 @@ fn lightning_maker_does_not_record_an_immature_refund_against_a_late_funding(
 
 /// Mines `n` blocks that leave the mempool alone, so a funding broadcast
 /// stays unconfirmed while the chain moves.
-fn mine_empty_blocks(bitcoind: &BitcoinD, n: u32) {
+pub(super) fn mine_empty_blocks(bitcoind: &BitcoinD, n: u32) {
     let address = bitcoind
         .client
         .get_new_address(None, None)
