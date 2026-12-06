@@ -35,7 +35,7 @@ use bitcoin::{
 
 use crate::{
     lightning::{
-        swap::SwapHtlc,
+        swap::{SwapHtlc, SPEND_FEE_RATE, SPEND_TX_VSIZE},
         swap_out::{
             hold_cltv_delta, AUTH_FUNDING_DEPTH, CLAIM_CONF_BUDGET, FUNDING_CONF_BUDGET,
             MAX_SWAP_OUT_LOCKTIME, POST_REFUND_SETTLE_WINDOW, REFUND_FINALITY_DEPTH, SETTLE_MARGIN,
@@ -52,8 +52,8 @@ use crate::{
         },
         Hash160,
     },
-    utill::generate_keypair,
-    wallet::LnMakerSwapRecord,
+    utill::{generate_keypair, MIN_RELAY_FEE_RATE},
+    wallet::{FeePriority, LnMakerSwapRecord, LnRefundBroadcast},
     watch_tower::watcher::WatcherEvent,
 };
 
@@ -117,11 +117,12 @@ const REFUND_GRACE_BLOCKS: u32 = 12;
 /// budgets this delay so the refund can still reach [`REFUND_FINALITY_DEPTH`]
 /// before the held payment's claim deadline.
 ///
-/// This is an assumed mining latency, not a guarantee. The refund pays a
-/// fixed fee and is only rebroadcast, never fee-bumped, so a fee spike after
-/// the CSV opens can keep it unmined past this budget. If the tip then
-/// reaches the claim deadline, the node fails the held payment back while
-/// the taker can still claim the funding by hashlock.
+/// This is an assumed mining latency, not a guarantee. The refund is
+/// fee-bumped each block it misses, up to a cap (see
+/// [`CLAIM_CONF_BUDGET`]), but a fee spike beyond that cap after the CSV
+/// opens can still keep it unmined past this budget. If the tip then reaches
+/// the claim deadline, the node fails the held payment back while the taker
+/// can still claim the funding by hashlock.
 const REFUND_MINING_BUDGET: u32 = 6;
 
 /// Direction of a swap and how far it has progressed. Defined alongside the
@@ -159,9 +160,13 @@ pub struct LnMakerSwap {
     pub invoice: String,
     /// The swap preimage, once learned. Lets a sweep be rebuilt.
     pub preimage: Option<Preimage>,
-    /// Txid of our refund, recorded before it is broadcast. Names it only:
-    /// whether it was sent or confirmed is read from the chain.
+    /// Txid of our current refund, recorded before it is broadcast. Names it
+    /// only: whether it was sent or confirmed is read from the chain.
     pub refund_txid: Option<bitcoin::Txid>,
+    /// Swap-out only: the feerate and timing of the current refund, and the
+    /// earlier refunds it replaced, any of which may still confirm. Persisted
+    /// beside the record, in the wallet's `ln_maker_refunds`.
+    pub refund_bump: Option<LnRefundBroadcast>,
     /// Chain tip when the swap was accepted.
     pub accepted_height: Option<u32>,
     /// Where this swap pays out, fixed on first use.
@@ -199,6 +204,7 @@ impl std::fmt::Debug for LnMakerSwap {
             .field("auth_secret", &self.auth_secret.map(|_| "<redacted>"))
             .field("authorized_height", &self.authorized_height)
             .field("refund_txid", &self.refund_txid)
+            .field("refund_bump", &self.refund_bump)
             .field("accepted_height", &self.accepted_height)
             .field("funding", &self.funding)
             .field("funding_height", &self.funding_height)
@@ -210,6 +216,19 @@ impl std::fmt::Debug for LnMakerSwap {
 impl LnMakerSwap {
     pub(super) fn touch(&mut self) {
         self.updated_at = Instant::now();
+    }
+
+    /// Every refund this swap has recorded, the current one first.
+    pub fn refund_txids(&self) -> Vec<bitcoin::Txid> {
+        let mut txids: Vec<_> = self.refund_txid.into_iter().collect();
+        if let Some(bump) = &self.refund_bump {
+            for txid in std::iter::once(bump.txid).chain(bump.replaced.iter().rev().copied()) {
+                if !txids.contains(&txid) {
+                    txids.push(txid);
+                }
+            }
+        }
+        txids
     }
 
     /// The persistable form of this swap. Drops only `updated_at`, which is
@@ -243,10 +262,14 @@ impl LnMakerSwap {
         }
     }
 
-    /// Rebuilds a swap from its persisted record after a restart. The
-    /// watchdog treats it as freshly touched, giving any reconnecting peer a
-    /// grace period before it resolves the swap unilaterally.
-    pub(super) fn from_record(record: LnMakerSwapRecord) -> Self {
+    /// Rebuilds a swap from its persisted record, and the refund bookkeeping
+    /// stored beside it, after a restart. The watchdog treats it as freshly
+    /// touched, giving any reconnecting peer a grace period before it
+    /// resolves the swap unilaterally.
+    pub(super) fn from_record(
+        record: LnMakerSwapRecord,
+        refund_bump: Option<LnRefundBroadcast>,
+    ) -> Self {
         Self {
             direction: record.direction,
             phase: record.phase,
@@ -260,6 +283,7 @@ impl LnMakerSwap {
             invoice: record.invoice,
             preimage: record.preimage.map(Preimage),
             refund_txid: record.refund_txid,
+            refund_bump,
             accepted_height: record.accepted_height,
             payout_script: record.payout_script,
             funding: record.funding_outpoint.zip(record.funding_value),
@@ -788,6 +812,7 @@ fn handle_swap_in_request<M: Maker>(
             invoice: req.invoice.clone(),
             preimage: None,
             refund_txid: None,
+            refund_bump: None,
             accepted_height: maker.get_current_height().ok(),
             payout_script: None,
             funding: None,
@@ -1220,6 +1245,7 @@ fn handle_swap_out_request<M: Maker>(
             invoice: invoice.invoice.clone(),
             preimage: None,
             refund_txid: None,
+            refund_bump: None,
             accepted_height: maker.get_current_height().ok(),
             payout_script: None,
             funding: None,
@@ -2139,9 +2165,24 @@ fn watchdog_resolve_swap_out(
             // the preimage, handing the taker both sides.
             if !maker.is_htlc_spend_confirmed(&outpoint, &spk)? {
                 // Our refund, unconfirmed, may have left the mempool while
-                // the watcher keeps it on record. Nothing else would send it
-                // again, so do that here; a duplicate is harmless.
+                // the watcher keeps it on record, or be stuck below what
+                // miners take. Nothing else would send it again, so do that
+                // here, fee-bumped once it has missed a block; a duplicate is
+                // harmless.
                 if is_our_refund(swap, &spending_tx) {
+                    if swap.payout_script.is_some() {
+                        let tip = maker.get_current_height()?;
+                        return send_swap_out_refund(
+                            maker,
+                            swap_id,
+                            swap.clone(),
+                            outpoint,
+                            value,
+                            tip,
+                        );
+                    }
+                    // A refund recorded without its payout script cannot be
+                    // rebuilt; send the one on record as it is.
                     match maker.broadcast_transaction(&spending_tx) {
                         Ok(txid) => log::info!("Swap-out {swap_id}: refund rebroadcast as {txid}"),
                         Err(e) => {
@@ -2151,10 +2192,16 @@ fn watchdog_resolve_swap_out(
                 }
                 return Ok(());
             }
-            let refund_depth = match swap.refund_txid {
-                Some(txid) => maker.tx_confirmations(&txid)?,
-                None => None,
-            };
+            // Any refund we sent may be the one that confirmed: a
+            // replacement does not reach every miner, and a reorg can bring
+            // back one it replaced.
+            let mut refund_depth = None;
+            for txid in swap.refund_txids() {
+                if let Some(depth) = maker.tx_confirmations(&txid)? {
+                    refund_depth = Some(depth);
+                    break;
+                }
+            }
             let Some(depth) = refund_depth else {
                 // Someone else won the outpoint, which can only be the
                 // taker's claim. Keep the swap and retry until we hold the
@@ -2242,55 +2289,239 @@ fn watchdog_resolve_swap_out(
             // Stored below with the refund, so it must not carry the
             // snapshot's missing height over the one just recovered.
             swap.funding_height = Some(funded_at);
-            // Not payout_script(), whose store is unconditional: a new script
-            // changes the refund txid, so the guarded store below writes both.
-            let destination = match &swap.payout_script {
-                Some(script) => script.clone(),
-                None => {
-                    let script = maker.get_receive_address()?.script_pubkey();
-                    swap.payout_script = Some(script.clone());
-                    script
-                }
+            send_swap_out_refund(maker, swap_id, swap, outpoint, value, current)
+        }
+    }
+}
+
+/// Builds, records and broadcasts the swap-out refund, replacing the current
+/// one at a higher feerate once it has been in the mempool for a block
+/// without confirming.
+///
+/// The hold window assumes the refund confirms within [`CLAIM_CONF_BUDGET`]
+/// blocks of its branch opening: until it does the taker's claim stays
+/// possible, and a claim after the held payment's deadline costs the maker
+/// the swap amount. A refund at a fixed feerate cannot keep that promise on
+/// a busy chain, so each missed block raises the feerate, by at least the
+/// BIP125 increment and towards [`refund_feerate_cap`] as the budget runs
+/// out (see [`refund_feerate`]).
+///
+/// Called only while the HTLC has no confirmed spend and the refund can be
+/// valid at `tip`.
+fn send_swap_out_refund(
+    maker: &Arc<MakerServer>,
+    swap_id: &str,
+    mut swap: LnMakerSwap,
+    outpoint: OutPoint,
+    value: Amount,
+    tip: u32,
+) -> Result<(), MakerError> {
+    // Not payout_script(), whose store is unconditional: a new script
+    // changes the refund txid, so the guarded store below writes both.
+    let destination = match &swap.payout_script {
+        Some(script) => script.clone(),
+        None => {
+            let script = maker.get_receive_address()?.script_pubkey();
+            swap.payout_script = Some(script.clone());
+            script
+        }
+    };
+    // The bookkeeping describes the current refund only if it names it. A
+    // refund recorded without it (an older build, or one that rebuilt the
+    // refund) was built at the fixed feerate older builds use.
+    let current = swap
+        .refund_bump
+        .clone()
+        .filter(|bump| swap.refund_txid == Some(bump.txid));
+    let budget_start = match &swap.refund_bump {
+        Some(bump) => bump.budget_start,
+        None => refund_budget_start(maker, &outpoint, swap.locktime, tip),
+    };
+    let waited = tip.saturating_sub(budget_start);
+    let cap = refund_feerate_cap(value, &destination);
+    let feerate = match (&swap.refund_txid, &current) {
+        (None, _) => refund_feerate(
+            None,
+            waited,
+            refund_market_feerate(maker, FeePriority::High),
+            0.0,
+            cap,
+        ),
+        (Some(_), None) => SPEND_FEE_RATE,
+        (Some(_), Some(bump)) if bump.missed_a_block(tip) => {
+            let increment = maker
+                .wallet
+                .read()
+                .map(|wallet| wallet.blockchain.replacement_increment_rate())
+                .unwrap_or(MIN_RELAY_FEE_RATE);
+            let market = refund_market_feerate(maker, FeePriority::Urgent);
+            let next = refund_feerate(Some(bump.feerate), waited, market, increment, cap);
+            if next >= bump.feerate + increment {
+                next
+            } else {
+                // At the cap: there is no replacement left to offer, so keep
+                // sending the refund we have.
+                log::warn!(
+                    "Swap-out {swap_id}: refund {} at the fee cap of {cap} sat/vB is still \
+                     unconfirmed {waited} blocks into its {CLAIM_CONF_BUDGET}-block budget",
+                    bump.txid
+                );
+                bump.feerate
+            }
+        }
+        (Some(_), Some(bump)) => bump.feerate,
+    };
+    let refund_tx = swap
+        .htlc
+        .create_timelock_spend_at(outpoint, value, &swap.privkey, destination, feerate)
+        .map_err(|e| {
+            log::warn!("lightning: refund build failed: {e}");
+            MakerError::General("refund build failed")
+        })?;
+    // Recorded before it can reach the network, so a crash after the
+    // broadcast still leaves a record that knows the spend is ours. It names
+    // the refund, nothing more: whether it was sent or confirmed is read
+    // from the chain. A rebuild at the same feerate is the same transaction,
+    // so this is written once per feerate. Every refund it replaces stays on
+    // record as ours.
+    let refund_txid = refund_tx.compute_txid();
+    if swap.refund_txid != Some(refund_txid) || current.is_none() {
+        let mut replaced = Vec::new();
+        if let Some(bump) = &swap.refund_bump {
+            replaced.extend(bump.replaced.iter().copied());
+            replaced.push(bump.txid);
+        }
+        replaced.extend(swap.refund_txid);
+        replaced.retain(|txid| *txid != refund_txid);
+        replaced.dedup();
+        if let (Some(previous), Some(bump)) = (swap.refund_txid, &current) {
+            if previous != refund_txid {
+                log::info!(
+                    "Swap-out {swap_id}: refund {previous} at {} sat/vB missed a block; \
+                     replacing it at {feerate} sat/vB ({waited} of {CLAIM_CONF_BUDGET} \
+                     blocks used)",
+                    bump.feerate
+                );
+            }
+        }
+        swap.refund_bump = Some(LnRefundBroadcast {
+            txid: refund_txid,
+            feerate,
+            height: tip,
+            sent: false,
+            budget_start,
+            replaced,
+        });
+        swap.refund_txid = Some(refund_txid);
+        // A claim may have closed the swap since the snapshot.
+        if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutFunded, swap.clone())? {
+            return Ok(());
+        }
+    }
+    #[cfg(feature = "integration-test")]
+    if INTERRUPT_REFUND.is_on_for(swap_id) {
+        return Err(MakerError::General("Test: refund interrupted"));
+    }
+    // Broadcast but keep the record: the refund is only ours once it is
+    // final, and until then this record holds the only key that can rebuild
+    // it. The confirmed-spend branch of the watchdog closes the swap and
+    // fails the held payment on a later tick.
+    match maker.broadcast_transaction(&refund_tx) {
+        Ok(txid) => {
+            let Some(bump) = swap.refund_bump.as_mut().filter(|bump| !bump.sent) else {
+                log::debug!("Swap-out {swap_id}: refund {txid} sent again");
+                return Ok(());
             };
-            let refund_tx = swap
-                .htlc
-                .create_timelock_spend(outpoint, value, &swap.privkey, destination)
-                .map_err(|e| {
-                    log::warn!("lightning: refund build failed: {e}");
-                    MakerError::General("refund build failed")
-                })?;
-            // Recorded before it can reach the network, so a crash after the
-            // broadcast still leaves a record that knows the spend is ours.
-            // It names the refund, nothing more: whether it was sent or
-            // confirmed is read from the chain. A rebuild is the same
-            // transaction, so this is written once.
-            let refund_txid = refund_tx.compute_txid();
-            if swap.refund_txid != Some(refund_txid) {
-                swap.refund_txid = Some(refund_txid);
-                // A claim may have closed the swap since the snapshot.
-                if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutFunded, swap.clone())? {
-                    return Ok(());
-                }
+            log::info!(
+                "Swap-out {swap_id} refund broadcast: {txid} at {feerate} sat/vB (held until \
+                 confirmed)"
+            );
+            // Its block clock starts once it is in the mempool: a refund
+            // recorded but never sent has missed no block.
+            bump.sent = true;
+            bump.height = maker.get_current_height().unwrap_or(tip).max(tip);
+            if bump.replaced.is_empty() {
+                swap.touch();
             }
-            #[cfg(feature = "integration-test")]
-            if INTERRUPT_REFUND.is_on_for(swap_id) {
-                return Err(MakerError::General("Test: refund interrupted"));
-            }
-            // Broadcast but keep the record: the refund is only ours once it
-            // is final, and until then this record holds the only key that
-            // can rebuild it. The confirmed-spend branch above closes the
-            // swap and fails the held payment on a later tick.
-            match maker.broadcast_transaction(&refund_tx) {
-                Ok(txid) => {
-                    log::info!(
-                        "Swap-out {swap_id} refund broadcast: {txid} (held until confirmed)"
-                    );
-                    swap.touch();
-                    maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutFunded, swap)?;
-                }
-                Err(e) => log::debug!("swap-out {swap_id} refund not yet broadcastable: {e:?}"),
-            }
-            Ok(())
+            maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutFunded, swap)?;
+        }
+        Err(e) => log::debug!("swap-out {swap_id} refund not yet broadcastable: {e:?}"),
+    }
+    Ok(())
+}
+
+/// Largest share of the HTLC value the maker spends on its refund's fee: half.
+///
+/// A refund that misses its budget can cost the maker the whole swap amount,
+/// so near the end of the budget paying much of it in fees is still the
+/// better outcome. Only one refund ever confirms, so the fee is paid once.
+const REFUND_FEE_CAP_DIVISOR: u64 = 2;
+
+/// Factor each fee bump multiplies the feerate by, at least. With the ramp in
+/// [`refund_feerate`] this reaches the cap within [`CLAIM_CONF_BUDGET`].
+const REFUND_BUMP_FACTOR: f64 = 1.5;
+
+/// The highest feerate (sat/vB of [`SPEND_TX_VSIZE`]) the refund of an HTLC
+/// holding `value` may pay: [`REFUND_FEE_CAP_DIVISOR`] of the value, and
+/// never so much that the output paid to `destination` is dust. Never below
+/// [`SPEND_FEE_RATE`], the rate refunds were always built at.
+fn refund_feerate_cap(value: Amount, destination: &bitcoin::Script) -> f64 {
+    let spendable = value
+        .checked_sub(destination.minimal_non_dust())
+        .unwrap_or(Amount::ZERO);
+    let max_fee = (value / REFUND_FEE_CAP_DIVISOR).min(spendable);
+    ((max_fee.to_sat() / SPEND_TX_VSIZE) as f64).max(SPEND_FEE_RATE)
+}
+
+/// Feerate for the next refund, `waited` blocks into the confirmation budget.
+///
+/// The first refund (`last` is `None`) pays the market rate, at least
+/// [`SPEND_FEE_RATE`]. A replacement of one paying `last` pays at least
+/// `last + increment` (BIP125 needs that much more) and `last` times
+/// [`REFUND_BUMP_FACTOR`], and at least the market rate. Either way the rate
+/// is no lower than a ramp that climbs quadratically from zero to `cap`
+/// over [`CLAIM_CONF_BUDGET`] blocks: cheap while there is time, everything
+/// the cap allows at the end. Never above `cap`.
+fn refund_feerate(
+    last: Option<f64>,
+    waited: u32,
+    market: Option<f64>,
+    increment: f64,
+    cap: f64,
+) -> f64 {
+    let progress = waited.min(CLAIM_CONF_BUDGET) as f64 / CLAIM_CONF_BUDGET as f64;
+    let ramp = cap * progress * progress;
+    let floor = match last {
+        None => SPEND_FEE_RATE,
+        Some(last) => (last + increment).max(last * REFUND_BUMP_FACTOR),
+    };
+    floor.max(market.unwrap_or(0.0)).max(ramp).min(cap)
+}
+
+/// The height the refund's confirmation budget runs from: where its CSV
+/// branch opened, if the funding's height can be read, else `tip`.
+fn refund_budget_start(
+    maker: &Arc<MakerServer>,
+    outpoint: &OutPoint,
+    locktime: u16,
+    tip: u32,
+) -> u32 {
+    match maker.tx_confirmation_height(&outpoint.txid) {
+        Ok(Some(confirmed_at)) => confirmed_at.saturating_add(locktime as u32).min(tip),
+        _ => tip,
+    }
+}
+
+/// The backend's fee estimate for `priority`, if it has one. Regtest and a
+/// fresh node have none; the schedule then runs on its own floor and ramp.
+fn refund_market_feerate(maker: &Arc<MakerServer>, priority: FeePriority) -> Option<f64> {
+    use crate::wallet::Blockchain;
+    let wallet = maker.wallet.read().ok()?;
+    match wallet.blockchain.estimate_feerate(priority) {
+        Ok(rate) if rate.is_finite() && rate > 0.0 => Some(rate),
+        other => {
+            log::debug!("lightning: no {priority:?} fee estimate for a refund: {other:?}");
+            None
         }
     }
 }
@@ -2403,10 +2634,11 @@ pub static INTERRUPT_REFUND: SwapSwitch = SwapSwitch::new();
 #[cfg(feature = "integration-test")]
 pub static HIDE_HTLC_SPENDS: SwapSwitch = SwapSwitch::new();
 
-/// Whether `spend` is the refund this swap built. Lacking the preimage
-/// does not make a spend ours; only the persisted refund txid does.
+/// Whether `spend` is a refund this swap built: the current one or one it
+/// replaced. Lacking the preimage does not make a spend ours; only the
+/// persisted refund txids do.
 fn is_our_refund(swap: &LnMakerSwap, spend: &bitcoin::Transaction) -> bool {
-    swap.refund_txid == Some(spend.compute_txid())
+    swap.refund_txids().contains(&spend.compute_txid())
 }
 
 /// A swap-out HTLC as the watcher's answer describes it.
@@ -2772,6 +3004,217 @@ mod tests {
         assert!(!is_our_refund(&swap, &rival));
     }
 
+    /// A fee bump replaces the current refund, but the one it replaced can
+    /// still confirm, so it stays ours. A bookkeeping entry that names an
+    /// older refund than the record (an older build rebuilt it) keeps both.
+    #[test]
+    fn replaced_refunds_stay_ours() {
+        let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        let spend = |lock_time| bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::from_consensus(lock_time),
+            input: Vec::new(),
+            output: Vec::new(),
+        };
+        let (first, second, current, rival) = (spend(0), spend(1), spend(2), spend(3));
+        swap.refund_txid = Some(current.compute_txid());
+        swap.refund_bump = Some(LnRefundBroadcast {
+            txid: second.compute_txid(),
+            feerate: 3.0,
+            height: 100,
+            sent: true,
+            budget_start: 99,
+            replaced: vec![first.compute_txid()],
+        });
+        for refund in [&first, &second, &current] {
+            assert!(is_our_refund(&swap, refund));
+        }
+        assert!(!is_our_refund(&swap, &rival));
+        assert_eq!(
+            swap.refund_txids(),
+            vec![
+                current.compute_txid(),
+                second.compute_txid(),
+                first.compute_txid()
+            ],
+            "the current refund comes first, then newest to oldest"
+        );
+    }
+
+    /// The fee schedule: a first refund at the market rate or the old fixed
+    /// rate, each bump at least the BIP125 increment and the bump factor
+    /// above the last, a ramp that leaves nothing below the cap at the end
+    /// of the budget, and never more than the cap.
+    #[test]
+    fn refund_feerate_escalates_to_the_cap_within_the_budget() {
+        let cap = 100.0;
+        assert_eq!(refund_feerate(None, 0, None, 0.0, cap), SPEND_FEE_RATE);
+        assert_eq!(refund_feerate(None, 0, Some(7.5), 0.0, cap), 7.5);
+        assert_eq!(refund_feerate(None, 0, Some(500.0), 0.0, cap), cap);
+        // A first refund sent late in the budget starts on the ramp.
+        assert_eq!(
+            refund_feerate(None, CLAIM_CONF_BUDGET / 2, None, 0.0, cap),
+            cap / 4.0
+        );
+        // The increment dominates a low rate, the factor a higher one.
+        assert_eq!(refund_feerate(Some(2.0), 0, None, 1.0, cap), 3.0);
+        assert_eq!(refund_feerate(Some(10.0), 0, None, 1.0, cap), 15.0);
+        assert_eq!(refund_feerate(Some(10.0), 0, Some(40.0), 1.0, cap), 40.0);
+        assert_eq!(refund_feerate(Some(90.0), 0, None, 1.0, cap), cap);
+        // A refund stuck every block reaches the cap by the end of the
+        // budget, and each step is a valid replacement of the one before.
+        let mut rate = refund_feerate(None, 0, None, 0.0, cap);
+        for waited in 1..=CLAIM_CONF_BUDGET {
+            let next = refund_feerate(Some(rate), waited, None, 1.0, cap);
+            assert!(
+                next >= rate + 1.0 || next == cap,
+                "block {}: {} after {}",
+                waited,
+                next,
+                rate
+            );
+            assert!(next <= cap);
+            rate = next;
+        }
+        assert_eq!(rate, cap, "the cap is reached within the budget");
+    }
+
+    /// The cap spends at most half the HTLC on fees and never leaves a dust
+    /// output, and never drops below the rate refunds were always built at.
+    #[test]
+    fn refund_feerate_cap_keeps_half_the_value_and_no_dust() {
+        let p2wpkh = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([1; 20]));
+        let cap = refund_feerate_cap(Amount::from_sat(40_000), &p2wpkh);
+        assert_eq!(cap, (20_000 / SPEND_TX_VSIZE) as f64);
+        let fee = crate::utill::fee_at_rate_sats(SPEND_TX_VSIZE, cap).unwrap();
+        assert!(fee <= 20_000);
+        // Below a fee of the old fixed rate, that rate still applies.
+        let small = Amount::from_sat(400);
+        assert_eq!(refund_feerate_cap(small, &p2wpkh), SPEND_FEE_RATE);
+        // A payout with a high dust threshold: half the value would leave
+        // dust, so the dust limit binds.
+        let bulky = ScriptBuf::from_bytes(vec![0x51; 3_000]);
+        let dust = bulky.minimal_non_dust().to_sat();
+        assert!(dust > 3_000);
+        let value = Amount::from_sat(dust + 1_500);
+        let cap = refund_feerate_cap(value, &bulky);
+        assert_eq!(cap, (1_500 / SPEND_TX_VSIZE) as f64);
+        let fee = crate::utill::fee_at_rate_sats(SPEND_TX_VSIZE, cap).unwrap();
+        assert!(value.to_sat() - fee >= dust);
+    }
+
+    /// A swap-out refund signals BIP125 replaceability, so a bump can
+    /// replace it, and its real size is within the size its fee is priced
+    /// on, so the feerate it names is a floor. Different feerates give
+    /// different, conflicting refunds; the same feerate the same one.
+    #[test]
+    fn swap_out_refund_is_replaceable_and_priced_on_an_upper_bound_size() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let timelock_privkey = SecretKey::from_slice(&[0x21; 32]).unwrap();
+        let timelock_pubkey = bitcoin::PublicKey::new(timelock_privkey.public_key(&secp));
+        let (hashlock_pubkey, _) = generate_keypair();
+        let preimage = Preimage([0x34; 32]);
+        let htlc = SwapHtlc::new_swap_out(
+            &hashlock_pubkey,
+            &timelock_pubkey,
+            &preimage.payment_hash(),
+            &Hash160::from_byte_array([9; 20]),
+            MAX_SWAP_OUT_LOCKTIME,
+        );
+        let outpoint = OutPoint::new(bitcoin::Txid::from_byte_array([5; 32]), 0);
+        let value = Amount::from_sat(40_000);
+        // The largest standard payout: P2TR.
+        let destination =
+            ScriptBuf::new_p2tr_tweaked(bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(
+                timelock_pubkey.inner.x_only_public_key().0,
+            ));
+        let build = |rate| {
+            htlc.create_timelock_spend_at(
+                outpoint,
+                value,
+                &timelock_privkey,
+                destination.clone(),
+                rate,
+            )
+            .unwrap()
+        };
+        let (low, high) = (build(2.0), build(10.0));
+        assert!(low.is_explicitly_rbf() && high.is_explicitly_rbf());
+        assert!(low.vsize() as u64 <= SPEND_TX_VSIZE, "{} vB", low.vsize());
+        assert_ne!(low.compute_txid(), high.compute_txid());
+        assert_eq!(low.input[0].previous_output, high.input[0].previous_output);
+        assert_eq!(build(10.0), high, "a rebuild is the same refund");
+        assert_eq!(
+            value - high.output[0].value,
+            Amount::from_sat(10 * SPEND_TX_VSIZE)
+        );
+    }
+
+    /// The bookkeeping persists beside the record; a store written before it
+    /// existed still loads, with none, and an entry missing the fields added
+    /// with defaults still loads too.
+    #[test]
+    fn refund_bookkeeping_round_trips_and_old_stores_load() {
+        let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        let bump = LnRefundBroadcast {
+            txid: bitcoin::Txid::from_byte_array([7; 32]),
+            feerate: 4.5,
+            height: 812_400,
+            sent: true,
+            budget_start: 812_399,
+            replaced: vec![bitcoin::Txid::from_byte_array([6; 32])],
+        };
+        swap.refund_txid = Some(bump.txid);
+        swap.refund_bump = Some(bump.clone());
+        let bytes = serde_cbor::to_vec(&bump).unwrap();
+        let restored = LnMakerSwap::from_record(
+            swap.to_record(),
+            Some(serde_cbor::from_slice(&bytes).unwrap()),
+        );
+        assert_eq!(restored.refund_bump, Some(bump.clone()));
+        assert_eq!(restored.refund_txids().len(), 2);
+        // An entry without `sent` and `replaced`.
+        #[derive(serde::Serialize)]
+        struct Minimal {
+            txid: bitcoin::Txid,
+            feerate: f64,
+            height: u32,
+            budget_start: u32,
+        }
+        let minimal = serde_cbor::to_vec(&Minimal {
+            txid: bump.txid,
+            feerate: bump.feerate,
+            height: bump.height,
+            budget_start: bump.budget_start,
+        })
+        .unwrap();
+        let loaded: LnRefundBroadcast = serde_cbor::from_slice(&minimal).unwrap();
+        assert!(!loaded.sent && loaded.replaced.is_empty());
+        assert!(!loaded.missed_a_block(bump.height + 1), "never sent");
+    }
+
+    /// A refund is replaced only once it was in the mempool for a block. One
+    /// recorded but never sent has missed nothing, unless it is itself a
+    /// replacement the node refused, which must not be retried forever.
+    #[test]
+    fn only_a_sent_refund_misses_a_block() {
+        let mut bump = LnRefundBroadcast {
+            txid: bitcoin::Txid::from_byte_array([7; 32]),
+            feerate: 2.0,
+            height: 100,
+            sent: false,
+            budget_start: 100,
+            replaced: Vec::new(),
+        };
+        assert!(!bump.missed_a_block(101), "recorded, never sent");
+        bump.sent = true;
+        assert!(!bump.missed_a_block(100), "no block yet");
+        assert!(bump.missed_a_block(101));
+        bump.sent = false;
+        bump.replaced.push(bitcoin::Txid::from_byte_array([6; 32]));
+        assert!(bump.missed_a_block(101), "a refused bump is bumped again");
+    }
+
     fn sample_swap(direction: LnDirection, phase: LnMakerPhase) -> LnMakerSwap {
         let preimage = Preimage([0x33; 32]);
         let (branch_pubkey, branch_privkey) = generate_keypair();
@@ -2789,6 +3232,7 @@ mod tests {
             invoice: "lnbcrt-test".to_string(),
             preimage: Some(preimage),
             refund_txid: None,
+            refund_bump: None,
             accepted_height: Some(812_000),
             payout_script: None,
             funding: Some((OutPoint::default(), Amount::from_sat(40_000))),
@@ -2808,7 +3252,7 @@ mod tests {
         let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
         swap.claim_deadline = Some(812_435);
         let bytes = serde_cbor::to_vec(&swap.to_record()).unwrap();
-        let restored = LnMakerSwap::from_record(serde_cbor::from_slice(&bytes).unwrap());
+        let restored = LnMakerSwap::from_record(serde_cbor::from_slice(&bytes).unwrap(), None);
 
         assert_eq!(restored.direction, swap.direction);
         assert_eq!(restored.phase, swap.phase);
@@ -2830,7 +3274,7 @@ mod tests {
         assert!(!matches!(&legacy, serde_cbor::Value::Map(fields)
             if fields.contains_key(&serde_cbor::Value::Text("claim_deadline".into()))));
         let legacy: LnMakerSwapRecord = serde_cbor::value::from_value(legacy).unwrap();
-        assert_eq!(LnMakerSwap::from_record(legacy).claim_deadline, None);
+        assert_eq!(LnMakerSwap::from_record(legacy, None).claim_deadline, None);
 
         // The point of persisting at all: the refund still signs identically.
         let (outpoint, value) = swap.funding.unwrap();
@@ -2985,7 +3429,7 @@ mod tests {
         swap.funding = None;
         swap.funding_height = None;
         let bytes = serde_cbor::to_vec(&swap.to_record()).unwrap();
-        let restored = LnMakerSwap::from_record(serde_cbor::from_slice(&bytes).unwrap());
+        let restored = LnMakerSwap::from_record(serde_cbor::from_slice(&bytes).unwrap(), None);
         assert!(restored.funding.is_none());
         assert!(restored.funding_height.is_none());
         assert_eq!(restored.htlc, swap.htlc);
@@ -3033,6 +3477,7 @@ mod tests {
                     Ok(json!(100))
                 }
                 "sendrawtransaction" => Err(json!({"code": -26, "message": "test rejection"})),
+                "estimatesmartfee" => Ok(json!({"errors": ["Insufficient data"], "blocks": 0})),
                 other => panic!("unexpected RPC {}", other),
             }
         });

@@ -799,6 +799,147 @@ fn lightning_maker_rebroadcasts_an_evicted_refund(
     framework.set_block_gen_paused(false);
 }
 
+/// The hold window assumes the maker's swap-out refund confirms within
+/// `CLAIM_CONF_BUDGET` blocks of its branch opening; past that a claim can
+/// still land after the held payment's deadline. A refund that misses a
+/// block is replaced at a higher feerate, the replacement confirms inside
+/// the budget, and the swap closes on it once it is final.
+///
+/// The stall is real to the miner: bitcoind's `prioritisetransaction` with a
+/// negative delta leaves the first refund in the mempool but worth less than
+/// nothing to the block assembler, as a refund priced under a fee spike
+/// would be. Replacement is judged against that lowered fee, so the bump is
+/// accepted on its own merit, and the replaced refund is gone from the
+/// mempool.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_fee_bumps_a_stalled_refund(world: &mut World, ln: Arc<MockLightningBackend>) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let locktime: u16 = 30;
+    // The test mines every block itself: a background block could confirm
+    // the first refund before it is held back, and nothing would stall.
+    pause_block_generation(&framework);
+
+    let preimage = Preimage([0x7d; 32]);
+    let swap_id = preimage.payment_hash().to_string();
+    let funded = fund_swap_out(
+        &maker,
+        &ln,
+        preimage.payment_hash(),
+        Amount::from_sat(40_000),
+        locktime,
+    );
+    generate_blocks(bitcoind, 1);
+    let funded_at = bitcoind.client.get_block_count().unwrap()
+        - confirmations(bitcoind, &funded.outpoint.txid) as u64
+        + 1;
+    let refund_opens = funded_at + locktime as u64;
+    mine_to(bitcoind, refund_opens + 1);
+
+    // ---- The first refund goes out, and miners will not take it ----
+    ln_watchdog_tick_now(&maker);
+    let swap = maker.get_ln_swap(&swap_id).unwrap().expect("swap open");
+    let first = swap.refund_txid.expect("the watchdog broadcast a refund");
+    let first_bump = swap.refund_bump.clone().expect("refund bookkeeping");
+    assert_eq!(first_bump.txid, first);
+    assert!(first_bump.sent, "the first refund was accepted");
+    assert!(first_bump.replaced.is_empty());
+    assert_eq!(first_bump.budget_start as u64, refund_opens);
+    // Not `getmempoolentry`: the stalled refund's negative modified fee does
+    // not parse as an `Amount`.
+    let in_mempool = |txid: &Txid| bitcoind.client.get_raw_mempool().unwrap().contains(txid);
+    assert!(in_mempool(&first));
+    let stalled: bool = bitcoind
+        .client
+        .call(
+            "prioritisetransaction",
+            &[
+                serde_json::json!(first.to_string()),
+                serde_json::json!(0),
+                serde_json::json!(-1_000_000),
+            ],
+        )
+        .unwrap();
+    assert!(stalled);
+    generate_blocks(bitcoind, 1);
+    assert!(
+        in_mempool(&first),
+        "the first refund was mined despite the stall"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&swap_id).unwrap().unwrap().refund_txid,
+        Some(first),
+        "nothing replaces a refund before it misses a block"
+    );
+
+    // ---- It missed a block, so the watchdog replaces it ----
+    wait_until!(
+        Duration::from_secs(30),
+        every Duration::from_millis(200),
+        "the watchdog to bump the stalled refund",
+        {
+            ln_watchdog_tick_now(&maker);
+            maker
+                .get_ln_swap(&swap_id)
+                .unwrap()
+                .and_then(|swap| swap.refund_txid)
+                != Some(first)
+        }
+    );
+    let swap = maker.get_ln_swap(&swap_id).unwrap().unwrap();
+    let bumped = swap.refund_txid.unwrap();
+    let bump = swap.refund_bump.clone().unwrap();
+    assert_eq!(bump.txid, bumped);
+    assert_eq!(bump.replaced, vec![first], "the stalled refund stays ours");
+    assert!(
+        bump.feerate >= first_bump.feerate + 1.0,
+        "{} sat/vB does not replace {} sat/vB",
+        bump.feerate,
+        first_bump.feerate
+    );
+    assert!(bump.sent, "the bumped refund was accepted");
+    assert!(in_mempool(&bumped), "the bump did not reach the mempool");
+    assert!(!in_mempool(&first), "the bump did not replace the stall");
+    let refund = raw_tx_with_retry(bitcoind, &bumped);
+    assert_eq!(refund.input[0].previous_output, funded.outpoint);
+    assert!(refund.is_explicitly_rbf());
+
+    // ---- The replacement confirms inside the budget ----
+    generate_blocks(bitcoind, 1);
+    assert_eq!(confirmations(bitcoind, &bumped), 1);
+    let confirmed_at = bitcoind.client.get_block_count().unwrap();
+    assert!(
+        confirmed_at - refund_opens <= CLAIM_CONF_BUDGET as u64,
+        "the refund confirmed {} blocks after its branch opened",
+        confirmed_at - refund_opens
+    );
+
+    // ---- Once it is final, the swap closes and the payment fails back ----
+    generate_blocks(bitcoind, REFUND_FINALITY_DEPTH);
+    wait_until!(
+        Duration::from_secs(30),
+        every Duration::from_millis(200),
+        "the maker to close the refunded swap",
+        {
+            ln_watchdog_tick_now(&maker);
+            maker.get_ln_swap(&swap_id).unwrap().is_none()
+        }
+    );
+    assert!(
+        ln.claim_held_payment(&preimage).is_err(),
+        "the refunded swap's held payment must be failed back"
+    );
+    framework.set_block_gen_paused(false);
+}
+
 /// A [`SwapOn`] reaches only the swap it names, and a test that panics while
 /// holding one still leaves it off. Both halves matter under the parallel
 /// suite: the first keeps one test's injected fault out of another test's
@@ -3031,6 +3172,7 @@ fn accepted_swap_in_with_locktime(preimage: &Preimage, locktime: u16) -> LnMaker
         invoice: "lnbcrt-test".to_string(),
         preimage: None,
         refund_txid: None,
+        refund_bump: None,
         accepted_height: None,
         payout_script: None,
         funding: None,

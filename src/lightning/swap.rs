@@ -60,12 +60,13 @@ use super::{
 };
 
 /// Virtual size (vB) assumed for HTLC spend transactions when computing the
-/// fixed fee. POC simplification: no feerate estimation.
-const SPEND_TX_VSIZE: u64 = 150;
+/// fee. An upper bound on the real spends, so a fee priced from it never pays
+/// less than the feerate it names.
+pub const SPEND_TX_VSIZE: u64 = 150;
 
-/// Feerate (sat/vB) HTLC spends are built at. Fixed for the same reason as
-/// [`SPEND_TX_VSIZE`]; a production path would estimate it.
-const SPEND_FEE_RATE: f64 = 2.0;
+/// Feerate (sat/vB) HTLC spends are built at unless the caller names one.
+/// Only the swap-out maker's refund is priced otherwise, and fee-bumped.
+pub const SPEND_FEE_RATE: f64 = 2.0;
 
 /// Blocks kept between the latest a Lightning payment may resolve and the
 /// moment the counterparty's refund matures. The payer only learns the
@@ -358,11 +359,36 @@ impl SwapHtlc {
         timelock_privkey: &SecretKey,
         destination: ScriptBuf,
     ) -> Result<Transaction, SwapError> {
-        let mut tx = self.build_spend(
+        self.create_timelock_spend_at(
+            outpoint,
+            input_value,
+            timelock_privkey,
+            destination,
+            SPEND_FEE_RATE,
+        )
+    }
+
+    /// [`Self::create_timelock_spend`] paying `feerate` sat/vB of
+    /// [`SPEND_TX_VSIZE`] instead of [`SPEND_FEE_RATE`].
+    ///
+    /// The CSV sequence is below `0xfffffffe`, so every timelock spend
+    /// signals BIP125 replaceability, and a rebuild at a higher feerate can
+    /// replace one that is stuck. The same inputs always give the same
+    /// transaction: the signature is deterministic.
+    pub fn create_timelock_spend_at(
+        &self,
+        outpoint: OutPoint,
+        input_value: Amount,
+        timelock_privkey: &SecretKey,
+        destination: ScriptBuf,
+        feerate: f64,
+    ) -> Result<Transaction, SwapError> {
+        let mut tx = self.build_spend_at(
             outpoint,
             input_value,
             Sequence::from_height(self.locktime),
             destination,
+            feerate,
         )?;
         let sig = self.sign_input(&tx, input_value, timelock_privkey)?;
         let witness = &mut tx.input[0].witness;
@@ -406,9 +432,21 @@ impl SwapHtlc {
         sequence: Sequence,
         destination: ScriptBuf,
     ) -> Result<Transaction, SwapError> {
+        self.build_spend_at(outpoint, input_value, sequence, destination, SPEND_FEE_RATE)
+    }
+
+    /// [`Self::build_spend`] paying `feerate` sat/vB of [`SPEND_TX_VSIZE`].
+    fn build_spend_at(
+        &self,
+        outpoint: OutPoint,
+        input_value: Amount,
+        sequence: Sequence,
+        destination: ScriptBuf,
+        feerate: f64,
+    ) -> Result<Transaction, SwapError> {
         let fee = Amount::from_sat(
-            fee_at_rate_sats(SPEND_TX_VSIZE, SPEND_FEE_RATE)
-                .ok_or_else(|| SwapError::Validation("spend fee overflow".to_string()))?,
+            fee_at_rate_sats(SPEND_TX_VSIZE, feerate)
+                .ok_or_else(|| SwapError::Validation(format!("unusable feerate {feerate}")))?,
         );
         let output_value = input_value.checked_sub(fee).ok_or_else(|| {
             SwapError::Validation(format!("fee {fee} exceeds input value {input_value}"))

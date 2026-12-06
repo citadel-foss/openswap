@@ -100,15 +100,20 @@ pub const FUNDING_CONF_BUDGET: u32 = 24;
 /// Blocks allowed for a broadcast claim, or the maker's competing refund, to
 /// confirm.
 ///
-/// This is an assumed mining latency, not a guarantee, like
-/// `REFUND_MINING_BUDGET` in the maker's admission check. Once the secret is
-/// out, the claim branch closes only when the maker's refund confirms, and
-/// that refund pays a fixed fee and is only rebroadcast, never fee-bumped. A
-/// fee spike that holds it back past this budget can let the held payment's
-/// deadline pass while a claim is still possible, and a claim then would cost
-/// the maker the swap amount. Closing that gap (fee bumping, or a longer hold
-/// in exchange for locking the taker's payment longer) is a design change of
-/// its own.
+/// The hold window assumes the maker's refund confirms within this many
+/// blocks of its branch opening. Once the secret is out, the claim branch
+/// closes only when that refund confirms, so a refund held back past this
+/// budget can let the held payment's deadline pass while a claim is still
+/// possible, and a claim then would cost the maker the swap amount.
+///
+/// The maker enforces the assumption by fee-bumping: the refund signals
+/// replaceability, and each block it misses the maker replaces it at a
+/// higher feerate, at least the BIP125 increment and the market estimate,
+/// climbing to everything its fee cap allows (half the HTLC value, never a
+/// dust output) by the end of this budget. What remains is a fee spike
+/// beyond that cap, or a miner ignoring the refund, holding it out for the
+/// whole budget; like `REFUND_MINING_BUDGET` in the maker's admission check,
+/// this is a latency the maker pays to meet, not a guarantee.
 pub const CLAIM_CONF_BUDGET: u32 = 12;
 
 /// Confirmations the maker's refund needs before the claim branch is treated

@@ -1125,9 +1125,10 @@ impl MakerServer {
                 .clone()
                 .into_iter()
                 .map(|(swap_id, record)| {
+                    let refund = wallet.store.ln_maker_refunds.get(&swap_id).cloned();
                     (
                         swap_id,
-                        super::lightning_handlers::LnMakerSwap::from_record(record),
+                        super::lightning_handlers::LnMakerSwap::from_record(record, refund),
                     )
                 })
                 .collect();
@@ -2624,6 +2625,23 @@ fn ln_swap_in_phase(
             .is_some_and(|record| record.phase == phase)
 }
 
+/// Writes a swap's refund bookkeeping beside its record, and returns what it
+/// replaced so a failed save can put it back.
+#[cfg(feature = "lightning")]
+fn store_ln_refund(
+    wallet: &mut Wallet,
+    swap_id: &str,
+    swap: &super::lightning_handlers::LnMakerSwap,
+) -> Option<crate::wallet::LnRefundBroadcast> {
+    match &swap.refund_bump {
+        Some(refund) => wallet
+            .store
+            .ln_maker_refunds
+            .insert(swap_id.to_string(), refund.clone()),
+        None => wallet.store.ln_maker_refunds.remove(swap_id),
+    }
+}
+
 impl MakerTrait for MakerServer {
     fn network_port(&self) -> u16 {
         self.config.network_port
@@ -3906,6 +3924,7 @@ impl MakerTrait for MakerServer {
                 .store
                 .ln_maker_swaps
                 .insert(swap_id.to_string(), swap.to_record());
+            store_ln_refund(&mut wallet, swap_id, &swap);
             wallet.save_to_disk().map_err(MakerError::Wallet)?;
         }
         lock_debug!(self.ln_swaps.lock())
@@ -3936,7 +3955,8 @@ impl MakerTrait for MakerServer {
         // every resolution path.
         let mut wallet = lock_debug!(self.wallet.write())
             .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-        let removed = wallet.store.ln_maker_swaps.remove(swap_id).is_some();
+        let removed_refund = wallet.store.ln_maker_refunds.remove(swap_id).is_some();
+        let removed = wallet.store.ln_maker_swaps.remove(swap_id).is_some() || removed_refund;
         let released = wallet.release_swap_locks(swap_id, None);
         if removed || released {
             wallet.save_to_disk().map_err(MakerError::Wallet)?;
@@ -3966,6 +3986,7 @@ impl MakerTrait for MakerServer {
             .store
             .ln_maker_swaps
             .insert(swap_id.to_string(), swap.to_record());
+        let previous_refund = store_ln_refund(&mut wallet, swap_id, &swap);
         if let Err(e) = wallet.save_to_disk() {
             // Put the old record back, so the wallet store still matches the
             // map and the disk, and the swap can still be refused or expired.
@@ -3975,6 +3996,13 @@ impl MakerTrait for MakerServer {
                     .ln_maker_swaps
                     .insert(swap_id.to_string(), previous);
             }
+            match previous_refund {
+                Some(refund) => wallet
+                    .store
+                    .ln_maker_refunds
+                    .insert(swap_id.to_string(), refund),
+                None => wallet.store.ln_maker_refunds.remove(swap_id),
+            };
             return Err(MakerError::Wallet(e));
         }
         swaps.insert(swap_id.to_string(), swap);
@@ -4002,7 +4030,8 @@ impl MakerTrait for MakerServer {
                 router.unsubscribe(&swap.payment_hash);
             }
         }
-        let removed = wallet.store.ln_maker_swaps.remove(swap_id).is_some();
+        let removed_refund = wallet.store.ln_maker_refunds.remove(swap_id).is_some();
+        let removed = wallet.store.ln_maker_swaps.remove(swap_id).is_some() || removed_refund;
         let released = wallet.release_swap_locks(swap_id, None);
         if removed || released {
             wallet.save_to_disk().map_err(MakerError::Wallet)?;
