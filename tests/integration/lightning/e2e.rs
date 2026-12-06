@@ -106,7 +106,10 @@ fn lightning_submarine_swaps_e2e(world: &mut World, taker_ln: Arc<MockLightningB
         .lightning_swap_out(LnSwapParams {
             amount: Amount::from_sat(40_000),
             maker_address: Some(maker_address),
-            locktime: Some(30),
+            // Room for the taker's refund-proximity rule: the claim goes out
+            // only while the refund opens over 18 blocks after the tip, and
+            // the request comes at about 6 to 12 blocks deep.
+            locktime: Some(60),
             min_confirmations: 1,
         })
         .expect("swap-out must complete");
@@ -799,4 +802,115 @@ fn lightning_taker_keeps_a_swap_out_claim_alive_until_it_confirms(world: &mut Wo
     );
     assert!(taker.list_lightning_swaps().unwrap().is_empty());
     framework.set_block_gen_paused(false);
+}
+
+/// Recovery sends no first claim once the maker's refund is too close: the
+/// claim would race the refund with the preimage public. It keeps the record
+/// and the secret, and hands nothing to the backend.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_taker_recovery_withholds_a_claim_near_the_refund(world: &mut World) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    framework.set_block_gen_paused(true);
+    let taker = world.taker_mut().inner_mut();
+    // Locktime 10: the refund opens 10 blocks after the funding, inside the
+    // 18-block headroom from the start.
+    let outpoint =
+        plant_authorized_swap_out(bitcoind, taker, "too-late", 10, Amount::from_sat(50_000));
+
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("claim withheld"),
+        "{:?}",
+        outcomes
+    );
+    assert_eq!(taker.ln_recovery_submissions(), 0, "a claim was submitted");
+    assert!(
+        bitcoind
+            .client
+            .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))
+            .unwrap()
+            .is_some(),
+        "the HTLC was spent"
+    );
+    let record = taker.pending_swap_record("too-late").unwrap().unwrap();
+    assert!(record.auth_secret.is_some() && record.claim.is_none());
+    framework.set_block_gen_paused(false);
+}
+
+/// A maker that releases its secret only once its refund is close leaves a
+/// claim racing that refund with the preimage already public. The taker
+/// must refuse to claim, keep the record and the secret, and reveal
+/// nothing. The relay mines blocks before passing the secret on, as a
+/// maker stalling its reply would.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [maker_ln],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let miner = framework.clone();
+    // Locktime 60: the maker authorizes while the refund opens more than
+    // 12 blocks out, and the request comes at about 6 to 12 blocks deep.
+    // Forty more blocks leave the refund within the taker's 18-block
+    // headroom, but not yet open.
+    let proxy = LnAuthProxy::start(
+        world.makers()[0].address(),
+        AuthProxyRule::BeforeAuthorized(Box::new(move || generate_blocks(&miner.bitcoind, 40))),
+    );
+    let taker = world.taker_mut().inner_mut();
+    let err = taker
+        .lightning_swap_out(LnSwapParams {
+            amount: Amount::from_sat(40_000),
+            maker_address: Some(proxy.address.clone()),
+            locktime: Some(60),
+            min_confirmations: 1,
+        })
+        .expect_err("a claim authorized this late must be withheld");
+    assert_eq!(proxy.auth_requests.load(Relaxed), 1);
+    assert!(
+        format!("{err:?}").contains("refusing to claim"),
+        "{:?}",
+        err
+    );
+
+    let swaps = taker.list_lightning_swaps().unwrap();
+    assert_eq!(swaps.len(), 1, "{:?}", swaps);
+    let record = taker
+        .pending_swap_record(&swaps[0].swap_id)
+        .unwrap()
+        .expect("the record is kept");
+    assert!(record.auth_secret.is_some(), "the secret must be kept");
+    assert!(record.claim.is_none(), "no claim may be on record");
+    let funding = record.outpoint.expect("the funding is on record");
+    assert!(
+        bitcoind
+            .client
+            .get_tx_out(&funding.txid, funding.vout, Some(true))
+            .unwrap()
+            .is_some(),
+        "the HTLC was spent: a claim revealed the preimage"
+    );
+
+    // Recovery holds to the same rule.
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("claim withheld"),
+        "{:?}",
+        outcomes
+    );
 }
