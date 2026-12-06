@@ -21,11 +21,12 @@ use std::{
 #[cfg(feature = "integration-test")]
 use std::net::TcpStream;
 
-use bitcoin::OutPoint;
+use bitcoin::{Network, OutPoint};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     atomic_file::{read_json, write_json_atomically},
+    bip324_stream::Bip324Stream,
     lock_debug,
     protocol::{
         common_messages::{
@@ -36,15 +37,12 @@ use crate::{
         contract::calculate_swap_fee,
         error::ProtocolError,
     },
-    utill::{read_message, send_message},
+    utill::ConnectionType,
     wallet::{
         verify_fidelity_checks, AnyBlockchain, Blockchain, FidelityBond, FidelityError, WalletError,
     },
     watch_tower::{registry_storage::FileRegistry, utils::is_valid_maker_address},
 };
-
-#[cfg(not(feature = "integration-test"))]
-use crate::utill::socks5_connect;
 
 /// Maximum number of attempts to connect to a maker.
 const FIRST_CONNECT_ATTEMPTS: u32 = 2;
@@ -52,12 +50,18 @@ const FIRST_CONNECT_ATTEMPTS: u32 = 2;
 /// healthy makers unresponsive; this way Tor decides when it is unreachable.
 #[cfg(not(feature = "integration-test"))]
 const TOR_CONNECT_TIMEOUT_SEC: u64 = 120;
+/// Integration tests dial loopback, which connects at once or not at all.
+#[cfg(feature = "integration-test")]
+const TOR_CONNECT_TIMEOUT_SEC: u64 = 5;
 /// Timeout in seconds for each read and write once connected.
 const FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC: u64 = 30;
 /// Sleep delay in milliseconds between connection retry attempts.
 const FIRST_CONNECT_SLEEP_DELAY_SEC: u64 = 1000;
 
-use super::{api::handshake_with_maker, error::TakerError};
+use super::{
+    api::{handshake_with_maker, MakerDialer},
+    error::TakerError,
+};
 
 enum SyncCommand {
     SyncNow(mpsc::Sender<()>),
@@ -69,6 +73,10 @@ enum SyncCommand {
         address: MakerAddress,
         done: mpsc::Sender<Result<bool, TakerError>>,
     },
+    /// Test only: end the sync thread alone, without touching the shutdown
+    /// flag it shares with the rest of the taker. Acked once no sync runs.
+    #[cfg(feature = "integration-test")]
+    Stop(mpsc::Sender<()>),
 }
 
 #[cfg(not(feature = "integration-test"))]
@@ -556,6 +564,24 @@ impl OfferBookHandle {
             .write_to_disk(&self.path)
     }
 
+    /// Test hook: overwrite the tweakable point of `address`'s stored offer.
+    /// Returns `false` when the address has no stored offer.
+    #[cfg(feature = "integration-test")]
+    pub(crate) fn set_tweakable_point(
+        &self,
+        address: &str,
+        point: bitcoin::PublicKey,
+    ) -> Result<bool, TakerError> {
+        let mut book = lock_debug!(self.inner.write())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        let offer = book
+            .makers
+            .iter_mut()
+            .find(|m| m.address.to_string() == address)
+            .and_then(|m| m.offer.as_mut());
+        Ok(offer.map(|offer| offer.tweakable_point = point).is_some())
+    }
+
     /// Remove a maker from the offerbook by address.
     /// Returns `true` if an entry was removed, `false` if no matching address was found.
     pub fn remove(&self, address: &MakerAddress) -> Result<bool, TakerError> {
@@ -637,7 +663,8 @@ impl Drop for SyncGuard<'_> {
 pub struct OfferSyncService {
     offerbook: OfferBookHandle,
     registry: FileRegistry,
-    socks_port: u16,
+    /// Reaches makers, over Tor or clearnet as the taker is configured.
+    dialer: MakerDialer,
     /// Shared so per-maker offer-fetch workers can each hold a handle.
     blockchain: Arc<AnyBlockchain>,
     /// Set to `true` by Nostr discovery after the first EOSE is received.
@@ -689,6 +716,17 @@ impl OfferSyncClient {
 }
 
 impl OfferSyncHandle {
+    /// Test hook: stop offer synchronization only, leaving the taker's shared
+    /// shutdown flag (and so the watcher and backends) running. Returns once
+    /// no sync is in progress or will start.
+    #[cfg(feature = "integration-test")]
+    pub(crate) fn stop_sync_for_test(&self) -> Result<(), TakerError> {
+        let (done_tx, done_rx) = mpsc::channel();
+        self.cmd_tx.send(SyncCommand::Stop(done_tx))?;
+        done_rx.recv()?;
+        Ok(())
+    }
+
     /// Shutdown handler
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
@@ -795,18 +833,26 @@ fn group_live_fidelity_candidates(
 
 impl OfferSyncService {
     /// Constructor method
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         offerbook: OfferBookHandle,
         registry: FileRegistry,
+        connection_type: ConnectionType,
         socks_port: u16,
+        network: Network,
         blockchain: Arc<AnyBlockchain>,
         initial_sync_complete: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            dialer: MakerDialer {
+                connection_type,
+                socks_port,
+                network,
+                endpoints: registry.clone(),
+            },
             offerbook,
             registry,
-            socks_port,
             blockchain,
             initial_sync_complete,
             shutdown,
@@ -844,6 +890,10 @@ impl OfferSyncService {
                     continue;
                 }
             };
+            if !self.dialer.can_reach(&address.0) {
+                log::debug!("Skipping maker {address}: reachable only over Tor");
+                continue;
+            }
             registry_candidates.insert((address.clone(), outpoint));
             match self
                 .blockchain
@@ -917,9 +967,10 @@ impl OfferSyncService {
     /// worker pool and the manual `poll_one` path. Returns the recorded maker, or
     /// `None` if no entry exists for `addr` after the update (e.g. a concurrent
     /// `remove` raced the poll).
+    #[allow(clippy::too_many_arguments)]
     fn fetch_and_record_one(
         addr: MakerAddress,
-        socks_port: u16,
+        dialer: &MakerDialer,
         blockchain: &AnyBlockchain,
         offerbook: &Arc<RwLock<OfferBook>>,
         offerbook_path: &Path,
@@ -936,9 +987,7 @@ impl OfferSyncService {
                 return None;
             }
         };
-        let downloaded = addr
-            .clone()
-            .download_offer_with_retries(socks_port, shutdown);
+        let downloaded = addr.clone().download_offer_with_retries(dialer, shutdown);
         // Verify before taking the guard. The backend calls in here can block on a
         // slow server, which would serialize every worker in the pool behind it.
         let outcome = downloaded.map(|mut oa| {
@@ -1029,7 +1078,7 @@ impl OfferSyncService {
 
         Self::fetch_and_record_one(
             address,
-            self.socks_port,
+            &self.dialer,
             &self.blockchain,
             &self.offerbook.inner,
             &self.offerbook.path,
@@ -1052,7 +1101,7 @@ impl OfferSyncService {
         let queue = Arc::new(Mutex::new(makers.into_iter()));
         let offerbook = self.offerbook.inner.clone();
         let offerbook_path = self.offerbook.path.clone();
-        let socks_port = self.socks_port;
+        let dialer = self.dialer.clone();
         let blockchain = self.blockchain.clone();
         let shutdown = self.shutdown.clone();
 
@@ -1064,6 +1113,7 @@ impl OfferSyncService {
             let offerbook_path = offerbook_path.clone();
             let blockchain = blockchain.clone();
             let shutdown = shutdown.clone();
+            let dialer = dialer.clone();
 
             let handle = match Builder::new()
                 .name(format!("offer-fetch-worker-{i}"))
@@ -1099,7 +1149,7 @@ impl OfferSyncService {
 
                         let _ = Self::fetch_and_record_one(
                             addr,
-                            socks_port,
+                            &dialer,
                             &backend,
                             &offerbook,
                             &offerbook_path,
@@ -1172,7 +1222,13 @@ impl OfferSyncService {
                                     log::warn!("Manual offer sync failed: {e:?}");
                                 }
                                 let _ = done_tx.send(());
-                                self.drain_and_ack(&cmd_rx);
+                                // A Stop queued behind this sync ends the
+                                // thread here, before any further sync runs.
+                                if let Some(stop) = self.drain_and_ack(&cmd_rx) {
+                                    log::info!("Offer sync stopped for a test");
+                                    let _ = stop.send(());
+                                    return;
+                                }
                                 break;
                             }
                             Ok(SyncCommand::PollMaker { address, done }) => {
@@ -1184,6 +1240,12 @@ impl OfferSyncService {
                                 log::info!("Manual maker removal requested: {}", address);
                                 let result = self.offerbook.remove(&address);
                                 let _ = done.send(result);
+                            }
+                            #[cfg(feature = "integration-test")]
+                            Ok(SyncCommand::Stop(done)) => {
+                                log::info!("Offer sync stopped for a test");
+                                let _ = done.send(());
+                                return;
                             }
                             Err(mpsc::TryRecvError::Empty) => {}
                             Err(mpsc::TryRecvError::Disconnected) => return,
@@ -1227,7 +1289,9 @@ impl OfferSyncService {
     }
 
     /// Coalesce queued sync requests, but execute polls and removals in order.
-    fn drain_and_ack(&self, rx: &mpsc::Receiver<SyncCommand>) {
+    /// A test `Stop` ends the drain unacked and is returned, so the caller can
+    /// end the service before acking it; commands behind it are not run.
+    fn drain_and_ack(&self, rx: &mpsc::Receiver<SyncCommand>) -> Option<mpsc::Sender<()>> {
         while let Ok(command) = rx.try_recv() {
             match command {
                 SyncCommand::SyncNow(done) => {
@@ -1239,8 +1303,11 @@ impl OfferSyncService {
                 SyncCommand::RemoveMaker { address, done } => {
                     let _ = done.send(self.offerbook.remove(&address));
                 }
+                #[cfg(feature = "integration-test")]
+                SyncCommand::Stop(done) => return Some(done),
             }
         }
+        None
     }
 }
 
@@ -1942,14 +2009,14 @@ impl TryFrom<String> for MakerAddress {
 impl MakerAddress {
     fn download_offer_with_retries(
         self,
-        socks_port: u16,
+        dialer: &MakerDialer,
         shutdown: &AtomicBool,
     ) -> Option<OfferAndAddress> {
         for attempt in 1..=FIRST_CONNECT_ATTEMPTS {
             if shutdown.load(Ordering::Relaxed) {
                 return None;
             }
-            match self.clone().download_offer_auto(socks_port) {
+            match self.clone().download_offer_auto(dialer) {
                 Ok(offer) => return Some(offer),
                 Err(e) if attempt < FIRST_CONNECT_ATTEMPTS => {
                     log::debug!(
@@ -1978,8 +2045,8 @@ impl MakerAddress {
         None
     }
 
-    fn download_offer_auto(self, socks_port: u16) -> Result<OfferAndAddress, TakerError> {
-        let (offer, protocol, features) = self.fetch_offer(socks_port)?;
+    fn download_offer_auto(self, dialer: &MakerDialer) -> Result<OfferAndAddress, TakerError> {
+        let (offer, protocol, features) = self.fetch_offer(dialer)?;
         Ok(OfferAndAddress {
             offer,
             address: self,
@@ -1992,44 +2059,34 @@ impl MakerAddress {
     /// Download a single offer from a maker, with the features its Hello lists.
     fn fetch_offer(
         &self,
-        socks_port: u16,
+        dialer: &MakerDialer,
     ) -> Result<(Offer, MakerProtocol, Vec<String>), TakerError> {
         if !is_valid_maker_address(&self.0) {
             return Err(TakerError::General("invalid maker address".into()));
         }
         log::debug!("Downloading offer from maker: {}", self);
 
-        #[cfg(feature = "integration-test")]
-        let mut socket = {
-            let _ = socks_port;
-            // Integration test: self.0 is "ip:port"
-            TcpStream::connect(self.to_string())?
-        };
-        #[cfg(not(feature = "integration-test"))]
-        let mut socket = {
-            use crate::protocol::common_messages::OPENSWAP_PORT;
-
-            // Production: self.0 is a .onion hostname, connect via the Tor proxy
-            socks5_connect(
-                socks_port,
-                &self.0,
-                OPENSWAP_PORT,
-                None,
-                Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC),
-            )?
-        };
+        let socket = dialer.open(&self.0, Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC))?;
 
         socket.set_read_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
         socket.set_write_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
 
-        let features = handshake_with_maker(&mut socket, &[])?;
+        let handshake_deadline =
+            std::time::Instant::now() + Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC);
+        let mut socket = Bip324Stream::new(
+            socket,
+            dialer.network,
+            bip324::Role::Initiator,
+            Some(handshake_deadline),
+        )?;
+        let features = handshake_with_maker(&mut socket, &[], Some(handshake_deadline))?;
 
         // Send GetOffer
         let get_offer = RouterTakerToMakerMessage::GetOffer(RouterGetOffer);
-        send_message(&mut socket, &get_offer)?;
+        socket.send_message(&get_offer)?;
 
         // Read Offer
-        let offer_bytes = read_message(&mut socket)?;
+        let offer_bytes = socket.read_frame(None)?;
         let offer_msg: RouterMakerToTakerMessage = serde_cbor::from_slice(&offer_bytes)?;
 
         let router_offer = match offer_msg {
@@ -2042,6 +2099,8 @@ impl MakerAddress {
                 .into());
             }
         };
+        // Whoever answered must hold the key the offer advertises.
+        socket.authenticate(&router_offer.tweakable_point)?;
 
         // Convert router offer to legacy Offer format for storage
         let offer = Offer {
@@ -2891,7 +2950,9 @@ pub(crate) mod tests {
         let service = OfferSyncService::new(
             handle.clone(),
             registry.clone(),
+            ConnectionType::Tor,
             0,
+            Network::Regtest,
             Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
             initial_sync_complete.clone(),
             Arc::new(AtomicBool::new(false)),
@@ -3852,7 +3913,9 @@ pub(crate) mod tests {
         let service = OfferSyncService::new(
             offerbook.clone(),
             FileRegistry::new(),
+            ConnectionType::Tor,
             0,
+            Network::Regtest,
             Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
@@ -3877,7 +3940,7 @@ pub(crate) mod tests {
             .unwrap();
         cmd_tx.send(SyncCommand::SyncNow(last_tx)).unwrap();
 
-        service.drain_and_ack(&cmd_rx);
+        assert!(service.drain_and_ack(&cmd_rx).is_none());
 
         sync_rx.try_recv().unwrap();
         assert_eq!(poll_rx.try_recv().unwrap().unwrap().address, address);
@@ -3888,6 +3951,50 @@ pub(crate) mod tests {
             .unwrap()
             .makers
             .is_empty());
+    }
+
+    /// A test `Stop` that arrives while a manual sync runs must not be acked
+    /// and dropped by the drain: the service would sync again afterwards and
+    /// could restore an offerbook entry the test has just changed.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn stop_queued_behind_a_sync_is_handed_back_unacked() {
+        let dir = tempdir().unwrap();
+        let offerbook = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let config = CoreRpcConfig {
+            url: "127.0.0.1:0".into(),
+            ..CoreRpcConfig::default()
+        };
+        let service = OfferSyncService::new(
+            offerbook,
+            FileRegistry::new(),
+            ConnectionType::Tor,
+            0,
+            Network::Regtest,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (before_tx, before_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let (after_tx, after_rx) = mpsc::channel();
+        cmd_tx.send(SyncCommand::SyncNow(before_tx)).unwrap();
+        cmd_tx.send(SyncCommand::Stop(stop_tx)).unwrap();
+        cmd_tx.send(SyncCommand::SyncNow(after_tx)).unwrap();
+
+        let stop = service
+            .drain_and_ack(&cmd_rx)
+            .expect("the Stop is handed back to end the service");
+
+        before_rx.try_recv().unwrap();
+        // Not acked yet: the caller acks only once the loop is ending.
+        assert!(stop_rx.try_recv().is_err());
+        // Nothing behind the Stop runs, so no further sync is started.
+        assert!(after_rx.try_recv().is_err());
+        assert!(matches!(cmd_rx.try_recv(), Ok(SyncCommand::SyncNow(_))));
+        stop.send(()).unwrap();
+        stop_rx.try_recv().unwrap();
     }
 
     #[test]

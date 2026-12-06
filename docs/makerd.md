@@ -30,6 +30,10 @@ socks_port = 9050
 control_port = 9051
 # Authentication password for Tor interface
 tor_auth_password =
+# How takers reach this maker: "tor" (onion service) or "clearnet".
+# A clearnet maker also needs public_endpoint = "host:port", the address
+# takers dial; it is published on Nostr, never on-chain.
+connection_type = "tor"
 # Fidelity Bond amount in satoshis (must be at least 10000)
 fidelity_amount = 10000
 # Fidelity Bond timelock in blocks (must be between 12960 and 25920)
@@ -54,6 +58,8 @@ name = "default-maker"
 - `socks_port`: The Tor Socks Port.  Check the [tor doc](tor.md) for more details.
 - `control_port`: The Tor Control Port. Check the [tor doc](tor.md) for more details.
 - `tor_auth_password`: Optional password for Tor control authentication; empty by default.
+- `connection_type`: How takers reach your maker. `tor` (the default) serves an onion service. `clearnet` takes swaps on a public address instead, so takers without Tor, such as phones, can use your maker. See [Running on clearnet](#running-on-clearnet).
+- `public_endpoint`: The `host:port` takers dial when `connection_type = "clearnet"`, for example `"203.0.113.5:6102"` or `"maker.example.com:6102"`. Required for a clearnet maker and absent by default. It must reach `network_port` on this machine.
 - `fidelity_amount`: Amount (in satoshis) locked as a fidelity bond to deter Sybil attacks. Defaults to 10,000 sats, which is also the minimum; lower values are refused at startup, because takers drop announcements for bonds below that floor and the maker would never be discovered.
 - `fidelity_timelock`: Lock duration in block heights for the fidelity bond. Defaults to 15,000 blocks; must be within the accepted range of 12,960–25,920 blocks.
 - `fidelity_feerate`: Fee rate (in sats/vB) for the fidelity bond transaction. Defaults to 1.0, the relay minimum; lower values are clamped to it.
@@ -64,6 +70,21 @@ name = "default-maker"
 - `check_blocklist`: When `true`, your node refuses a swap if the coins paid into it come straight from an address on your blocklist. Defaults to `false`. See [the blocklist doc](./blocklist.md).
 - `name`: The public name takers see for your maker. Defaults to `default-maker`. It must be 1 to 32 characters long. It must not contain control characters, the invisible characters such as tabs and line breaks. Otherwise the maker refuses to start.
 - `ldk_server_url`, `ldk_api_key_path`, `ldk_tls_cert_path`: Optional settings that connect your maker to a Lightning node. They are absent by default. See [the Lightning doc](./lightning.md).
+
+### Running on clearnet
+
+A clearnet maker listens on `network_port` on every interface instead of behind an onion service, and needs no Tor. Set:
+
+```toml
+connection_type = "clearnet"
+public_endpoint = "203.0.113.5:6102"
+```
+
+Make `public_endpoint` reachable from the internet, for example by forwarding the port on your router. Your IP is never written to the blockchain. Your fidelity bond names your maker's Nostr identity, an `npub` derived from your wallet seed, so it survives a wallet restore. Your maker then announces `public_endpoint` on the Nostr relays, signed with that identity, and takers look it up there before a swap. To move to a new IP, change `public_endpoint` and restart; the bond stays valid.
+
+Takers that run over Tor can use a clearnet maker too. Takers that run over clearnet cannot use onion makers. Swaps between a taker and a clearnet maker are encrypted with BIP324, as they are over Tor, and the taker checks that the maker holds the key its offer advertises. Takers do learn your IP when they connect.
+
+A bond made before you switch still names your onion. Takers find a clearnet maker only through a bond made in clearnet mode, so switch before your maker creates its bond, or wait for the next one.
 
 Every number and `true`/`false` value must be readable. If one is not, `makerd` stops at startup and names the key. It does not fall back to the default. Put comments on their own line, not after a value. Booleans are lowercase.
 - The per-hop parameters the taker negotiates (`tx_count`, `max_input_budget`, `feerate`) — and what the maker is reimbursed on top of its service fees — are covered in [the fee policy](./fee-policy.md).

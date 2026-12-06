@@ -23,9 +23,10 @@ use bitcoind::bitcoincore_rpc::json::ListUnspentResultEntry;
 use zeroize::Zeroizing;
 
 use crate::{
+    bip324_stream::Bip324Stream,
     blocklist::{AddOutcome, AddressBlocklist, BlocklistEntry},
     lock_debug,
-    maker::nostr::NOSTR_RELAYS,
+    maker::nostr::{NostrRoute, NOSTR_RELAYS},
     protocol::{
         common_messages::{
             GetOffer, Hello, MakerToTakerMessage, Offer, PrivateKeyHandover, ProtocolVersion,
@@ -35,9 +36,8 @@ use crate::{
         features::{choose_pins, supported, unmet_for_flow, KNOWN},
     },
     utill::{
-        funding_fee_policy_sats, generate_maker_keys, get_taker_dir, read_message,
-        read_message_assembled_within, send_message, set_config_key, sweep_fee_policy_sats,
-        MAX_TX_COUNT, MESSAGE_ASSEMBLY_TIMEOUT, MIN_RELAY_FEE_RATE,
+        funding_fee_policy_sats, generate_maker_keys, get_taker_dir, set_config_key,
+        sweep_fee_policy_sats, MAX_TX_COUNT, MIN_RELAY_FEE_RATE,
     },
     wallet::{
         blockchain::BackendConnector,
@@ -52,6 +52,7 @@ use crate::{
     watch_tower::{
         registry_storage::FileRegistry,
         service::WatchService,
+        utils::clearnet_identity,
         watcher::{Role, Watcher},
     },
 };
@@ -76,14 +77,7 @@ use crate::utill::socks5_connect;
 #[cfg(feature = "integration-test")]
 use crate::wallet::min_contract_value_sats;
 
-/// Connection type for the taker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionType {
-    /// Direct TCP connection.
-    Clearnet,
-    /// Connection through Tor SOCKS proxy.
-    Tor,
-}
+pub use crate::utill::ConnectionType;
 
 /// Timeout for connecting to makers.
 pub const CONNECT_TIMEOUT_SECS: u64 = 30;
@@ -602,6 +596,8 @@ pub struct Taker {
     shutdown: Arc<AtomicBool>,
     /// Offer book for managing maker offers.
     pub(crate) offerbook: OfferBookHandle,
+    /// Reaches makers, over Tor or clearnet as configured.
+    pub(crate) dialer: MakerDialer,
     /// Watch service for transaction monitoring.
     pub(crate) watch_service: WatchService,
     /// Handle for offer sync background service.
@@ -751,9 +747,10 @@ impl Taker {
         // long-lived server config.
         let wallet =
             Wallet::load_or_init_with_lock(&wallet_path, blockchain, password.take(), wallet_lock)?;
+        let network = wallet.store.network;
         // Validate the blocklist on startup when screening is enabled.
         if config.check_blocklist.unwrap_or(false) {
-            AddressBlocklist::load(&data_dir, wallet.store.network)?;
+            AddressBlocklist::load(&data_dir, network)?;
         }
 
         // Init Watch Service
@@ -775,10 +772,18 @@ impl Taker {
 
         // Init OfferBook Sync
         let offerbook = OfferBookHandle::load_or_create(&data_dir)?;
+        let dialer = MakerDialer {
+            connection_type: config.connection_type,
+            socks_port: config.socks_port,
+            network,
+            endpoints: registry.clone(),
+        };
         let offer_sync_handle = Self::init_offer_sync(
             &offerbook,
             registry,
+            config.connection_type,
             config.socks_port,
+            network,
             Arc::new(connector.connect()?),
             initial_sync_complete,
             shutdown.clone(),
@@ -791,6 +796,7 @@ impl Taker {
             backend: connector,
             shutdown,
             offerbook,
+            dialer,
             watch_service,
             offer_sync_handle,
             ongoing_swap: None,
@@ -931,9 +937,10 @@ impl Taker {
             registry,
             rx_requests,
             nostr_relays,
-            Some((
+            Some(NostrRoute::for_connection(
+                config.connection_type,
                 config.socks_port,
-                config.tor_auth_password.clone().unwrap_or_default(),
+                config.tor_auth_password.as_deref().unwrap_or_default(),
             )),
             shutdown.clone(),
         );
@@ -1023,10 +1030,13 @@ impl Taker {
     }
 
     /// Start the background offer sync service.
+    #[allow(clippy::too_many_arguments)]
     fn init_offer_sync(
         offerbook: &OfferBookHandle,
         registry: FileRegistry,
+        connection_type: ConnectionType,
         socks_port: u16,
+        network: bitcoin::Network,
         chain: Arc<AnyBlockchain>,
         initial_sync_complete: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
@@ -1034,7 +1044,9 @@ impl Taker {
         OfferSyncService::new(
             offerbook.clone(),
             registry,
+            connection_type,
             socks_port,
+            network,
             chain,
             initial_sync_complete,
             shutdown,
@@ -2042,9 +2054,8 @@ impl Taker {
 
         // Fetch the maker's offer before proposing swap details.
         // This gives us the fee schedule for amount verification later.
-        send_message(&mut stream, &TakerToMakerMessage::GetOffer(GetOffer))?;
-        let offer_bytes = read_message(&mut stream)?;
-        let offer_msg: MakerToTakerMessage = serde_cbor::from_slice(&offer_bytes)?;
+        stream.send_message(&TakerToMakerMessage::GetOffer(GetOffer))?;
+        let offer_msg: MakerToTakerMessage = stream.read_message()?;
         match offer_msg {
             MakerToTakerMessage::Offer(offer) => {
                 log::info!(
@@ -2054,6 +2065,22 @@ impl Taker {
                     offer.amount_relative_fee_pct,
                     offer.time_relative_fee_pct
                 );
+                // The maker we picked from the offerbook must still own the
+                // same tweakable key, and must prove it for this channel. A
+                // spare carries no route offer, so its offerbook entry counts.
+                // A preferred maker never seen in the offerbook has no known
+                // key: it is trusted on first use, bound to the key in its own
+                // offer (as before BIP324).
+                let address = self.swap_state()?.makers[maker_idx].address.to_string();
+                if let Some(expected) = self.maker_identity(&address)? {
+                    if offer.tweakable_point != expected {
+                        return Err(TakerError::General(format!(
+                            "Maker {} changed offer tweakable point: expected {}, got {}",
+                            maker_idx, expected, offer.tweakable_point,
+                        )));
+                    }
+                }
+                stream.authenticate(&offer.tweakable_point)?;
                 Self::validate_offer(&offer, maker_idx, amount)?;
                 // A repricing since the payment quote would silently move the
                 // receiver's amount; abort while nothing is funded. Bitwise
@@ -2126,17 +2153,24 @@ impl Taker {
         #[cfg(feature = "integration-test")]
         let mut swap_details = self.forge_swap_details(swap_details);
 
-        send_message(
-            &mut stream,
-            &TakerToMakerMessage::SwapDetails(swap_details.clone()),
-        )?;
+        stream.send_message(&TakerToMakerMessage::SwapDetails(swap_details.clone()))?;
 
-        let msg_bytes = read_message(&mut stream)?;
-        let msg: MakerToTakerMessage = serde_cbor::from_slice(&msg_bytes)?;
+        let msg: MakerToTakerMessage = stream.read_message()?;
 
         match msg {
             MakerToTakerMessage::AckSwapDetails(ack) => {
                 if let Some(tweakable_point) = ack.tweakable_point {
+                    // The ack must name the key this channel was authenticated with.
+                    let offer_point = self.swap_state()?.makers[maker_idx]
+                        .offer
+                        .as_ref()
+                        .map(|offer| offer.tweakable_point);
+                    if offer_point != Some(tweakable_point) {
+                        return Err(TakerError::General(format!(
+                            "Maker {} acked with tweakable point {}, offer has {:?}",
+                            maker_idx, tweakable_point, offer_point,
+                        )));
+                    }
                     // An accept must carry the frozen plan shape the next hop
                     // derives from; an empty or over-ceiling shape is a rejection.
                     if ack.funding_splits.is_empty() || ack.funding_splits.len() > tx_count as usize
@@ -2268,7 +2302,7 @@ impl Taker {
         self.wait_for_funding_step(swap_id, entered)?;
         log::warn!("Test behavior: racing a duplicate funding-step message to {maker_address}");
         let mut stream = self.net_connect(maker_address)?;
-        send_message(&mut stream, msg)?;
+        stream.send_message(msg)?;
         Ok(())
     }
 
@@ -2282,13 +2316,11 @@ impl Taker {
         // A replay can target a swap that already aborted and cleared the live
         // state, so the maker must list what the replayed details use.
         let (mut stream, _) = self.net_connect_with(maker_address, &details.features)?;
-        send_message(&mut stream, &TakerToMakerMessage::GetOffer(GetOffer))?;
-        read_message(&mut stream)?;
-        send_message(
-            &mut stream,
-            &TakerToMakerMessage::SwapDetails(details.clone()),
-        )?;
-        Ok(serde_cbor::from_slice(&read_message(&mut stream)?)?)
+        self.authenticate_route_maker(&stream, maker_address)?;
+        stream.send_message(&TakerToMakerMessage::GetOffer(GetOffer))?;
+        stream.read_frame(None)?;
+        stream.send_message(&TakerToMakerMessage::SwapDetails(details.clone()))?;
+        Ok(serde_cbor::from_slice(&stream.read_frame(None)?)?)
     }
 
     /// Rebuild the SwapDetails this swap negotiated with `maker_idx`, so they can
@@ -2394,10 +2426,9 @@ impl Taker {
             if i > 0 {
                 std::thread::sleep(gap);
             }
-            send_message(
-                &mut stream,
-                &TakerToMakerMessage::WaitingFundingConfirmation(swap_id.to_string()),
-            )?;
+            stream.send_message(&TakerToMakerMessage::WaitingFundingConfirmation(
+                swap_id.to_string(),
+            ))?;
         }
         Ok(())
     }
@@ -2819,34 +2850,73 @@ impl Taker {
     }
 
     /// Connect to a maker on the live swap and exchange Hellos. The maker must
-    /// still list this hop's pins.
-    pub(crate) fn net_connect(&self, address: &str) -> Result<TcpStream, TakerError> {
+    /// still list this hop's pins, and once its offer is known, must prove it
+    /// holds the offer's tweakable key for this BIP324 session.
+    pub(crate) fn net_connect(&self, address: &str) -> Result<Bip324Stream, TakerError> {
         let swap = self.swap_state()?;
-        let needed = match swap
+        let maker = swap
             .makers
             .iter()
-            .find(|m| m.address.to_string() == address)
-        {
+            .find(|m| m.address.to_string() == address);
+        let needed = match maker {
             Some(maker) => maker.needed(),
             None => vec![swap.params.protocol.feature_name().to_string()],
         };
-        Ok(self.net_connect_with(address, &needed)?.0)
+        let (stream, _) = self.net_connect_with(address, &needed)?;
+        self.authenticate_route_maker(&stream, address)?;
+        Ok(stream)
+    }
+
+    /// Check that `stream`'s peer holds the tweakable key of the offer this
+    /// swap recorded for `address`, or, once the swap is gone (a replay after
+    /// an abort), of its verified offer in the offerbook, when one is known.
+    fn authenticate_route_maker(
+        &self,
+        stream: &Bip324Stream,
+        address: &str,
+    ) -> Result<(), TakerError> {
+        if let Some(tweakable_point) = self.maker_identity(address)? {
+            stream.authenticate(&tweakable_point)?;
+        }
+        Ok(())
+    }
+
+    /// The tweakable key `address` must hold: that of the offer this swap
+    /// recorded for it, else of its verified offer in the offerbook (a spare,
+    /// or a replay after an abort). `None` when neither is known.
+    fn maker_identity(&self, address: &str) -> Result<Option<PublicKey>, TakerError> {
+        let recorded = self.swap_state().ok().and_then(|swap| {
+            swap.makers
+                .iter()
+                .find(|m| m.address.to_string() == address)
+                .and_then(|m| m.offer.as_ref())
+                .map(|offer| offer.tweakable_point)
+        });
+        if recorded.is_some() {
+            return Ok(recorded);
+        }
+        Ok(self
+            .offerbook
+            .all_makers()?
+            .into_iter()
+            .find(|m| m.address.to_string() == address)
+            .and_then(|m| m.offer)
+            .map(|offer| offer.tweakable_point))
     }
 
     /// Connect to a maker directly or through Tor and exchange Hellos. The
     /// maker must list every name in `needed`; returns the names it listed.
+    /// The channel is not yet bound to the maker's identity: callers that know
+    /// its tweakable point check it with [`Bip324Stream::authenticate`].
     pub(crate) fn net_connect_with(
         &self,
         address: &str,
         needed: &[String],
-    ) -> Result<(TcpStream, Vec<String>), TakerError> {
-        let mut stream = connect_to_maker(
-            address,
-            self.config.connection_type,
-            self.config.socks_port,
-            Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS),
-        )?;
-        let features = handshake_with_maker(&mut stream, needed)?;
+    ) -> Result<(Bip324Stream, Vec<String>), TakerError> {
+        let read_timeout = Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS);
+        let deadline = Instant::now() + read_timeout;
+        let mut stream = connect_to_maker(address, &self.dialer, read_timeout, deadline)?;
+        let features = handshake_with_maker(&mut stream, needed, Some(deadline))?;
         Ok((stream, features))
     }
 }
@@ -2854,21 +2924,25 @@ impl Taker {
 /// Exchange Hellos over a connected stream. The maker must list every name in
 /// `needed`. Returns the names it listed that this build recognizes; the rest
 /// mean nothing here. Free of `Taker` so background threads can reconnect.
+/// With a `deadline`, the maker's whole Hello must arrive before it; pass the
+/// one the BIP324 handshake used, so the two share a single budget.
 pub(crate) fn handshake_with_maker(
-    stream: &mut TcpStream,
+    stream: &mut Bip324Stream,
     needed: &[String],
+    deadline: Option<Instant>,
 ) -> Result<Vec<String>, TakerError> {
     let hello = Hello {
         features: supported().into_iter().map(String::from).collect(),
+        session_id_sig: None,
     };
-    send_message(stream, &TakerToMakerMessage::Hello(hello))?;
+    stream.send_message(&TakerToMakerMessage::Hello(hello))?;
 
-    let msg: MakerToTakerMessage = serde_cbor::from_slice(&read_message_assembled_within(
-        stream,
-        MESSAGE_ASSEMBLY_TIMEOUT,
-    )?)?;
+    let msg: MakerToTakerMessage = serde_cbor::from_slice(&stream.read_frame(deadline)?)?;
     let features = match msg {
-        MakerToTakerMessage::Hello(hello) => hello.features,
+        MakerToTakerMessage::Hello(hello) => {
+            stream.set_maker_session_sig(hello.session_id_sig);
+            hello.features
+        }
         MakerToTakerMessage::Unsupported(refusal) => {
             return Err(TakerError::General(format!(
                 "Maker refused our Hello: {}",
@@ -2896,37 +2970,112 @@ pub(crate) fn handshake_with_maker(
     Ok(features)
 }
 
-/// Connect to a maker directly or through Tor. Free of `Taker` so background
-/// threads can reconnect on their own.
-// The integration-test build connects directly and reads neither knob.
-#[cfg_attr(feature = "integration-test", allow(unused_variables))]
+/// How the taker reaches makers. A clearnet maker's address is its `npub`;
+/// the endpoint it announced on Nostr is looked up in the discovery registry.
+#[derive(Clone)]
+pub(crate) struct MakerDialer {
+    /// Clearnet or Tor, from the taker's config.
+    pub(crate) connection_type: ConnectionType,
+    /// Tor SOCKS port, ignored for clearnet.
+    #[cfg_attr(feature = "integration-test", allow(dead_code))]
+    pub(crate) socks_port: u16,
+    /// The wallet's network, which also sets the BIP324 network magic.
+    pub(crate) network: bitcoin::Network,
+    /// Discovery registry holding clearnet makers' endpoints.
+    pub(crate) endpoints: FileRegistry,
+}
+
+impl MakerDialer {
+    /// Whether this taker can reach the maker at `address`: a clearnet taker
+    /// has no route to an onion.
+    pub(crate) fn can_reach(&self, address: &str) -> bool {
+        self.connection_type == ConnectionType::Tor || !is_onion(address)
+    }
+
+    /// Opens a TCP connection to the maker at `address`, bounded by `timeout`.
+    // The integration-test build connects directly and reads neither knob.
+    #[cfg_attr(feature = "integration-test", allow(unused_variables))]
+    pub(crate) fn open(&self, address: &str, timeout: Duration) -> Result<TcpStream, TakerError> {
+        let endpoint = match clearnet_identity(address) {
+            Some(_) => Some(self.endpoints.endpoint(address)?.ok_or_else(|| {
+                TakerError::General(format!(
+                    "clearnet maker {address} has announced no endpoint yet"
+                ))
+            })?),
+            None => None,
+        };
+        let failed =
+            |e: std::io::Error| TakerError::General(format!("Failed to connect to {address}: {e}"));
+
+        #[cfg(feature = "integration-test")]
+        return connect_direct(endpoint.as_deref().unwrap_or(address), timeout).map_err(failed);
+
+        #[cfg(not(feature = "integration-test"))]
+        match (endpoint, self.connection_type) {
+            (Some(endpoint), ConnectionType::Clearnet) => {
+                connect_direct(&endpoint, timeout).map_err(failed)
+            }
+            (Some(endpoint), ConnectionType::Tor) => {
+                let (host, port) = endpoint
+                    .rsplit_once(':')
+                    .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+                    .ok_or_else(|| TakerError::General(format!("bad endpoint {endpoint}")))?;
+                let host = host.trim_start_matches('[').trim_end_matches(']');
+                socks5_connect(self.socks_port, host, port, None, timeout).map_err(failed)
+            }
+            (None, ConnectionType::Tor) => {
+                use crate::protocol::common_messages::OPENSWAP_PORT;
+                socks5_connect(self.socks_port, address, OPENSWAP_PORT, None, timeout)
+                    .map_err(failed)
+            }
+            (None, ConnectionType::Clearnet) if is_onion(address) => Err(TakerError::General(
+                format!("maker {address} is reachable only over Tor, and this taker uses clearnet"),
+            )),
+            (None, ConnectionType::Clearnet) => connect_direct(address, timeout).map_err(failed),
+        }
+    }
+}
+
+/// Whether `address` is an onion, which only Tor reaches. Integration-test
+/// builds stand an `ip:port` in for the onion of a Tor maker.
+pub(crate) fn is_onion(address: &str) -> bool {
+    #[cfg(not(feature = "integration-test"))]
+    return address.ends_with(".onion");
+    #[cfg(feature = "integration-test")]
+    return clearnet_identity(address).is_none();
+}
+
+/// Connects straight to `endpoint`, trying each address it resolves to.
+fn connect_direct(endpoint: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut last = None;
+    for addr in endpoint.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(socket) => return Ok(socket),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{endpoint} resolves to no address"),
+        )
+    }))
+}
+
+/// Connect to a maker directly or through Tor and run the BIP324 handshake,
+/// which must finish before `deadline`. Later reads wait up to `read_timeout`.
+/// Free of `Taker` so background threads can reconnect on their own.
 pub(crate) fn connect_to_maker(
     address: &str,
-    connection_type: ConnectionType,
-    socks_port: u16,
+    dialer: &MakerDialer,
     read_timeout: Duration,
-) -> Result<TcpStream, TakerError> {
+    deadline: Instant,
+) -> Result<Bip324Stream, TakerError> {
     {
         log::debug!("Connecting to maker at {}", address);
         let timeout = Duration::from_secs(CONNECT_TIMEOUT_SECS);
-
-        #[cfg(feature = "integration-test")]
-        let socket = TcpStream::connect(address)
-            .map_err(|e| TakerError::General(format!("Failed to connect to {}: {}", address, e)))?;
-
-        #[cfg(not(feature = "integration-test"))]
-        let socket = match connection_type {
-            ConnectionType::Clearnet => TcpStream::connect(address).map_err(|e| {
-                TakerError::General(format!("Failed to connect to {}: {}", address, e))
-            })?,
-            ConnectionType::Tor => {
-                use crate::protocol::common_messages::OPENSWAP_PORT;
-
-                socks5_connect(socks_port, address, OPENSWAP_PORT, None, timeout).map_err(|e| {
-                    TakerError::General(format!("Failed to connect to {} via Tor: {}", address, e))
-                })?
-            }
-        };
+        let socket = dialer.open(address, timeout)?;
 
         // Reads can block for minutes: a maker answers contract data only after
         // our contracts confirm, and that wait is block-bound, not message-bound.
@@ -2935,7 +3084,14 @@ pub(crate) fn connect_to_maker(
             .and_then(|_| socket.set_write_timeout(Some(timeout)))
             .map_err(|e| TakerError::General(format!("Failed to set socket timeout: {}", e)))?;
 
-        Ok(socket)
+        // One absolute budget for the whole handshake, so a maker trickling
+        // bytes cannot keep it open past the caller's deadline.
+        Ok(Bip324Stream::new(
+            socket,
+            dialer.network,
+            bip324::Role::Initiator,
+            Some(deadline),
+        )?)
     }
 }
 
@@ -2949,16 +3105,19 @@ impl Taker {
         swap_id: &str,
     ) -> Option<super::background_services::RouteHeartbeat> {
         let state = self.swap_state().ok()?;
-        let peers: Vec<(String, Vec<String>)> = state
+        let peers: Vec<(String, Vec<String>, Option<PublicKey>)> = state
             .makers
             .iter()
-            .map(|maker| (maker.address.to_string(), maker.needed()))
+            .map(|maker| {
+                (
+                    maker.address.to_string(),
+                    maker.needed(),
+                    maker.offer.as_ref().map(|offer| offer.tweakable_point),
+                )
+            })
             .collect();
-        let dial = super::background_services::PeerDial {
-            connection_type: self.config.connection_type,
-            socks_port: self.config.socks_port,
-        };
-        match super::background_services::RouteHeartbeat::start(swap_id, peers, dial) {
+        match super::background_services::RouteHeartbeat::start(swap_id, peers, self.dialer.clone())
+        {
             Ok(heartbeat) => Some(heartbeat),
             Err(e) => {
                 log::warn!("route heartbeat failed to start: {e:?}");
@@ -3021,9 +3180,9 @@ impl Taker {
 
                         let msg =
                             Self::msg_build_handover(protocol, swap_id.clone(), &current_privkeys);
-                        send_message(&mut stream, &msg)?;
+                        stream.send_message(&msg)?;
 
-                        let msg_bytes = read_message(&mut stream)?;
+                        let msg_bytes = stream.read_frame(None)?;
                         let msg: MakerToTakerMessage = serde_cbor::from_slice(&msg_bytes)?;
 
                         match msg {
@@ -3672,6 +3831,19 @@ impl Taker {
         self.offerbook.snapshot()
     }
 
+    /// Test hook: make the offerbook expect `point` as `address`'s tweakable
+    /// key, as if whoever answers there is not the verified maker. Stops the
+    /// offer sync first, so a refresh cannot restore the real key.
+    #[cfg(feature = "integration-test")]
+    pub fn test_set_offerbook_tweakable_point(
+        &self,
+        address: &str,
+        point: PublicKey,
+    ) -> Result<bool, TakerError> {
+        self.offer_sync_handle.stop_sync_for_test()?;
+        self.offerbook.set_tweakable_point(address, point)
+    }
+
     /// Triggers a manual offerbook sync and blocks until it completes.
     pub fn sync_offerbook_and_wait(&self) -> Result<(), TakerError> {
         self.offer_sync_handle.sync_and_wait()
@@ -4041,26 +4213,100 @@ mod tests {
     use serde_cbor::{value::to_value, Value};
     use std::{collections::BTreeMap, net::TcpListener, thread};
 
+    fn dialer(connection_type: ConnectionType) -> MakerDialer {
+        MakerDialer {
+            connection_type,
+            socks_port: 0,
+            network: bitcoin::Network::Regtest,
+            endpoints: FileRegistry::new(),
+        }
+    }
+
+    fn discovered_npub(registry: &FileRegistry) -> String {
+        use nostr::nips::nip19::ToBech32;
+        let keys = nostr::Keys::new(nostr::SecretKey::from_slice(&[3; 32]).unwrap());
+        let Ok(address) = keys.public_key.to_bech32();
+        registry
+            .insert_fidelity(
+                bitcoin::Txid::from_byte_array([1; 32]),
+                crate::watch_tower::utils::FidelityAnnouncement {
+                    onion: address.clone(),
+                    expires_at_height: 200,
+                },
+            )
+            .unwrap();
+        address
+    }
+
+    #[test]
+    fn a_clearnet_maker_is_dialed_at_its_announced_endpoint() {
+        let dialer = dialer(ConnectionType::Clearnet);
+        let address = discovered_npub(&dialer.endpoints);
+        let err = dialer.open(&address, Duration::from_secs(1)).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("announced no endpoint"),
+            "{:?}",
+            err
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        assert!(dialer
+            .endpoints
+            .record_endpoint(&address, &endpoint, 1)
+            .unwrap());
+        let socket = dialer.open(&address, Duration::from_secs(1)).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert_eq!(socket.local_addr().unwrap(), accepted.peer_addr().unwrap());
+    }
+
+    #[test]
+    fn a_clearnet_taker_reaches_only_clearnet_makers() {
+        let onion = "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion";
+        let clearnet = dialer(ConnectionType::Clearnet);
+        let npub = discovered_npub(&clearnet.endpoints);
+        assert!(clearnet.can_reach(&npub));
+        assert!(!clearnet.can_reach(onion));
+
+        let tor = dialer(ConnectionType::Tor);
+        assert!(tor.can_reach(&npub));
+        assert!(tor.can_reach(onion));
+    }
+
     fn compat_hello_reply(reply: Value, needed: &[String]) -> Result<Vec<String>, TakerError> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let peer = thread::spawn(move || {
-            let (mut server, _) = listener.accept().unwrap();
+            let (server, _) = listener.accept().unwrap();
             server
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
-            let message: TakerToMakerMessage =
-                serde_cbor::from_slice(&read_message(&mut server).unwrap()).unwrap();
+            let mut server = Bip324Stream::new(
+                server,
+                bitcoin::Network::Regtest,
+                bip324::Role::Responder,
+                None,
+            )
+            .unwrap();
+            let message: TakerToMakerMessage = server.read_message().unwrap();
             let TakerToMakerMessage::Hello(hello) = message else {
                 panic!("first message must be Hello");
             };
             assert_eq!(hello.features, supported());
-            send_message(&mut server, &reply).unwrap();
+            assert_eq!(hello.session_id_sig, None);
+            server.send_message(&reply).unwrap();
         });
-        let result = handshake_with_maker(&mut client, needed);
+        let mut client = Bip324Stream::new(
+            client,
+            bitcoin::Network::Regtest,
+            bip324::Role::Initiator,
+            None,
+        )
+        .unwrap();
+        let result = handshake_with_maker(&mut client, needed, None);
         peer.join().unwrap();
         result
     }
@@ -4069,7 +4315,11 @@ mod tests {
     fn compat_hello_accepts_many_future_names_and_fields() {
         let mut names: Vec<_> = (0..100).map(|i| format!("future-{i}-v1")).collect();
         names.extend(KNOWN.iter().map(|f| f.name.to_string()));
-        let mut reply = to_value(MakerToTakerMessage::Hello(Hello { features: names })).unwrap();
+        let mut reply = to_value(MakerToTakerMessage::Hello(Hello {
+            features: names,
+            ..Default::default()
+        }))
+        .unwrap();
         let Value::Map(outer) = &mut reply else {
             panic!()
         };
@@ -4090,6 +4340,7 @@ mod tests {
     fn compat_hello_keeps_recognized_names_bounded_by_registry() {
         let reply = to_value(MakerToTakerMessage::Hello(Hello {
             features: vec!["taproot".into(); 100],
+            ..Default::default()
         }))
         .unwrap();
         assert_eq!(
@@ -4100,7 +4351,11 @@ mod tests {
             .flat_map(|_| KNOWN.iter().rev().map(|f| f.name.to_string()))
             .chain(["future-v1".into()])
             .collect();
-        let reply = to_value(MakerToTakerMessage::Hello(Hello { features: repeated })).unwrap();
+        let reply = to_value(MakerToTakerMessage::Hello(Hello {
+            features: repeated,
+            ..Default::default()
+        }))
+        .unwrap();
         assert_eq!(
             compat_hello_reply(reply, &[]).unwrap(),
             KNOWN.iter().map(|f| f.name).collect::<Vec<_>>()
@@ -4112,32 +4367,19 @@ mod tests {
     /// when it chooses to finish. Takes about a minute.
     #[test]
     fn hello_sent_slowly_fails_within_the_assembly_limit() {
-        use std::io::Write as _;
-        let assembly = MESSAGE_ASSEMBLY_TIMEOUT;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        let assembly = crate::bip324_stream::MESSAGE_ASSEMBLY_TIMEOUT;
+        let (mut client, mut server) =
+            crate::bip324_stream::loopback_pair(Some(Duration::from_secs(5)));
         let hello = MakerToTakerMessage::Hello(Hello {
             features: vec!["x".repeat(40)],
+            ..Default::default()
         });
-        let body = serde_cbor::to_vec(&hello).unwrap();
-        let frame = [&(body.len() as u32).to_be_bytes()[..], &body].concat();
         let peer = thread::spawn(move || {
-            let (mut server, _) = listener.accept().unwrap();
-            read_message(&mut server).unwrap();
-            for (i, byte) in frame.iter().enumerate() {
-                if i > 0 {
-                    thread::sleep(Duration::from_secs(3));
-                }
-                if server.write_all(&[*byte]).is_err() {
-                    return;
-                }
-            }
+            let _: TakerToMakerMessage = server.read_message().unwrap();
+            server.send_message_slowly_for_test(&hello, Duration::from_secs(3));
         });
         let start = Instant::now();
-        let result = handshake_with_maker(&mut client, &[]);
+        let result = handshake_with_maker(&mut client, &[], None);
         let took = start.elapsed();
         drop(client);
         peer.join().unwrap();
@@ -4179,6 +4421,7 @@ mod tests {
         ] {
             let reply = to_value(MakerToTakerMessage::Hello(Hello {
                 features: features.into_iter().map(String::from).collect(),
+                ..Default::default()
             }))
             .unwrap();
             let needed = needed.into_iter().map(String::from).collect::<Vec<_>>();

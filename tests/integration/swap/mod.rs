@@ -1,7 +1,8 @@
 //! Swaps that complete: the standard routes, Taproot and multi-maker routes,
-//! concurrent and multi-taker swaps, payswaps, spare-maker substitution, and a
-//! route with too few makers.
+//! concurrent and multi-taker swaps, payswaps, spare-maker substitution, clearnet
+//! makers, and a route with too few makers.
 
+mod clearnet;
 mod concurrent_takers;
 mod electrum;
 mod finalization;

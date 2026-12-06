@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use crate::{
     blocklist::AddressBlocklist,
     lock_debug,
-    maker::nostr::NOSTR_RELAYS,
+    maker::nostr::{is_valid_endpoint, ClearnetIdentity, NOSTR_RELAYS},
     protocol::{
         common_messages::{
             check_fee_pcts, check_maker_name, FidelityProof, MakerToTakerMessage,
@@ -33,7 +33,7 @@ use crate::{
     taker::api::{REFUND_LOCKTIME_BASE, REFUND_LOCKTIME_STEP},
     utill::{
         fee_at_rate_sats, funding_fee_policy_sats, get_maker_dir, parse_field, parse_toml,
-        set_config_key, sweep_fee_policy_sats, MAX_TX_COUNT, MIN_RELAY_FEE_RATE,
+        set_config_key, sweep_fee_policy_sats, ConnectionType, MAX_TX_COUNT, MIN_RELAY_FEE_RATE,
     },
     wallet::{
         blockchain::BackendConnector,
@@ -335,6 +335,12 @@ pub struct MakerServerConfig {
     pub socks_port: u16,
     /// Authentication password for Tor interface.
     pub tor_auth_password: String,
+    /// How takers reach this maker: an onion service over Tor, or a public
+    /// endpoint over clearnet.
+    pub connection_type: ConnectionType,
+    /// `host:port` takers dial over clearnet. Required for a clearnet maker;
+    /// published on Nostr, never on-chain.
+    pub public_endpoint: Option<String>,
     /// Wallet password (optional).
     pub password: Option<String>,
     /// Nostr relay URLs for fidelity bond broadcasting.
@@ -384,6 +390,8 @@ impl Default for MakerServerConfig {
             control_port: 9051,
             socks_port: 9050,
             tor_auth_password: String::new(),
+            connection_type: ConnectionType::Tor,
+            public_endpoint: None,
             password: None,
             nostr_relays: NOSTR_RELAYS.iter().map(|s| s.to_string()).collect(),
             name: "default-maker".to_string(),
@@ -521,6 +529,12 @@ impl MakerServerConfig {
                 "tor_auth_password",
                 default_config.tor_auth_password,
             )?,
+            connection_type: parse_field(
+                &config_map,
+                "connection_type",
+                default_config.connection_type,
+            )?,
+            public_endpoint: config_map.get("public_endpoint").cloned(),
             name,
             ldk_server_url: config_map.get("ldk_server_url").cloned(),
             ldk_api_key_path: config_map.get("ldk_api_key_path").cloned(),
@@ -534,6 +548,22 @@ impl MakerServerConfig {
             password: default_config.password,
             nostr_relays: default_config.nostr_relays,
         })
+    }
+
+    /// The endpoint takers dial over clearnet: `None` for a Tor maker, and an
+    /// error for a clearnet maker without a valid `public_endpoint`.
+    pub(crate) fn clearnet_endpoint(&self) -> Result<Option<String>, MakerError> {
+        match self.connection_type {
+            ConnectionType::Tor => Ok(None),
+            ConnectionType::Clearnet => self
+                .public_endpoint
+                .clone()
+                .filter(|endpoint| is_valid_endpoint(endpoint))
+                .map(Some)
+                .ok_or(MakerError::General(
+                    "a clearnet maker needs public_endpoint = \"host:port\" in config.toml",
+                )),
+        }
     }
 
     /// Set the blockchain backend (Bitcoin Core or Electrum).
@@ -559,6 +589,10 @@ socks_port = {}
 control_port = {}
 # Authentication password for Tor interface
 tor_auth_password = {}
+# How takers reach this maker: \"tor\" (onion service) or \"clearnet\".
+# A clearnet maker also needs public_endpoint = \"host:port\", the address
+# takers dial; it is published on Nostr, never on-chain.
+connection_type = \"{}\"
 # Fidelity Bond amount in satoshis (must be at least {})
 fidelity_amount = {}
 # Fidelity Bond timelock in blocks (must be between {} and {})
@@ -585,6 +619,7 @@ name = \"{}\"
             self.socks_port,
             self.control_port,
             self.tor_auth_password,
+            self.connection_type,
             MIN_FIDELITY_BOND_AMOUNT_SATS,
             self.fidelity_amount,
             MIN_FIDELITY_TIMELOCK,
@@ -613,6 +648,12 @@ name = \"{}\"
             toml_data.push_str(&format!(
                 "# Bitcoin network, taken from the wallet (not a setting)\nnetwork = \"{}\"\n",
                 self.network
+            ));
+        }
+
+        if let Some(endpoint) = &self.public_endpoint {
+            toml_data.push_str(&format!(
+                "# host:port takers dial to reach this clearnet maker\npublic_endpoint = \"{endpoint}\"\n"
             ));
         }
 
@@ -889,6 +930,8 @@ pub struct MakerServer {
     pub data_dir: PathBuf,
     /// Nostr relay URLs for fidelity bond broadcasting.
     pub nostr_relays: Vec<String>,
+    /// The identity and endpoint of a clearnet maker; `None` over Tor.
+    pub(crate) clearnet_identity: Option<ClearnetIdentity>,
     /// Lightning backend, present when configured. All Lightning swap
     /// handling is disabled when this is `None`.
     #[cfg(feature = "lightning")]
@@ -1025,6 +1068,11 @@ impl MakerServer {
         Self::init_with_shutdown(config, ShutdownSignal::new())
     }
 
+    /// The identity and endpoint of a clearnet maker; `None` over Tor.
+    pub fn clearnet_identity(&self) -> Option<&ClearnetIdentity> {
+        self.clearnet_identity.as_ref()
+    }
+
     /// [`Self::init`] with a caller-owned stop flag, so a stop requested
     /// during the startup sync already interrupts it.
     pub fn init_with_shutdown(
@@ -1040,6 +1088,7 @@ impl MakerServer {
         if config.required_confirms == 0 {
             return Err(MakerError::General("required_confirms must be at least 1"));
         }
+        let public_endpoint = config.clearnet_endpoint()?;
         std::fs::create_dir_all(&config.data_dir).map_err(MakerError::IO)?;
         // For the Core backend, bind the node-side wallet name to the on-disk
         // wallet name (no-op for Electrum, which has no server-side wallet).
@@ -1063,6 +1112,13 @@ impl MakerServer {
         // long-lived server config.
         let mut wallet =
             Wallet::load_or_init_with_lock(&wallet_path, blockchain, password.take(), wallet_lock)?;
+        let clearnet_identity = match public_endpoint {
+            Some(endpoint) => Some(ClearnetIdentity {
+                keys: wallet.nostr_identity_keys()?,
+                endpoint,
+            }),
+            None => None,
+        };
         let data_dir = config.data_dir.clone();
         log::info!("Sync at:----MakerServer init----");
         wallet.sync_and_save(&shutdown)?;
@@ -1191,6 +1247,7 @@ impl MakerServer {
             thread_pool: Arc::new(ThreadPool::new(config.network_port)),
             data_dir,
             nostr_relays,
+            clearnet_identity,
             #[cfg(feature = "lightning")]
             lightning,
             #[cfg(feature = "lightning")]
@@ -4349,6 +4406,13 @@ impl MakerRpc for MakerServer {
 
     #[cfg(not(feature = "integration-test"))]
     fn get_tor_hostname(&self) -> Result<String, crate::utill::TorError> {
+        if let Some(identity) = &self.clearnet_identity {
+            return Err(crate::utill::TorError::General(format!(
+                "this maker runs on clearnet as {} at {}; it has no onion address",
+                identity.address(),
+                identity.endpoint()
+            )));
+        }
         let tor_key_bytes = lock_debug!(self.wallet.read())
             .map_err(|_| crate::utill::TorError::General("wallet lock poisoned".into()))?
             .derive_tor_key();
@@ -4680,6 +4744,7 @@ pub(crate) mod tests {
             thread_pool: Arc::new(ThreadPool::new(0)),
             data_dir: path.to_path_buf(),
             nostr_relays: Vec::new(),
+            clearnet_identity: None,
             config,
             #[cfg(feature = "lightning")]
             lightning: None,
@@ -5159,6 +5224,65 @@ pub(crate) mod tests {
     /// A UI that lists makers on disk reads the network from `config.toml`,
     /// since the wallet is encrypted. A missing key means unknown, and
     /// rewriting such a config must not invent the regtest default.
+    #[test]
+    fn clearnet_settings_round_trip_and_need_a_public_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let timelock = if cfg!(feature = "integration-test") {
+            950
+        } else {
+            15_000
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "fidelity_timelock = {timelock}\n\
+                 connection_type = \"clearnet\"\n\
+                 public_endpoint = \"203.0.113.5:6102\"\n"
+            ),
+        )
+        .unwrap();
+
+        let loaded = MakerServerConfig::new(Some(&path)).unwrap();
+        assert_eq!(
+            loaded.connection_type,
+            crate::utill::ConnectionType::Clearnet
+        );
+        assert_eq!(
+            loaded.clearnet_endpoint().unwrap().as_deref(),
+            Some("203.0.113.5:6102")
+        );
+        let rewritten = dir.path().join("rewritten.toml");
+        loaded.write_to_file(&rewritten).unwrap();
+        let reloaded = MakerServerConfig::new(Some(&rewritten)).unwrap();
+        assert_eq!(
+            reloaded.connection_type,
+            crate::utill::ConnectionType::Clearnet
+        );
+        assert_eq!(reloaded.public_endpoint, loaded.public_endpoint);
+
+        for public_endpoint in [None, Some("203.0.113.5".to_string())] {
+            let config = MakerServerConfig {
+                public_endpoint,
+                ..loaded.clone()
+            };
+            assert!(config.clearnet_endpoint().is_err());
+        }
+        let tor = MakerServerConfig::default();
+        assert_eq!(tor.connection_type, crate::utill::ConnectionType::Tor);
+        assert_eq!(tor.clearnet_endpoint().unwrap(), None);
+        assert!(MakerServerConfig::new(Some(&{
+            let bad = dir.path().join("bad.toml");
+            std::fs::write(
+                &bad,
+                format!("fidelity_timelock = {timelock}\nconnection_type = \"i2p\"\n"),
+            )
+            .unwrap();
+            bad
+        }))
+        .is_err());
+    }
+
     #[test]
     fn maker_config_network_round_trips_only_once_confirmed() {
         let timelock = if cfg!(feature = "integration-test") {

@@ -25,6 +25,7 @@ use electrsd::ElectrsD;
 use openswap::{
     maker::{MakerBehavior, MakerServer, MakerServerConfig},
     taker::{Taker, TakerBehavior, TakerInitConfig},
+    utill::ConnectionType,
     wallet::{BackendConfig, CoreRpcConfig, ElectrumConfig},
 };
 
@@ -61,6 +62,8 @@ pub struct TestFramework {
     /// Kept for the same reason as `zmq_addr`: a taker rebuilt by
     /// [`TestFramework::taker_init_config`] must screen as the original did.
     check_blocklist: bool,
+    /// How every taker and maker reaches its peers, so a rebuilt taker matches.
+    connection_type: ConnectionType,
     shutdown: AtomicBool,
     /// Set by the first teardown, so `stop()` followed by `Drop` tears down once.
     torn_down: AtomicBool,
@@ -110,6 +113,7 @@ impl TestFramework {
         taker_behavior: Vec<TakerBehavior>,
         maker_behaviors: Vec<MakerBehavior>,
         check_blocklist: bool,
+        connection_type: ConnectionType,
         #[cfg(feature = "lightning")] maker_lightning: Vec<
             std::sync::Arc<dyn openswap::lightning::LightningBackend>,
         >,
@@ -205,6 +209,7 @@ impl TestFramework {
                     // passphrase (PBKDF2 rounds are 1 under `integration-test`).
                     config.password = Some("integration-test".to_string());
                     config.check_blocklist = Some(check_blocklist);
+                    config.connection_type = connection_type;
                     let mut taker = Taker::init(config).unwrap();
                     taker.behavior = behavior;
                     taker
@@ -242,6 +247,9 @@ impl TestFramework {
                         fidelity_timelock: 950,     // ~950 blocks for test
                         network: bitcoin::Network::Regtest,
                         nostr_relays: vec![nostr_relay_url.clone()],
+                        connection_type,
+                        public_endpoint: (connection_type == ConnectionType::Clearnet)
+                            .then(|| format!("127.0.0.1:{network_port}")),
                         // Wallet files are always encrypted; tests use a fixed
                         // passphrase (PBKDF2 rounds are 1 under `integration-test`).
                         password: Some("integration-test".to_string()),
@@ -272,6 +280,7 @@ impl TestFramework {
             zmq_addr,
             backend_config,
             check_blocklist,
+            connection_type,
             shutdown: AtomicBool::new(false),
             torn_down: AtomicBool::new(false),
             block_gen_paused: AtomicBool::new(false),
@@ -350,6 +359,7 @@ impl TestFramework {
         // re-init cannot decrypt the wallet.
         config.password = Some("integration-test".to_string());
         config.check_blocklist = Some(self.check_blocklist);
+        config.connection_type = self.connection_type;
         config
     }
 

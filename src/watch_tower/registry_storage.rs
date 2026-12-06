@@ -34,7 +34,7 @@ pub struct WatchRequest {
 pub struct Fidelity {
     /// Transaction ID of the maker's fidelity bond.
     pub txid: Txid,
-    /// Maker's advertised onion address.
+    /// Maker's advertised address: its onion, or its `npub` over clearnet.
     pub onion_address: String,
     /// Fidelity expiry height used later for pruning.
     pub expire_height: u32,
@@ -48,6 +48,8 @@ struct RegistryData {
     watches: HashMap<OutPoint, WatchRequest>,
     fidelity: HashSet<Fidelity>,
     nostr_cursors: HashMap<String, u64>,
+    /// Clearnet maker address to the endpoint it last announced, and when.
+    endpoints: HashMap<String, (String, u64)>,
 }
 
 /// Registry used by the watcher. Memory-only: watch state is rebuilt from the
@@ -124,6 +126,12 @@ impl FileRegistry {
             data.fidelity.retain(|fidelity| {
                 fidelity.expire_height > height && is_valid_maker_address(&fidelity.onion_address)
             });
+            let RegistryData {
+                fidelity,
+                endpoints,
+                ..
+            } = data;
+            endpoints.retain(|address, _| fidelity.iter().any(|f| &f.onion_address == address));
             data.fidelity.clone()
         })
     }
@@ -145,6 +153,35 @@ impl FileRegistry {
         };
         let is_in = self.with_data(|data| data.fidelity.insert(fidelity))?;
         Ok(is_in)
+    }
+
+    /// Records the endpoint a clearnet maker announced at `announced_at`, in
+    /// an event signed by the identity `address` names. Kept only when a
+    /// discovered bond commits to `address` and nothing newer is held.
+    pub fn record_endpoint(
+        &self,
+        address: &str,
+        endpoint: &str,
+        announced_at: u64,
+    ) -> Result<bool, WatcherError> {
+        self.with_data(|data| {
+            if !data.fidelity.iter().any(|f| f.onion_address == address) {
+                return false;
+            }
+            match data.endpoints.get(address) {
+                Some((_, held_at)) if *held_at >= announced_at => false,
+                _ => {
+                    data.endpoints
+                        .insert(address.to_string(), (endpoint.to_string(), announced_at));
+                    true
+                }
+            }
+        })
+    }
+
+    /// The endpoint the clearnet maker `address` last announced.
+    pub fn endpoint(&self, address: &str) -> Result<Option<String>, WatcherError> {
+        self.with_data(|data| data.endpoints.get(address).map(|(e, _)| e.clone()))
     }
 
     /// Removes fidelity records matching the given txid.
@@ -287,6 +324,56 @@ mod tests {
         assert_eq!(watches.len(), 1);
         assert_eq!(watches[0].spent_tx, Some(spending_tx));
         assert!(watches[0].in_block);
+    }
+
+    fn npub(byte: u8) -> String {
+        use nostr::nips::nip19::ToBech32;
+        let key = nostr::Keys::new(nostr::SecretKey::from_slice(&[byte; 32]).unwrap());
+        let Ok(npub) = key.public_key.to_bech32();
+        npub
+    }
+
+    #[test]
+    fn endpoint_is_kept_only_for_a_discovered_maker_and_the_newest_wins() {
+        let reg = FileRegistry::new();
+        let address = npub(3);
+
+        assert!(!reg
+            .record_endpoint(&address, "203.0.113.5:6102", 10)
+            .unwrap());
+        assert_eq!(reg.endpoint(&address).unwrap(), None);
+
+        reg.insert_fidelity(
+            dummy_txid(1),
+            FidelityAnnouncement {
+                onion: address.clone(),
+                expires_at_height: 200,
+            },
+        )
+        .unwrap();
+        assert!(reg
+            .record_endpoint(&address, "203.0.113.5:6102", 10)
+            .unwrap());
+        assert!(!reg
+            .record_endpoint(&address, "198.51.100.7:6102", 9)
+            .unwrap());
+        assert!(!reg
+            .record_endpoint(&address, "198.51.100.7:6102", 10)
+            .unwrap());
+        assert_eq!(
+            reg.endpoint(&address).unwrap().as_deref(),
+            Some("203.0.113.5:6102")
+        );
+        assert!(reg
+            .record_endpoint(&address, "198.51.100.7:6102", 11)
+            .unwrap());
+        assert_eq!(
+            reg.endpoint(&address).unwrap().as_deref(),
+            Some("198.51.100.7:6102")
+        );
+
+        assert!(reg.list_fidelity(200).unwrap().is_empty());
+        assert_eq!(reg.endpoint(&address).unwrap(), None);
     }
 
     #[test]
