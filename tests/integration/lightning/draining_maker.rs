@@ -46,7 +46,7 @@ fn ln_reply(
     maker: &Arc<openswap::maker::MakerServer>,
     request: LightningTakerMessage,
 ) -> LightningMakerMessage {
-    let mut state = ConnectionState::default();
+    let mut state = ConnectionState::with_test_session();
     handle_message(
         maker,
         &mut state,
