@@ -954,3 +954,55 @@ fn lightning_swap_out_retries_an_ask_again_refusal(world: &mut World) {
     );
     assert!(taker.list_lightning_swaps().unwrap().is_empty());
 }
+
+/// Nothing but recovery resolves a Lightning record, so a taker must run it
+/// when it starts: here a swap-out claim never sent before a restart goes
+/// out on startup, and the record goes once it confirms and the taker
+/// starts again.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_taker_recovers_swaps_on_startup(world: &mut World) {
+    use openswap::taker::Taker;
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    framework.set_block_gen_paused(true);
+    let outpoint = plant_authorized_swap_out(
+        bitcoind,
+        world.taker_mut().inner_mut(),
+        "on-startup",
+        100,
+        Amount::from_sat(50_000),
+    );
+    let restart = |world: &mut World| {
+        world.drop_takers();
+        let taker = Taker::init(framework.taker_init_config::<BitcoindBackend>(0))
+            .expect("the taker restarts");
+        world.adopt_taker(taker);
+    };
+
+    restart(world);
+    let claim = world
+        .taker_mut()
+        .inner_mut()
+        .pending_swap_record("on-startup")
+        .unwrap()
+        .expect("the record stays until the claim confirms")
+        .claim
+        .expect("startup recovery claimed");
+    let claim_txid = claim.tx.compute_txid();
+    assert!(bitcoind.client.get_mempool_entry(&claim_txid).is_ok());
+    assert_eq!(claim.tx.input[0].previous_output, outpoint);
+
+    generate_blocks(bitcoind, 1);
+    restart(world);
+    assert!(world
+        .taker_mut()
+        .inner_mut()
+        .list_lightning_swaps()
+        .unwrap()
+        .is_empty());
+    framework.set_block_gen_paused(false);
+}
