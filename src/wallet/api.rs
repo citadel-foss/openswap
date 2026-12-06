@@ -5388,7 +5388,7 @@ mod utxo_corroboration_tests {
             "a swap holds the output"
         );
 
-        // What the watchdog's release does once the replacement was accepted.
+        // What the watchdog's release does once a replacement was sent.
         wallet.release_swap_locks("ln-replace:swap", Some(&[output]));
         wallet.retire_output(output);
         wallet.release_swap_locks("ln-replace:swap", None);
@@ -5623,8 +5623,8 @@ mod swap_reservation_tests {
             "held while its spend is replaced"
         );
 
-        // The replacement was accepted, so the output is gone for good: it
-        // leaves the cache as the hold goes, whatever the next sync reads.
+        // Releasing the hold with the output takes it out of the cache in the
+        // same step.
         wallet.release_swap_locks("ln-replace:s", Some(&[sweep_output]));
         assert!(!wallet.store.swap_locks.contains_key("ln-replace:s"));
         assert!(!wallet.store.utxo_cache.contains_key(&sweep_output));

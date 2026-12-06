@@ -290,7 +290,7 @@ fn lightning_routed_swap_is_refused_before_hop_one_funding(world: &mut World) {
     );
 }
 
-/// D2 rows 5 and 6. The second maker drops the taker's claim notice of hop
+/// The second maker drops the taker's claim notice of hop
 /// 2, settling nothing and sending no `SwapOutComplete`, as when its refund
 /// replaced the claim. The routed call returns an error saying recovery
 /// finishes the swap and keeps both records: hop 2's, to claim, and hop 1's,
@@ -310,13 +310,13 @@ fn lightning_routed_swap_is_refused_before_hop_one_funding(world: &mut World) {
         /// The second maker's refund replaces the claim past its CSV and is
         /// mined: it fails the payment back, so the first maker never sweeps
         /// hop 1, and recovery refunds hop 1 to the taker after its CSV.
-        d2_routed_keeps_both_records_when_settlement_is_refused(refund_wins = true),
+        routed_keeps_both_records_when_settlement_is_refused(refund_wins = true),
         /// The claim confirms later: the second maker settles from it, the
         /// first sweeps hop 1, and recovery closes both records.
-        d2_routed_keeps_both_records_until_a_late_claim_confirms(refund_wins = false),
+        routed_keeps_both_records_until_a_late_claim_confirms(refund_wins = false),
     ],
 )]
-fn run_d2_routed_keeps_both_records(
+fn run_routed_keeps_both_records(
     world: &mut World,
     ln1: Arc<MockLightningBackend>,
     refund_wins: bool,

@@ -822,7 +822,7 @@ fn assert_left_to_recovery(result: Result<impl std::fmt::Debug, TakerError>) {
     );
 }
 
-/// D2 row 2. The maker goes down as the taker's claim reaches it: no
+/// The maker goes down as the taker's claim reaches it: no
 /// `SwapOutComplete`, and the held payment is not settled while the taker
 /// waits. The swap-out call returns an error saying recovery finishes the
 /// swap and keeps the record, the taker's only key to the HTLC. The claim
@@ -840,7 +840,7 @@ fn assert_left_to_recovery(result: Result<impl std::fmt::Debug, TakerError>) {
         start_makers(120),
     ],
 )]
-fn d2_direct_keeps_record_without_completion(
+fn direct_keeps_record_without_completion(
     world: &mut World,
     maker_ln: Arc<MockLightningBackend>,
     taker_ln: Arc<MockLightningBackend>,
@@ -858,6 +858,11 @@ fn d2_direct_keeps_record_without_completion(
         locktime: Some(30),
         min_confirmations: 1,
     }));
+    assert!(
+        !openswap::maker::lightning_handlers::DROP_SWAP_OUT_CLAIMED
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the maker never got the claim notice"
+    );
     stopping.join().unwrap();
     let swap_id = sole_swap_id(&maker);
     let hash: sha256::Hash = swap_id.parse().unwrap();
@@ -911,7 +916,7 @@ fn d2_direct_keeps_record_without_completion(
     maker.watch_service.shutdown();
 }
 
-/// D2 row 3. As in [`d2_direct_keeps_record_without_completion`], but the
+/// As in [`direct_keeps_record_without_completion`], but the
 /// claim stays in the mempool, and the maker's refund replaces it past the
 /// CSV and is mined. The record survives the error, recovery closes it on
 /// the refund, and the maker fails the held payment back, so the taker's
@@ -928,7 +933,7 @@ fn d2_direct_keeps_record_without_completion(
         start_makers(120),
     ],
 )]
-fn d2_direct_record_survives_a_refund(
+fn direct_record_survives_a_refund(
     world: &mut World,
     maker_ln: Arc<MockLightningBackend>,
     taker_ln: Arc<MockLightningBackend>,
@@ -950,6 +955,11 @@ fn d2_direct_record_survives_a_refund(
         locktime: Some(30),
         min_confirmations: 1,
     }));
+    assert!(
+        !openswap::maker::lightning_handlers::DROP_SWAP_OUT_CLAIMED
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the maker never got the claim notice"
+    );
     stopping.join().unwrap();
     drop(miner);
     let swap_id = sole_swap_id(&maker);

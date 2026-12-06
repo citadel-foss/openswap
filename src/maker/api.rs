@@ -4199,14 +4199,12 @@ impl MakerTrait for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
-    fn release_replacement_hold(&self, key: &str, replaced: &[bitcoin::OutPoint], retire: bool) {
+    fn release_replacement_hold(&self, key: &str, replaced: &[bitcoin::OutPoint]) {
         if let Ok(mut wallet) = lock_debug!(self.wallet.write()) {
             if !replaced.is_empty() {
                 wallet.release_swap_locks(key, Some(replaced));
-                if retire {
-                    for outpoint in replaced {
-                        wallet.retire_output(*outpoint);
-                    }
+                for outpoint in replaced {
+                    wallet.retire_output(*outpoint);
                 }
             }
             wallet.release_swap_locks(key, None);
@@ -4248,10 +4246,11 @@ impl MakerTrait for MakerServer {
         crate::maker::lightning_handlers::run_test_hook(
             &crate::maker::lightning_handlers::BETWEEN_SETTLEMENT_READS,
         );
-        lock_debug!(self.wallet.read())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-            .blockchain
-            .confirmed_spending_transaction(outpoint, script)
+        // On Core this can read every block since funding, so it runs on a
+        // connection of its own, outside the wallet lock.
+        self.backend
+            .connect()
+            .and_then(|chain| chain.confirmed_spending_transaction(outpoint, script))
             .map_err(MakerError::Wallet)
     }
 

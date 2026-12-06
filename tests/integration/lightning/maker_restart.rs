@@ -1924,7 +1924,7 @@ fn close_on_final_refund(
     );
 }
 
-/// D1 row 3. No refund of ours was ever built and the taker's claim is
+/// No refund of ours was ever built and the taker's claim is
 /// mined: its preimage settles the held payment.
 #[world_test(
     backend = BitcoindBackend,
@@ -1934,7 +1934,7 @@ fn close_on_final_refund(
     maker_lightning = [ln.clone()],
     setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
 )]
-fn d1_mined_claim_settles(world: &mut World, ln: Arc<MockLightningBackend>) {
+fn mined_claim_settles(world: &mut World, ln: Arc<MockLightningBackend>) {
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
@@ -1990,7 +1990,7 @@ fn d1_mined_claim_settles(world: &mut World, ln: Arc<MockLightningBackend>) {
     maker.watch_service.shutdown();
 }
 
-/// D1 row 5. The watcher still holds the taker's claim, but the spend that
+/// The watcher still holds the taker's claim, but the spend that
 /// was mined is our refund. Settlement names the mined spender and finds no
 /// preimage in it, so the held payment stays held, and the swap closes once
 /// the refund is final.
@@ -2001,12 +2001,12 @@ fn d1_mined_claim_settles(world: &mut World, ln: Arc<MockLightningBackend>) {
     maker_lightning = [ln.clone()],
     setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
     cases = [
-        d1_mined_refund_never_settles(backend = BitcoindBackend),
+        mined_refund_never_settles(backend = BitcoindBackend),
         /// Same on Electrum.
-        d1_mined_refund_never_settles_on_electrum(backend = ElectrumBackend),
+        mined_refund_never_settles_on_electrum(backend = ElectrumBackend),
     ],
 )]
-fn run_d1_mined_refund_never_settles(world: &mut World, ln: Arc<MockLightningBackend>) {
+fn run_mined_refund_never_settles(world: &mut World, ln: Arc<MockLightningBackend>) {
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
@@ -2050,7 +2050,7 @@ fn run_d1_mined_refund_never_settles(world: &mut World, ln: Arc<MockLightningBac
     maker.watch_service.shutdown();
 }
 
-/// D1 row 6. A refund of ours is on record, the watcher holds one claim,
+/// A refund of ours is on record, the watcher holds one claim,
 /// and a different claim is the one mined. Any claim reveals the preimage,
 /// so the mined one settles the held payment.
 #[world_test(
@@ -2060,12 +2060,12 @@ fn run_d1_mined_refund_never_settles(world: &mut World, ln: Arc<MockLightningBac
     maker_lightning = [ln.clone()],
     setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
     cases = [
-        d1_other_mined_claim_settles(backend = BitcoindBackend),
+        other_mined_claim_settles(backend = BitcoindBackend),
         /// Same on Electrum.
-        d1_other_mined_claim_settles_on_electrum(backend = ElectrumBackend),
+        other_mined_claim_settles_on_electrum(backend = ElectrumBackend),
     ],
 )]
-fn run_d1_other_mined_claim_settles(world: &mut World, ln: Arc<MockLightningBackend>) {
+fn run_other_mined_claim_settles(world: &mut World, ln: Arc<MockLightningBackend>) {
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
@@ -2118,7 +2118,78 @@ fn run_d1_other_mined_claim_settles(world: &mut World, ln: Arc<MockLightningBack
     maker.watch_service.shutdown();
 }
 
-/// D1 row 7. A refund of ours is on record and the watcher holds a claim,
+/// A refund of ours is on record and the taker's claim is pending. A
+/// pending claim proves nothing while our refund can still be mined, so
+/// nothing settles and no refund goes out; once the claim is mined, it
+/// settles the held payment.
+#[world_test(
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+    cases = [
+        a_pending_claim_waits_while_a_refund_is_on_record(backend = BitcoindBackend),
+        /// Same on Electrum.
+        a_pending_claim_waits_while_a_refund_is_on_record_on_electrum(backend = ElectrumBackend),
+    ],
+)]
+fn run_a_pending_claim_waits_while_a_refund_is_on_record(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    pause_block_generation(&framework);
+
+    let preimage = Preimage([0xd9; 32]);
+    let swap_id = preimage.payment_hash().to_string();
+    let (swap, funding, value) = swap_out_past_csv(&framework, &maker, &ln, &preimage);
+    record_refund(&maker, &swap_id, node_script(bitcoind), 10.0);
+    let claim = taker_claim(&swap, funding, value, &preimage, node_script(bitcoind), 5.0);
+    let claim_txid = bitcoind.client.send_raw_transaction(&claim).unwrap();
+    let spk = swap.htlc.script_pubkey().unwrap();
+    wait_until!(
+        Duration::from_secs(30),
+        every Duration::from_millis(200),
+        "the backend to list the pending claim",
+        matches!(maker.htlc_pending_spend(&funding, &spk), Ok(Some(ref tx)) if tx.compute_txid() == claim_txid)
+    );
+
+    *WATCHER_KEEPS_SPEND.lock().unwrap() = Some(claim.clone());
+    ln_watchdog_tick_now(&maker);
+    assert!(
+        maker.get_ln_swap(&swap_id).unwrap().is_some(),
+        "a pending claim must not settle while our refund is on record"
+    );
+    assert_eq!(
+        released_preimage(&ln),
+        None,
+        "the held payment must stay held"
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(&claim_txid).is_ok(),
+        "no refund may replace the pending claim"
+    );
+
+    generate_blocks(bitcoind, 1);
+    assert_eq!(confirmations(bitcoind, &claim_txid), 1);
+    framework.wait_for_electrs_tip();
+    *WATCHER_KEEPS_SPEND.lock().unwrap() = Some(claim);
+    ln_watchdog_tick_now(&maker);
+    assert!(
+        maker.get_ln_swap(&swap_id).unwrap().is_none(),
+        "the mined claim must settle the swap"
+    );
+    assert_eq!(released_preimage(&ln), Some(preimage));
+
+    framework.set_block_gen_paused(false);
+    maker.shutdown.store(true, Relaxed);
+    maker.watch_service.shutdown();
+}
+
+/// A refund of ours is on record and the watcher holds a claim,
 /// but neither is pending or mined. Nothing settles, and the refund goes out
 /// again, so the swap still ends refunded.
 #[world_test(
@@ -2128,12 +2199,12 @@ fn run_d1_other_mined_claim_settles(world: &mut World, ln: Arc<MockLightningBack
     maker_lightning = [ln.clone()],
     setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
     cases = [
-        d1_gone_claim_with_refund_resends_refund(backend = BitcoindBackend),
+        gone_claim_with_refund_resends_refund(backend = BitcoindBackend),
         /// Same on Electrum.
-        d1_gone_claim_with_refund_resends_refund_on_electrum(backend = ElectrumBackend),
+        gone_claim_with_refund_resends_refund_on_electrum(backend = ElectrumBackend),
     ],
 )]
-fn run_d1_gone_claim_with_refund_resends_refund(world: &mut World, ln: Arc<MockLightningBackend>) {
+fn run_gone_claim_with_refund_resends_refund(world: &mut World, ln: Arc<MockLightningBackend>) {
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
@@ -2180,7 +2251,7 @@ fn run_d1_gone_claim_with_refund_resends_refund(world: &mut World, ln: Arc<MockL
     maker.watch_service.shutdown();
 }
 
-/// D1 row 8. A refund of ours is on record and nothing spends the HTLC when
+/// A refund of ours is on record and nothing spends the HTLC when
 /// settlement reads the mempool; the refund is mined before it reads the
 /// chain. Settlement decides from the spender that one read names, our
 /// refund, so the held payment stays held.
@@ -2192,7 +2263,7 @@ fn run_d1_gone_claim_with_refund_resends_refund(world: &mut World, ln: Arc<MockL
     maker_lightning = [ln.clone()],
     setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
 )]
-fn d1_refund_mined_between_reads_never_settles(world: &mut World, ln: Arc<MockLightningBackend>) {
+fn refund_mined_between_reads_never_settles(world: &mut World, ln: Arc<MockLightningBackend>) {
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
@@ -2243,7 +2314,7 @@ fn d1_refund_mined_between_reads_never_settles(world: &mut World, ln: Arc<MockLi
     maker.watch_service.shutdown();
 }
 
-/// D5. Settlement and a refund send of the same swap-out overlap for real:
+/// Settlement and a refund send of the same swap-out overlap for real:
 /// settlement stops inside its turn after its last chain read, as a slow
 /// node would hold it, while a watchdog pass on another thread finds the
 /// HTLC unspent past its CSV and builds the refund. The refund waits for the
@@ -2364,7 +2435,7 @@ fn in_wallet(maker: &MakerServer, outpoint: OutPoint) -> bool {
         .any(|utxo| utxo.txid == outpoint.txid && utxo.vout == outpoint.vout)
 }
 
-/// D4 rows 1 and 2, for a sweep. The watchdog bumps a pending swap-in sweep
+/// The watchdog bumps a pending swap-in sweep
 /// and the node refuses the bump, so the older sweep stays pending. Its
 /// output leaves the wallet with the hold and stays out across a sync while
 /// it is unconfirmed, since an error can hide a bump the node took; once
@@ -2376,7 +2447,7 @@ fn in_wallet(maker: &MakerServer, outpoint: OutPoint) -> bool {
     takers = [Normal],
     maker_lightning = [ln.clone()],
 )]
-fn d4_failed_bump_keeps_old_output_out(
+fn failed_bump_keeps_old_output_out(
     world: &mut World,
     ln: Arc<MockLightningBackend>,
     payee_ln: Arc<MockLightningBackend>,
@@ -2472,7 +2543,7 @@ fn d4_failed_bump_keeps_old_output_out(
     maker.watch_service.shutdown();
 }
 
-/// D4 row 3, for a refund. The watchdog bumps its pending swap-out refund
+/// The watchdog bumps its pending swap-out refund
 /// and the node refuses the bump. The older refund's output stays out of the
 /// wallet across a sync while it is unconfirmed, and is back once it is
 /// mined; the swap then closes on it, the held payment failed back.
@@ -2484,7 +2555,7 @@ fn d4_failed_bump_keeps_old_output_out(
     maker_lightning = [ln.clone()],
     setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
 )]
-fn d4_failed_refund_bump_keeps_old_output_out(world: &mut World, ln: Arc<MockLightningBackend>) {
+fn failed_refund_bump_keeps_old_output_out(world: &mut World, ln: Arc<MockLightningBackend>) {
     use openswap::watch_tower::watcher::WatcherEvent;
 
     let framework = world.framework().clone();
