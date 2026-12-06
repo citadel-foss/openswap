@@ -485,6 +485,7 @@ openswap wallet::blockchain::corerpc::tests::legacy_spend_lookup_skips_the_mempo
 openswap wallet::blockchain::corerpc::tests::lightning_needs_core_v24
 openswap wallet::blockchain::corerpc::tests::load_or_init_refuses_core_before_v22_for_an_existing_wallet
 openswap wallet::blockchain::corerpc::tests::load_or_init_refuses_core_before_v22_without_a_wallet_file
+openswap wallet::blockchain::corerpc::tests::package_fee_reads_a_core_32_mempool_entry
 openswap wallet::blockchain::corerpc::tests::prepare_backend_wallet_refuses_core_before_v22
 openswap wallet::blockchain::corerpc::tests::rescan_survives_long_scan_without_resend
 openswap wallet::blockchain::corerpc::tests::resolve_zmq_addr_adds_tcp_to_a_bare_address
