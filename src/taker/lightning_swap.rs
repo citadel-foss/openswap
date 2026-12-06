@@ -37,7 +37,7 @@ use crate::{
     lightning::{
         invoice::verify_invoice,
         swap::{SwapHtlc, SPEND_FEE_RATE},
-        swap_out::{swap_out_route_cltv_bound, CLAIM_CONF_BUDGET},
+        swap_out::{swap_out_route_cltv_bound, CLAIM_CONF_BUDGET, SETTLE_MARGIN},
         Preimage,
     },
     protocol::{
@@ -104,6 +104,10 @@ const CLAIM_BUMP_INTERVAL: u64 = 3;
 
 /// Highest feerate (sat/vB) a replacement claim is built at.
 const MAX_CLAIM_FEE_RATE: f64 = 500.0;
+
+/// Blocks a first swap-out claim needs between the tip and the opening of the
+/// maker's refund branch; see [`claim_window_open`].
+const CLAIM_REFUND_HEADROOM: u64 = (CLAIM_CONF_BUDGET + SETTLE_MARGIN) as u64;
 
 /// How often the wait for a swap-out claim to confirm checks the tip.
 const CLAIM_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -382,11 +386,60 @@ fn next_claim_fee_rate(current: f64) -> Option<f64> {
     (next > current).then_some(next)
 }
 
+/// The refund-proximity rule for a first swap-out claim: send it only while
+/// the maker's refund branch opens more than [`CLAIM_REFUND_HEADROOM`] blocks
+/// after the tip (`CLAIM_CONF_BUDGET` for the claim to confirm, plus
+/// `SETTLE_MARGIN`).
+///
+/// A claim publishes the preimage the moment it is broadcast. A maker that
+/// releases its secret late, or a claim that confirms slowly, can leave the
+/// refund branch open while that claim is still in the mempool: the maker
+/// then refunds and, holding the preimage, also settles our held payment,
+/// and we lose both sides.
+///
+/// Withholding the claim instead costs only time. Without the preimage the
+/// maker can settle nothing, so when it refunds our held payment fails back.
+/// The rule therefore yields only where the preimage can no longer hurt us,
+/// because there withholding would be pointless:
+///
+/// - A claim already broadcast (the record holds one) has made the preimage
+///   public, so it is kept alive whatever the window, and replaced at a
+///   higher fee if it lingers. Refusing then would hand the maker the HTLC as
+///   well as the payment.
+/// - Our own payment has settled (the maker already knows the preimage) or
+///   failed for good (the preimage settles nothing). Claiming risks only a
+///   fee. A routed swap's hop 2 has no payment of our own to look at, so
+///   only the window applies there.
+///
+/// With the funding's confirmation height unknown (not on the active chain)
+/// the window cannot be shown open, so the claim is withheld.
+///
+/// The record keeps the maker's secret either way, so recovery sends the
+/// claim if one of the exceptions comes to apply, and forgets the record
+/// once the maker's refund confirms.
+fn claim_window_open(confirmed_at: u64, locktime: u16, tip: u64) -> bool {
+    confirmed_at.saturating_add(locktime as u64) > tip.saturating_add(CLAIM_REFUND_HEADROOM)
+}
+
+/// Whether the maker can no longer gain from learning the preimage, judged
+/// by our own payment's outcome. See [`claim_window_open`].
+#[cfg(feature = "lightning")]
+fn preimage_cannot_hurt_us(outcome: &crate::lightning::PaymentOutcome) -> bool {
+    use crate::lightning::PaymentOutcome;
+    match outcome {
+        PaymentOutcome::Settled(_) | PaymentOutcome::Failed => true,
+        PaymentOutcome::Pending | PaymentOutcome::NotFound => false,
+    }
+}
+
 /// What one pass did about a record's spend.
 enum SpendStep {
     /// A swap-out whose script needs the maker's secret, which it never
     /// released: there is no claim to send.
     AwaitingAuthorization,
+    /// A first claim held back under the refund-proximity rule (see
+    /// [`claim_window_open`]), and why.
+    Withheld(String),
     /// A spend was handed to the backend: the swap-in refund, or the
     /// swap-out claim (first broadcast, rebroadcast or replacement).
     Sent(Result<Txid, TakerError>),
@@ -752,7 +805,56 @@ impl Taker {
             SpendStep::AwaitingAuthorization => {
                 Err(general("no authorization secret on record to claim with"))
             }
+            SpendStep::Withheld(reason) => Err(general(format!(
+                "refusing to claim: {reason}. The record and the maker's secret are kept: \
+                 recovery claims if the preimage stops mattering, otherwise the maker \
+                 refunds and our held payment fails back"
+            ))),
         }
+    }
+
+    /// Why a first claim of this swap-out must wait, or `None` to send it
+    /// now, under the rule [`claim_window_open`] describes.
+    fn claim_withheld_reason(
+        &self,
+        record: &LnPendingSwap,
+        funding: &OutPoint,
+        tip: u64,
+    ) -> Result<Option<String>, TakerError> {
+        let confirmed_at = {
+            use crate::wallet::blockchain::Blockchain;
+            self.read_wallet()?
+                .blockchain
+                .tx_block_height(&funding.txid)?
+        };
+        let reason = match confirmed_at {
+            Some(at) if claim_window_open(at, record.locktime, tip) => return Ok(None),
+            Some(at) => format!(
+                "the maker's refund opens at block {} (funding confirmed at {at} + locktime \
+                 {}), not more than {CLAIM_REFUND_HEADROOM} blocks after the tip {tip}, so a \
+                 claim could lose the race and reveal the preimage for nothing",
+                at.saturating_add(record.locktime as u64),
+                record.locktime
+            ),
+            None => "the funding is not confirmed on the active chain, so when the maker's \
+                     refund opens is unknown"
+                .to_string(),
+        };
+        #[cfg(feature = "lightning")]
+        if let (Some(ln), Some(preimage)) = (&self.lightning, record.preimage) {
+            match ln.payment_outcome(Preimage(preimage).payment_hash()) {
+                Ok(outcome) if preimage_cannot_hurt_us(&outcome) => {
+                    log::info!(
+                        "claiming although {reason}: our payment is {outcome:?}, so the \
+                         preimage gains the maker nothing"
+                    );
+                    return Ok(None);
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("could not read our payment's outcome: {e:?}"),
+            }
+        }
+        Ok(Some(reason))
     }
 
     /// The swap-out half of a recovery pass: the first claim, or keeping an
@@ -787,6 +889,10 @@ impl Taker {
             && crate::protocol::contract::ln_swapout_claim_needs_auth(&record.redeemscript)
         {
             return Ok(SpendStep::AwaitingAuthorization);
+        }
+        if let Some(reason) = self.claim_withheld_reason(record, &funding.0, tip)? {
+            log::warn!("{swap_id}: claim withheld: {reason}");
+            return Ok(SpendStep::Withheld(reason));
         }
         let destination = self
             .write_wallet()?
@@ -919,7 +1025,7 @@ impl Taker {
                 log::info!("{swap_id}: recovery spend broadcast in {txid}")
             }
             SpendStep::Sent(Err(e)) => log::debug!("{swap_id}: recovery spend not accepted: {e:?}"),
-            SpendStep::AwaitingAuthorization => {}
+            SpendStep::AwaitingAuthorization | SpendStep::Withheld(_) => {}
         }
 
         // A record is the only copy of the key that reaches this HTLC, so it
@@ -949,6 +1055,10 @@ impl Taker {
                 match step {
                     SpendStep::AwaitingAuthorization => format!(
                         "{swap_id}: maker never authorized the claim; waiting for its refund \
+                         and for our Lightning payment to fail back"
+                    ),
+                    SpendStep::Withheld(reason) => format!(
+                        "{swap_id}: claim withheld: {reason}; waiting for the maker's refund \
                          and for our Lightning payment to fail back"
                     ),
                     SpendStep::Sent(Ok(txid)) => {
@@ -1816,6 +1926,33 @@ mod tests {
         assert_eq!(cltv_delta_blocks(u16::MAX as u64).unwrap(), u16::MAX);
         assert!(cltv_delta_blocks(u16::MAX as u64 + 1).is_err());
         assert!(cltv_delta_blocks(u64::MAX).is_err());
+    }
+
+    /// A first claim goes out only while the refund opens more than the
+    /// claim budget plus the settle margin after the tip.
+    #[test]
+    fn first_claim_needs_the_refund_beyond_the_headroom() {
+        assert_eq!(CLAIM_REFUND_HEADROOM, 18);
+        // Funding at 100, locktime 30: the refund opens at 130.
+        assert!(claim_window_open(100, 30, 111));
+        assert!(!claim_window_open(100, 30, 112));
+        assert!(!claim_window_open(100, 30, 130));
+        assert!(!claim_window_open(100, 30, 500));
+        assert!(!claim_window_open(u64::MAX, u16::MAX, u64::MAX));
+    }
+
+    /// The rule yields only when our payment can no longer be settled
+    /// against us: settled already, or failed for good.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn preimage_matters_only_while_our_payment_can_still_settle() {
+        use crate::lightning::PaymentOutcome;
+        assert!(preimage_cannot_hurt_us(&PaymentOutcome::Settled(Preimage(
+            [1; 32]
+        ))));
+        assert!(preimage_cannot_hurt_us(&PaymentOutcome::Failed));
+        assert!(!preimage_cannot_hurt_us(&PaymentOutcome::Pending));
+        assert!(!preimage_cannot_hurt_us(&PaymentOutcome::NotFound));
     }
 
     /// Each replacement at least doubles the claim's rate, so it clears the
