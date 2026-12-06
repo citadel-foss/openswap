@@ -112,6 +112,16 @@ const CLAIM_REFUND_HEADROOM: u64 = (CLAIM_CONF_BUDGET + SETTLE_MARGIN) as u64;
 /// How often the wait for a swap-out claim to confirm checks the tip.
 const CLAIM_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long the taker keeps re-asking a maker whose authorization refusal
+/// says to ask again (see
+/// [`SWAP_OUT_AUTH_RETRY_REASON`](crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON)).
+/// Such a refusal means the chain moved under the maker's checks, which
+/// settles within a block or two; anything longer is a maker stalling.
+const AUTH_RETRY_WINDOW: Duration = Duration::from_secs(120);
+
+/// Pause between authorization requests after a retryable refusal.
+const AUTH_RETRY_PAUSE: Duration = Duration::from_secs(2);
+
 /// Hard ceiling on a maker's fee, as a percentage of the swap amount.
 ///
 /// `advertised_fee` alone is no protection: its inputs come from the
@@ -432,6 +442,54 @@ fn preimage_cannot_hurt_us(outcome: &crate::lightning::PaymentOutcome) -> bool {
     }
 }
 
+/// Asks for a swap-out's authorization secret through `ask`, asking again
+/// while the maker refuses with a retryable reason, until `window` runs out.
+///
+/// `ask(reconnect)` sends one `SwapOutAuthRequest` and returns the reply;
+/// `reconnect` asks for a fresh connection first, after a failed exchange
+/// on a retry. Returns the secret, or the reason of a final refusal; any
+/// other reply, or a failed first exchange, is an error.
+fn authorize_with_retries(
+    swap_id: &str,
+    window: Duration,
+    pause: Duration,
+    mut ask: impl FnMut(bool) -> Result<LightningMakerMessage, TakerError>,
+) -> Result<Result<[u8; 32], String>, TakerError> {
+    let deadline = Instant::now() + window;
+    let mut reconnect = false;
+    let mut retrying = false;
+    loop {
+        let can_retry = Instant::now() + pause < deadline;
+        match ask(reconnect) {
+            Ok(LightningMakerMessage::SwapOutAuthorized(auth)) if auth.swap_id == swap_id => {
+                return Ok(Ok(auth.auth_secret))
+            }
+            Ok(LightningMakerMessage::Reject(reject))
+                if can_retry
+                    && reject.reason
+                        == crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON =>
+            {
+                log::info!(
+                    "swap-out {swap_id}: maker asked us to repeat the authorization request: {}",
+                    reject.reason
+                );
+                reconnect = false;
+            }
+            Ok(LightningMakerMessage::Reject(reject)) => return Ok(Err(reject.reason)),
+            Ok(other) => return Err(general(format!("expected SwapOutAuthorized, got {other}"))),
+            // A maker drops a peer it refused once the short pending window
+            // passes; on a retry, a lost connection is worth one more try.
+            Err(e) if retrying && can_retry => {
+                log::info!("swap-out {swap_id}: authorization retry failed ({e:?}); reconnecting");
+                reconnect = true;
+            }
+            Err(e) => return Err(e),
+        }
+        retrying = true;
+        std::thread::sleep(pause);
+    }
+}
+
 /// What one pass did about a record's spend.
 enum SpendStep {
     /// A swap-out whose script needs the maker's secret, which it never
@@ -509,17 +567,23 @@ impl LnMakerConn {
     /// Reads the next Lightning-family reply, surfacing `Reject` and
     /// `Unsupported` as errors.
     fn read_ln(&mut self) -> Result<LightningMakerMessage, TakerError> {
+        match self.read_ln_reply()? {
+            LightningMakerMessage::Reject(reject) => {
+                Err(general(format!("maker rejected swap: {}", reject.reason)))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Like [`Self::read_ln`], but hands a `Reject` back as a message, for
+    /// the one exchange where some refusals are worth retrying.
+    fn read_ln_reply(&mut self) -> Result<LightningMakerMessage, TakerError> {
         let bytes = read_message_assembled_within(&mut self.socket, MESSAGE_ASSEMBLY_TIMEOUT)
             .map_err(|e| general(format!("read from maker failed: {e:?}")))?;
         let msg: MakerToTakerMessage = serde_cbor::from_slice(&bytes)
             .map_err(|e| general(format!("bad maker message: {e:?}")))?;
         match msg {
-            MakerToTakerMessage::Lightning(ln) => match *ln {
-                LightningMakerMessage::Reject(reject) => {
-                    Err(general(format!("maker rejected swap: {}", reject.reason)))
-                }
-                other => Ok(other),
-            },
+            MakerToTakerMessage::Lightning(ln) => Ok(*ln),
             MakerToTakerMessage::Unsupported(unsupported) => Err(general(format!(
                 "maker does not support {}: {}",
                 unsupported.what, unsupported.reason
@@ -705,6 +769,29 @@ impl Taker {
             .map_err(|e| general(format!("reconnecting to maker failed: {e:?}")))?;
         conn.socket = socket;
         Ok(())
+    }
+
+    /// Asks the maker on `conn` for a swap-out's authorization secret, over a
+    /// fresh connection (see [`Self::reconnect_ln_maker`]), repeating the
+    /// request while it refuses with a retryable reason. Returns the secret
+    /// or the reason of a final refusal.
+    fn request_swap_out_authorization(
+        &self,
+        conn: &mut LnMakerConn,
+        swap_id: &str,
+    ) -> Result<Result<[u8; 32], String>, TakerError> {
+        self.reconnect_ln_maker(conn)?;
+        authorize_with_retries(swap_id, AUTH_RETRY_WINDOW, AUTH_RETRY_PAUSE, |reconnect| {
+            if reconnect {
+                self.reconnect_ln_maker(conn)?;
+            }
+            conn.send(LightningTakerMessage::SwapOutAuthRequest(
+                LnSwapOutAuthRequest {
+                    swap_id: swap_id.to_string(),
+                },
+            ))?;
+            conn.read_ln_reply()
+        })
     }
 
     /// How many Lightning recovery spends this taker has handed to its
@@ -1482,24 +1569,14 @@ impl Taker {
         // satisfied at all; a refusal means the swap unwinds through our
         // Lightning refund and the maker's timelock.
         self.wait_for_authorization_depth(&funded.outpoint.txid, params.min_confirmations)?;
-        self.reconnect_ln_maker(&mut conn)?;
-        conn.send(LightningTakerMessage::SwapOutAuthRequest(
-            LnSwapOutAuthRequest {
-                swap_id: swap_id.clone(),
-            },
-        ))?;
-        let auth_secret = match conn.read_ln()? {
-            LightningMakerMessage::SwapOutAuthorized(auth) if auth.swap_id == swap_id => {
-                auth.auth_secret
-            }
-            LightningMakerMessage::Reject(reject) => {
+        let auth_secret = match self.request_swap_out_authorization(&mut conn, &swap_id)? {
+            Ok(secret) => secret,
+            Err(reason) => {
                 return Err(general(format!(
-                    "maker refused to authorize the claim: {}; the held payment will fail \
-                     back and the maker will refund on-chain",
-                    reject.reason
+                    "maker refused to authorize the claim: {reason}; the held payment will fail \
+                     back and the maker will refund on-chain"
                 )))
             }
-            other => return Err(general(format!("expected SwapOutAuthorized, got {other}"))),
         };
         // Never trust the echo: a wrong secret would build a claim the script
         // rejects, and we would learn that only from a failed broadcast.
@@ -1785,25 +1862,11 @@ impl Taker {
         // refund paths; hop 1 is unaffected because the preimage stays
         // unpublished.
         self.wait_for_authorization_depth(&funded2.outpoint.txid, params.min_confirmations)?;
-        self.reconnect_ln_maker(&mut conn2)?;
-        conn2.send(LightningTakerMessage::SwapOutAuthRequest(
-            LnSwapOutAuthRequest {
-                swap_id: swap_id.clone(),
-            },
-        ))?;
-        let auth_secret2 = match conn2.read_ln()? {
-            LightningMakerMessage::SwapOutAuthorized(auth) if auth.swap_id == swap_id => {
-                auth.auth_secret
-            }
-            LightningMakerMessage::Reject(reject) => {
+        let auth_secret2 = match self.request_swap_out_authorization(&mut conn2, &swap_id)? {
+            Ok(secret) => secret,
+            Err(reason) => {
                 return Err(general(format!(
-                    "second maker refused to authorize the claim: {}",
-                    reject.reason
-                )))
-            }
-            other => {
-                return Err(general(format!(
-                    "expected SwapOutAuthorized from the second maker, got {other}"
+                    "second maker refused to authorize the claim: {reason}"
                 )))
             }
         };
@@ -2024,6 +2087,116 @@ mod tests {
             }
         });
         (socket, peer)
+    }
+
+    fn authorized(swap_id: &str) -> LightningMakerMessage {
+        LightningMakerMessage::SwapOutAuthorized(
+            crate::protocol::lightning_messages::LnSwapOutAuthorized {
+                swap_id: swap_id.to_string(),
+                auth_secret: [9; 32],
+            },
+        )
+    }
+
+    fn refused(reason: &str) -> LightningMakerMessage {
+        LightningMakerMessage::Reject(crate::protocol::lightning_messages::LnReject {
+            swap_id: "s".to_string(),
+            reason: reason.to_string(),
+        })
+    }
+
+    /// A refusal that says to ask again is retried on the same swap, and
+    /// the secret that follows is accepted. Every other refusal ends the
+    /// exchange at once.
+    #[test]
+    fn authorization_retries_only_ask_again_refusals() {
+        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
+        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
+        let window = Duration::from_secs(5);
+        let pause = Duration::from_millis(1);
+
+        let mut replies = vec![refused(&retry), refused(&retry), authorized("s")].into_iter();
+        let mut asked = 0;
+        let secret = authorize_with_retries("s", window, pause, |reconnect| {
+            assert!(!reconnect);
+            asked += 1;
+            Ok(replies.next().unwrap())
+        })
+        .unwrap();
+        assert_eq!(secret, Ok([9; 32]));
+        assert_eq!(asked, 3);
+
+        let mut asked = 0;
+        let refusal = authorize_with_retries("s", window, pause, |_| {
+            asked += 1;
+            Ok(refused(
+                "refusing to authorize: our refund branch opens at 130",
+            ))
+        })
+        .unwrap();
+        assert!(matches!(refusal, Err(reason) if reason.contains("refund branch")));
+        assert_eq!(asked, 1);
+
+        // Only the exact reason is retried, not one that merely ends alike.
+        let mut asked = 0;
+        let near_miss = format!("something else; {}", "ask again");
+        let refusal = authorize_with_retries("s", window, pause, |_| {
+            asked += 1;
+            Ok(refused(&near_miss))
+        })
+        .unwrap();
+        assert_eq!(refusal, Err(near_miss.clone()));
+        assert_eq!(asked, 1);
+
+        // A secret for another swap is not ours to use.
+        assert!(authorize_with_retries("s", window, pause, |_| Ok(authorized("t"))).is_err());
+    }
+
+    /// Retrying is bounded: a maker that never stops saying "ask again"
+    /// gets its refusal back as final once the window runs out. A dropped
+    /// connection on a retry is reopened; on the first ask it is an error.
+    #[test]
+    fn authorization_retries_stop_at_the_window() {
+        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
+        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
+        let start = Instant::now();
+        let refusal = authorize_with_retries(
+            "s",
+            Duration::from_millis(200),
+            Duration::from_millis(20),
+            |_| Ok(refused(&retry)),
+        )
+        .unwrap();
+        assert_eq!(refusal, Err(retry.clone()));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        assert!(authorize_with_retries(
+            "s",
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            |_| Err(general("connection reset")),
+        )
+        .is_err());
+
+        let mut replies = vec![
+            Ok(refused(&retry)),
+            Err(general("connection reset")),
+            Ok(authorized("s")),
+        ]
+        .into_iter();
+        let mut reconnects = Vec::new();
+        let secret = authorize_with_retries(
+            "s",
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            |reconnect| {
+                reconnects.push(reconnect);
+                replies.next().unwrap()
+            },
+        )
+        .unwrap();
+        assert_eq!(secret, Ok([9; 32]));
+        assert_eq!(reconnects, [false, false, true]);
     }
 
     /// Longer than `MESSAGE_ASSEMBLY_TIMEOUT` at one byte every 3 s.
