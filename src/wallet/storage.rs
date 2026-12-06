@@ -618,7 +618,9 @@ pub struct LnPendingSwap {
     ///
     /// The claim branch needs it alongside the preimage, so recovery cannot
     /// rebuild a claim without it. `None` means the maker has not authorized
-    /// the claim yet, and the swap can only end in the maker's refund.
+    /// the claim yet. For a script that commits to the secret, the swap can
+    /// then only end in the maker's refund; an older preimage-only script
+    /// can still be claimed without it.
     #[serde(default)]
     pub auth_secret: Option<[u8; 32]>,
 }
