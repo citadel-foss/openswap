@@ -622,7 +622,7 @@ pub struct Taker {
     pub behavior: TakerBehavior,
     /// Lightning recovery spends handed to the wallet backend, accepted or
     /// not, so a test can check none was sent without reading logs.
-    #[cfg(all(feature = "integration-test", feature = "lightning"))]
+    #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
     pub(crate) ln_recovery_submissions: std::sync::atomic::AtomicUsize,
 }
 
@@ -805,9 +805,18 @@ impl Taker {
             lightning: None,
             #[cfg(feature = "integration-test")]
             behavior: TakerBehavior::Normal,
-            #[cfg(all(feature = "integration-test", feature = "lightning"))]
+            #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
             ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
         };
+        // A build without the node backend (`lightning-core`, or none) cannot
+        // use a sidecar; say so rather than ignore the setting silently.
+        #[cfg(not(feature = "lightning"))]
+        if taker.config.ldk_server_url.is_some() {
+            log::warn!(
+                "ldk_server_url is set but this taker was built without the `lightning` \
+                 feature, so it is ignored: only routed Lightning swaps (or none) are available"
+            );
+        }
         #[cfg(feature = "lightning")]
         {
             let network = taker

@@ -65,8 +65,14 @@ default = []
 # The following feature set is in response to the issue described at https://github.com/rust-lang/rust/issues/45599
 # Only used for running the integration tests
 integration-test = []
-# Lightning backend over an LDK Server sidecar (gRPC).
-lightning = ["dep:ldk-server-client", "dep:tokio", "dep:lightning-invoice"]
+# Lightning swap protocol without a Lightning node: the HTLC scripts, invoice
+# checks and recovery records a taker needs for routed swaps (`ln-swap-routed`,
+# `ln-swaps`, `ln-recover`). Pulls in no node client and no async runtime.
+lightning-core = ["dep:lightning-invoice"]
+# Full Lightning support over an LDK Server sidecar (gRPC): everything in
+# `lightning-core`, plus the node backend that makers, and takers doing direct
+# swap-in and swap-out, need.
+lightning = ["lightning-core", "dep:ldk-server-client", "dep:tokio"]
 
 [package.metadata.cargo-machete]
 ignored = ["rustls"]

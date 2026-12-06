@@ -1403,7 +1403,7 @@ pub(crate) mod compat_support {
             &release.join("wallet-file.cbor"),
             Some("fixture-password".into()),
         );
-        if !cfg!(feature = "lightning") {
+        if !cfg!(feature = "lightning-core") {
             assert!(
                 matches!(loaded, Err(SecurityError::NeedsUpgrade(names)) if names == ["ln-swap-in", "ln-swap-out"])
             );
@@ -1868,7 +1868,7 @@ mod tests {
                     WalletStore::read_without_upgrade(&path, password).map(|_| ()),
                 ] {
                     let error = result.unwrap_err();
-                    if name == "ln-swap-in" && cfg!(feature = "lightning") {
+                    if name == "ln-swap-in" && cfg!(feature = "lightning-core") {
                         assert!(!matches!(error, WalletError::NeedsUpgrade(_)));
                     } else {
                         assert!(
@@ -2079,7 +2079,7 @@ mod tests {
                 let file: EncryptedDataV2 = serde_cbor::from_slice(&bytes).unwrap();
                 assert_eq!(file.requires, [name, WALLET_STORE_FORMAT]);
                 let read = WalletStore::read_from_disk(&path, Some(PASSWORD.into()));
-                if cfg!(feature = "lightning") {
+                if cfg!(feature = "lightning-core") {
                     assert_eq!(read.unwrap().0, store);
                 } else {
                     assert!(
@@ -2219,7 +2219,7 @@ mod tests {
                 Err(vec![LN_SWAP_OUT_AUTH.to_string()])
             );
             let read = WalletStore::read_from_disk(&path, Some(PASSWORD.into()));
-            if cfg!(feature = "lightning") {
+            if cfg!(feature = "lightning-core") {
                 assert_eq!(read.unwrap().0, store, "this build must keep the secret");
             } else {
                 assert!(matches!(read, Err(WalletError::NeedsUpgrade(_))));

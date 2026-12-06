@@ -19,20 +19,18 @@
 
 use std::{
     net::TcpStream,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use bitcoin::{
-    hashes::{sha256, Hash as _},
+    hashes::Hash as _,
     secp256k1::rand::{rngs::OsRng, RngCore},
     Amount, OutPoint, Txid,
 };
 
 use crate::{
     lightning::{
-        invoice::verify_invoice, swap::SwapHtlc, swap_out::swap_out_route_cltv_bound,
-        InvoiceParams, LightningBackend, LnEvent, Preimage,
+        invoice::verify_invoice, swap::SwapHtlc, swap_out::swap_out_route_cltv_bound, Preimage,
     },
     protocol::{
         common_messages::{GetOffer, MakerToTakerMessage, Offer, TakerToMakerMessage},
@@ -51,12 +49,21 @@ use crate::{
     wallet::{AddressType, LnPendingSwap},
 };
 
-use super::{
-    api::{Taker, TakerInitConfig},
-    error::TakerError,
-};
+use super::{api::Taker, error::TakerError};
+
+// Only the direct swaps, which run over the taker's own Lightning node, need
+// these; a `lightning-core` build (routed swaps only) has no node.
+#[cfg(feature = "lightning")]
+use super::api::TakerInitConfig;
+#[cfg(feature = "lightning")]
+use crate::lightning::{InvoiceParams, LightningBackend, LnEvent};
+#[cfg(feature = "lightning")]
+use bitcoin::hashes::sha256;
+#[cfg(feature = "lightning")]
+use std::sync::Arc;
 
 /// Bound on every wait for a maker message or Lightning event.
+#[cfg(feature = "lightning")]
 const LN_STEP_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Safety margin (blocks) added over the invoice CLTV delta when deriving
@@ -64,6 +71,7 @@ const LN_STEP_TIMEOUT: Duration = Duration::from_secs(300);
 const CLTV_SAFETY_MARGIN: u16 = 12;
 
 /// Default headroom over the CLTV floor for the swap-in refund locktime.
+#[cfg(feature = "lightning")]
 const DEFAULT_LOCKTIME_HEADROOM: u16 = 48;
 
 /// Default swap-out refund locktime (maker's branch) in blocks.
@@ -192,6 +200,7 @@ pub struct LnRoutedSwapReport {
     pub claim_txid: Txid,
 }
 
+#[cfg(feature = "lightning")]
 /// Builds the taker's Lightning backend from config. Shared with the maker
 /// so a fix to one reaches both.
 pub(crate) fn init_lightning_backend(
@@ -266,6 +275,7 @@ fn total_with_fee(amount: Amount, fee: Amount) -> Result<Amount, TakerError> {
         .ok_or_else(|| general(format!("{amount} plus a fee of {fee} overflows")))
 }
 
+#[cfg(feature = "lightning")]
 /// An invoice's final CLTV delta as a locktime-sized value. The wire
 /// locktime is a `u16`, so a delta that does not fit cannot be covered by
 /// any locktime we could send. Reject it rather than truncate: `as u16`
@@ -395,12 +405,14 @@ impl LnMakerConn {
 }
 
 impl Taker {
+    #[cfg(feature = "lightning")]
     /// Injects a Lightning backend (tests only).
     #[cfg(feature = "integration-test")]
     pub fn set_lightning_backend(&mut self, backend: Arc<dyn LightningBackend>) {
         self.lightning = Some(backend);
     }
 
+    #[cfg(feature = "lightning")]
     fn ln_backend(&self) -> Result<Arc<dyn LightningBackend>, TakerError> {
         self.lightning
             .clone()
@@ -476,6 +488,7 @@ impl Taker {
         })
     }
 
+    #[cfg(feature = "lightning")]
     /// Waits for a matching Lightning event on our own node.
     fn wait_ln_event(
         &self,
@@ -676,6 +689,7 @@ impl Taker {
         Ok((outpoint, actual_value))
     }
 
+    #[cfg(feature = "lightning")]
     /// Swap-in: pay on-chain BTC, receive Lightning balance.
     pub fn lightning_swap_in(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
         let ln = self.ln_backend()?;
@@ -822,6 +836,7 @@ impl Taker {
         })
     }
 
+    #[cfg(feature = "lightning")]
     /// Swap-out: pay Lightning balance, receive on-chain BTC.
     pub fn lightning_swap_out(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
         let ln = self.ln_backend()?;
@@ -1520,6 +1535,7 @@ impl Taker {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "lightning")]
     /// The delta is a `u64` on the invoice but the wire locktime is a
     /// `u16`. A truncating cast maps 65,536 to 0, which then satisfies
     /// every locktime check and lets a counterparty hand us an invoice

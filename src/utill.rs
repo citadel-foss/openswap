@@ -440,7 +440,7 @@ pub(crate) const MESSAGE_ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 enum FrameLimit {
     AfterFirstByte(Duration),
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     Until(Instant),
 }
 
@@ -455,7 +455,7 @@ pub(crate) fn read_message_assembled_within(
 }
 
 /// Reads a whole frame, including its first byte, by the given deadline.
-#[cfg(feature = "lightning")]
+#[cfg(feature = "lightning-core")]
 pub(crate) fn read_message_until(
     stream: &mut TcpStream,
     deadline: Instant,
@@ -483,7 +483,7 @@ fn read_assembled(
             read_exact_by(stream, &mut length[..1], None, timeout)?;
             (Instant::now() + assembly, 1, timeout)
         }
-        #[cfg(feature = "lightning")]
+        #[cfg(feature = "lightning-core")]
         FrameLimit::Until(deadline) => (deadline, 0, None),
     };
     read_exact_by(stream, &mut length[prefix_read..], Some(deadline), timeout)?;
@@ -493,7 +493,7 @@ fn read_assembled(
     }
     let mut message = vec![0; length];
     read_exact_by(stream, &mut message, Some(deadline), timeout)?;
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     if matches!(limit, FrameLimit::Until(_)) && Instant::now() >= deadline {
         return Err(io::Error::from(ErrorKind::TimedOut).into());
     }
