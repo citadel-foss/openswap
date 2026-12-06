@@ -859,6 +859,9 @@ pub struct MakerServer {
     pub shutdown: ShutdownSignal,
     /// Is setup complete flag.
     pub is_setup_complete: AtomicBool,
+    /// Set while `serve` sets up the fidelity bond at startup. The RPC server answers
+    /// then, but refuses spends: they would race the bond for the same coins.
+    pub(crate) setting_up: AtomicBool,
     /// Highest fidelity proof.
     pub highest_fidelity_proof: RwLock<Option<FidelityProof>>,
     /// Ongoing swap states by swap_id.
@@ -923,21 +926,30 @@ pub struct MakerServer {
     pub reserved_rpc_listener: Mutex<Option<TcpListener>>,
 }
 
-/// How long a drain outlives the last settled swap, so a taker that lost its
-/// handover reply can retry. A taker waits its retry delay, then connects
-/// (over Tor, with a connect budget of its own), and the maker gives that
-/// connection its admission budget for the Hello and the handover, so the
-/// window covers all three with a margin. Integration tests connect directly.
-#[cfg(not(feature = "integration-test"))]
-const HANDOVER_REPLAY_GRACE: Duration = Duration::from_secs(
-    crate::taker::api::FINALIZE_RETRY_DELAY.as_secs()
-        + crate::taker::api::CONNECT_TIMEOUT_SECS
+/// Keep the replay cache available through the last handover attempt after
+/// settlement. A failed retry may never reach the cache and reset the clock,
+/// even if the taker waited its full reply deadline. The first attempt has
+/// already connected when the maker settles, so each retry budget counts the
+/// previous reply wait, the retry delay, the new connect and the new Hello.
+/// The production window also includes the maker's final admission budget.
+const HANDOVER_REPLAY_GRACE: Duration = {
+    use crate::taker::api::{
+        FINALIZE_RETRY_DELAY, HANDOVER_HELLO_TIMEOUT, HANDOVER_RESPONSE_TIMEOUT,
+        MAX_FINALIZE_ATTEMPTS,
+    };
+
+    let retries = (MAX_FINALIZE_ATTEMPTS - 1) as u64;
+    let retry = HANDOVER_RESPONSE_TIMEOUT.as_secs()
+        + FINALIZE_RETRY_DELAY.as_secs()
+        + HANDOVER_HELLO_TIMEOUT.as_secs();
+    #[cfg(not(feature = "integration-test"))]
+    let seconds = retries * (retry + crate::taker::api::CONNECT_TIMEOUT_SECS)
         + crate::maker::server::PENDING_CONNECTION_TIMEOUT.as_secs()
-        + 15,
-);
-#[cfg(feature = "integration-test")]
-const HANDOVER_REPLAY_GRACE: Duration =
-    Duration::from_secs(crate::taker::api::FINALIZE_RETRY_DELAY.as_secs() + 5);
+        + 15;
+    #[cfg(feature = "integration-test")]
+    let seconds = retries * retry + 5;
+    Duration::from_secs(seconds)
+};
 
 /// How long `maker-cli stop` waits for the swaps in progress before the maker
 /// stops anyway. A peer can keep a swap that holds no funds alive with
@@ -1181,6 +1193,7 @@ impl MakerServer {
             backend,
             shutdown,
             is_setup_complete: AtomicBool::new(false),
+            setting_up: AtomicBool::new(false),
             highest_fidelity_proof: RwLock::new(None),
             ongoing_swaps: Mutex::new(HashMap::new()),
             drain_deadline: OnceLock::new(),
@@ -1795,11 +1808,16 @@ impl MakerServer {
             }
         }
 
-        lock_debug!(self.highest_fidelity_proof.read())
+        let proof = lock_debug!(self.highest_fidelity_proof.read())
             .map_err(|_| MakerError::General("Failed to lock fidelity proof"))?
-            .clone()
-            .ok_or(MakerError::General("No fidelity proof after setup"))
-            .map(Some)
+            .clone();
+        match proof {
+            Some(proof) => Ok(Some(proof)),
+            // A stop can land before or between the loop checks above: that is
+            // a clean stop, not a missing bond.
+            None if self.is_shutdown() => Err(MakerError::Shutdown),
+            None => Err(MakerError::General("No fidelity proof after setup")),
+        }
     }
 
     /// Check if maker has enough liquidity for swaps.
@@ -1846,6 +1864,10 @@ impl MakerServer {
             }
         }
 
+        // Stopped while waiting: not set up, so `serve` must not go on as if it were.
+        if self.is_shutdown() {
+            return Err(MakerError::Shutdown);
+        }
         Ok(())
     }
 
@@ -2036,7 +2058,8 @@ impl MakerServer {
     }
 
     /// Stops the server if a drain is running and no swap is left, or its
-    /// deadline has passed. Called by the serve loop.
+    /// deadline has passed. Called by the serve loop, and once when `maker-cli
+    /// stop` starts the drain before setup completes.
     ///
     /// Swaps in recovery and Lightning swaps are not counted: they are saved in
     /// the wallet, may wait on a timelock for hours, and the next start picks
@@ -2661,6 +2684,10 @@ impl MakerTrait for MakerServer {
         proof
             .clone()
             .ok_or(MakerError::General("No fidelity proof available"))
+    }
+
+    fn required_hello_features(&self) -> Vec<String> {
+        self.config.require_features.clone()
     }
 
     fn get_config(&self) -> MakerConfig {
@@ -4395,6 +4422,22 @@ impl MakerRpc for MakerServer {
 
     fn start_drain(&self) {
         MakerServer::start_drain(self);
+        // Until setup completes the serve loop may not be checking the drain
+        // yet, and no swap can be in progress: check it here too. The check is
+        // safe to repeat, as a recovery-only serve loop also runs it.
+        if !self.is_setup_complete.load(Ordering::Relaxed) {
+            if let Err(e) = self.stop_if_drained() {
+                log::error!(
+                    "[{}] Failed to check the drain: {:?}",
+                    self.config.network_port,
+                    e
+                );
+            }
+        }
+    }
+
+    fn refuses_spends(&self) -> bool {
+        self.setting_up.load(Ordering::Relaxed)
     }
 
     fn rpc_client(&self) -> Option<&Mutex<Option<TcpStream>>> {
@@ -4692,6 +4735,49 @@ pub(crate) mod tests {
         );
     }
 
+    /// A stop during the liquidity wait is a clean stop, not a finished setup:
+    /// `serve` must not go on to "Server setup complete".
+    #[test]
+    fn stopped_liquidity_wait_is_a_clean_stop() {
+        use crate::wallet::{blockchain::mock_electrum, AnyBlockchain, Electrum, ElectrumConfig};
+        use serde_json::Value;
+        // The wait takes a fresh address first, which needs a backend.
+        let server = mock_electrum(|_, _| Ok(Value::Null));
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        maker.wallet.write().unwrap().blockchain = AnyBlockchain::Electrum(
+            Electrum::new(&ElectrumConfig {
+                url: server.url.clone(),
+                ..Default::default()
+            })
+            .expect("connect to mock electrum"),
+        );
+        maker.shutdown.store(true, Ordering::SeqCst);
+        let stopped = maker.check_swap_liquidity().unwrap_err();
+        assert!(stopped.is_shutdown(), "not a clean stop: {:?}", stopped);
+    }
+
+    /// `maker-cli stop` during setup stops the maker at once: the serve loop
+    /// that acts on a drain is not running yet.
+    #[test]
+    fn stop_during_setup_stops_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        crate::maker::rpc::server::MakerRpc::start_drain(&*maker);
+        assert!(maker.is_shutdown());
+    }
+
+    /// After setup a `stop` only starts the drain; the serve loop decides.
+    #[test]
+    fn stop_after_setup_only_starts_the_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        maker.is_setup_complete.store(true, Ordering::SeqCst);
+        crate::maker::rpc::server::MakerRpc::start_drain(&*maker);
+        assert!(maker.is_draining());
+        assert!(!maker.is_shutdown());
+    }
+
     pub(crate) fn compat_test_maker(
         path: &Path,
         require_features: Vec<String>,
@@ -4720,6 +4806,7 @@ pub(crate) mod tests {
             wallet: Arc::new(RwLock::new(wallet)),
             shutdown,
             is_setup_complete: AtomicBool::new(false),
+            setting_up: AtomicBool::new(false),
             highest_fidelity_proof: RwLock::new(None),
             ongoing_swaps: Mutex::new(HashMap::new()),
             drain_deadline: OnceLock::new(),
@@ -4895,20 +4982,45 @@ pub(crate) mod tests {
         assert!(maker.shutdown.load(Ordering::SeqCst));
     }
 
-    /// The replay window covers a taker's retry delay, its connect budget and
-    /// the maker's admission budget for the retry.
+    /// A failed attempt before the last retry may leave the maker's
+    /// settlement timestamp untouched.
     #[test]
     fn replay_grace_covers_the_takers_retry_path() {
-        use crate::taker::api::FINALIZE_RETRY_DELAY;
+        use crate::taker::api::{
+            FINALIZE_RETRY_DELAY, HANDOVER_HELLO_TIMEOUT, HANDOVER_RESPONSE_TIMEOUT,
+            MAX_FINALIZE_ATTEMPTS,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        maker.start_drain();
+        let settled = Instant::now();
+        *maker.last_settled.lock().unwrap() = Some(settled);
+
         #[cfg(not(feature = "integration-test"))]
-        assert!(
-            super::HANDOVER_REPLAY_GRACE
-                >= FINALIZE_RETRY_DELAY
-                    + Duration::from_secs(crate::taker::api::CONNECT_TIMEOUT_SECS)
-                    + crate::maker::server::PENDING_CONNECTION_TIMEOUT
+        let (connect, admission) = (
+            Duration::from_secs(crate::taker::api::CONNECT_TIMEOUT_SECS),
+            crate::maker::server::PENDING_CONNECTION_TIMEOUT,
         );
         #[cfg(feature = "integration-test")]
-        assert!(super::HANDOVER_REPLAY_GRACE > FINALIZE_RETRY_DELAY);
+        let (connect, admission) = (Duration::ZERO, Duration::ZERO);
+
+        let reconnect = FINALIZE_RETRY_DELAY + connect + HANDOVER_HELLO_TIMEOUT;
+        // The first attempt loses its reply. Any intermediate attempt times
+        // out at Hello; it sends no handover and cannot refresh the cache.
+        let last_hello = HANDOVER_RESPONSE_TIMEOUT + reconnect * (MAX_FINALIZE_ATTEMPTS - 1);
+        maker
+            .stop_if_drained_at(settled + last_hello + admission)
+            .unwrap();
+        assert!(!maker.shutdown.load(Ordering::SeqCst));
+
+        // An intermediate stream can also lose the request after Hello,
+        // costing the full reply wait without reaching the replay cache.
+        let missed_replies = HANDOVER_RESPONSE_TIMEOUT * (MAX_FINALIZE_ATTEMPTS - 2);
+        maker
+            .stop_if_drained_at(settled + last_hello + missed_replies + admission)
+            .unwrap();
+        assert!(!maker.shutdown.load(Ordering::SeqCst));
     }
 
     /// Serving a replay keeps the drain up for a further retry.
