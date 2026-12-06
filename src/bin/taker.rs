@@ -303,11 +303,9 @@ enum Commands {
         min_confirmations: u32,
     },
 
-    /// Backup the selected wallet.
+    /// Back up an existing wallet.
     ///
-    /// You can specify a custom wallet using the default `-w, --WALLET` parameter:
-    ///
-    /// -w, --wallet_name WALLET-NAME
+    /// Use `-w, --WALLET` to select a different wallet.
     ///
     /// The backup will be created in the current working directory with the filename:
     /// `<wallet_name>-backup.json`.
@@ -612,6 +610,13 @@ fn run() -> Result<(), TakerError> {
         );
         return Ok(());
     }
+    let wallet_path = data_dir.join("wallets").join(&wallet_name);
+    if matches!(args.command, Commands::Backup) && !wallet_path.try_exists()? {
+        return Err(TakerError::General(format!(
+            "no wallet at {wallet_path:?} to back up"
+        )));
+    }
+
     // Offline for the same reason, and more: starting a taker runs coinswap
     // recovery, which can broadcast, and a listing must not change anything.
     #[cfg(feature = "lightning-core")]
@@ -670,6 +675,11 @@ fn run() -> Result<(), TakerError> {
         }),
     };
 
+    if matches!(args.command, Commands::Backup) {
+        Wallet::backup_existing_interactive(&wallet_path, &backend, wallet_password)?;
+        return Ok(());
+    }
+
     if let Commands::Restore {
         ref backup_file,
         birthday,
@@ -694,11 +704,7 @@ fn run() -> Result<(), TakerError> {
         return Ok(());
     }
 
-    Wallet::init_interactive(
-        &data_dir.join("wallets").join(&wallet_name),
-        &backend,
-        wallet_password.as_deref().cloned(),
-    )?;
+    Wallet::init_interactive(&wallet_path, &backend, wallet_password.as_deref().cloned())?;
 
     // CLI wins where a flag exists; the file fills in the rest.
     let config = TakerInitConfig {
@@ -1112,11 +1118,7 @@ fn run() -> Result<(), TakerError> {
                 report.claim_txid.map(|t| t.to_string()).unwrap_or_default()
             );
         }
-        Commands::Backup => {
-            let wallet = lock_debug!(taker.get_wallet().read()).unwrap();
-            Wallet::backup_interactive(&wallet, None)?;
-        }
-        Commands::Restore { .. } | Commands::ShowSeed | Commands::AttachSeed => {
+        Commands::Backup | Commands::Restore { .. } | Commands::ShowSeed | Commands::AttachSeed => {
             // Handled above before taker init
             unreachable!()
         }

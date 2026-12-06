@@ -630,6 +630,18 @@ impl CoreRPC {
     }
 }
 
+/// Core 32 returns `bip125-replaceable` only with `-deprecatedrpc=bip125`,
+/// but the client's `listtransactions` result requires it. Fill a missing
+/// one with "unknown", a value Core itself uses.
+fn with_bip125_field(mut entry: Value) -> Value {
+    if let Some(fields) = entry.as_object_mut() {
+        fields
+            .entry("bip125-replaceable")
+            .or_insert_with(|| json!("unknown"));
+    }
+    entry
+}
+
 impl Blockchain for CoreRPC {
     fn get_blockchain_info(&self) -> Result<GetBlockchainInfoResult, WalletError> {
         Ok(self.rpc.get_blockchain_info()?)
@@ -745,7 +757,9 @@ impl Blockchain for CoreRPC {
         // transactions that were evicted from the mempool; those must count
         // as unknown so callers rebroadcast them. A live mempool entry is the
         // only proof of "known" here.
-        match self.rpc.get_mempool_entry(txid) {
+        // Read as raw JSON: only the entry's presence matters, and the typed
+        // result needs `bip125-replaceable`, which Core 32 dropped.
+        match self.rpc.call::<Value>("getmempoolentry", &[json!(txid)]) {
             Ok(_) => Ok(false),
             Err(CoreRpcError::JsonRpc(jsonrpc::Error::Rpc(ref e))) if e.code == -5 => Ok(true),
             Err(e) => Err(e.into()),
@@ -788,9 +802,20 @@ impl Blockchain for CoreRPC {
         skip: Option<usize>,
         include_watchonly: Option<bool>,
     ) -> Result<Vec<ListTransactionResult>, WalletError> {
-        Ok(self
-            .rpc
-            .list_transactions(label, count, skip, include_watchonly)?)
+        // Same defaults as the client's own `list_transactions`.
+        let mut args = vec![
+            json!(label.unwrap_or("*")),
+            json!(count.unwrap_or(10)),
+            json!(skip.unwrap_or(0)),
+        ];
+        if let Some(include_watchonly) = include_watchonly {
+            args.push(json!(include_watchonly));
+        }
+        let entries: Vec<Value> = self.rpc.call("listtransactions", &args)?;
+        entries
+            .into_iter()
+            .map(|entry| Ok(serde_json::from_value(with_bip125_field(entry))?))
+            .collect()
     }
 
     fn script_has_history(&self, script: &Script, network: Network) -> Result<bool, WalletError> {
@@ -2027,5 +2052,139 @@ pub(crate) mod tests {
             run(&[1, 2, 3, 4, 5, 6]),
             (false, vec![hash(1), hash(3), hash(5)])
         );
+    }
+
+    /// A `getmempoolentry` reply from Core 32.1, which has no
+    /// `bip125-replaceable` unless started with `-deprecatedrpc=bip125`.
+    fn core_32_mempool_entry() -> Value {
+        json!({
+            "vsize_adjusted": 141,
+            "vsize": 141,
+            "vsize_bip141": 141,
+            "weight": 561,
+            "time": 1796490054,
+            "height": 101,
+            "descendantcount": 1,
+            "descendantsize": 141,
+            "ancestorcount": 1,
+            "ancestorsize": 141,
+            "wtxid": "9886510a1b64a6000f7e502516c247fba5d1f028c4901f062fc35d2dae064dbd",
+            "chunkweight": 561,
+            "fees": {
+                "base": 0.0000141,
+                "modified": 0.0000141,
+                "ancestor": 0.0000141,
+                "descendant": 0.0000141,
+                "chunk": 0.0000141
+            },
+            "depends": [],
+            "spentby": [],
+            "unbroadcast": true
+        })
+    }
+
+    /// One `listtransactions` entry from Core 32.1, again without
+    /// `bip125-replaceable`.
+    fn core_32_send_entry() -> Value {
+        json!({
+            "address": "bcrt1q4xyzjpe7f5wlvw2ye8eu4kqydd9lpp5q0xcx8s",
+            "category": "send",
+            "amount": -1.0,
+            "label": "",
+            "vout": 0,
+            "fee": -0.0000141,
+            "confirmations": 0,
+            "trusted": true,
+            "txid": "4eeb7c42e84bd51a7814b1cee71e880f2203068a7923786a2f433d344ac44870",
+            "wtxid": "9886510a1b64a6000f7e502516c247fba5d1f028c4901f062fc35d2dae064dbd",
+            "alternate_wtxids": [],
+            "walletconflicts": [],
+            "mempoolconflicts": [],
+            "time": 1796490054,
+            "timereceived": 1796490054,
+            "abandoned": false
+        })
+    }
+
+    /// An unconfirmed tx in Core 32's mempool is known, not an error.
+    #[test]
+    fn a_core_32_mempool_entry_counts_as_known() {
+        use crate::watch_tower::watcher::tests::mock_core_rpc;
+        use bitcoin::{consensus::encode::serialize_hex, TxIn};
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: Vec::new(),
+        };
+        let txid = tx.compute_txid();
+        let (url, calls) = mock_core_rpc(move |method, _| match method {
+            // No blockhash: the tx is unconfirmed.
+            "getrawtransaction" => Ok(json!({
+                "hex": serialize_hex(&tx),
+                "txid": tx.compute_txid(),
+                "hash": tx.compute_wtxid(),
+                "size": tx.total_size(),
+                "vsize": tx.vsize(),
+                "version": 2,
+                "locktime": 0,
+                "vin": [{ "txid": tx.input[0].previous_output.txid, "vout": 0, "sequence": tx.input[0].sequence.0 }],
+                "vout": [],
+            })),
+            "getmempoolentry" => Ok(core_32_mempool_entry()),
+            other => Err(json!({ "code": -32601, "message": format!("unexpected {other}") })),
+        });
+        let core = CoreRPC::new(&CoreRpcConfig {
+            url,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!core.is_tx_unknown(&txid).unwrap());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["getrawtransaction", "getmempoolentry"]
+        );
+    }
+
+    /// Core 32's `listtransactions` entries parse, with the missing
+    /// `bip125-replaceable` read as "unknown"; an older Core's value is kept.
+    #[test]
+    fn core_32_listtransactions_entries_parse() {
+        use crate::watch_tower::watcher::tests::mock_core_rpc;
+        use bitcoind::bitcoincore_rpc::json::{
+            Bip125Replaceable, GetTransactionResultDetailCategory,
+        };
+        let params = Arc::new(Mutex::new(Value::Null));
+        let seen = params.clone();
+        let (url, _) = mock_core_rpc(move |method, args| match method {
+            "listtransactions" => {
+                *seen.lock().unwrap() = args.clone();
+                let mut core_28 = core_32_send_entry();
+                core_28["bip125-replaceable"] = json!("yes");
+                Ok(json!([core_32_send_entry(), core_28]))
+            }
+            other => Err(json!({ "code": -32601, "message": format!("unexpected {other}") })),
+        });
+        let core = CoreRPC::new(&CoreRpcConfig {
+            url,
+            ..Default::default()
+        })
+        .unwrap();
+        let entries = core
+            .list_transactions(None, Some(1000), None, Some(true))
+            .unwrap();
+        assert_eq!(*params.lock().unwrap(), json!(["*", 1000, 0, true]));
+        let replaceable: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.info.bip125_replaceable)
+            .collect();
+        assert_eq!(
+            replaceable,
+            [Bip125Replaceable::Unknown, Bip125Replaceable::Yes]
+        );
+        assert!(matches!(
+            entries[0].detail.category,
+            GetTransactionResultDetailCategory::Send
+        ));
     }
 }

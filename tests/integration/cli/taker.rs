@@ -4,16 +4,25 @@
 
 use bitcoin::{address::NetworkChecked, Address, Amount};
 use openswap::wallet::Wallet;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use rustix::{
+    fs::{open, Mode, OFlags},
+    io::{fcntl_setfd, FdFlags},
+    pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags},
+    termios::{tcgetattr, tcsetattr, OptionalActions},
+};
 use zeroize::Zeroizing;
 
 use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
+    process::{Command, Output},
     str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{fs::File, io::Write, process::Stdio};
 
 use crate::test_framework::*;
 
@@ -33,39 +42,59 @@ impl<'n> TakerCli<'n> {
         }
     }
 
+    fn command(&self, wallet_name: &str) -> Command {
+        let rpc = &self.node.bitcoind().params;
+        let auth = fs::read_to_string(&rpc.cookie_file).expect("read the RPC cookie");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_taker"));
+        command
+            .current_dir(self.node.temp_dir())
+            .arg("--data-directory")
+            .arg(&self.data_dir)
+            .args(["--ADDRESS:PORT", &rpc.rpc_socket.to_string()])
+            .args(["--USER:PASSWORD", auth.trim_end()])
+            .args(["--ZMQ", self.node.zmq_addr()])
+            .args(["--WALLET", wallet_name]);
+        command
+    }
+
+    fn run(&self, cmd: &[&str]) -> Output {
+        self.command("test_wallet")
+            .args(["--PASSWORD", "integration-test"])
+            .args(cmd)
+            .output()
+            .expect("Failed to execute taker")
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn run_prompted(&self, wallet_name: &str, cmd: &[&str], passphrases: &[u8]) -> Output {
+        let mut master = File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap());
+        fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let slave = open(
+            name.as_c_str(),
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        // The prompts use raw terminal input. Queue the test lines on the
+        // terminal, with Ctrl-D in case the command asks for another line.
+        let mut mode = tcgetattr(&slave).unwrap();
+        mode.make_raw();
+        tcsetattr(&slave, OptionalActions::Now, &mode).unwrap();
+        master.write_all(passphrases).unwrap();
+        master.write_all(b"\x04").unwrap();
+        self.command(wallet_name)
+            .args(cmd)
+            .stdin(Stdio::from(slave))
+            .output()
+            .expect("Failed to execute taker")
+    }
+
     // Execute a cli-command
     fn execute(&self, cmd: &[&str]) -> String {
-        let mut args = vec!["--data-directory", self.data_dir.to_str().unwrap()];
-
-        // RPC authentication (user:password) from the cookie file
-        let cookie_file_path = &self.node.bitcoind().params.cookie_file;
-        let rpc_auth = fs::read_to_string(cookie_file_path).expect("failed to read from file");
-        args.push("--USER:PASSWORD");
-        args.push(&rpc_auth);
-
-        // Full node address for RPC connection
-        let rpc_address = self.node.bitcoind().params.rpc_socket.to_string();
-        args.push("--ADDRESS:PORT");
-        args.push(&rpc_address);
-
-        args.push("--WALLET");
-        args.push("test_wallet");
-
-        // Wallet files are always encrypted; a passphrase is required.
-        args.push("--PASSWORD");
-        args.push("integration-test");
-
-        args.push("--ZMQ");
-        args.push(self.node.zmq_addr());
-
-        for arg in cmd {
-            args.push(arg);
-        }
-
-        let output = Command::new(env!("CARGO_BIN_EXE_taker"))
-            .args(args)
-            .output()
-            .expect("Failed to execute taker");
+        let output = self.run(cmd);
 
         // Capture the standard output and error from the command execution
         let mut value = output.stdout;
@@ -181,6 +210,88 @@ fn wallet_commands(node: &mut Node) {
     info!("Transfer verification successful");
 
     info!("Taker CLI test completed successfully!");
+}
+
+#[world_test(backend = BitcoindBackend)]
+fn backup_refuses_a_missing_wallet(node: &mut Node) {
+    let taker_cli = TakerCli::new(node);
+    let archive = node.temp_dir().join("test_wallet-backup.json");
+    let previous_backup = b"previous backup";
+    fs::write(&archive, previous_backup).unwrap();
+
+    let output = taker_cli.run(&["backup"]);
+
+    assert!(!output.status.success());
+    let wallet_path = taker_cli.data_dir.join("wallets").join("test_wallet");
+    assert!(!wallet_path.exists(), "backup created {:?}", wallet_path);
+    assert_eq!(fs::read(&archive).unwrap(), previous_backup);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no wallet at"), "{}", stderr);
+    assert!(stderr.contains("test_wallet"), "{}", stderr);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[world_test(backend = BitcoindBackend)]
+fn backup_prompts_and_restores_an_existing_wallet(node: &mut Node) {
+    let taker_cli = TakerCli::new(node);
+    taker_cli.execute(&["get-new-address"]);
+
+    let backup = taker_cli.run_prompted(
+        "test_wallet",
+        &["backup"],
+        b"integration-test\nintegration-test\nbackup-test\n",
+    );
+    assert!(backup.status.success(), "{:?}", backup);
+    let stdout = String::from_utf8(backup.stdout).unwrap();
+    assert!(stdout.contains("Enter wallet passphrase: "), "{}", stdout);
+    assert!(
+        stdout.contains("Enter current wallet passphrase: "),
+        "{}",
+        stdout
+    );
+
+    let archive = "test_wallet-backup.json";
+    let restored = taker_cli.run_prompted(
+        "restored_wallet",
+        &["restore", "--backup-file", archive],
+        b"integration-test\nbackup-test\n",
+    );
+    assert!(restored.status.success(), "{:?}", restored);
+
+    let seed = |name: &str| {
+        let password = || Zeroizing::new("integration-test".to_string());
+        let path = taker_cli.data_dir.join("wallets").join(name);
+        Wallet::open_offline(&path, password())
+            .unwrap()
+            .get_wallet_mnemonic(password())
+            .unwrap()
+    };
+    assert!(
+        *seed("test_wallet").words() == *seed("restored_wallet").words(),
+        "restored wallet has a different seed"
+    );
+
+    let password_file = node.temp_dir().join("wallet-password");
+    fs::write(&password_file, b"integration-test\n").unwrap();
+    let password_file = password_file.to_str().unwrap();
+    for flags in [
+        ["-p", "integration-test"],
+        ["--password-file", password_file],
+    ] {
+        let backup = taker_cli.run_prompted(
+            "test_wallet",
+            &[flags[0], flags[1], "backup"],
+            b"integration-test\nbackup-test\n",
+        );
+        assert!(backup.status.success(), "{:?}", backup);
+        let stdout = String::from_utf8(backup.stdout).unwrap();
+        assert!(!stdout.contains("Enter wallet passphrase: "), "{}", stdout);
+        assert!(
+            stdout.contains("Enter current wallet passphrase: "),
+            "{}",
+            stdout
+        );
+    }
 }
 
 /// `show-seed` is the only way to read the seed, so it must refuse a piped

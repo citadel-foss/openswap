@@ -107,6 +107,9 @@ pub enum MakerBehavior {
     CloseAtPrivateKeyHandover,
     /// Process a handover but drop its first response.
     DropHandoverResponse,
+    /// Drop the first handover response and keep the connection open, the
+    /// way a stalled Tor stream loses both the reply and the close.
+    StallHandoverResponse,
     /// Close after sending the successful handover response, before sweeping
     /// incoming swapcoins.
     CloseAfterHandoverResponse,
@@ -459,6 +462,12 @@ pub trait Maker: Send + Sync {
 
     /// Get maker configuration values.
     fn get_config(&self) -> MakerConfig;
+
+    /// Feature requirements for Hello. The server can read these independently
+    /// of the wallet-backed offer configuration.
+    fn required_hello_features(&self) -> Vec<String> {
+        self.get_config().require_features
+    }
 
     /// Lightning submarine-swap terms, when a Lightning backend is
     /// configured and reachable. Deliberately kept off [`MakerConfig`]:
@@ -1150,8 +1159,7 @@ fn handle_hello<M: Maker>(
         })));
     }
 
-    let config = maker.get_config();
-    if let Err(missing) = unmet_at_hello(&config.require_features, &hello.features) {
+    if let Err(missing) = unmet_at_hello(&maker.required_hello_features(), &hello.features) {
         log::info!(
             "[{}] Refusing a taker without required features {:?}",
             Maker::network_port(maker.as_ref()),
