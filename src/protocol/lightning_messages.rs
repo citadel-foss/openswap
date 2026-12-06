@@ -242,6 +242,15 @@ pub struct LnReject {
     pub reason: String,
 }
 
+/// The exact [`LnReject::reason`] a maker gives when it refuses an
+/// [`LnSwapOutAuthRequest`] only because the chain kept moving while it read
+/// the funding's confirmation height and the tip, so it could not judge the
+/// request on one consistent view. Nothing is wrong with the swap: the taker
+/// should ask again after a short wait. Every other refusal reason is
+/// free-form text and not meant to be matched.
+pub const SWAP_OUT_AUTH_RETRY_REASON: &str =
+    "the chain moved while the funding was being checked; ask again";
+
 /// Lightning family messages sent from Taker to Maker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LightningTakerMessage {
