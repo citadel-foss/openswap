@@ -996,6 +996,7 @@ mod tests {
                 outpoint: None,
                 value: None,
                 auth_secret: None,
+                claim: None,
             },
         );
         store.ln_maker_swaps.insert(

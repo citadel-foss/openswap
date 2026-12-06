@@ -43,8 +43,8 @@ pub use report::{
 pub use seed::SecretMnemonic;
 pub use spend::Destination;
 pub use storage::{
-    AddressType, LnMakerDirection, LnMakerPhase, LnMakerSwapRecord, LnPendingSwap,
-    LnRefundBroadcast,
+    AddressType, LnClaimBroadcast, LnMakerDirection, LnMakerPhase, LnMakerSwapRecord,
+    LnPendingSwap, LnRefundBroadcast,
 };
 
 #[cfg(test)]

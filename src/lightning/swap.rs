@@ -65,7 +65,10 @@ use super::{
 pub const SPEND_TX_VSIZE: u64 = 150;
 
 /// Feerate (sat/vB) HTLC spends are built at unless the caller names one.
-/// Only the swap-out maker's refund is priced otherwise, and fee-bumped.
+/// The swap-out maker's refund and the taker's swap-out claim are priced
+/// otherwise when they linger, and replaced at a higher rate (see
+/// [`SwapHtlc::create_timelock_spend_at`] and
+/// [`SwapHtlc::create_authorized_hashlock_spend_at`]).
 pub const SPEND_FEE_RATE: f64 = 2.0;
 
 /// Blocks kept between the latest a Lightning payment may resolve and the
@@ -310,7 +313,29 @@ impl SwapHtlc {
         preimage: &Preimage,
         destination: ScriptBuf,
     ) -> Result<Transaction, SwapError> {
-        let mut tx = self.build_spend(outpoint, input_value, Sequence::ZERO, destination)?;
+        self.create_hashlock_spend_at(
+            outpoint,
+            input_value,
+            hashlock_privkey,
+            preimage,
+            destination,
+            SPEND_FEE_RATE,
+        )
+    }
+
+    /// [`Self::create_hashlock_spend`] at `fee_rate` sat/vB; replaceable
+    /// for the same reason as [`Self::create_authorized_hashlock_spend_at`].
+    pub fn create_hashlock_spend_at(
+        &self,
+        outpoint: OutPoint,
+        input_value: Amount,
+        hashlock_privkey: &SecretKey,
+        preimage: &Preimage,
+        destination: ScriptBuf,
+        fee_rate: f64,
+    ) -> Result<Transaction, SwapError> {
+        let mut tx =
+            self.build_spend_at(outpoint, input_value, Sequence::ZERO, destination, fee_rate)?;
         let sig = self.sign_input(&tx, input_value, hashlock_privkey)?;
         let witness = &mut tx.input[0].witness;
         witness.push(sig.to_vec());
@@ -336,7 +361,35 @@ impl SwapHtlc {
         auth_secret: &[u8; 32],
         destination: ScriptBuf,
     ) -> Result<Transaction, SwapError> {
-        let mut tx = self.build_spend(outpoint, input_value, Sequence::ZERO, destination)?;
+        self.create_authorized_hashlock_spend_at(
+            outpoint,
+            input_value,
+            hashlock_privkey,
+            preimage,
+            auth_secret,
+            destination,
+            SPEND_FEE_RATE,
+        )
+    }
+
+    /// [`Self::create_authorized_hashlock_spend`] at `fee_rate` sat/vB.
+    ///
+    /// The claim branch is the taker's alone to sign, so a claim that
+    /// lingers unconfirmed can be replaced by one paying more: its input
+    /// sequence ([`Sequence::ZERO`]) signals replaceability under BIP 125.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_authorized_hashlock_spend_at(
+        &self,
+        outpoint: OutPoint,
+        input_value: Amount,
+        hashlock_privkey: &SecretKey,
+        preimage: &Preimage,
+        auth_secret: &[u8; 32],
+        destination: ScriptBuf,
+        fee_rate: f64,
+    ) -> Result<Transaction, SwapError> {
+        let mut tx =
+            self.build_spend_at(outpoint, input_value, Sequence::ZERO, destination, fee_rate)?;
         let sig = self.sign_input(&tx, input_value, hashlock_privkey)?;
         let witness = &mut tx.input[0].witness;
         witness.push(sig.to_vec());
@@ -1045,6 +1098,51 @@ mod tests {
             20,
         );
         assert_eq!(other.extract_preimage(&claim), None);
+    }
+
+    /// A swap-out claim signals BIP 125 replaceability, and one built at a
+    /// higher rate pays more from the same input to the same destination,
+    /// which is what lets recovery replace a lingering claim.
+    #[test]
+    fn swap_out_claim_is_replaceable_at_a_higher_rate() {
+        let (htlc, preimage, auth_secret, _) = test_swapout_htlc();
+        let (_, privkey) = generate_keypair();
+        let value = Amount::from_sat(100_000);
+        let build = |rate| {
+            htlc.create_authorized_hashlock_spend_at(
+                OutPoint::default(),
+                value,
+                &privkey,
+                &preimage,
+                &auth_secret,
+                ScriptBuf::new(),
+                rate,
+            )
+            .unwrap()
+        };
+        let first = htlc
+            .create_authorized_hashlock_spend(
+                OutPoint::default(),
+                value,
+                &privkey,
+                &preimage,
+                &auth_secret,
+                ScriptBuf::new(),
+            )
+            .unwrap();
+        assert!(first.is_explicitly_rbf(), "the claim must signal RBF");
+        assert_eq!(first, build(SPEND_FEE_RATE));
+        let bumped = build(SPEND_FEE_RATE * 2.0);
+        assert!(bumped.is_explicitly_rbf());
+        assert_eq!(
+            bumped.input[0].previous_output,
+            first.input[0].previous_output
+        );
+        assert_eq!(
+            bumped.output[0].script_pubkey,
+            first.output[0].script_pubkey
+        );
+        assert!(bumped.output[0].value < first.output[0].value);
     }
 
     #[test]

@@ -623,6 +623,38 @@ pub struct LnPendingSwap {
     /// can still be claimed without it.
     #[serde(default)]
     pub auth_secret: Option<[u8; 32]>,
+    /// Swap-out only: the claim last broadcast for this HTLC, kept until a
+    /// claim confirms.
+    ///
+    /// Stored before it is broadcast. Once set, the preimage must be taken
+    /// as public, so recovery keeps this claim alive (rebroadcasting it, and
+    /// replacing it at a higher fee when it lingers) rather than judging
+    /// afresh whether to claim at all.
+    #[serde(default)]
+    pub claim: Option<LnClaimBroadcast>,
+}
+
+/// A swap-out claim the taker has broadcast and must see confirmed.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct LnClaimBroadcast {
+    /// The signed claim. Its witness carries the preimage.
+    pub tx: bitcoin::Transaction,
+    /// Feerate it was built at, sat/vB. A replacement pays more.
+    pub fee_rate: f64,
+    /// Chain tip when it was built. Recovery replaces it once it has stayed
+    /// unconfirmed for a few blocks past this.
+    pub broadcast_height: u64,
+}
+
+/// Redacted: the claim's witness carries the preimage.
+impl std::fmt::Debug for LnClaimBroadcast {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LnClaimBroadcast")
+            .field("txid", &self.tx.compute_txid())
+            .field("fee_rate", &self.fee_rate)
+            .field("broadcast_height", &self.broadcast_height)
+            .finish()
+    }
 }
 
 /// Redacted: the preimage is the secret the whole swap turns on, and
@@ -635,6 +667,7 @@ impl std::fmt::Debug for LnPendingSwap {
             .field("locktime", &self.locktime)
             .field("outpoint", &self.outpoint)
             .field("value", &self.value)
+            .field("claim", &self.claim)
             .finish_non_exhaustive()
     }
 }
@@ -705,6 +738,12 @@ impl Requires for LnPendingSwap {
             // in a spend this script rejects, on every recovery run. So the
             // script, not just a held secret, decides the requirement.
             auth_secret,
+            // An older build drops this and rebuilds its own claim, which
+            // conflicts with ours at no higher fee and so changes nothing:
+            // no name needed. A claim-bearing swap-out record needs the
+            // secret anyway, or holds a preimage-only script any build can
+            // claim.
+            claim: _,
         } = self;
         out.insert(if *is_swap_in {
             "ln-swap-in"
@@ -1304,6 +1343,7 @@ pub(crate) mod compat_support {
                     outpoint: Some(point),
                     value: Some(Amount::from_sat(100_000)),
                     auth_secret: None,
+                    claim: None,
                 },
             );
         }
@@ -2127,6 +2167,7 @@ mod tests {
                     outpoint: Some(cache_entry(0).0),
                     value: Some(Amount::from_sat(50_000)),
                     auth_secret: None,
+                    claim: None,
                 };
                 let mut pending_names = BTreeSet::new();
                 pending.requires(&mut pending_names);
@@ -2200,6 +2241,7 @@ mod tests {
             outpoint: Some(cache_entry(0).0),
             value: Some(Amount::from_sat(50_000)),
             auth_secret: Some([7; 32]),
+            claim: None,
         };
         let expected = BTreeSet::from(["ln-swap-out", LN_SWAP_OUT_AUTH]);
         let mut names = BTreeSet::new();
@@ -2221,6 +2263,7 @@ mod tests {
             let unauthorized_taker = LnPendingSwap {
                 redeemscript: script.clone(),
                 auth_secret: None,
+                claim: None,
                 ..taker.clone()
             };
             let unauthorized_maker = LnMakerSwapRecord {

@@ -1771,6 +1771,7 @@ mod tests {
                 outpoint: None,
                 value: None,
                 auth_secret: Some([7; 32]),
+                claim: None,
             },
         );
         wallet.save_to_disk().unwrap();
