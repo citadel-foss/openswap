@@ -1709,6 +1709,10 @@ fn handle_swap_out_claimed<M: Maker>(
     swap_id: &str,
     claim_txid: bitcoin::Txid,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
+    #[cfg(feature = "integration-test")]
+    if DROP_SWAP_OUT_CLAIMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(MakerError::General("Test: claim notice dropped"));
+    }
     let swap = match maker.get_ln_swap(swap_id)? {
         Some(swap) if swap.phase == LnMakerPhase::OutFunded => swap,
         Some(_) => return Err(MakerError::General("swap-out not awaiting claim")),
@@ -1846,7 +1850,7 @@ fn settle_swap_out_from_spend<M: Maker>(
                 None => {
                     pending?;
                     log::warn!(
-                        "Swap-out {swap_id}: no claim is pending or mined and a refund of ours                          is on record, not settling"
+                        "Swap-out {swap_id}: no claim is pending or mined and a refund of ours is on record, not settling"
                     );
                     return Ok(Settlement::ClaimGone);
                 }
@@ -1854,6 +1858,8 @@ fn settle_swap_out_from_spend<M: Maker>(
             Ok(None) | Err(_) => {}
         }
     }
+    #[cfg(feature = "integration-test")]
+    run_test_hook(&IN_SETTLEMENT_TURN);
     ctx.ln.claim_held_payment(&preimage).map_err(|e| {
         log::warn!("lightning: claim_held_payment failed: {e:?}");
         MakerError::General("claim held payment failed")
@@ -2587,6 +2593,36 @@ pub static FAIL_PENDING_SPEND_LOOKUP: std::sync::atomic::AtomicBool =
 pub static FAIL_REFUND_FAMILY_LOOKUP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// A test hook: code run once by itself, cleared once used.
+#[cfg(feature = "integration-test")]
+pub type TestHook = std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+/// Runs between settlement's read of the pending spend and its read of the
+/// mined one, as the chain moving on between them would. Set by tests,
+/// cleared once used.
+#[cfg(feature = "integration-test")]
+pub static BETWEEN_SETTLEMENT_READS: TestHook = std::sync::Mutex::new(None);
+
+/// Runs inside settlement's turn, after its last chain read and before it
+/// claims the held payment. Set by tests, cleared once used.
+#[cfg(feature = "integration-test")]
+pub static IN_SETTLEMENT_TURN: TestHook = std::sync::Mutex::new(None);
+
+/// Drops the next `SwapOutClaimed`, unsettled and unanswered, as a maker
+/// that stops right then would. Set by tests, cleared once used.
+#[cfg(feature = "integration-test")]
+pub static DROP_SWAP_OUT_CLAIMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Runs `hook` if a test set it.
+#[cfg(feature = "integration-test")]
+pub(crate) fn run_test_hook(hook: &TestHook) {
+    let once = hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(once) = once {
+        once();
+    }
+}
+
 /// Whether `spend` is a refund this swap built. Lacking the preimage does
 /// not make a spend ours; only a persisted refund txid does, the latest or
 /// one it replaced.
@@ -3311,6 +3347,140 @@ mod tests {
             // The old snapshot cannot re-settle a removed swap.
             watchdog_resolve_swap_out(&maker, &ctx, &id, &swap).unwrap();
             assert!(ln.poll_event().unwrap().is_none());
+            maker.watch_service.shutdown();
+        }
+    }
+
+    /// With a refund of ours on record, settlement decides from what spends
+    /// the HTLC. A read that fails decides nothing: the held payment stays
+    /// held, the swap stays open, and the error goes back to the watchdog,
+    /// which reads again on its next pass. Once the reads work, the claim
+    /// they name settles the swap.
+    #[test]
+    fn d1_lookup_error_settles_nothing() {
+        use crate::{
+            lightning::{InvoiceParams, MockLightningBackend},
+            wallet::CoreRpcConfig,
+            watch_tower::watcher::tests::mock_core_rpc,
+        };
+        use bitcoin::consensus::encode::serialize_hex;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Read {
+            Fails,
+            FindsNothing,
+        }
+        // The pending read, then the mined read.
+        for (pending, mined) in [
+            (Read::Fails, Read::Fails),
+            (Read::FindsNothing, Read::Fails),
+            (Read::Fails, Read::FindsNothing),
+        ] {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let mut maker = compat_test_maker(dir.path(), vec![]);
+            let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+            let preimage = swap.preimage.take().unwrap();
+            let (outpoint, value) = swap.funding.unwrap();
+            let claim = swap
+                .htlc
+                .create_hashlock_spend(
+                    outpoint,
+                    value,
+                    &swap.privkey,
+                    &preimage,
+                    ScriptBuf::new(),
+                    SPEND_FEE_RATE_FLOOR,
+                )
+                .unwrap();
+            swap.refund_txid = Some(refund_at(&swap, value, 2.0).compute_txid());
+            let reads = Arc::new(AtomicUsize::new(0));
+            let working = Arc::new(AtomicBool::new(false));
+            let (url, _) = mock_core_rpc({
+                let (reads, working, claim) = (reads.clone(), working.clone(), claim.clone());
+                move |method, _| match method {
+                    "gettxspendingprevout" if working.load(Ordering::SeqCst) => {
+                        Ok(json!([{"txid": outpoint.txid, "vout": outpoint.vout,
+                            "spendingtxid": claim.compute_txid()}]))
+                    }
+                    "gettxspendingprevout" => {
+                        let read = match reads.fetch_add(1, Ordering::SeqCst) {
+                            0 => pending,
+                            _ => mined,
+                        };
+                        match read {
+                            Read::Fails => Err(json!({"code": -1, "message": "backend failed"})),
+                            Read::FindsNothing => Ok(json!([])),
+                        }
+                    }
+                    "getrawtransaction" => Ok(json!(serialize_hex(&claim))),
+                    // Unspent, so nothing is mined on it.
+                    "gettxout" => Ok(json!({"bestblock": "00".repeat(32), "confirmations": 100,
+                        "value": 0.0004, "scriptPubKey": {"asm": "", "hex": "",
+                        "type": "nonstandard"}, "coinbase": false})),
+                    "getblockcount" => Ok(json!(1)),
+                    other => panic!("unexpected RPC {}", other),
+                }
+            });
+            let inner = Arc::get_mut(&mut maker).unwrap();
+            inner.wallet.write().unwrap().blockchain = crate::wallet::AnyBlockchain::CoreRPC(
+                crate::wallet::CoreRPC::new(&CoreRpcConfig {
+                    url,
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            let ln = Arc::new(MockLightningBackend::new());
+            ln.create_hold_invoice(swap.payment_hash, InvoiceParams::default())
+                .unwrap();
+            ln.simulate_htlc_arrival(swap.payment_hash, 40_000_000);
+            while ln.poll_event().unwrap().is_some() {}
+            let ctx = LnContext {
+                ln: ln.clone(),
+                router: LnEventRouter::new(ln.clone()),
+            };
+            let id = swap.payment_hash.to_string();
+            maker.store_ln_swap(&id, swap.clone()).unwrap();
+
+            let result = settle_swap_out_from_spend(&maker, &ctx, &id, &swap, &claim);
+            assert!(
+                result.is_err(),
+                "{:?} then {:?}: a failed read must come back as an error, got {:?}",
+                pending,
+                mined,
+                result
+            );
+            assert!(
+                reads.load(Ordering::SeqCst) >= 2,
+                "{:?} then {:?}: the mined read was never made",
+                pending,
+                mined
+            );
+            assert!(
+                ln.poll_event().unwrap().is_none(),
+                "{:?} then {:?}: the held payment was settled",
+                pending,
+                mined
+            );
+            assert!(
+                maker.get_ln_swap(&id).unwrap().is_some(),
+                "{:?} then {:?}: the swap was closed",
+                pending,
+                mined
+            );
+
+            // The next pass reads the pending claim and settles from it.
+            working.store(true, Ordering::SeqCst);
+            assert_eq!(
+                settle_swap_out_from_spend(&maker, &ctx, &id, &swap, &claim).unwrap(),
+                Settlement::Settled
+            );
+            assert!(matches!(
+                ln.poll_event().unwrap(),
+                Some(LnEvent::PaymentSuccessful { preimage: Some(p), .. }) if p == preimage
+            ));
+            assert!(maker.get_ln_swap(&id).unwrap().is_none());
             maker.watch_service.shutdown();
         }
     }

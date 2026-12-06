@@ -2867,6 +2867,10 @@ mod side {
     pub(super) static LOOKUP_STARTS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
+    /// Test-only: the name each lookup thread started for, in order.
+    #[cfg(test)]
+    pub(super) static LOOKUP_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
     /// A name lookup's answer once it is in.
     type Lookup = Arc<(Mutex<Option<Result<Vec<SocketAddr>, String>>>, Condvar)>;
 
@@ -2887,6 +2891,11 @@ mod side {
                     // only after it is there.
                     #[cfg(test)]
                     LOOKUP_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    #[cfg(test)]
+                    LOOKUP_NAMES
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(address.to_string());
                     std::thread::Builder::new()
                         .name("electrum-lookup".to_string())
                         .spawn(move || {
@@ -4269,6 +4278,8 @@ pub(crate) mod tests {
     /// A name lookup that hangs holds no read: each read gives up on the
     /// lookup within its budget, and one lookup serves them all, so a third
     /// refund is still read rather than refused as two reads already running.
+    /// Only one lookup thread starts for the name, and a read from another
+    /// server goes through while it hangs.
     #[cfg(feature = "lightning")]
     #[test]
     fn a_hung_name_lookup_holds_no_read() {
@@ -4289,6 +4300,15 @@ pub(crate) mod tests {
             .push(name.clone());
         let _hold = Hold(name.clone());
         let url = format!("tcp://{name}");
+        let lookups_of = |name: &str| {
+            side::LOOKUP_NAMES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|looked_up| *looked_up == name)
+                .count()
+        };
+        let before = lookups_of(&name);
         for n in 0..3u8 {
             let started = Instant::now();
             let fee = side_read(
@@ -4307,6 +4327,107 @@ pub(crate) mod tests {
                 started.elapsed()
             );
         }
+        assert_eq!(
+            lookups_of(&name) - before,
+            1,
+            "three reads of one held name must share one lookup thread"
+        );
+
+        // Still held: a read from another server looks its own name up and
+        // reads the family.
+        let (refund, server) = family_on_server(43);
+        let started = Instant::now();
+        let fee = side_read(&server.url, refund, Duration::from_secs(20));
+        assert_eq!(fee.unwrap(), Some(Amount::from_sat(800)));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the other read waited {:?} on the held name",
+            started.elapsed()
+        );
+        assert_eq!(
+            lookups_of(&address_of(&server.url)),
+            1,
+            "the other server's name gets a lookup of its own"
+        );
+        assert_eq!(lookups_of(&name) - before, 1);
+    }
+
+    /// The side connection's errors name the step that failed, never the
+    /// configured address, which can carry credentials: a lookup that fails,
+    /// one that runs out of time, and an address with no port behind a proxy.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn endpoint_credentials_are_omitted_from_side_connection_errors() {
+        let _turn = SIDE_READS.lock().unwrap_or_else(|e| e.into_inner());
+        take_logs();
+        let check = |what: &str, address: &str, fee: &Result<Option<Amount>, WalletError>| {
+            let shown = match fee {
+                Err(e) => format!("{e:?} {e}"),
+                Ok(fee) => panic!("{}: the read succeeded: {:?}", what, fee),
+            };
+            assert!(
+                !shown.contains("SECRET") && !shown.contains(address),
+                "{}: {}",
+                what,
+                shown
+            );
+            shown
+        };
+
+        // A name that cannot be looked up.
+        let unknown = "user:SECRET@unknown-name.invalid:50001";
+        let fee = side_read(
+            &format!("tcp://{unknown}"),
+            Txid::from_byte_array([30; 32]),
+            Duration::from_secs(20),
+        );
+        let shown = check("failed lookup", unknown, &fee);
+        assert!(shown.contains("the server's name"), "{}", shown);
+
+        // A lookup that hangs past the read's budget.
+        let held = "user:SECRET@held-name.invalid:50001".to_string();
+        struct Hold(String);
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                side::HELD_NAMES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|name| *name != self.0);
+            }
+        }
+        side::HELD_NAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(held.clone());
+        let hold = Hold(held.clone());
+        let fee = side_read(
+            &format!("tcp://{held}"),
+            Txid::from_byte_array([31; 32]),
+            Duration::from_millis(200),
+        );
+        let shown = check("lookup out of time", &held, &fee);
+        assert!(shown.contains("ran out of time"), "{}", shown);
+        drop(hold);
+
+        // Behind a proxy only the proxy is looked up, and the server address
+        // is read for its port.
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let no_port = "user:SECRET@no-port.invalid";
+        let fee = side_read_via(
+            &format!("tcp://{no_port}"),
+            Some(&proxy.local_addr().unwrap().to_string()),
+            Txid::from_byte_array([32; 32]),
+            Duration::from_secs(5),
+        );
+        let shown = check("no port", no_port, &fee);
+        assert!(shown.contains("no port"), "{}", shown);
+
+        let logs = take_logs();
+        assert!(
+            logs.iter().all(|(_, msg)| !msg.contains("SECRET")),
+            "{:?}",
+            logs
+        );
     }
 
     /// An Electrum server listing `entries` as every script's history and

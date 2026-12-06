@@ -4244,6 +4244,10 @@ impl MakerTrait for MakerServer {
         outpoint: &bitcoin::OutPoint,
         script: &bitcoin::ScriptBuf,
     ) -> Result<Option<bitcoin::Transaction>, MakerError> {
+        #[cfg(feature = "integration-test")]
+        crate::maker::lightning_handlers::run_test_hook(
+            &crate::maker::lightning_handlers::BETWEEN_SETTLEMENT_READS,
+        );
         lock_debug!(self.wallet.read())
             .map_err(|_| MakerError::General("Failed to lock wallet"))?
             .blockchain
