@@ -4237,6 +4237,19 @@ impl MakerTrait for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
+    fn mined_by_txid(&self, txid: &bitcoin::Txid) -> bool {
+        match lock_debug!(self.wallet.read()) {
+            Ok(wallet) => match &wallet.blockchain {
+                AnyBlockchain::CoreRPC(core) => {
+                    matches!(core.tx_confirmations(txid), Ok(Some(confirmations)) if confirmations > 0)
+                }
+                _ => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(feature = "lightning")]
     fn htlc_confirmed_spend(
         &self,
         outpoint: &bitcoin::OutPoint,

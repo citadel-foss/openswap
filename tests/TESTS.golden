@@ -835,7 +835,6 @@ openswap::integration lightning::maker_restart::a_claim_a_refund_replaced_does_n
 openswap::integration lightning::maker_restart::a_claim_that_left_the_mempool_still_settles
 openswap::integration lightning::maker_restart::a_held_bump_replaces_an_older_sweep_above_the_market
 openswap::integration lightning::maker_restart::a_held_bump_replaces_an_older_sweep_that_came_back
-openswap::integration lightning::maker_restart::a_pending_claim_settles_near_the_deadline
 openswap::integration lightning::maker_restart::a_pending_claim_waits_while_a_refund_is_on_record
 openswap::integration lightning::maker_restart::a_pending_claim_waits_while_a_refund_is_on_record_on_electrum
 openswap::integration lightning::maker_restart::a_refund_is_not_sent_once_a_claim_settles_the_swap

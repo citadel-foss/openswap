@@ -880,6 +880,14 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
+    /// Whether `txid` is mined, from a lookup of the txid alone. Only Core's
+    /// txindex answers that; elsewhere, and on any failure, `false`, since
+    /// reading the scripts a transaction pays would read ones its author chose.
+    #[cfg(feature = "lightning")]
+    fn mined_by_txid(&self, _txid: &bitcoin::Txid) -> bool {
+        false
+    }
+
     /// The mined transaction spending `outpoint`, if any; never a mempool
     /// spend. One read that names the spender, so a decision on it cannot
     /// mix two moments of the chain.

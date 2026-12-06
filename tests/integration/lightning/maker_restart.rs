@@ -2193,46 +2193,6 @@ fn run_a_pending_claim_waits_while_a_refund_is_on_record(
     maker.watch_service.shutdown();
 }
 
-/// As above, but the held payment's claim deadline is within the settle
-/// margin: waiting for a block could only lose the payment, so the pending
-/// claim settles it.
-#[world_test(
-    backend = BitcoindBackend,
-    bind = [ln = maker_node()],
-    maker_behaviors = [Normal],
-    takers = [Normal],
-    maker_lightning = [ln.clone()],
-    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
-)]
-fn a_pending_claim_settles_near_the_deadline(world: &mut World, ln: Arc<MockLightningBackend>) {
-    let framework = world.framework().clone();
-    let bitcoind = &framework.bitcoind;
-    let maker = world.makers()[0].inner().clone();
-    pause_block_generation(&framework);
-
-    let preimage = Preimage([0xdd; 32]);
-    let swap_id = preimage.payment_hash().to_string();
-    let (swap, funding, value) = swap_out_past_csv(&framework, &maker, &ln, &preimage);
-    record_refund(&maker, &swap_id, node_script(bitcoind), 10.0);
-    let mut near = maker.get_ln_swap(&swap_id).unwrap().unwrap();
-    near.claim_deadline = Some(maker.get_current_height().unwrap() + 1);
-    maker.store_ln_swap(&swap_id, near).unwrap();
-    let claim = taker_claim(&swap, funding, value, &preimage, node_script(bitcoind), 5.0);
-    bitcoind.client.send_raw_transaction(&claim).unwrap();
-
-    *WATCHER_KEEPS_SPEND.lock().unwrap() = Some(claim);
-    ln_watchdog_tick_now(&maker);
-    assert!(
-        maker.get_ln_swap(&swap_id).unwrap().is_none(),
-        "the pending claim must settle once the deadline is near"
-    );
-    assert_eq!(released_preimage(&ln), Some(preimage));
-
-    framework.set_block_gen_paused(false);
-    maker.shutdown.store(true, Relaxed);
-    maker.watch_service.shutdown();
-}
-
 /// A refund of ours is on record and the watcher holds a claim,
 /// but neither is pending or mined. Nothing settles, and the refund goes out
 /// again, so the swap still ends refunded.

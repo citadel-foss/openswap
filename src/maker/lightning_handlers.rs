@@ -1790,15 +1790,6 @@ enum Settlement {
     ClaimGone,
 }
 
-/// Whether the held payment's claim deadline is within the settle margin,
-/// past which waiting for a block can only lose the payment.
-fn deadline_near<M: Maker>(maker: &Arc<M>, swap: &LnMakerSwap) -> Result<bool, MakerError> {
-    Ok(match swap.claim_deadline {
-        Some(deadline) => maker.get_current_height()?.saturating_add(SETTLE_MARGIN) >= deadline,
-        None => false,
-    })
-}
-
 /// Extracts the preimage from a spend of the swap-out HTLC and settles the
 /// held Lightning payment with it, in turn with refund sends.
 fn settle_swap_out_from_spend<M: Maker>(
@@ -1841,61 +1832,59 @@ fn settle_swap_out_from_spend<M: Maker>(
     // none can take the coins back and the claim settles as seen. Once one
     // is, a pending claim proves nothing, as a server's mempool or a miner's
     // block can still hold the refund: only a mined spend that reveals the
-    // preimage settles, each read naming the transaction it reports, until
-    // the held payment's deadline is near and waiting can only lose it.
-    if let (Some((outpoint, _)), Ok(spk)) = (swap.funding, swap.htlc.script_pubkey()) {
-        if !spend_tx
-            .input
-            .iter()
-            .any(|input| input.previous_output == outpoint)
-        {
-            return Err(MakerError::General("the claim does not spend the HTLC"));
+    // preimage settles, each read naming the transaction it reports.
+    let (outpoint, _) = swap
+        .funding
+        .ok_or(MakerError::General("OutFunded without funding"))?;
+    let spk = swap
+        .htlc
+        .script_pubkey()
+        .map_err(|_| MakerError::General("htlc script build failed"))?;
+    if !spend_tx
+        .input
+        .iter()
+        .any(|input| input.previous_output == outpoint)
+    {
+        return Err(MakerError::General("the claim does not spend the HTLC"));
+    }
+    let refunds = current
+        .refund_txid
+        .iter()
+        .chain(&current.earlier_refund_txids);
+    if refunds.clone().next().is_none() {
+        if let Ok(Some(pending)) = maker.htlc_pending_spend(&outpoint, &spk) {
+            if swap.htlc.extract_preimage(&pending).is_none() {
+                log::warn!("Swap-out {swap_id}: a refund spends the HTLC, not settling");
+                return Ok(Settlement::Refunded(pending));
+            }
         }
-        let refunds = current
-            .refund_txid
-            .iter()
-            .chain(&current.earlier_refund_txids);
-        if refunds.clone().next().is_none() {
-            if let Ok(Some(pending)) = maker.htlc_pending_spend(&outpoint, &spk) {
-                if swap.htlc.extract_preimage(&pending).is_none() {
-                    log::warn!("Swap-out {swap_id}: a refund spends the HTLC, not settling");
-                    return Ok(Settlement::Refunded(pending));
-                }
+    } else if !maker.mined_by_txid(&spend_tx.compute_txid()) {
+        for txid in refunds {
+            if maker.tx_confirmations(txid)?.is_some() {
+                log::warn!("Swap-out {swap_id}: our refund {txid} is mined, not settling");
+                return Ok(Settlement::Refunded(maker.get_raw_transaction(txid)?));
             }
-        // A claim's outputs are the taker's choice and can make its own
-        // lookup fail, so a failed one only means "not known mined".
-        } else if !matches!(
-            maker.tx_confirmations(&spend_tx.compute_txid()),
-            Ok(Some(_))
-        ) {
-            for txid in refunds {
-                if maker.tx_confirmations(txid)?.is_some() {
-                    log::warn!("Swap-out {swap_id}: our refund {txid} is mined, not settling");
-                    return Ok(Settlement::Refunded(maker.get_raw_transaction(txid)?));
-                }
-            }
-            match maker.htlc_confirmed_spend(&outpoint, &spk)? {
-                Some(mined) if swap.htlc.extract_preimage(&mined).is_some() => {}
-                Some(mined) => return Ok(Settlement::Refunded(mined)),
-                None => match maker.htlc_pending_spend(&outpoint, &spk)? {
+        }
+        match maker.htlc_confirmed_spend(&outpoint, &spk)? {
+            Some(mined) if swap.htlc.extract_preimage(&mined).is_some() => {}
+            Some(mined) => return Ok(Settlement::Refunded(mined)),
+            None => {
+                match maker.htlc_pending_spend(&outpoint, &spk)? {
                     Some(pending) if swap.htlc.extract_preimage(&pending).is_none() => {
                         log::warn!("Swap-out {swap_id}: our refund spends the HTLC, not settling");
                         return Ok(Settlement::Refunded(pending));
                     }
-                    Some(_) if !deadline_near(maker, &current)? => {
+                    Some(_) => {
                         log::info!("Swap-out {swap_id}: claim pending against our refund, settling once mined");
                         return Ok(Settlement::ClaimPending);
                     }
-                    Some(_) => log::warn!(
-                        "Swap-out {swap_id}: the held payment's deadline is near, settling on the pending claim"
-                    ),
                     None => {
                         log::warn!(
-                            "Swap-out {swap_id}: nothing spends the HTLC and a refund of ours is on record, not settling"
-                        );
+                        "Swap-out {swap_id}: nothing spends the HTLC and a refund of ours is on record, not settling"
+                    );
                         return Ok(Settlement::ClaimGone);
                     }
-                },
+                }
             }
         }
     }
@@ -2639,8 +2628,8 @@ pub static FAIL_REFUND_FAMILY_LOOKUP: std::sync::atomic::AtomicBool =
 #[cfg(feature = "integration-test")]
 pub type TestHook = std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
-/// Runs between settlement's read of the pending spend and its read of the
-/// mined one, as the chain moving on between them would. Set by tests,
+/// Runs after settlement checks our refunds and before it reads the mined
+/// spender, as the chain moving on between them would. Set by tests,
 /// cleared once used.
 #[cfg(feature = "integration-test")]
 pub static BETWEEN_SETTLEMENT_READS: TestHook = std::sync::Mutex::new(None);
@@ -3456,7 +3445,7 @@ mod tests {
             Fails,
             FindsNothing,
         }
-        // The mined read, then the pending read.
+        // The first read, then the second.
         for (mined, pending) in [
             (Read::Fails, Read::FindsNothing),
             (Read::FindsNothing, Read::Fails),
@@ -3479,9 +3468,15 @@ mod tests {
                 .unwrap();
             swap.refund_txid = Some(refund_at(&swap, value, 2.0).compute_txid());
             let reads = Arc::new(AtomicUsize::new(0));
+            let own_failed = Arc::new(AtomicBool::new(false));
             let working = Arc::new(AtomicBool::new(false));
             let (url, _) = mock_core_rpc({
-                let (reads, working, claim) = (reads.clone(), working.clone(), claim.clone());
+                let (reads, working, claim, own_failed) = (
+                    reads.clone(),
+                    working.clone(),
+                    claim.clone(),
+                    own_failed.clone(),
+                );
                 move |method, params| match method {
                     "gettxspendingprevout" if working.load(Ordering::SeqCst) => {
                         Ok(json!([{"txid": outpoint.txid, "vout": outpoint.vout,
@@ -3497,10 +3492,19 @@ mod tests {
                             Read::FindsNothing => Ok(json!([])),
                         }
                     }
-                    // Neither the claim nor the refund is mined.
-                    "getrawtransaction" if params.get(1) == Some(&json!(true)) => Err(
-                        json!({"code": -5, "message": "No such mempool or blockchain transaction"}),
-                    ),
+                    // The claim's own lookup fails, which only means "not
+                    // known mined"; the refund is not mined.
+                    "getrawtransaction" if params.get(1) == Some(&json!(true)) => {
+                        if params.get(0) == Some(&json!(claim.compute_txid().to_string()))
+                            && !own_failed.swap(true, Ordering::SeqCst)
+                        {
+                            Err(json!({"code": -1, "message": "backend failed"}))
+                        } else {
+                            Err(
+                                json!({"code": -5, "message": "No such mempool or blockchain transaction"}),
+                            )
+                        }
+                    }
                     "getrawtransaction" => Ok(json!(serialize_hex(&claim))),
                     // Unspent, so nothing is mined on it.
                     "gettxout" => Ok(json!({"bestblock": "00".repeat(32), "confirmations": 100,
