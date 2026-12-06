@@ -4254,13 +4254,16 @@ pub(crate) mod tests {
         let hold = Hold(held);
         let fee = side_read(&url, held[0], budget);
         assert!(fee.is_err() && !refused(&fee), "{:?}", fee);
-        let again = Instant::now();
-        assert!(refused(&side_read(&url, held[0], budget)));
+        // A refusal answers at once, well inside the read's budget.
+        let refused_now = |txid| {
+            let started = Instant::now();
+            refused(&side_read(&url, txid, budget)) && started.elapsed() < budget
+        };
+        assert!(refused_now(held[0]));
         let fee = side_read(&url, held[1], budget);
         assert!(fee.is_err() && !refused(&fee), "{:?}", fee);
         let third = Txid::from_byte_array([14; 32]);
-        assert!(refused(&side_read(&url, third, budget)));
-        assert!(again.elapsed() < budget + Duration::from_secs(1));
+        assert!(refused_now(third));
         drop(hold);
         // Released past their deadline, both threads end at once.
         thread::sleep(Duration::from_millis(300));

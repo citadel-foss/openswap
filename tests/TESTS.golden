@@ -105,6 +105,7 @@ openswap maker::handlers::tests::swap_id_must_be_16_hex_characters
 openswap maker::handlers::tests::taproot_refund_deadline_is_exact_at_the_boundary
 openswap maker::legacy_verification::tests::locktime_that_overflows_the_refund_step_is_rejected
 openswap maker::legacy_verification::tests::normal_locktime_is_accepted
+openswap maker::lightning_handlers::tests::a_claim_of_another_output_settles_nothing
 openswap maker::lightning_handlers::tests::a_draining_maker_refuses_new_lightning_swaps
 openswap maker::lightning_handlers::tests::a_fallback_spend_records_the_floor_it_pays
 openswap maker::lightning_handlers::tests::a_pending_spend_is_bumped_past_the_step_while_its_output_is_unspent
@@ -834,6 +835,7 @@ openswap::integration lightning::maker_restart::a_claim_a_refund_replaced_does_n
 openswap::integration lightning::maker_restart::a_claim_that_left_the_mempool_still_settles
 openswap::integration lightning::maker_restart::a_held_bump_replaces_an_older_sweep_above_the_market
 openswap::integration lightning::maker_restart::a_held_bump_replaces_an_older_sweep_that_came_back
+openswap::integration lightning::maker_restart::a_pending_claim_settles_near_the_deadline
 openswap::integration lightning::maker_restart::a_pending_claim_waits_while_a_refund_is_on_record
 openswap::integration lightning::maker_restart::a_pending_claim_waits_while_a_refund_is_on_record_on_electrum
 openswap::integration lightning::maker_restart::a_refund_is_not_sent_once_a_claim_settles_the_swap
@@ -870,6 +872,7 @@ openswap::integration lightning::maker_restart::mined_refund_never_settles_on_el
 openswap::integration lightning::maker_restart::other_mined_claim_settles
 openswap::integration lightning::maker_restart::other_mined_claim_settles_on_electrum
 openswap::integration lightning::maker_restart::refund_mined_between_reads_never_settles
+openswap::integration lightning::maker_restart::refund_mined_between_reads_never_settles_on_electrum
 openswap::integration lightning::maker_restart::restarted_watchdog_follows_payment_of_swap_in_missing_funding_height
 openswap::integration lightning::maker_restart::stale_swap_in_refusal_keeps_paid_swap
 openswap::integration lightning::maker_restart::stale_watchdog_expiry_keeps_paid_swap

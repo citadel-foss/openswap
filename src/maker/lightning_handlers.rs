@@ -1395,13 +1395,11 @@ fn watchdog_finish_sweep<M: Maker>(
     Ok(())
 }
 
-/// Once a replacement of our pending spend was sent, the replaced spend's
-/// output leaves the wallet as the hold goes, so no swap funds from it, and
-/// stays out while a listing shows it unconfirmed. That holds on a failed
-/// broadcast too: an error can hide a replacement the node took, as when
-/// its reply is lost, and a swap funded from the old output could then be
-/// left without its parent. A live output comes back once mined. An accepted replacement's output is read in with one
-/// sync.
+/// Once a replacement of our pending spend was sent, the replaced output
+/// leaves the wallet as the hold goes and stays out while listed
+/// unconfirmed, also after a failed broadcast, which can hide a replacement
+/// the node took. It comes back once mined. An accepted replacement's output
+/// is read in with one sync.
 fn settle_replaced<M: Maker>(maker: &M, swap_id: &str, hold: ReplacementHold<'_, M>, sent: bool) {
     hold.release_replaced();
     if sent {
@@ -1792,6 +1790,15 @@ enum Settlement {
     ClaimGone,
 }
 
+/// Whether the held payment's claim deadline is within the settle margin,
+/// past which waiting for a block can only lose the payment.
+fn deadline_near<M: Maker>(maker: &Arc<M>, swap: &LnMakerSwap) -> Result<bool, MakerError> {
+    Ok(match swap.claim_deadline {
+        Some(deadline) => maker.get_current_height()?.saturating_add(SETTLE_MARGIN) >= deadline,
+        None => false,
+    })
+}
+
 /// Extracts the preimage from a spend of the swap-out HTLC and settles the
 /// held Lightning payment with it, in turn with refund sends.
 fn settle_swap_out_from_spend<M: Maker>(
@@ -1834,8 +1841,16 @@ fn settle_swap_out_from_spend<M: Maker>(
     // none can take the coins back and the claim settles as seen. Once one
     // is, a pending claim proves nothing, as a server's mempool or a miner's
     // block can still hold the refund: only a mined spend that reveals the
-    // preimage settles, and every read names the transaction it reports.
+    // preimage settles, each read naming the transaction it reports, until
+    // the held payment's deadline is near and waiting can only lose it.
     if let (Some((outpoint, _)), Ok(spk)) = (swap.funding, swap.htlc.script_pubkey()) {
+        if !spend_tx
+            .input
+            .iter()
+            .any(|input| input.previous_output == outpoint)
+        {
+            return Err(MakerError::General("the claim does not spend the HTLC"));
+        }
         let refunds = current
             .refund_txid
             .iter()
@@ -1847,35 +1862,40 @@ fn settle_swap_out_from_spend<M: Maker>(
                     return Ok(Settlement::Refunded(pending));
                 }
             }
-        } else if maker.tx_confirmations(&spend_tx.compute_txid())?.is_none() {
+        // A claim's outputs are the taker's choice and can make its own
+        // lookup fail, so a failed one only means "not known mined".
+        } else if !matches!(
+            maker.tx_confirmations(&spend_tx.compute_txid()),
+            Ok(Some(_))
+        ) {
             for txid in refunds {
                 if maker.tx_confirmations(txid)?.is_some() {
                     log::warn!("Swap-out {swap_id}: our refund {txid} is mined, not settling");
                     return Ok(Settlement::Refunded(maker.get_raw_transaction(txid)?));
                 }
             }
-            match maker.htlc_pending_spend(&outpoint, &spk)? {
-                Some(pending) if swap.htlc.extract_preimage(&pending).is_none() => {
-                    log::warn!("Swap-out {swap_id}: our refund spends the HTLC, not settling");
-                    return Ok(Settlement::Refunded(pending));
-                }
-                Some(_) => {
-                    log::info!(
-                        "Swap-out {swap_id}: claim pending against our refund, settling once mined"
-                    );
-                    return Ok(Settlement::ClaimPending);
-                }
-                None => {}
-            }
             match maker.htlc_confirmed_spend(&outpoint, &spk)? {
                 Some(mined) if swap.htlc.extract_preimage(&mined).is_some() => {}
                 Some(mined) => return Ok(Settlement::Refunded(mined)),
-                None => {
-                    log::warn!(
-                        "Swap-out {swap_id}: nothing spends the HTLC and a refund of ours is on record, not settling"
-                    );
-                    return Ok(Settlement::ClaimGone);
-                }
+                None => match maker.htlc_pending_spend(&outpoint, &spk)? {
+                    Some(pending) if swap.htlc.extract_preimage(&pending).is_none() => {
+                        log::warn!("Swap-out {swap_id}: our refund spends the HTLC, not settling");
+                        return Ok(Settlement::Refunded(pending));
+                    }
+                    Some(_) if !deadline_near(maker, &current)? => {
+                        log::info!("Swap-out {swap_id}: claim pending against our refund, settling once mined");
+                        return Ok(Settlement::ClaimPending);
+                    }
+                    Some(_) => log::warn!(
+                        "Swap-out {swap_id}: the held payment's deadline is near, settling on the pending claim"
+                    ),
+                    None => {
+                        log::warn!(
+                            "Swap-out {swap_id}: nothing spends the HTLC and a refund of ours is on record, not settling"
+                        );
+                        return Ok(Settlement::ClaimGone);
+                    }
+                },
             }
         }
     }
@@ -2283,9 +2303,10 @@ fn watchdog_resolve_swap_out(
         MakerError::General("watch request failed")
     })?;
     let mut watch = HtlcWatch::from_answer(answer)?;
-    // Settling on a preimage we can see is safe even before the spend
-    // confirms: learning it early only helps us. Settling removes the record
-    // once the Lightning side is settled; the on-chain side is the taker's.
+    // With no refund of ours on record, a preimage we can see settles even
+    // before the spend confirms; once one is, settlement waits for a mined
+    // spend that reveals it. Settling removes the record once the Lightning
+    // side is settled; the on-chain side is the taker's.
     let settlement = match &watch {
         HtlcWatch::Spent(tx) if swap.htlc.extract_preimage(tx).is_some() => {
             Some(settle_swap_out_from_spend(maker, ctx, swap_id, swap, tx)?)
@@ -3010,7 +3031,8 @@ fn resend_refund(
     };
     let pending = match maker.htlc_pending_spend(&outpoint, spk) {
         Ok(Some(tx)) if is_our_refund(swap, &tx) => Some(tx),
-        // The taker's claim, pending: its preimage settles the swap now.
+        // The taker's claim, pending: our refund is on record, so it settles
+        // once mined.
         Ok(Some(tx)) if swap.htlc.extract_preimage(&tx).is_some() => {
             return settle_swap_out_from_spend(maker, ctx, swap_id, swap, &tx).map(|_| ());
         }
@@ -3371,6 +3393,48 @@ mod tests {
         }
     }
 
+    /// A claim handed to settlement must spend the swap's own HTLC output:
+    /// one spending another output paid to the same script reveals the same
+    /// preimage but settles nothing.
+    #[test]
+    fn a_claim_of_another_output_settles_nothing() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), vec![]);
+        let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        let preimage = swap.preimage.take().unwrap();
+        let (outpoint, value) = swap.funding.unwrap();
+        let other = OutPoint::new(outpoint.txid, outpoint.vout.wrapping_add(1));
+        let claim = swap
+            .htlc
+            .create_hashlock_spend(
+                other,
+                value,
+                &swap.privkey,
+                &preimage,
+                ScriptBuf::new(),
+                SPEND_FEE_RATE_FLOOR,
+            )
+            .unwrap();
+        let ln = Arc::new(crate::lightning::MockLightningBackend::new());
+        ln.create_hold_invoice(
+            swap.payment_hash,
+            crate::lightning::InvoiceParams::default(),
+        )
+        .unwrap();
+        ln.simulate_htlc_arrival(swap.payment_hash, 40_000_000);
+        while ln.poll_event().unwrap().is_some() {}
+        let ctx = LnContext {
+            ln: ln.clone(),
+            router: LnEventRouter::new(ln.clone()),
+        };
+        let id = swap.payment_hash.to_string();
+        maker.store_ln_swap(&id, swap.clone()).unwrap();
+        assert!(settle_swap_out_from_spend(&maker, &ctx, &id, &swap, &claim).is_err());
+        assert!(ln.poll_event().unwrap().is_none());
+        assert!(maker.get_ln_swap(&id).unwrap().is_some());
+        maker.watch_service.shutdown();
+    }
+
     /// With a refund of ours on record, settlement decides from what spends
     /// the HTLC. A read that fails decides nothing: the held payment stays
     /// held, the swap stays open, and the error goes back to the watchdog,
@@ -3392,11 +3456,10 @@ mod tests {
             Fails,
             FindsNothing,
         }
-        // The pending read, then the mined read.
-        for (pending, mined) in [
-            (Read::Fails, Read::Fails),
-            (Read::FindsNothing, Read::Fails),
+        // The mined read, then the pending read.
+        for (mined, pending) in [
             (Read::Fails, Read::FindsNothing),
+            (Read::FindsNothing, Read::Fails),
         ] {
             let dir = bitcoind::tempfile::tempdir().unwrap();
             let mut maker = compat_test_maker(dir.path(), vec![]);
@@ -3426,8 +3489,8 @@ mod tests {
                     }
                     "gettxspendingprevout" => {
                         let read = match reads.fetch_add(1, Ordering::SeqCst) {
-                            0 => pending,
-                            _ => mined,
+                            0 => mined,
+                            _ => pending,
                         };
                         match read {
                             Read::Fails => Err(json!({"code": -1, "message": "backend failed"})),
@@ -3448,12 +3511,17 @@ mod tests {
                 }
             });
             let inner = Arc::get_mut(&mut maker).unwrap();
+            let config = CoreRpcConfig {
+                url,
+                ..Default::default()
+            };
             inner.wallet.write().unwrap().blockchain = crate::wallet::AnyBlockchain::CoreRPC(
-                crate::wallet::CoreRPC::new(&CoreRpcConfig {
-                    url,
-                    ..Default::default()
-                })
-                .unwrap(),
+                crate::wallet::CoreRPC::new(&config).unwrap(),
+            );
+            // The mined read runs on a connection of its own.
+            inner.backend = crate::wallet::blockchain::BackendConnector::new(
+                crate::wallet::blockchain::BackendConfig::CoreRpc(config),
+                Arc::new(AtomicBool::new(false)),
             );
             let ln = Arc::new(MockLightningBackend::new());
             ln.create_hold_invoice(swap.payment_hash, InvoiceParams::default())
@@ -3471,21 +3539,29 @@ mod tests {
             assert!(
                 result.is_err(),
                 "{:?} then {:?}: a failed read must come back as an error, got {:?}",
-                pending,
                 mined,
+                pending,
                 result
+            );
+            let expected = if matches!(mined, Read::Fails) { 1 } else { 2 };
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                expected,
+                "{:?} then {:?}: the reads made",
+                mined,
+                pending
             );
             assert!(
                 ln.poll_event().unwrap().is_none(),
                 "{:?} then {:?}: the held payment was settled",
-                pending,
-                mined
+                mined,
+                pending
             );
             assert!(
                 maker.get_ln_swap(&id).unwrap().is_some(),
                 "{:?} then {:?}: the swap was closed",
-                pending,
-                mined
+                mined,
+                pending
             );
 
             // The next pass reads the pending claim and waits for it to be
