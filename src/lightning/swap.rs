@@ -476,19 +476,9 @@ impl SwapHtlc {
         })
     }
 
-    /// Builds the unsigned single-input single-output spend skeleton with a
-    /// fixed fee derived from [`SPEND_TX_VSIZE`] and [`SPEND_FEE_RATE`].
-    fn build_spend(
-        &self,
-        outpoint: OutPoint,
-        input_value: Amount,
-        sequence: Sequence,
-        destination: ScriptBuf,
-    ) -> Result<Transaction, SwapError> {
-        self.build_spend_at(outpoint, input_value, sequence, destination, SPEND_FEE_RATE)
-    }
-
-    /// [`Self::build_spend`] paying `feerate` sat/vB of [`SPEND_TX_VSIZE`].
+    /// Builds the unsigned single-input single-output spend skeleton, paying
+    /// `feerate` sat/vB of [`SPEND_TX_VSIZE`] (callers without a reason to
+    /// price it otherwise pass [`SPEND_FEE_RATE`]).
     fn build_spend_at(
         &self,
         outpoint: OutPoint,

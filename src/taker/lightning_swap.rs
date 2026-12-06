@@ -1620,6 +1620,7 @@ impl Taker {
 
         // The record stays until the claim confirms; see `LnPendingSwap::claim`.
         let (latest_claim, _) = self.await_swap_out_claim(&swap_id)?;
+        self.run_ln_recovery("after a swap-out claim");
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
         Ok(LnSwapReport {
             swap_id,
@@ -1906,6 +1907,7 @@ impl Taker {
             self.remove_pending_swap(&in_key)?;
         }
         let claim_txid = latest_claim.unwrap_or(claim_txid);
+        self.run_ln_recovery("after a swap-out claim");
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
 
         Ok(LnRoutedSwapReport {
@@ -1919,6 +1921,35 @@ impl Taker {
             funding_outpoint: outpoint1,
             claim_txid,
         })
+    }
+
+    /// Runs [`Self::recover_lightning_swaps`] if the wallet holds any
+    /// Lightning record, logging what it did. Never fails: a recovery error
+    /// leaves every record in place for the next run or `ln-recover`.
+    ///
+    /// Runs at startup and after each swap-out claim, so a claim left
+    /// unconfirmed, or a refund that has matured, is acted on without the
+    /// user having to ask.
+    pub(crate) fn run_ln_recovery(&self, when: &str) {
+        match self.read_wallet() {
+            Ok(wallet) if wallet.store.ln_pending_swaps.is_empty() => return,
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("Lightning recovery ({when}): wallet unavailable: {e:?}");
+                return;
+            }
+        }
+        match self.recover_lightning_swaps() {
+            Ok(outcomes) => {
+                for outcome in outcomes {
+                    log::info!("Lightning recovery ({when}): {outcome}");
+                }
+            }
+            Err(e) => log::error!(
+                "Lightning recovery ({when}) failed: {e:?}; its records are kept, run \
+                 `ln-recover` to retry"
+            ),
+        }
     }
 
     /// Lists the Lightning swaps this taker still has records for, without
@@ -1954,7 +1985,7 @@ impl Taker {
     /// human-readable line per record describing what happened.
     ///
     /// A swap-out claim already broadcast is rebroadcast, and replaced at a
-    /// higher fee once it has stayed unconfirmed [`CLAIM_BUMP_INTERVAL`]
+    /// higher fee once it has stayed unconfirmed `CLAIM_BUMP_INTERVAL` (3)
     /// blocks. Every record stays until a spend of its HTLC confirms.
     pub fn recover_lightning_swaps(&self) -> Result<Vec<String>, TakerError> {
         let records: Vec<(String, LnPendingSwap)> = self

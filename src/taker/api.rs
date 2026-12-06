@@ -832,6 +832,11 @@ impl Taker {
             log::error!("Startup: could not release orphan funding claims: {:?}", e);
         }
         taker.init_recover_wallet();
+        // Lightning records are resolved by nothing else: a claim left
+        // unconfirmed, or a refund that matured while we were down, would
+        // wait for a manual `ln-recover`.
+        #[cfg(feature = "lightning-core")]
+        taker.run_ln_recovery("startup");
         Ok(taker)
     }
 
