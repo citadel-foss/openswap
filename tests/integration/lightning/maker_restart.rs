@@ -1707,6 +1707,11 @@ fn close_on_final_refund(
     if depth < REFUND_FINALITY_DEPTH {
         generate_blocks(bitcoind, REFUND_FINALITY_DEPTH - depth);
     }
+    assert!(
+        confirmations(bitcoind, refund) as u64 >= REFUND_FINALITY_DEPTH,
+        "refund {} is not final",
+        refund
+    );
     framework.wait_for_electrs_tip();
     wait_until!(
         Duration::from_secs(60),
@@ -1912,8 +1917,8 @@ fn run_other_mined_claim_settles(world: &mut World, ln: Arc<MockLightningBackend
 
 /// A refund of ours is on record and the taker's claim is pending. A
 /// pending claim proves nothing while our refund can still be mined, so
-/// nothing settles and no refund goes out; once the claim is mined, it
-/// settles the held payment.
+/// nothing settles and no refund goes out, even with the held payment's
+/// deadline two blocks away; once the claim is mined, it settles.
 #[world_test(
     bind = [ln = maker_node()],
     maker_behaviors = [Normal],
@@ -1937,6 +1942,9 @@ fn run_a_pending_claim_waits_while_a_refund_is_on_record(
     let swap_id = preimage.payment_hash().to_string();
     let (swap, funding, value) = swap_out_past_csv(&framework, &maker, &ln, &preimage);
     record_refund(&maker, &swap_id, node_script(bitcoind), 10.0);
+    let mut near = maker.get_ln_swap(&swap_id).unwrap().unwrap();
+    near.claim_deadline = Some(maker.get_current_height().unwrap() + 2);
+    maker.store_ln_swap(&swap_id, near).unwrap();
     let claim = taker_claim(&swap, funding, value, &preimage, node_script(bitcoind), 5.0);
     let claim_txid = bitcoind.client.send_raw_transaction(&claim).unwrap();
     let spk = swap.htlc.script_pubkey().unwrap();

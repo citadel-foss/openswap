@@ -883,6 +883,7 @@ pub trait Maker: Send + Sync {
     /// Whether `txid` is mined, from a lookup of the txid alone. Only Core's
     /// txindex answers that; elsewhere, and on any failure, `false`, since
     /// reading the scripts a transaction pays would read ones its author chose.
+    /// Settlement uses it to skip the spender read once Core names the claim.
     #[cfg(feature = "lightning")]
     fn mined_by_txid(&self, _txid: &bitcoin::Txid) -> bool {
         false
