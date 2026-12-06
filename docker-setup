@@ -611,11 +611,113 @@ start_stack() {
     start_makerd
 }
 
+# Let makerd finish its swaps (an hour at most), with five more minutes for
+# shutdown. Docker may restart it on exit, so stop the container on return.
+drain_makerd() {
+    local name="openswap-makerd" limit=3900 timeout_cmd="" format='{{.State.Running}}|{{.State.StartedAt}}'
+    local started rpc_port state containers attempt fails=0 start elapsed remaining inspect_wait next_report=60
+    local -a docker_probe=(docker)
+    if command -v timeout >/dev/null; then
+        timeout_cmd=timeout
+    elif command -v gtimeout >/dev/null; then
+        timeout_cmd=gtimeout
+    fi
+    if [ -n "$timeout_cmd" ]; then
+        docker_probe=("$timeout_cmd" -s KILL 5 docker)
+    fi
+
+    # A failed inspect can be a transient daemon error. Confirm absence with
+    # a successful listing, or retry the snapshot before stopping immediately.
+    for ((attempt = 1; attempt <= 5; attempt++)); do
+        if state=$("${docker_probe[@]}" container inspect -f "$format" "$name" 2>/dev/null); then
+            [ "${state%%|*}" = "true" ] || return 0
+            started=${state#*|}
+            break
+        fi
+        if containers=$("${docker_probe[@]}" container ls -aq --filter "name=^/$name$" 2>/dev/null) &&
+            [ -z "$containers" ]; then
+            return 0
+        fi
+        if [ "$attempt" -eq 5 ]; then
+            print_warning "Cannot read makerd's state from Docker. Stopping it at once."
+            return 0
+        fi
+        sleep 1
+    done
+
+    if [ -z "$timeout_cmd" ]; then
+        print_error "Graceful stop needs timeout (gtimeout on macOS). Install GNU coreutils or use --now."
+        return 1
+    fi
+    print_info "Asking makerd to finish its swaps. Waiting up to 65 minutes including shutdown..."
+    print_info "Press Ctrl+C to stop waiting. makerd keeps draining on its own."
+    # makerd saves the RPC port it really bound in its config file. The saved
+    # settings can differ from it (a busy port, or `configure` after the start).
+    if rpc_port=$("${docker_probe[@]}" exec "$name" sed -n 's/^rpc_port *= *\([0-9]*\).*/\1/p' \
+        /home/openswap/.openswap/maker/config.toml 2>/dev/null); then
+        rpc_port=${rpc_port##*$'\n'}
+    else
+        rpc_port=""
+    fi
+    # Allow the maker CLI's 20-second write and read budgets plus Docker startup.
+    if ! "$timeout_cmd" -s KILL 45 docker exec "$name" maker-cli \
+        -p "127.0.0.1:${rpc_port:-$DEFAULT_MAKERD_RPC_PORT}" stop; then
+        print_warning "makerd did not accept a graceful stop. Stopping it at once."
+        return 0
+    fi
+    start=$SECONDS
+    while (( (remaining = limit - (SECONDS - start)) > 0 )); do
+        inspect_wait=$((remaining < 5 ? remaining : 5))
+        # A failed or timed-out inspect says nothing about whether makerd exited.
+        if state=$("$timeout_cmd" -s KILL "$inspect_wait" docker container inspect \
+            -f "$format" "$name" 2>/dev/null); then
+            fails=0
+            # A new StartedAt means Docker already restarted makerd after it exited.
+            if [ "${state%%|*}" != "true" ] || [ "${state#*|}" != "$started" ]; then
+                print_info "makerd has exited."
+                return 0
+            fi
+        else
+            fails=$((fails + 1))
+            if [ "$fails" -ge 5 ]; then
+                print_warning "Cannot read makerd's state from Docker. Stopping it at once."
+                return 0
+            fi
+        fi
+        elapsed=$((SECONDS - start))
+        remaining=$((limit - elapsed))
+        if (( remaining <= 0 )); then
+            break
+        fi
+        if (( elapsed >= next_report )); then
+            print_info "Still waiting for makerd ($((elapsed / 60)) min)..."
+            next_report=$(( (elapsed / 60 + 1) * 60 ))
+        fi
+        sleep "$((remaining < 5 ? remaining : 5))"
+    done
+    print_warning "makerd is still running after 65 minutes. Stopping it at once."
+}
+
+# The --now flag of stop, restart, show-seed and attach-seed: skip the drain.
+want_drain() {
+    case "${1:-}" in
+        "") return 0 ;;
+        --now) return 1 ;;
+        *)
+            print_error "Unknown option: $1 (only --now is accepted)"
+            exit 1
+            ;;
+    esac
+}
+
 stop_stack() {
+    local drain=1
+    want_drain "${1:-}" || drain=0
     print_info "Stopping OpenSwap stack..."
     cd "$SCRIPT_DIR"
     setup_env
-    
+
+    [ "$drain" -eq 0 ] || drain_makerd
     docker compose down
     
     print_success "OpenSwap stack stopped"
@@ -738,7 +840,8 @@ start_makerd() {
 # Run show-seed or attach-seed on the maker wallet. The running maker holds the
 # wallet, so stop it first and start it again after; Docker keeps no log of the run.
 run_seed_command() {
-    local cmd="$1"
+    local cmd="$1" drain=1
+    want_drain "${2:-}" || drain=0
     cd "$SCRIPT_DIR"
     setup_env
     if [[ ! -t 0 || ! -t 1 ]]; then
@@ -751,14 +854,20 @@ run_seed_command() {
     [[ "$COMPOSE_PROFILES" != *"internal-tor"* ]] || service="makerd-internal"
 
     # Start the maker again even if the operator interrupts us.
-    seed_restart_service="" seed_pid="" seed_container="openswap-seed-$$"
+    seed_restart_service="" seed_drain_pending="" seed_pid="" seed_container="openswap-seed-$$"
     trap 'seed_interrupted 130' INT
     trap 'seed_interrupted 143' TERM
     trap 'seed_interrupted 129' HUP
     trap 'restart_after_seed || true' EXIT
     if [ -n "$(docker compose ps -q --status running "$service")" ]; then
-        seed_restart_service="$service"
         print_info "Stopping makerd so $cmd can save the wallet..."
+        if [ "$drain" -eq 1 ]; then
+            seed_drain_pending=1
+            drain_makerd
+            seed_drain_pending=""
+        fi
+        # Until now Docker owns the restart of a maker that is still draining.
+        seed_restart_service="$service"
         docker compose stop "$service"
     fi
 
@@ -790,6 +899,9 @@ seed_interrupted() {
         docker rm -f "$seed_container" >/dev/null 2>&1 || true
     fi
     [ "$status" -ne 0 ] || status="$1"
+    if [ -n "$seed_drain_pending" ]; then
+        print_info "Seed command cancelled. If makerd is draining, Docker will restart it when it exits."
+    fi
     restart_after_seed || true
     exit "$status"
 }
@@ -844,15 +956,16 @@ show_help() {
     echo "  start [options]  Start the full OpenSwap stack"
     echo "                   Options:"
     echo "                     -d, --default   Use default configuration without prompting"
-    echo "  stop             Stop the OpenSwap stack"
-    echo "  restart          Restart the OpenSwap stack"
+    echo "  stop [--now]     Stop the OpenSwap stack. makerd first finishes the swaps"
+    echo "                   in progress (up to 65 minutes including shutdown). --now stops it at once"
+    echo "  restart [--now]  Restart the OpenSwap stack, the same way"
     echo "  logs [service]   Show logs (optionally for specific service)"
     echo "                   Services: bitcoind, tor, makerd-internal (bundled Tor), makerd (your own Tor)"
     echo "  status           Show status of running services"
     echo "  shell            Open shell in a new container"
-    echo "  show-seed        Show the maker seed phrase and confirm your backup"
+    echo "  show-seed [--now]  Show the maker seed phrase and confirm your backup"
     echo "                   (stops makerd while it runs, then starts it again)"
-    echo "  attach-seed      Add the original seed phrase to a maker wallet that has none"
+    echo "  attach-seed [--now]  Add the original seed phrase to a maker wallet that has none"
     echo ""
     echo "Individual application commands:"
     echo "  makerd [args]   Run makerd with arguments"
@@ -885,10 +998,10 @@ case "${1:-}" in
         start_stack "${@:2}"
     ;;
     "stop")
-        stop_stack
+        stop_stack "${2:-}"
     ;;
     "restart")
-        stop_stack
+        stop_stack "${2:-}"
         sleep 2
         start_stack
     ;;
@@ -906,7 +1019,7 @@ case "${1:-}" in
     ;;
     "show-seed"|"attach-seed")
         check_docker
-        run_seed_command "$1"
+        run_seed_command "$1" "${2:-}"
     ;;
     "makerd"|"maker-cli"|"taker"|"bitcoin-cli")
         run_command "$@"
