@@ -25,14 +25,26 @@ you back on-chain.
 
 ## Building with Lightning enabled
 
-Lightning lives behind the `lightning` cargo feature:
+Lightning comes in two cargo features:
+
+| Feature | What it adds | Who needs it |
+|---|---|---|
+| `lightning` | Everything below, plus the `ldk-server` node client | Makers, and takers doing `ln-swap-in` / `ln-swap-out` |
+| `lightning-core` | `ln-swap-routed`, `ln-swaps`, `ln-recover`; no node client, no async runtime | Takers who only want routed swaps |
 
 ```bash
+# maker, or a taker with its own Lightning node
 $ cargo build --release --features lightning
+# a taker that never touches Lightning itself
+$ cargo build --release --features lightning-core
 ```
 
-This applies to both `taker` and `makerd`. Without the feature the three
-`ln-swap-*` subcommands do not exist.
+`lightning` includes `lightning-core`. Without either, the `ln-*`
+subcommands do not exist. A `lightning-core` taker ignores `ldk_server_url`
+(it logs a warning if one is set), and `ln-swap-in` / `ln-swap-out` do not
+exist in it. `makerd` needs the full `lightning` feature to serve any
+Lightning swap: a maker built with only `lightning-core` advertises no
+Lightning offer.
 
 ## The Lightning backend (`ldk-server`)
 
@@ -220,17 +232,57 @@ restored into the live swap map on startup so it can still sweep or refund.
 
 ## Upgrading and downgrading
 
-Lightning swap state lives in your wallet file. A build without the `lightning` feature refuses a wallet that holds Lightning swaps and names the missing feature. Build with `--features lightning` to open it. The upgrade steps for the wallet itself are in the [maker doc](makerd.md#upgrading-and-downgrading) and the [taker doc](taker.md#upgrading-and-downgrading).
+Lightning swap state lives in your wallet file. A build without Lightning refuses a wallet that holds Lightning swaps and names the missing feature. Build with `--features lightning-core` (or `lightning`) to open it. The upgrade steps for the wallet itself are in the [maker doc](makerd.md#upgrading-and-downgrading) and the [taker doc](taker.md#upgrading-and-downgrading).
 
 ## Current limitations
 
-- Makers do not accept new swap-outs for now, so `ln-swap-out` and
-  `ln-swap-routed` (whose second hop is a swap-out) are refused before you pay
-  or fund anything. A maker cannot yet make sure the held Lightning payment
-  stays collectible if its on-chain funding confirms late, which could cost it
-  the swap amount ([#1239](https://github.com/citadel-foss/openswap/issues/1239)).
-  Swap-outs already in progress still complete or refund as before. Swap-in is
-  unaffected.
+- By default, every swap direction is exercised only against
+  `MockLightningBackend`. The mock shares a ledger between its nodes and
+  emits real signed bolt11, so the protocol and verification code run for
+  real, but it never routes a payment. The `live_ldk` integration tests
+  drive `LdkServerBackend` against real `ldk-server` sidecars (a routed swap
+  and the `maker-cli` Lightning commands), but only when `LDK_SERVER_EXEC`
+  names a sidecar built from the patched branch; unset, they skip, and CI
+  does not build one yet:
+
+  ```bash
+  LDK_SERVER_EXEC=/path/to/ldk-server \
+    cargo nextest run --all-features --test integration -E 'test(live_ldk)'
+  ```
+
+  The construction that could cost a maker the swap amount on late funding
+  ([#1239](https://github.com/citadel-foss/openswap/issues/1239)) is fixed,
+  and makers admit swap-outs again: a swap-out HTLC's claim branch now
+  requires a maker authorization secret alongside the preimage, and the maker
+  releases it only once the funding is confirmed on the active chain and the
+  held payment will still be settleable after the latest claim the secret
+  allows. The claim branch never expires, so that is when the maker's refund
+  becomes final: the hold invoice's delta therefore scales with the swap's
+  locktime (about `locktime + 87` blocks), and swap-out locktimes above 774
+  are refused so the hold still fits a default route budget. That delta
+  assumes the maker's refund confirms within 12 blocks of its branch opening
+  (`CLAIM_CONF_BUDGET`) and then reaches 6 confirmations before the held
+  payment must settle. The maker enforces this by fee-bumping its refund: the
+  refund signals BIP125 replaceability, and each block it misses unconfirmed
+  the maker replaces it at a higher feerate (at least the replacement
+  increment, and the backend's urgent estimate where it has one), escalating
+  to its cap, half the HTLC value and never a dust output, by the end of
+  those 12 blocks. Every replaced refund stays on record, so whichever one
+  confirms closes the swap. The remaining risk is a fee spike beyond that
+  cap, or miners otherwise holding the refund out for the whole budget: the
+  held payment's deadline can then pass while the taker can still claim
+  on-chain, costing the maker the swap amount.
+  `swap_out_claim_without_authorization_is_rejected`
+  executes the script on-chain, so bitcoind, not a unit test, is what rejects
+  an unauthorized claim.
+- Swap-out needs a maker whose `ldk-server` can set a hold invoice's
+  `min_final_cltv_expiry_delta`. A maker settles only after reading the
+  preimage from the taker's on-chain claim, which cannot happen until the
+  funding confirms; a stock sidecar's few-block hold window is far too narrow,
+  and the maker refuses the swap rather than risk it. Upstream `ldk-node` has
+  the capability (PR #1137) but `ldk-server` does not expose it yet, so a
+  maker offering swap-out runs a patched sidecar. Swap-in and the taker side
+  are unaffected: a taker only pays the invoice.
 - Requires an external `ldk-server` sidecar; there is no embedded node.
 - The `ldk-server` dependency is pinned to a specific upstream commit, so build
   it from the matching revision.

@@ -17,7 +17,11 @@ pub struct Feature {
     pub name: &'static str,
     /// Protocol flows this feature applies to. Nothing else in the code says which.
     pub flows: &'static [&'static str],
-    /// Served only by builds with the `lightning` cargo feature.
+    /// A Lightning flow: known only to builds with the `lightning-core` cargo
+    /// feature (which `lightning` includes). Knowing a flow lets a taker pin
+    /// it and open records of it; a maker also needs the full `lightning`
+    /// feature, and a working node, to serve one, and only advertises a
+    /// Lightning offer when it can.
     pub lightning: bool,
 }
 
@@ -46,11 +50,29 @@ pub const KNOWN: &[Feature] = &[
     },
 ];
 
+/// Required by a stored swap-out record that holds an authorization secret.
+///
+/// Older builds read such a record but ignore the secret and the fields
+/// beside it, then drop them on their next save: the maker loses the only
+/// copy of the secret its funded script commits to, the taker its claim. A
+/// name they do not know makes them refuse the wallet instead.
+pub const LN_SWAP_OUT_AUTH: &str = "ln-swap-out-auth";
+
+/// Names only stored records require. They mark a record layout an older
+/// build would misread, never a protocol flow, so they stay out of [`KNOWN`]
+/// and its pin negotiation; the same append-only rules apply.
+pub const RECORD_ONLY: &[Feature] = &[Feature {
+    name: LN_SWAP_OUT_AUTH,
+    flows: &[],
+    lightning: true,
+}];
+
 /// Names this build can serve.
 pub fn supported() -> Vec<&'static str> {
     KNOWN
         .iter()
-        .filter(|f| cfg!(feature = "lightning") || !f.lightning)
+        .chain(RECORD_ONLY)
+        .filter(|f| cfg!(feature = "lightning-core") || !f.lightning)
         .map(|f| f.name)
         .chain(crate::security::FORMAT_NAMES.iter().copied())
         .collect()
@@ -235,7 +257,7 @@ mod tests {
             assert_eq!(entries[0].lightning, lightning, "{name}");
             assert_eq!(
                 supported().contains(&name),
-                !lightning || cfg!(feature = "lightning")
+                !lightning || cfg!(feature = "lightning-core")
             );
         }
         for (i, feature) in KNOWN.iter().enumerate() {
@@ -305,7 +327,7 @@ mod tests {
         assert!(!is_valid_name("") && !is_valid_name("Taproot") && !is_valid_name("a b"));
         assert_eq!(
             supported().contains(&"ln-swap-in"),
-            cfg!(feature = "lightning")
+            cfg!(feature = "lightning-core")
         );
         assert!(supported().contains(&"taproot"));
     }

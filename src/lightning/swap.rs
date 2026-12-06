@@ -45,7 +45,11 @@ use bitcoin::{
 };
 
 use crate::{
-    protocol::{contract::create_contract_redeemscript, error::ProtocolError, Hash160},
+    protocol::{
+        contract::{create_contract_redeemscript, create_ln_swapout_redeemscript},
+        error::ProtocolError,
+        Hash160,
+    },
     utill::{fee_at_rate_sats, generate_keypair, redeemscript_to_scriptpubkey},
 };
 
@@ -56,12 +60,16 @@ use super::{
 };
 
 /// Virtual size (vB) assumed for HTLC spend transactions when computing the
-/// fixed fee. POC simplification: no feerate estimation.
-const SPEND_TX_VSIZE: u64 = 150;
+/// fee. An upper bound on the real spends, so a fee priced from it never pays
+/// less than the feerate it names.
+pub const SPEND_TX_VSIZE: u64 = 150;
 
-/// Feerate (sat/vB) HTLC spends are built at. Fixed for the same reason as
-/// [`SPEND_TX_VSIZE`]; a production path would estimate it.
-const SPEND_FEE_RATE: f64 = 2.0;
+/// Feerate (sat/vB) HTLC spends are built at unless the caller names one.
+/// The swap-out maker's refund and the taker's swap-out claim are priced
+/// otherwise when they linger, and replaced at a higher rate (see
+/// [`SwapHtlc::create_timelock_spend_at`] and
+/// [`SwapHtlc::create_authorized_hashlock_spend_at`]).
+pub const SPEND_FEE_RATE: f64 = 2.0;
 
 /// Blocks kept between the latest a Lightning payment may resolve and the
 /// moment the counterparty's refund matures. The payer only learns the
@@ -204,6 +212,41 @@ impl SwapHtlc {
         }
     }
 
+    /// Builds the HTLC for a Lightning **swap-out**, whose claim branch
+    /// additionally requires the maker's authorization secret.
+    ///
+    /// `auth_hashvalue` is `hash160(S)` for a secret `S` the maker keeps
+    /// until funding has confirmed and the held Lightning payment can still
+    /// be collected. See `create_ln_swapout_redeemscript` for why the claim
+    /// cannot be gated on the preimage alone: script can delay a branch but
+    /// never expire one, so a claim needing only `P` stays spendable after
+    /// the maker's hold has failed back.
+    ///
+    /// Claim with [`create_authorized_hashlock_spend`]; the refund path is
+    /// unchanged from [`Self::new`].
+    ///
+    /// [`create_authorized_hashlock_spend`]: Self::create_authorized_hashlock_spend
+    pub fn new_swap_out(
+        hashlock_pubkey: &PublicKey,
+        timelock_pubkey: &PublicKey,
+        payment_hash: &sha256::Hash,
+        auth_hashvalue: &Hash160,
+        locktime: u16,
+    ) -> Self {
+        let hashvalue = hashvalue_from_payment_hash(payment_hash);
+        let redeemscript = create_ln_swapout_redeemscript(
+            hashlock_pubkey,
+            timelock_pubkey,
+            &hashvalue,
+            auth_hashvalue,
+            &locktime,
+        );
+        Self {
+            redeemscript,
+            locktime,
+        }
+    }
+
     /// Rebuilds an HTLC from a stored witness script and locktime, for
     /// recovery flows that persist the script rather than its parameters.
     /// The caller is responsible for `redeemscript` actually being a swap
@@ -270,11 +313,88 @@ impl SwapHtlc {
         preimage: &Preimage,
         destination: ScriptBuf,
     ) -> Result<Transaction, SwapError> {
-        let mut tx = self.build_spend(outpoint, input_value, Sequence::ZERO, destination)?;
+        self.create_hashlock_spend_at(
+            outpoint,
+            input_value,
+            hashlock_privkey,
+            preimage,
+            destination,
+            SPEND_FEE_RATE,
+        )
+    }
+
+    /// [`Self::create_hashlock_spend`] at `fee_rate` sat/vB; replaceable
+    /// for the same reason as [`Self::create_authorized_hashlock_spend_at`].
+    pub fn create_hashlock_spend_at(
+        &self,
+        outpoint: OutPoint,
+        input_value: Amount,
+        hashlock_privkey: &SecretKey,
+        preimage: &Preimage,
+        destination: ScriptBuf,
+        fee_rate: f64,
+    ) -> Result<Transaction, SwapError> {
+        let mut tx =
+            self.build_spend_at(outpoint, input_value, Sequence::ZERO, destination, fee_rate)?;
         let sig = self.sign_input(&tx, input_value, hashlock_privkey)?;
         let witness = &mut tx.input[0].witness;
         witness.push(sig.to_vec());
         witness.push(preimage.0);
+        witness.push(self.redeemscript.to_bytes());
+        Ok(tx)
+    }
+
+    /// Builds and signs the claim spend for a swap-out HTLC built by
+    /// [`Self::new_swap_out`].
+    ///
+    /// Witness: `[sig, preimage, auth_secret, redeemscript]`, input sequence
+    /// `Sequence::ZERO`. The extra element is the maker's authorization
+    /// secret; without it the claim branch cannot be satisfied, which is what
+    /// stops a late-confirming funding output from staying claimable after
+    /// the maker's held Lightning payment has failed back.
+    pub fn create_authorized_hashlock_spend(
+        &self,
+        outpoint: OutPoint,
+        input_value: Amount,
+        hashlock_privkey: &SecretKey,
+        preimage: &Preimage,
+        auth_secret: &[u8; 32],
+        destination: ScriptBuf,
+    ) -> Result<Transaction, SwapError> {
+        self.create_authorized_hashlock_spend_at(
+            outpoint,
+            input_value,
+            hashlock_privkey,
+            preimage,
+            auth_secret,
+            destination,
+            SPEND_FEE_RATE,
+        )
+    }
+
+    /// [`Self::create_authorized_hashlock_spend`] at `fee_rate` sat/vB.
+    ///
+    /// The claim branch is the taker's alone to sign, so a claim that
+    /// lingers unconfirmed can be replaced by one paying more: its input
+    /// sequence ([`Sequence::ZERO`]) signals replaceability under BIP 125.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_authorized_hashlock_spend_at(
+        &self,
+        outpoint: OutPoint,
+        input_value: Amount,
+        hashlock_privkey: &SecretKey,
+        preimage: &Preimage,
+        auth_secret: &[u8; 32],
+        destination: ScriptBuf,
+        fee_rate: f64,
+    ) -> Result<Transaction, SwapError> {
+        let mut tx =
+            self.build_spend_at(outpoint, input_value, Sequence::ZERO, destination, fee_rate)?;
+        let sig = self.sign_input(&tx, input_value, hashlock_privkey)?;
+        let witness = &mut tx.input[0].witness;
+        witness.push(sig.to_vec());
+        witness.push(preimage.0);
+        witness.push(*auth_secret);
         witness.push(self.redeemscript.to_bytes());
         Ok(tx)
     }
@@ -292,11 +412,36 @@ impl SwapHtlc {
         timelock_privkey: &SecretKey,
         destination: ScriptBuf,
     ) -> Result<Transaction, SwapError> {
-        let mut tx = self.build_spend(
+        self.create_timelock_spend_at(
+            outpoint,
+            input_value,
+            timelock_privkey,
+            destination,
+            SPEND_FEE_RATE,
+        )
+    }
+
+    /// [`Self::create_timelock_spend`] paying `feerate` sat/vB of
+    /// [`SPEND_TX_VSIZE`] instead of [`SPEND_FEE_RATE`].
+    ///
+    /// The CSV sequence is below `0xfffffffe`, so every timelock spend
+    /// signals BIP125 replaceability, and a rebuild at a higher feerate can
+    /// replace one that is stuck. The same inputs always give the same
+    /// transaction: the signature is deterministic.
+    pub fn create_timelock_spend_at(
+        &self,
+        outpoint: OutPoint,
+        input_value: Amount,
+        timelock_privkey: &SecretKey,
+        destination: ScriptBuf,
+        feerate: f64,
+    ) -> Result<Transaction, SwapError> {
+        let mut tx = self.build_spend_at(
             outpoint,
             input_value,
             Sequence::from_height(self.locktime),
             destination,
+            feerate,
         )?;
         let sig = self.sign_input(&tx, input_value, timelock_privkey)?;
         let witness = &mut tx.input[0].witness;
@@ -314,31 +459,37 @@ impl SwapHtlc {
     pub fn extract_preimage(&self, spend_tx: &Transaction) -> Option<Preimage> {
         spend_tx.input.iter().find_map(|input| {
             let witness: Vec<_> = input.witness.iter().collect();
-            match witness.as_slice() {
-                [_sig, preimage, redeemscript]
+            // Swap-in claims carry `[sig, P, rs]`; swap-out claims add the
+            // maker's authorization secret, `[sig, P, S, rs]`. The maker
+            // learns `P` from either, and recovery can meet both.
+            let preimage = match witness.as_slice() {
+                [_sig, preimage, redeemscript] | [_sig, preimage, _, redeemscript]
                     if *redeemscript == self.redeemscript.as_bytes() && preimage.len() == 32 =>
                 {
-                    let mut bytes = [0u8; 32];
-                    bytes.copy_from_slice(preimage);
-                    Some(Preimage(bytes))
+                    preimage
                 }
-                _ => None,
-            }
+                _ => return None,
+            };
+            let mut bytes = [0u8; 32];
+            bytes.copy_from_slice(preimage);
+            Some(Preimage(bytes))
         })
     }
 
-    /// Builds the unsigned single-input single-output spend skeleton with a
-    /// fixed fee derived from [`SPEND_TX_VSIZE`] and [`SPEND_FEE_RATE`].
-    fn build_spend(
+    /// Builds the unsigned single-input single-output spend skeleton, paying
+    /// `feerate` sat/vB of [`SPEND_TX_VSIZE`] (callers without a reason to
+    /// price it otherwise pass [`SPEND_FEE_RATE`]).
+    fn build_spend_at(
         &self,
         outpoint: OutPoint,
         input_value: Amount,
         sequence: Sequence,
         destination: ScriptBuf,
+        feerate: f64,
     ) -> Result<Transaction, SwapError> {
         let fee = Amount::from_sat(
-            fee_at_rate_sats(SPEND_TX_VSIZE, SPEND_FEE_RATE)
-                .ok_or_else(|| SwapError::Validation("spend fee overflow".to_string()))?,
+            fee_at_rate_sats(SPEND_TX_VSIZE, feerate)
+                .ok_or_else(|| SwapError::Validation(format!("unusable feerate {feerate}")))?,
         );
         let output_value = input_value.checked_sub(fee).ok_or_else(|| {
             SwapError::Validation(format!("fee {fee} exceeds input value {input_value}"))
@@ -434,6 +585,9 @@ impl SwapInTaker {
         let invoice = self.ln.create_hold_invoice(
             self.payment_hash,
             InvoiceParams {
+                // Swap-in: we generated `P`, so nothing delays our claim and
+                // the backend default window is enough.
+                min_final_cltv_expiry_delta: None,
                 amount_msat: Some(self.params.amount.to_sat() * 1000),
                 description: "swap-in".to_string(),
                 expiry_secs: 3600,
@@ -686,6 +840,117 @@ mod tests {
         (htlc, preimage, hashlock_pubkey, timelock_pubkey)
     }
 
+    /// A swap-out HTLC plus the maker's authorization secret.
+    fn test_swapout_htlc() -> (SwapHtlc, Preimage, [u8; 32], PublicKey) {
+        let preimage = Preimage([0xAB; 32]);
+        let auth_secret = [0xCD; 32];
+        let (hashlock_pubkey, _) = generate_keypair();
+        let (timelock_pubkey, _) = generate_keypair();
+        let htlc = SwapHtlc::new_swap_out(
+            &hashlock_pubkey,
+            &timelock_pubkey,
+            &preimage.payment_hash(),
+            &Hash160::hash(&auth_secret),
+            20,
+        );
+        (htlc, preimage, auth_secret, hashlock_pubkey)
+    }
+
+    /// The swap-out claim must publish both secrets, and `P` must stay where
+    /// the maker reads it: the maker's whole compensation is learning `P`
+    /// from this witness.
+    #[test]
+    fn authorized_hashlock_spend_publishes_both_secrets() {
+        let (htlc, preimage, auth_secret, _) = test_swapout_htlc();
+        let (_, privkey) = generate_keypair();
+        let tx = htlc
+            .create_authorized_hashlock_spend(
+                OutPoint::default(),
+                Amount::from_sat(100_000),
+                &privkey,
+                &preimage,
+                &auth_secret,
+                ScriptBuf::new(),
+            )
+            .unwrap();
+
+        assert_eq!(tx.input[0].sequence, Sequence::ZERO);
+        let witness: Vec<_> = tx.input[0].witness.iter().collect();
+        assert_eq!(witness.len(), 4, "sig, preimage, auth secret, redeemscript");
+        assert_eq!(witness[1], preimage.0, "preimage second");
+        assert_eq!(witness[2], auth_secret, "auth secret third");
+        assert_eq!(witness[3], htlc.redeemscript().as_bytes());
+
+        // The maker reads `P` off this transaction; a swap-out it could not
+        // read would leave it unable to settle the payment it is holding.
+        assert_eq!(htlc.extract_preimage(&tx), Some(preimage));
+    }
+
+    /// The swap-out HTLC differs from the swap-in one, and only the swap-out
+    /// script carries the authorization hash. Building the wrong one would
+    /// produce an output the counterparty cannot spend as agreed.
+    #[test]
+    fn swap_out_htlc_script_differs_from_swap_in() {
+        let (swap_in, preimage, _, _) = test_htlc();
+        let (swap_out, out_preimage, auth_secret, _) = test_swapout_htlc();
+        assert_eq!(preimage, out_preimage, "same preimage, different scripts");
+        assert_ne!(swap_in.redeemscript(), swap_out.redeemscript());
+        assert!(swap_out
+            .redeemscript()
+            .as_bytes()
+            .windows(20)
+            .any(|w| w == Hash160::hash(&auth_secret).as_byte_array()));
+        assert!(
+            !swap_in
+                .redeemscript()
+                .as_bytes()
+                .windows(20)
+                .any(|w| w == Hash160::hash(&auth_secret).as_byte_array()),
+            "the swap-in script must not commit to an authorization secret"
+        );
+    }
+
+    /// A claim that omits the authorization secret has the swap-in witness
+    /// shape. `extract_preimage` still reads it, so a maker recovering an
+    /// older swap is not blinded, but the script itself is what rejects it.
+    #[test]
+    fn extract_preimage_reads_both_witness_layouts() {
+        let (htlc, preimage, auth_secret, _) = test_swapout_htlc();
+        let (_, privkey) = generate_keypair();
+        let authorized = htlc
+            .create_authorized_hashlock_spend(
+                OutPoint::default(),
+                Amount::from_sat(100_000),
+                &privkey,
+                &preimage,
+                &auth_secret,
+                ScriptBuf::new(),
+            )
+            .unwrap();
+        let plain = htlc
+            .create_hashlock_spend(
+                OutPoint::default(),
+                Amount::from_sat(100_000),
+                &privkey,
+                &preimage,
+                ScriptBuf::new(),
+            )
+            .unwrap();
+        assert_eq!(htlc.extract_preimage(&authorized), Some(preimage));
+        assert_eq!(htlc.extract_preimage(&plain), Some(preimage));
+
+        // A refund reveals nothing: there is no preimage to find.
+        let refund = htlc
+            .create_timelock_spend(
+                OutPoint::default(),
+                Amount::from_sat(100_000),
+                &privkey,
+                ScriptBuf::new(),
+            )
+            .unwrap();
+        assert_eq!(htlc.extract_preimage(&refund), None);
+    }
+
     #[test]
     fn preimage_links_lightning_and_onchain_hashlocks() {
         let preimage = Preimage([0x11; 32]);
@@ -823,6 +1088,51 @@ mod tests {
             20,
         );
         assert_eq!(other.extract_preimage(&claim), None);
+    }
+
+    /// A swap-out claim signals BIP 125 replaceability, and one built at a
+    /// higher rate pays more from the same input to the same destination,
+    /// which is what lets recovery replace a lingering claim.
+    #[test]
+    fn swap_out_claim_is_replaceable_at_a_higher_rate() {
+        let (htlc, preimage, auth_secret, _) = test_swapout_htlc();
+        let (_, privkey) = generate_keypair();
+        let value = Amount::from_sat(100_000);
+        let build = |rate| {
+            htlc.create_authorized_hashlock_spend_at(
+                OutPoint::default(),
+                value,
+                &privkey,
+                &preimage,
+                &auth_secret,
+                ScriptBuf::new(),
+                rate,
+            )
+            .unwrap()
+        };
+        let first = htlc
+            .create_authorized_hashlock_spend(
+                OutPoint::default(),
+                value,
+                &privkey,
+                &preimage,
+                &auth_secret,
+                ScriptBuf::new(),
+            )
+            .unwrap();
+        assert!(first.is_explicitly_rbf(), "the claim must signal RBF");
+        assert_eq!(first, build(SPEND_FEE_RATE));
+        let bumped = build(SPEND_FEE_RATE * 2.0);
+        assert!(bumped.is_explicitly_rbf());
+        assert_eq!(
+            bumped.input[0].previous_output,
+            first.input[0].previous_output
+        );
+        assert_eq!(
+            bumped.output[0].script_pubkey,
+            first.output[0].script_pubkey
+        );
+        assert!(bumped.output[0].value < first.output[0].value);
     }
 
     #[test]

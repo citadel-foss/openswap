@@ -12,7 +12,7 @@ pub mod api;
 mod background_services;
 mod legacy_swap;
 mod legacy_verification;
-#[cfg(feature = "lightning")]
+#[cfg(feature = "lightning-core")]
 pub mod lightning_swap;
 mod payment;
 mod taproot_swap;
