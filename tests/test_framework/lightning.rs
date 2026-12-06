@@ -136,7 +136,6 @@ pub(crate) fn recover_all_lightning_swaps(taker: &mut Taker, timeout: Duration) 
 pub(crate) enum AuthProxyRule {
     /// Answers the first `SwapOutAuthRequest` itself with a refusal carrying
     /// this reason, instead of passing it to the maker.
-    #[allow(dead_code)]
     RefuseFirstRequest(String),
     /// Runs this before passing the maker's `SwapOutAuthorized` to the
     /// taker, as a maker that released its secret late would.
