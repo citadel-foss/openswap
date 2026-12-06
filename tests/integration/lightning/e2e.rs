@@ -34,9 +34,10 @@ use openswap::{
 };
 
 use super::{
+    assert_left_to_recovery, join_after_claim_notice,
     maker_restart::{node_script, pause_block_generation, record_refund},
-    mempool_spend_of, mine_empty_to, mine_only, stop_maker_at_claim_notice, tx_fee,
-    MinerSkippingHtlcSpends, SpendFeerate,
+    mempool_spend_of, mine_only, mine_past_csv, recovery_txid, restart_maker, sole_swap_id,
+    stop_maker_at_claim_notice, tx_fee, MinerSkippingHtlcSpends, SpendFeerate,
 };
 use crate::test_framework::*;
 
@@ -54,16 +55,16 @@ fn maker_and_taker_nodes() -> (Arc<MockLightningBackend>, Arc<MockLightningBacke
     (maker_ln, taker_ln)
 }
 
-/// The txid of the spend a recovery pass broadcast, from its outcome lines.
-fn recovery_txid(history: &[String]) -> Option<Txid> {
-    history.iter().find_map(|line| {
-        let (_, outcome) = line.split_once(": ")?;
-        let txid = match outcome.strip_prefix("recovered via ") {
-            Some(txid) => txid,
-            None => outcome.strip_prefix("recovery ")?.split_once(' ')?.0,
-        };
-        txid.parse().ok()
-    })
+/// A swap-out of 40,000 sats through the first maker, with admission open
+/// (#1239) for as long as the returned switch lives.
+fn admitted_swap_out(world: &World) -> (Switch, LnSwapParams) {
+    let params = LnSwapParams {
+        amount: Amount::from_sat(40_000),
+        maker_address: Some(world.makers()[0].address()),
+        locktime: Some(30),
+        min_confirmations: 1,
+    };
+    (Switch::on(&ADMIT_NEW_SWAP_OUTS), params)
 }
 
 /// One maker, one taker; a swap-in followed by a swap-out over the same
@@ -541,20 +542,13 @@ fn lightning_swap_out_refuses_blocklisted_funding(world: &mut World) {
     ],
 )]
 fn lightning_swap_out_recovery_claims_at_the_market_rate(world: &mut World) {
-    // A new swap-out needs admission open (#1239).
-    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
+    let (_admitted, params) = admitted_swap_out(world);
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
-    let maker_address = world.makers()[0].address();
     let taker = world.taker_mut().inner_mut();
     let market = SpendFeerate::set(10.0);
 
-    let result = taker.lightning_swap_out(LnSwapParams {
-        amount: Amount::from_sat(40_000),
-        maker_address: Some(maker_address),
-        locktime: Some(30),
-        min_confirmations: 1,
-    });
+    let result = taker.lightning_swap_out(params);
     assert!(
         result.is_err(),
         "the taker must stop before its claim, got: {:?}",
@@ -667,21 +661,14 @@ fn lightning_swap_out_recovery_claims_at_the_market_rate(world: &mut World) {
     ],
 )]
 fn lightning_swap_out_recovery_outbids_the_makers_pending_refund(world: &mut World) {
-    // A new swap-out needs admission open (#1239).
-    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
+    let (_admitted, params) = admitted_swap_out(world);
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
-    let maker_address = world.makers()[0].address();
     let taker = world.taker_mut().inner_mut();
     let market = SpendFeerate::set(10.0);
 
-    let result = taker.lightning_swap_out(LnSwapParams {
-        amount: Amount::from_sat(40_000),
-        maker_address: Some(maker_address),
-        locktime: Some(30),
-        min_confirmations: 1,
-    });
+    let result = taker.lightning_swap_out(params);
     assert!(
         result.is_err(),
         "the taker must stop before its claim, got: {:?}",
@@ -759,20 +746,13 @@ fn lightning_swap_out_recovery_outbids_the_makers_pending_refund(world: &mut Wor
     ],
 )]
 fn lightning_swap_out_records_the_claim_it_sent(world: &mut World) {
-    // A new swap-out needs admission open (#1239).
-    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
+    let (_admitted, params) = admitted_swap_out(world);
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
-    let maker_address = world.makers()[0].address();
     let taker = world.taker_mut().inner_mut();
 
     let stopped = taker
-        .lightning_swap_out(LnSwapParams {
-            amount: Amount::from_sat(40_000),
-            maker_address: Some(maker_address),
-            locktime: Some(30),
-            min_confirmations: 1,
-        })
+        .lightning_swap_out(params)
         .expect_err("the taker must stop after its claim");
     let message = format!("{:?}", stopped);
     let claim: Txid = message
@@ -800,28 +780,6 @@ fn lightning_swap_out_records_the_claim_it_sent(world: &mut World) {
     recover_all_lightning_swaps(taker, Duration::from_secs(300));
 }
 
-/// The only swap `maker` has on record, by id.
-fn sole_swap_id(maker: &MakerServer) -> String {
-    let swaps = maker.ln_swaps.lock().unwrap();
-    assert_eq!(swaps.len(), 1, "expected one swap on record");
-    swaps.keys().next().unwrap().clone()
-}
-
-/// The swap-out call's error, which must say that the maker did not confirm
-/// settlement and that recovery finishes the swap.
-fn assert_left_to_recovery(result: Result<impl std::fmt::Debug, TakerError>) {
-    let message = format!(
-        "{:?}",
-        result.expect_err("a swap the maker never confirmed must not report success")
-    );
-    assert!(
-        message.contains("did not confirm settlement")
-            && message.contains("recover_lightning_swaps"),
-        "the error must leave the swap to recovery: {}",
-        message
-    );
-}
-
 /// The maker goes down as the taker's claim reaches it: no
 /// `SwapOutComplete`, and the held payment is not settled while the taker
 /// waits. The swap-out call returns an error saying recovery finishes the
@@ -845,25 +803,14 @@ fn direct_keeps_record_without_completion(
     maker_ln: Arc<MockLightningBackend>,
     taker_ln: Arc<MockLightningBackend>,
 ) {
-    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
+    let (_admitted, params) = admitted_swap_out(world);
     let maker = world.makers()[0].inner().clone();
-    let maker_address = world.makers()[0].address();
     let _market = SpendFeerate::set(10.0);
     let stopping = stop_maker_at_claim_notice(maker.clone());
 
     let taker = world.taker_mut().inner_mut();
-    assert_left_to_recovery(taker.lightning_swap_out(LnSwapParams {
-        amount: Amount::from_sat(40_000),
-        maker_address: Some(maker_address),
-        locktime: Some(30),
-        min_confirmations: 1,
-    }));
-    assert!(
-        !openswap::maker::lightning_handlers::DROP_SWAP_OUT_CLAIMED
-            .load(std::sync::atomic::Ordering::SeqCst),
-        "the maker never got the claim notice"
-    );
-    stopping.join().unwrap();
+    assert_left_to_recovery(taker.lightning_swap_out(params));
+    join_after_claim_notice(stopping);
     let swap_id = sole_swap_id(&maker);
     let hash: sha256::Hash = swap_id.parse().unwrap();
     assert_eq!(
@@ -887,15 +834,7 @@ fn direct_keeps_record_without_completion(
 
     // Back up, the maker reads the claim's preimage and settles.
     world.shutdown_makers();
-    maker.watch_service.shutdown();
-    let mut config = maker.config.clone();
-    config.password = Some("integration-test".to_string());
-    drop(maker);
-    world.drop_makers();
-    let mut restarted = MakerServer::init(config).expect("maker restarts");
-    restarted.set_lightning_backend(maker_ln.clone() as Arc<dyn LightningBackend>);
-    world.adopt_makers([Arc::new(restarted)]);
-    let maker = world.makers()[0].inner().clone();
+    let maker = restart_maker(world, maker, &maker_ln);
     wait_until!(
         Duration::from_secs(60),
         every Duration::from_secs(1),
@@ -938,29 +877,18 @@ fn direct_record_survives_a_refund(
     maker_ln: Arc<MockLightningBackend>,
     taker_ln: Arc<MockLightningBackend>,
 ) {
-    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
+    let (_admitted, params) = admitted_swap_out(world);
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
-    let maker_address = world.makers()[0].address();
     let _market = SpendFeerate::set(10.0);
     pause_block_generation(&framework);
     let miner = MinerSkippingHtlcSpends::start(framework.clone(), maker.clone());
     let stopping = stop_maker_at_claim_notice(maker.clone());
 
     let taker = world.taker_mut().inner_mut();
-    assert_left_to_recovery(taker.lightning_swap_out(LnSwapParams {
-        amount: Amount::from_sat(40_000),
-        maker_address: Some(maker_address),
-        locktime: Some(30),
-        min_confirmations: 1,
-    }));
-    assert!(
-        !openswap::maker::lightning_handlers::DROP_SWAP_OUT_CLAIMED
-            .load(std::sync::atomic::Ordering::SeqCst),
-        "the maker never got the claim notice"
-    );
-    stopping.join().unwrap();
+    assert_left_to_recovery(taker.lightning_swap_out(params));
+    join_after_claim_notice(stopping);
     drop(miner);
     let swap_id = sole_swap_id(&maker);
     let hash: sha256::Hash = swap_id.parse().unwrap();
@@ -983,19 +911,8 @@ fn direct_record_survives_a_refund(
 
     // Back up past the CSV, the maker's refund replaces the pending claim.
     world.shutdown_makers();
-    maker.watch_service.shutdown();
-    let mut config = maker.config.clone();
-    config.password = Some("integration-test".to_string());
-    drop(maker);
-    world.drop_makers();
-    let mut restarted = MakerServer::init(config).expect("maker restarts");
-    restarted.set_lightning_backend(maker_ln.clone() as Arc<dyn LightningBackend>);
-    world.adopt_makers([Arc::new(restarted)]);
-    let maker = world.makers()[0].inner().clone();
-    let funded_at = bitcoind.client.get_block_count().unwrap()
-        - confirmations(bitcoind, &funding.txid) as u64
-        + 1;
-    mine_empty_to(bitcoind, funded_at + swap.locktime as u64 + 1);
+    let maker = restart_maker(world, maker, &maker_ln);
+    mine_past_csv(bitcoind, &funding.txid, swap.locktime);
     let refund = record_refund(&maker, &swap_id, node_script(bitcoind), 50.0);
     mine_only(
         bitcoind,

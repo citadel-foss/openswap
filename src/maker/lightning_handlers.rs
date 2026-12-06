@@ -1396,10 +1396,9 @@ fn watchdog_finish_sweep<M: Maker>(
 }
 
 /// Once a replacement of our pending spend was sent, the replaced output
-/// leaves the wallet as the hold goes and stays out while listed
-/// unconfirmed, also after a failed broadcast, which can hide a replacement
-/// the node took. It comes back once mined. An accepted replacement's output
-/// is read in with one sync.
+/// leaves the wallet as the hold goes and stays out until mined, also after
+/// a failed broadcast, which can hide a replacement the node took. An
+/// accepted replacement's output is read in with one sync.
 fn settle_replaced<M: Maker>(maker: &M, swap_id: &str, hold: ReplacementHold<'_, M>, sent: bool) {
     hold.release_replaced();
     if sent {
@@ -2677,18 +2676,17 @@ fn outputs_total(tx: &bitcoin::Transaction) -> Option<Amount> {
         .try_fold(Amount::ZERO, |sum, output| sum.checked_add(output.value))
 }
 
-/// What the sweep bids against for the taker's refund, from `family`, what
-/// the refund and anything spending from it pay when that was read, and
-/// `own`, the refund's own fee when its inputs were read: the refund's own
-/// fee, the fee to beat, and whether the family was read.
+/// What the sweep bids against for the taker's refund, from `family` (what
+/// the refund and anything spending from it pay) and `own` (the refund's
+/// own fee), each when read: the refund's own fee, the fee to beat, and
+/// whether the family was read.
 ///
-/// With the family read and the refund's own fee not, as when the taker
-/// spread its inputs past what is read, the family's fee stands in for the
-/// refund's: it is at least as much, so the feerate step is met however
-/// much of it is the refund's. With only its own fee, the sweep bids
-/// against the refund alone. That can only replace a refund nothing spends
-/// from, and the rate is not recorded, so the next pass bids on what it
-/// reads then. `None` when neither was read.
+/// With the family read and the own fee not, the family's fee stands in for
+/// the refund's: it is at least as much, so the feerate step is met however
+/// much of it is the refund's. With only the own fee, the sweep bids against
+/// the refund alone. That can only replace a refund nothing spends from, and
+/// the rate is not recorded, so the next pass bids on what it reads then.
+/// `None` when neither was read.
 pub(crate) fn refund_bid(
     family: Option<Amount>,
     own: Option<Amount>,
@@ -2774,14 +2772,12 @@ pub(crate) fn outbid_refund<E>(
 
 /// Whether `recorded`, our spend of an HTLC, goes out to replace `pending`,
 /// an older spend of ours the node holds instead, as after a bump the node
-/// took and later dropped while the older one came back: when a swap holds
-/// the recorded spend's output, so its funding needs that spend, and the
-/// recorded one pays more than the older one by the replacement step. The
+/// took and later dropped: when a swap holds the recorded spend's output and
+/// the recorded one pays more than the older by the replacement step. The
 /// older one's output is then held like any replaced output, settled once
 /// the recorded spend is sent, and must be unspent. Checked before
-/// `plan_spend`, so it decides whether a market-rate bump would also have.
-/// `None` when that last lookup fails: the record must not move on a lookup
-/// that failed, so the caller sends nothing that pass.
+/// `plan_spend`. `None` when that last lookup fails: the record must not
+/// move on a failed lookup, so the caller sends nothing that pass.
 fn replaces_for_a_holder<M: Maker>(
     maker: &Arc<M>,
     hold: &mut ReplacementHold<'_, M>,
@@ -2922,14 +2918,12 @@ enum PlannedSpend {
 
 /// Decides what to send from the node's view of the HTLC. `pending` is our
 /// unconfirmed spend in the mempool; `None` means nothing of ours is
-/// pending, evicted or never sent, so a spend at the market rate replaces
-/// nothing in the mempool and goes out once the market clears the recorded
-/// rate by the replacement step. A pending spend is bumped once the market
-/// clears the rate it actually pays by the replacement step. That rate is
-/// read from its fee, so a record that disagrees with the mempool cannot
-/// mislead it. Either way a spend is given up only while `replaceable` says
-/// nothing builds on its output: asked with the spend's txid, and whether it
-/// is pending.
+/// pending, evicted or never sent, so a spend at the market rate goes out
+/// once the market clears the recorded rate by the replacement step. A
+/// pending spend is bumped once the market clears the rate it actually pays,
+/// read from its fee, by the replacement step. Either way a spend is given
+/// up only while `replaceable` says nothing builds on its output: asked with
+/// the spend's txid, and whether it is pending.
 fn plan_spend(
     build: impl Fn(f64) -> Result<bitcoin::Transaction, MakerError>,
     value: Amount,
@@ -2985,10 +2979,9 @@ fn plan_spend(
 /// rate when that is higher. A new refund is recorded before it can reach
 /// the network, keeping the txid it supersedes, so whichever confirms is
 /// still ours. A spend of the HTLC that is not our refund is left alone.
-/// Without a working lookup, or a payout script to rebuild with, only
-/// `seen`, the refund the watcher saw spend the HTLC, goes out again as it
-/// is: nothing is rebuilt, since the record can be ahead of what is
-/// pending, and a duplicate is harmless.
+/// Without a working lookup or a payout script, only `seen`, the refund the
+/// watcher saw spend the HTLC, goes out again as it is: a duplicate is
+/// harmless, and the record can be ahead of what is pending.
 #[allow(clippy::too_many_arguments)]
 fn resend_refund(
     maker: &Arc<MakerServer>,

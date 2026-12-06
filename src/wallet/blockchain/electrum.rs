@@ -810,28 +810,21 @@ impl Electrum {
     /// spending from it: what a replacement of `txid` has to pay above. Read
     /// on a separate connection built from `config`, on a thread of its own,
     /// and the whole answer, name lookup and connection setup included, is
-    /// given at most `budget`: past it the caller stops waiting. Every read
-    /// and write on that connection, its handshakes included, also ends by
-    /// then and its replies are capped in size (see [`side`]), so a server
-    /// that trickles or pads its reply cannot hold the thread the caller gave
-    /// up on past the budget. The server's or proxy's name is looked up first,
-    /// on a thread of its own and one lookup per name at a time, before the
-    /// read counts as running: a lookup that hangs holds that one thread, not
-    /// a read, and the caller waits for it within the budget. The family is found
-    /// through the mempool entries the server lists for each script, or full
-    /// histories on a server without that call, read for all of a
-    /// transaction's outputs in one round trip, and each fee is worked out
-    /// from the transaction's inputs and outputs, not taken from the server.
-    /// Returns the family's fee and `txid`'s own, so no other connection has
-    /// to read its inputs. `None` when `txid` is not in the mempool. The own
-    /// fee is read first: a family no replacement could evict, or one that
-    /// takes too long to read, comes back as `None` beside it, so a partial
-    /// sum is never taken for the whole. It is an error only when the own fee
-    /// was not read either. One read of each `txid` runs at a
-    /// time, and two in all: while a thread a caller gave up on is still
-    /// finishing, the next caller for that `txid`, or any caller once two
-    /// are running, gets an error rather than another thread and
-    /// connection.
+    /// given at most `budget`. Every read and write on it also ends by then
+    /// and its replies are capped in size (see [`side`]), so a server that
+    /// trickles or pads its reply cannot hold the thread past the budget.
+    /// Names are looked up first, one lookup per name at a time, before the
+    /// read counts as running, so a hung lookup holds that thread, not a read.
+    /// The family comes from the server's mempool entries per script, or full
+    /// histories without that call, and each fee is worked out from the
+    /// transaction's inputs and outputs, not taken from the server.
+    /// Returns the family's fee and `txid`'s own. `None` when `txid` is not
+    /// in the mempool. The own fee is read first: a family no replacement
+    /// could evict, or one too slow to read, comes back as `None` beside it,
+    /// so a partial sum is never taken for the whole. It is an error only
+    /// when the own fee was not read either. One read of each `txid` runs at
+    /// a time, and two in all: while a thread a caller gave up on is still
+    /// finishing, a caller beyond that gets an error, not another thread.
     #[cfg(feature = "lightning")]
     pub(crate) fn package_fee_on_side_connection(
         config: ElectrumConfig,
@@ -3785,6 +3778,22 @@ pub(crate) mod tests {
         );
     }
 
+    /// The raw transactions `txs` by txid, as `transaction.get` serves them.
+    #[cfg(feature = "lightning")]
+    fn served_by_txid(txs: &[&Transaction]) -> HashMap<String, String> {
+        txs.iter()
+            .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
+            .collect()
+    }
+
+    /// The `transaction.get` answer for the txid in `params`.
+    fn get_served(served: &HashMap<String, String>, params: &Value) -> Result<Value, Value> {
+        served
+            .get(params[0].as_str().unwrap_or_default())
+            .map(|hex| json!(hex))
+            .ok_or_else(|| json!({ "code": 1, "message": "daemon error" }))
+    }
+
     /// A backend whose one script lists `history` as (tx, height), and whose
     /// `transaction.get` fails for each tx in `unfetchable`.
     fn backend_over(history: &[(Transaction, i32)], unfetchable: &[&Transaction]) -> Electrum {
@@ -3799,10 +3808,7 @@ pub(crate) mod tests {
             .collect();
         let server = mock_electrum(move |method, params| match method {
             "blockchain.scripthash.get_history" => Ok(json!(entries)),
-            "blockchain.transaction.get" => served
-                .get(params[0].as_str().unwrap_or_default())
-                .map(|hex| json!(hex))
-                .ok_or_else(|| json!({ "code": 1, "message": "daemon error" })),
+            "blockchain.transaction.get" => get_served(&served, params),
             method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
         });
         Electrum::new(&ElectrumConfig {
@@ -3926,10 +3932,7 @@ pub(crate) mod tests {
             { "tx_hash": refund.compute_txid(), "height": 0 },
             { "tx_hash": child.compute_txid(), "height": 0 },
         ]);
-        let served: HashMap<String, String> = [&funding, &refund, &child]
-            .iter()
-            .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
-            .collect();
+        let served = served_by_txid(&[&funding, &refund, &child]);
         let server = mock_electrum(move |method, params| match method {
             // A server keeps no entries for an `OP_RETURN` script.
             "blockchain.scripthash.get_mempool"
@@ -3938,10 +3941,7 @@ pub(crate) mod tests {
                 Ok(json!([]))
             }
             "blockchain.scripthash.get_mempool" => Ok(entries.clone()),
-            "blockchain.transaction.get" => served
-                .get(params[0].as_str().unwrap_or_default())
-                .map(|hex| json!(hex))
-                .ok_or_else(|| json!({ "code": 1, "message": "daemon error" })),
+            "blockchain.transaction.get" => get_served(&served, params),
             method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
         });
         let backend = Electrum::new(&ElectrumConfig {
@@ -4041,19 +4041,13 @@ pub(crate) mod tests {
             { "tx_hash": refund.compute_txid(), "height": 0 },
             { "tx_hash": child.compute_txid(), "height": 0 },
         ]);
-        let served: HashMap<String, String> = [&funding, &refund, &child]
-            .iter()
-            .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
-            .collect();
+        let served = served_by_txid(&[&funding, &refund, &child]);
         let server = mock_electrum(move |method, params| match method {
             "blockchain.scripthash.get_mempool" => {
                 thread::sleep(Duration::from_millis(300));
                 Ok(entries.clone())
             }
-            "blockchain.transaction.get" => served
-                .get(params[0].as_str().unwrap_or_default())
-                .map(|hex| json!(hex))
-                .ok_or_else(|| json!({ "code": 1, "message": "daemon error" })),
+            "blockchain.transaction.get" => get_served(&served, params),
             method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
         });
         let backend = Electrum::new(&ElectrumConfig {
@@ -4423,10 +4417,7 @@ pub(crate) mod tests {
     /// serving `txs`.
     #[cfg(feature = "lightning")]
     fn family_server(entries: Value, txs: &[&Transaction]) -> MockElectrum {
-        let served: HashMap<String, String> = txs
-            .iter()
-            .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
-            .collect();
+        let served = served_by_txid(txs);
         mock_electrum(move |method, params| match method {
             // Every full history is refused, as for a script paid to too
             // often: the family is read from mempool entries alone.
@@ -4434,10 +4425,7 @@ pub(crate) mod tests {
                 Err(json!({ "code": 1, "message": "history too large" }))
             }
             "blockchain.scripthash.get_mempool" => Ok(entries.clone()),
-            "blockchain.transaction.get" => served
-                .get(params[0].as_str().unwrap_or_default())
-                .map(|hex| json!(hex))
-                .ok_or_else(|| json!({ "code": 1, "message": "daemon error" })),
+            "blockchain.transaction.get" => get_served(&served, params),
             method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
         })
     }
@@ -4455,18 +4443,12 @@ pub(crate) mod tests {
             ..Default::default()
         });
         refund.output[0].value = Amount::from_sat(1_700);
-        let served: HashMap<String, String> = [&funding, &other, &refund]
-            .iter()
-            .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
-            .collect();
+        let served = served_by_txid(&[&funding, &other, &refund]);
         let server = mock_electrum(move |method, params| match method {
             "blockchain.scripthash.get_mempool" => {
                 Err(json!({ "code": 1, "message": "too many entries" }))
             }
-            "blockchain.transaction.get" => served
-                .get(params[0].as_str().unwrap_or_default())
-                .map(|hex| json!(hex))
-                .ok_or_else(|| json!({ "code": 1, "message": "daemon error" })),
+            "blockchain.transaction.get" => get_served(&served, params),
             method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
         });
         let fees = Electrum::package_fee_on_side_connection(
@@ -4500,19 +4482,13 @@ pub(crate) mod tests {
             { "tx_hash": refund.compute_txid(), "height": 0 },
             { "tx_hash": child.compute_txid(), "height": 0 },
         ]);
-        let served: HashMap<String, String> = [&funding, &refund, &child]
-            .iter()
-            .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
-            .collect();
+        let served = served_by_txid(&[&funding, &refund, &child]);
         let server = mock_electrum(move |method, params| match method {
             "blockchain.scripthash.get_mempool" => {
                 Err(json!({ "code": -32601, "message": "method not found" }))
             }
             "blockchain.scripthash.get_history" => Ok(entries.clone()),
-            "blockchain.transaction.get" => served
-                .get(params[0].as_str().unwrap_or_default())
-                .map(|hex| json!(hex))
-                .ok_or_else(|| json!({ "code": 1, "message": "daemon error" })),
+            "blockchain.transaction.get" => get_served(&served, params),
             method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
         });
         let backend = Electrum::new(&ElectrumConfig {

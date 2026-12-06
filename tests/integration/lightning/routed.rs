@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use bitcoin::{hashes::sha256, Amount, Txid};
+use bitcoin::{hashes::sha256, Amount};
 use bitcoind::bitcoincore_rpc::RpcApi;
 use openswap::{
     blocklist::BlocklistError,
@@ -27,8 +27,10 @@ use openswap::{
 };
 
 use super::{
+    assert_left_to_recovery,
     maker_restart::{node_script, pause_block_generation, record_refund},
-    mempool_spend_of, mine_empty_to, mine_only, tx_fee, MinerSkippingHtlcSpends, SpendFeerate,
+    mempool_spend_of, mine_only, mine_past_csv, recovery_txid, sole_swap_id, tx_fee,
+    MinerSkippingHtlcSpends, SpendFeerate,
 };
 use crate::test_framework::*;
 
@@ -334,35 +336,21 @@ fn run_routed_keeps_both_records(
     DROP_SWAP_OUT_CLAIMED.store(true, SeqCst);
 
     let taker = world.taker_mut().inner_mut();
-    let message = format!(
-        "{:?}",
-        taker
-            .lightning_swap_routed(LnRoutedSwapParams {
-                amount: Amount::from_sat(40_000),
-                first_maker: Some(first_maker),
-                second_maker: Some(second_maker),
-                locktime: Some(60),
-                min_confirmations: 1,
-            })
-            .expect_err("a routed swap the second maker never confirmed must not report success")
-    );
+    let result = taker.lightning_swap_routed(LnRoutedSwapParams {
+        amount: Amount::from_sat(40_000),
+        first_maker: Some(first_maker),
+        second_maker: Some(second_maker),
+        locktime: Some(60),
+        min_confirmations: 1,
+    });
     drop(miner);
     assert!(
         !DROP_SWAP_OUT_CLAIMED.load(SeqCst),
-        "the second maker never got the claim notice: {}",
-        message
+        "the second maker never got the claim notice: {:?}",
+        result
     );
-    assert!(
-        message.contains("did not confirm settlement")
-            && message.contains("recover_lightning_swaps"),
-        "the error must leave the swap to recovery: {}",
-        message
-    );
-    let swap_id = {
-        let swaps = second.ln_swaps.lock().unwrap();
-        assert_eq!(swaps.len(), 1, "expected one swap at the second maker");
-        swaps.keys().next().unwrap().clone()
-    };
+    assert_left_to_recovery(result);
+    let swap_id = sole_swap_id(&second);
     let hash: sha256::Hash = swap_id.parse().unwrap();
     let (in_key, out_key) = (format!("{swap_id}-in"), format!("{swap_id}-out"));
     let hop1 = first
@@ -401,10 +389,7 @@ fn run_routed_keeps_both_records(
 
     if refund_wins {
         // Past hop 2's CSV, its refund replaces the pending claim.
-        let funded_at = bitcoind.client.get_block_count().unwrap()
-            - confirmations(bitcoind, &funding2.txid) as u64
-            + 1;
-        mine_empty_to(bitcoind, funded_at + hop2.locktime as u64 + 1);
+        mine_past_csv(bitcoind, &funding2.txid, hop2.locktime);
         let refund = record_refund(&second, &swap_id, node_script(bitcoind), 50.0);
         assert_eq!(refund.input[0].previous_output, funding2);
         mine_only(
@@ -440,17 +425,12 @@ fn run_routed_keeps_both_records(
             history
         );
         // Hop 1 comes back to the taker through its own refund.
-        let refund1: Txid = history
+        let hop1_lines: Vec<String> = history
             .iter()
-            .find_map(|line| {
-                let rest = line.strip_prefix(&format!("{in_key}: "))?;
-                let txid = rest.strip_prefix("recovered via ").or_else(|| {
-                    rest.strip_prefix("recovery ")?
-                        .split_once(' ')
-                        .map(|(t, _)| t)
-                })?;
-                txid.parse().ok()
-            })
+            .filter(|line| line.starts_with(&format!("{in_key}: ")))
+            .cloned()
+            .collect();
+        let refund1 = recovery_txid(&hop1_lines)
             .unwrap_or_else(|| panic!("recovery never refunded hop 1: {:?}", history));
         let refund1 = bitcoind
             .client
