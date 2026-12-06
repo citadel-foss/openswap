@@ -172,8 +172,9 @@ pub struct LnSwapStatus {
     /// Whether we hold the preimage, which a swap-out claim needs.
     pub holds_preimage: bool,
     /// Whether the maker has released its authorization secret. Without it a
-    /// swap-out claim cannot be built, so the swap can only end in the
-    /// maker's refund.
+    /// swap-out whose script commits to the secret cannot be claimed, so it
+    /// can only end in the maker's refund. A record from before authorized
+    /// claims holds a preimage-only script, which recovery claims without it.
     pub claim_authorized: bool,
 }
 
