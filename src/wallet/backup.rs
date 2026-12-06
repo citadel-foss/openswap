@@ -502,6 +502,7 @@ impl Wallet {
             store,
             store_enc_material: restored_enc_material,
             locked_utxos: std::collections::HashSet::new(),
+            retired_outputs: std::collections::HashSet::new(),
             _in_use: Some(in_use),
         })
     }
@@ -995,6 +996,7 @@ mod tests {
                 privkey: key,
                 outpoint: None,
                 value: None,
+                claim_sent: false,
             },
         );
         store.ln_maker_swaps.insert(
@@ -1012,6 +1014,9 @@ mod tests {
                 invoice: String::new(),
                 preimage: None,
                 refund_txid: None,
+                refund_feerate: None,
+                earlier_refund_txids: Vec::new(),
+                sweep_feerate: None,
                 accepted_height: None,
                 payout_script: None,
                 funding_outpoint: None,

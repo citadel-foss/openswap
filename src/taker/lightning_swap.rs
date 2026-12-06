@@ -26,13 +26,19 @@ use std::{
 use bitcoin::{
     hashes::sha256,
     secp256k1::rand::{rngs::OsRng, RngCore},
-    Amount, OutPoint, Txid,
+    Amount, OutPoint, Transaction, Txid,
 };
 
 use crate::{
     lightning::{
-        invoice::verify_invoice, swap::SwapHtlc, InvoiceParams, LightningBackend, LnEvent, Preimage,
+        invoice::verify_invoice,
+        swap::{
+            htlc_funding_feerate, htlc_spend_feerate, pending_htlc_spend, pending_spend_fees,
+            reads_refund_inputs, SwapHtlc,
+        },
+        InvoiceParams, LightningBackend, LnEvent, Preimage,
     },
+    maker::lightning_handlers::{outbid_refund, refund_bid, refund_fee},
     protocol::{
         common_messages::{GetOffer, MakerToTakerMessage, Offer, TakerToMakerMessage},
         features::{choose_pins, unmet_for_flow},
@@ -43,9 +49,9 @@ use crate::{
     },
     utill::{
         generate_keypair, read_message_assembled_within, read_message_until, send_message,
-        MESSAGE_ASSEMBLY_TIMEOUT, MIN_RELAY_FEE_RATE,
+        MESSAGE_ASSEMBLY_TIMEOUT,
     },
-    wallet::{AddressType, LnPendingSwap},
+    wallet::{AddressType, AnyBlockchain, LnPendingSwap},
 };
 
 use super::{
@@ -82,6 +88,11 @@ const EARLY_REJECT_WINDOW: Duration = Duration::from_secs(5);
 /// maker's own offer, so the maker sets both the ceiling and the charge.
 /// This is the bound the taker applies regardless of what was advertised.
 const MAX_FEE_PERCENT: u64 = 5;
+
+/// Fails one of recovery's two chain lookups, as a backend error would:
+/// 1 the confirmed-spend check, 2 the mempool check. Set by tests.
+#[cfg(feature = "integration-test")]
+pub static FAIL_RECOVERY_LOOKUP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Parameters of a Lightning submarine swap.
 #[derive(Debug, Clone)]
@@ -466,6 +477,61 @@ impl Taker {
         Ok(())
     }
 
+    /// Recovery asks Core what spends an HTLC with `gettxspendingprevout`,
+    /// which Core added in 24.0, so a Lightning swap on Core needs it, as the
+    /// maker does. Checked before any value moves.
+    fn require_core_v24(&self) -> Result<(), TakerError> {
+        if let AnyBlockchain::CoreRPC(core) = &self.read_wallet()?.blockchain {
+            core.require_v24_for_lightning(true)?;
+        }
+        Ok(())
+    }
+
+    /// Records that a swap-out claim is about to be sent. From then on the
+    /// preimage may be public, and recovery outbids the maker's refund.
+    fn mark_claim_sent(&self, swap_id: &str) -> Result<(), TakerError> {
+        let mut wallet = self.write_wallet()?;
+        if let Some(record) = wallet.store.ln_pending_swaps.get_mut(swap_id) {
+            record.claim_sent = true;
+        }
+        wallet.save_to_disk()?;
+        Ok(())
+    }
+
+    /// Test-only: set every swap-out record's `claim_sent` to `sent` and
+    /// return what each read before.
+    #[cfg(feature = "integration-test")]
+    pub fn set_ln_claims_sent_for_test(&self, sent: bool) -> Result<Vec<bool>, TakerError> {
+        let mut wallet = self.write_wallet()?;
+        let before = wallet
+            .store
+            .ln_pending_swaps
+            .values_mut()
+            .filter(|record| !record.is_swap_in)
+            .map(|record| std::mem::replace(&mut record.claim_sent, sent))
+            .collect();
+        wallet.save_to_disk()?;
+        Ok(before)
+    }
+
+    /// Test-only: point every record at `outpoint` and return what each named
+    /// before.
+    #[cfg(feature = "integration-test")]
+    pub fn set_ln_outpoints_for_test(
+        &self,
+        outpoint: OutPoint,
+    ) -> Result<Vec<Option<OutPoint>>, TakerError> {
+        let mut wallet = self.write_wallet()?;
+        let before = wallet
+            .store
+            .ln_pending_swaps
+            .values_mut()
+            .map(|record| record.outpoint.replace(outpoint))
+            .collect();
+        wallet.save_to_disk()?;
+        Ok(before)
+    }
+
     fn remove_pending_swap(&self, swap_id: &str) -> Result<(), TakerError> {
         let mut wallet = self.write_wallet()?;
         wallet.store.ln_pending_swaps.remove(swap_id);
@@ -495,6 +561,10 @@ impl Taker {
         // the only copy of our branch key.
         let (outpoint, actual_value) = {
             let mut wallet = self.write_wallet()?;
+            // Priced to confirm while the maker still waits for it, as the
+            // maker prices its swap-out funding: at the relay floor a busy
+            // chain leaves it unconfirmed and the swap is abandoned.
+            let feerate = htlc_funding_feerate(&wallet.blockchain);
             // One split, one destination: an HTLC output is a single exact
             // payment, with no hop to reimburse and nothing to randomize.
             // A Lightning HTLC is a script-path P2WSH contract, priced like
@@ -502,14 +572,14 @@ impl Taker {
             let plan = wallet.plan_funding(
                 value,
                 1,
-                MIN_RELAY_FEE_RATE,
+                feerate,
                 u32::MAX,
                 None,
                 None,
                 None,
                 crate::protocol::ProtocolVersion::Legacy,
             )?;
-            let result = wallet.execute_funding_plan(&plan, &[address], MIN_RELAY_FEE_RATE)?;
+            let result = wallet.execute_funding_plan(&plan, &[address], feerate)?;
             let tx = result
                 .funding_txes
                 .into_iter()
@@ -551,6 +621,7 @@ impl Taker {
 
     /// Swap-in: pay on-chain BTC, receive Lightning balance.
     pub fn lightning_swap_in(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
+        self.require_core_v24()?;
         let ln = self.ln_backend()?;
         let address =
             self.select_lightning_maker(params.maker_address.clone(), true, params.amount)?;
@@ -639,6 +710,7 @@ impl Taker {
                 privkey: timelock_privkey,
                 outpoint: None,
                 value: None,
+                claim_sent: false,
             },
         )?;
         let funding_value = total_with_fee(params.amount, accept.fee)?;
@@ -693,6 +765,7 @@ impl Taker {
 
     /// Swap-out: pay Lightning balance, receive on-chain BTC.
     pub fn lightning_swap_out(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
+        self.require_core_v24()?;
         let ln = self.ln_backend()?;
         let address =
             self.select_lightning_maker(params.maker_address.clone(), false, params.amount)?;
@@ -753,6 +826,7 @@ impl Taker {
                 privkey: hashlock_privkey,
                 outpoint: None,
                 value: None,
+                claim_sent: false,
             },
         )?;
 
@@ -810,11 +884,16 @@ impl Taker {
             }
             wallet.save_to_disk()?;
         }
+        #[cfg(feature = "integration-test")]
+        if self.behavior == super::api::TakerBehavior::StopBeforeSwapOutClaim {
+            return Err(general("Test: stopped before the swap-out claim"));
+        }
 
         let destination = self
             .write_wallet()?
             .get_next_external_address(AddressType::P2WPKH)?
             .script_pubkey();
+        let feerate = htlc_spend_feerate(&self.read_wallet()?.blockchain);
         let claim_tx = htlc
             .create_hashlock_spend(
                 funded.outpoint,
@@ -822,10 +901,18 @@ impl Taker {
                 &hashlock_privkey,
                 &preimage,
                 destination,
+                feerate,
             )
             .map_err(|e| general(format!("claim build: {e}")))?;
+        self.mark_claim_sent(&swap_id)?;
         let claim_txid = self.read_wallet()?.send_tx(&claim_tx)?;
         log::info!("Swap-out {swap_id}: on-chain claim broadcast: {claim_txid}");
+        #[cfg(feature = "integration-test")]
+        if self.behavior == super::api::TakerBehavior::StopAfterSwapOutClaim {
+            return Err(general(format!(
+                "Test: stopped after the swap-out claim {claim_txid}"
+            )));
+        }
 
         // Courtesy notification so the maker settles immediately.
         let _ = conn.send(LightningTakerMessage::SwapOutClaimed(LnSwapOutClaimed {
@@ -873,6 +960,7 @@ impl Taker {
         &mut self,
         params: LnRoutedSwapParams,
     ) -> Result<LnRoutedSwapReport, TakerError> {
+        self.require_core_v24()?;
         let mut preimage_bytes = [0u8; 32];
         OsRng.fill_bytes(&mut preimage_bytes);
         let preimage = Preimage(preimage_bytes);
@@ -991,6 +1079,7 @@ impl Taker {
                 privkey: timelock_privkey,
                 outpoint: None,
                 value: None,
+                claim_sent: false,
             },
         )?;
         self.save_pending_swap(
@@ -1003,6 +1092,7 @@ impl Taker {
                 privkey: hashlock_privkey,
                 outpoint: None,
                 value: None,
+                claim_sent: false,
             },
         )?;
 
@@ -1072,6 +1162,7 @@ impl Taker {
             .write_wallet()?
             .get_next_external_address(AddressType::P2WPKH)?
             .script_pubkey();
+        let feerate = htlc_spend_feerate(&self.read_wallet()?.blockchain);
         let claim_tx = htlc2
             .create_hashlock_spend(
                 funded2.outpoint,
@@ -1079,8 +1170,10 @@ impl Taker {
                 &hashlock_privkey,
                 &preimage,
                 destination,
+                feerate,
             )
             .map_err(|e| general(format!("claim build: {e}")))?;
+        self.mark_claim_sent(&out_key)?;
         let claim_txid = self.read_wallet()?.send_tx(&claim_tx)?;
         log::info!("routed swap {swap_id}: hop 2 claimed in {claim_txid}");
 
@@ -1111,6 +1204,38 @@ impl Taker {
         })
     }
 
+    /// The claim from `build` that replaces `refund`, the maker's pending
+    /// refund racing it, priced as the maker prices its sweep against a
+    /// taker's refund. `None` when the refund cannot be priced or the HTLC
+    /// cannot pay enough to replace it.
+    fn outbid_maker_refund(
+        &self,
+        refund: &Transaction,
+        outpoint: OutPoint,
+        value: Amount,
+        market: f64,
+        build: impl Fn(f64) -> Result<Transaction, TakerError>,
+    ) -> Result<Option<Transaction>, TakerError> {
+        let (family, own) = match pending_spend_fees(&self.wallet, &refund.compute_txid()) {
+            Ok(Some(fees)) => fees,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                log::warn!("cannot read what spends from the maker's refund: {e:?}");
+                (None, None)
+            }
+        };
+        let own = match own {
+            Some(own) => Some(own),
+            None => maker_refund_fee(&self.read_wallet()?.blockchain, refund, outpoint, value),
+        };
+        let Some((paid, to_beat, _)) = refund_bid(family, own) else {
+            return Ok(None);
+        };
+        let increment = self.read_wallet()?.blockchain.replacement_increment_rate();
+        let claim = outbid_refund(build, value, market, increment, refund, paid, to_beat)?;
+        Ok(claim.map(|(claim, _)| claim))
+    }
+
     /// Resolves persisted Lightning swap records: claims with the preimage
     /// where we hold it, refunds through the timelock otherwise. Returns a
     /// human-readable line per record describing what happened.
@@ -1135,23 +1260,143 @@ impl Taker {
                 }
             };
             let htlc = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime);
+            let script = htlc
+                .script_pubkey()
+                .map_err(|e| general(format!("htlc spk: {e}")))?;
+
+            // A confirmed spend closes the record. A spend still in the
+            // mempool is left alone: priced at a newer rate, a rebuild could
+            // replace our own earlier recovery, or the maker's sweep, and
+            // evict whatever spends its output. The exception is a maker's
+            // refund once a claim of ours has gone out: the preimage may be
+            // public by then, so the claim outbids it. Never sent, the claim
+            // stays back from a pending refund. A failed lookup skips the
+            // record until the next run. The lookups stay cheap on Core, with
+            // no block scan.
+            let (confirmed, live) = {
+                use crate::wallet::blockchain::Blockchain;
+                let wallet = self.read_wallet()?;
+                (
+                    wallet.blockchain.is_confirmed_spend(&outpoint, &script),
+                    wallet
+                        .blockchain
+                        .get_tx_out(&outpoint.txid, outpoint.vout, Some(true)),
+                )
+            };
+            #[cfg(feature = "integration-test")]
+            let (confirmed, live) = {
+                use crate::wallet::WalletError;
+                let failed = || WalletError::General("Test: lookup failed".to_string());
+                match FAIL_RECOVERY_LOOKUP.load(std::sync::atomic::Ordering::SeqCst) {
+                    1 => (Err(failed()), live),
+                    2 => (confirmed, Err(failed())),
+                    _ => (confirmed, live),
+                }
+            };
+            let racing = match (confirmed, live) {
+                (Ok(true), _) => {
+                    self.remove_pending_swap(&swap_id)?;
+                    outcomes.push(format!("{swap_id}: already resolved on-chain"));
+                    continue;
+                }
+                (Ok(false), Ok(Some(_))) => None,
+                (Ok(false), Ok(None)) => {
+                    // Not unspent: a spend is pending, or the node does not
+                    // hold the funding at all. Only our claim reveals the
+                    // preimage, so a swap-out's pending spend without it is
+                    // the maker's refund.
+                    let pending =
+                        pending_htlc_spend(&self.read_wallet()?.blockchain, &outpoint, &script);
+                    match pending {
+                        Ok(Some(spend)) => {
+                            let claim = !record.is_swap_in;
+                            let ours = claim && htlc.extract_preimage(&spend).is_some();
+                            if claim && record.claim_sent && !ours {
+                                Some(spend)
+                            } else {
+                                // Our claim, pending, on a record not yet
+                                // marked, as one an older build sent.
+                                if ours && !record.claim_sent {
+                                    self.mark_claim_sent(&swap_id)?;
+                                }
+                                outcomes.push(format!(
+                                    "{swap_id}: spend pending, awaiting confirmation"
+                                ));
+                                continue;
+                            }
+                        }
+                        // No spend of it is seen, as when the funding was
+                        // evicted, reorged out or never sent. Nothing is sent
+                        // for it, which would hand the backend the claim and
+                        // its preimage, and every run looks again.
+                        Ok(None) => {
+                            outcomes.push(format!(
+                                "{swap_id}: funding {outpoint} not found, \
+                                 checked again on the next run"
+                            ));
+                            continue;
+                        }
+                        Err(e) => {
+                            outcomes.push(format!("{swap_id}: spend status unknown: {e:?}"));
+                            continue;
+                        }
+                    }
+                }
+                (Err(e), _) | (Ok(false), Err(e)) => {
+                    outcomes.push(format!("{swap_id}: spend status unknown: {e:?}"));
+                    continue;
+                }
+            };
+
             let destination = self
                 .write_wallet()?
                 .get_next_external_address(AddressType::P2WPKH)?
                 .script_pubkey();
-            let spend = if record.is_swap_in {
-                // Our money, refund branch (CSV-gated).
-                htlc.create_timelock_spend(outpoint, value, &record.privkey, destination)
+            let feerate = htlc_spend_feerate(&self.read_wallet()?.blockchain);
+            let preimage = if record.is_swap_in {
+                None
             } else {
-                // Claim with our own preimage.
-                let preimage = Preimage(
-                    record
-                        .preimage
-                        .ok_or_else(|| general("swap-out record without preimage"))?,
-                );
-                htlc.create_hashlock_spend(outpoint, value, &record.privkey, &preimage, destination)
-            }
-            .map_err(|e| general(format!("recovery spend build: {e}")))?;
+                Some(Preimage(record.preimage.ok_or_else(|| {
+                    general("swap-out record without preimage")
+                })?))
+            };
+            let build = |rate| {
+                match &preimage {
+                    // Claim with our own preimage.
+                    Some(preimage) => htlc.create_hashlock_spend(
+                        outpoint,
+                        value,
+                        &record.privkey,
+                        preimage,
+                        destination.clone(),
+                        rate,
+                    ),
+                    // Our money, refund branch (CSV-gated).
+                    None => htlc.create_timelock_spend(
+                        outpoint,
+                        value,
+                        &record.privkey,
+                        destination.clone(),
+                        rate,
+                    ),
+                }
+                .map_err(|e| general(format!("recovery spend build: {e}")))
+            };
+            let spend = match racing {
+                None => build(feerate)?,
+                Some(refund) => {
+                    match self.outbid_maker_refund(&refund, outpoint, value, feerate, build)? {
+                        Some(claim) => claim,
+                        None => {
+                            outcomes.push(format!(
+                                "{swap_id}: cannot replace the maker's pending refund {} yet",
+                                refund.compute_txid()
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            };
 
             // A record is the only copy of the key that reaches this HTLC, so
             // it is dropped on one condition alone: the outpoint has a
@@ -1159,15 +1404,15 @@ impl Taker {
             // ambiguous backend error qualifies — a mempool spend can still
             // be evicted or reorged out, and deleting on one strands the
             // HTLC for good.
+            if !record.is_swap_in {
+                self.mark_claim_sent(&swap_id)?;
+            }
             let broadcast = self.read_wallet()?.send_tx(&spend);
             match &broadcast {
                 Ok(txid) => log::info!("{swap_id}: recovery spend broadcast in {txid}"),
                 Err(e) => log::debug!("{swap_id}: recovery spend not accepted: {e:?}"),
             }
 
-            let script = htlc
-                .script_pubkey()
-                .map_err(|e| general(format!("htlc spk: {e}")))?;
             let settled = {
                 use crate::wallet::blockchain::Blockchain;
                 self.read_wallet()?
@@ -1202,9 +1447,75 @@ impl Taker {
     }
 }
 
+/// What the maker's `refund` pays in fees, from every input it spends, since
+/// the maker can add its own. Inputs besides the HTLC are read only where
+/// [`reads_refund_inputs`] allows, so on Electrum only a refund spending the
+/// HTLC alone is priced here.
+fn maker_refund_fee(
+    chain: &AnyBlockchain,
+    refund: &Transaction,
+    htlc: OutPoint,
+    value: Amount,
+) -> Option<Amount> {
+    use crate::wallet::blockchain::Blockchain;
+    refund_fee(refund, htlc, value, |txid| {
+        reads_refund_inputs(chain)
+            .then(|| chain.get_raw_transaction(txid, None).ok())
+            .flatten()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Electrum read has no deadline, so a maker's refund with an input of
+    /// its own is not priced by reading it.
+    #[test]
+    fn a_makers_refund_inputs_are_not_read_on_electrum() {
+        use crate::wallet::{blockchain::mock_electrum, Electrum, ElectrumConfig};
+        use bitcoin::hashes::Hash;
+
+        let server = mock_electrum(|_, _| Ok(serde_json::Value::Null));
+        let chain = AnyBlockchain::Electrum(
+            Electrum::new(&ElectrumConfig {
+                url: server.url.clone(),
+                max_retries: 0,
+                ..Default::default()
+            })
+            .expect("connect to mock electrum"),
+        );
+        let spend = |byte| bitcoin::TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([byte; 32]), 0),
+            ..Default::default()
+        };
+        let htlc = spend(1).previous_output;
+        let value = Amount::from_sat(40_000);
+        let mut refund = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![spend(1)],
+            output: vec![bitcoin::TxOut {
+                value: Amount::from_sat(39_000),
+                script_pubkey: bitcoin::ScriptBuf::new(),
+            }],
+        };
+        assert_eq!(
+            maker_refund_fee(&chain, &refund, htlc, value),
+            Some(Amount::from_sat(1_000))
+        );
+        refund.input.push(spend(2));
+        assert_eq!(maker_refund_fee(&chain, &refund, htlc, value), None);
+        assert!(
+            !server
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "blockchain.transaction.get"),
+            "an input was read with no deadline"
+        );
+    }
 
     /// The delta is a `u64` on the invoice but the wire locktime is a
     /// `u16`. A truncating cast maps 65,536 to 0, which then satisfies
