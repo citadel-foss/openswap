@@ -1072,6 +1072,8 @@ openswap::integration wallet::broadcast_idempotency::rebroadcast_mined_bitcoind
 openswap::integration wallet::broadcast_idempotency::rebroadcast_mined_electrum
 openswap::integration wallet::broadcast_idempotency::rebroadcast_unmined_bitcoind
 openswap::integration wallet::broadcast_idempotency::rebroadcast_unmined_electrum
+openswap::integration wallet::core_sync::interrupted_core_wallet_rebuild_resumes_after_descriptor_import
+openswap::integration wallet::core_sync::rebuilt_core_wallet_finds_old_deposits
 openswap::integration wallet::electrum_transport::a_refused_subscribe_still_answers_the_sync
 openswap::integration wallet::electrum_transport::a_shared_script_stays_subscribed_until_the_last_watcher_goes
 openswap::integration wallet::electrum_transport::a_stalled_connect_leaves_the_wallet_writable

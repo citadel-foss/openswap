@@ -1,0 +1,172 @@
+//! Bitcoin Core watch-only wallet synchronization.
+
+use std::fs;
+
+use bitcoin::{Amount, OutPoint};
+use bitcoind::bitcoincore_rpc::{Client, RpcApi};
+use openswap::{
+    security::{encrypt_struct_v2, load_sensitive_struct, SerdeCbor},
+    taker::{Taker, TakerInitConfig},
+    utill::{MIN_RELAY_FEE_RATE, NO_SHUTDOWN},
+    wallet::{AddressType, AnyBlockchain, Destination, Wallet},
+};
+use serde::Deserialize;
+use serde_cbor::Value as CborValue;
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+use crate::test_framework::*;
+
+const PASSWORD: &str = "regtest-password";
+
+#[world_test(backend = BitcoindBackend)]
+fn rebuilt_core_wallet_finds_old_deposits(node: &mut Node) {
+    check_core_wallet_rebuild(node, false);
+}
+
+#[world_test(backend = BitcoindBackend)]
+fn interrupted_core_wallet_rebuild_resumes_after_descriptor_import(node: &mut Node) {
+    check_core_wallet_rebuild(node, true);
+}
+
+fn check_core_wallet_rebuild(node: &mut Node, resume_after_import: bool) {
+    let name = "watch-wallet";
+    let wallet_path = node.temp_dir().join("wallets").join(name);
+    let backend = node.backend_config::<BitcoindBackend>(name);
+    let mut wallet = Wallet::init(
+        &wallet_path,
+        AnyBlockchain::from_config(&backend).unwrap(),
+        Zeroizing::new(PASSWORD.to_string()),
+    )
+    .unwrap();
+    let core = Client::new(&node.bitcoind().rpc_url(), node.rpc_config().auth).unwrap();
+    let birthday = core.get_block_count().unwrap();
+    wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+
+    let address = wallet.get_next_external_address(AddressType::P2TR).unwrap();
+    let spent_address = wallet
+        .get_next_external_address(AddressType::P2WPKH)
+        .unwrap();
+    let amount = Amount::from_sat(1_000_000);
+    let funding = send_to_address(node.bitcoind(), &address, amount);
+    let spent_funding = send_to_address(node.bitcoind(), &spent_address, amount);
+    node.mine(1);
+    let deposit_block = core.get_best_block_hash().unwrap();
+    let deposit_time = core.get_block_header_info(&deposit_block).unwrap().time;
+
+    wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+    let spent_coin = wallet
+        .list_descriptor_utxo_spend_info()
+        .into_iter()
+        .find(|(coin, _)| coin.txid == spent_funding)
+        .unwrap();
+    let sink = node
+        .bitcoind()
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .assume_checked();
+    let spend = wallet
+        .spend_from_wallet(MIN_RELAY_FEE_RATE, Destination::Sweep(sink), &[spent_coin])
+        .unwrap();
+    wallet.send_tx(&spend).unwrap();
+    node.mine(1);
+
+    // Keep the deposit outside Core's two-hour import lookback.
+    let _: () = core
+        .call("setmocktime", &[json!(deposit_time + 4 * 3600)])
+        .unwrap();
+    node.mine(12);
+    wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+    assert_eq!(wallet.get_balances().unwrap().regular, amount);
+
+    let coins = wallet.list_descriptor_utxo_spend_info();
+    assert_eq!(coins.len(), 1);
+    let (coin, _) = &coins[0];
+    let outpoint = OutPoint::new(coin.txid, coin.vout);
+    assert_eq!(outpoint.txid, funding);
+    let watch = Client::new(
+        &node.bitcoind().rpc_url_with_wallet(name),
+        node.rpc_config().auth,
+    )
+    .unwrap();
+    let descriptors: Value = watch.call("listdescriptors", &[]).unwrap();
+    core.unload_wallet(Some(name)).unwrap();
+    fs::rename(
+        node.bitcoind().workdir().join("regtest/wallets").join(name),
+        node.temp_dir().join("old-core-wallet"),
+    )
+    .unwrap();
+    assert!(core
+        .get_tx_out(&outpoint.txid, outpoint.vout, None)
+        .unwrap()
+        .is_some());
+
+    drop(wallet);
+    let rescan_field = CborValue::Text("pending_core_rescan".to_string());
+    if resume_after_import {
+        // Recreate the two persisted sides of an interruption. Core has the
+        // descriptors but never scanned the old blocks. OpenSwap has its checkpoint.
+        core.create_wallet(name, Some(true), Some(true), None, None)
+            .unwrap();
+        let requests: Vec<_> = descriptors["descriptors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(
+                |entry| json!({"desc": entry["desc"], "range": entry["range"], "timestamp": "now"}),
+            )
+            .collect();
+        let results: Vec<Value> = watch.call("importdescriptors", &[json!(requests)]).unwrap();
+        assert!(results.iter().all(|result| result["success"] == true));
+        assert!(watch
+            .list_unspent(None, None, None, None, None)
+            .unwrap()
+            .is_empty());
+
+        #[derive(Deserialize)]
+        struct WalletHeader {
+            requires: Vec<String>,
+        }
+        let header: WalletHeader =
+            serde_cbor::from_slice(&fs::read(&wallet_path).unwrap()).unwrap();
+        let (mut store, key) =
+            load_sensitive_struct::<CborValue, SerdeCbor>(&wallet_path, Some(PASSWORD.to_string()))
+                .unwrap();
+        let CborValue::Map(fields) = &mut store else {
+            panic!("expected a wallet map")
+        };
+        fields.insert(rescan_field.clone(), CborValue::Integer(birthday.into()));
+        let encrypted = encrypt_struct_v2(&store, &key.unwrap(), header.requires).unwrap();
+        fs::write(&wallet_path, serde_cbor::to_vec(&encrypted).unwrap()).unwrap();
+    }
+
+    let taker = Taker::init(TakerInitConfig {
+        data_dir: Some(node.temp_dir().to_path_buf()),
+        wallet_name: name.to_string(),
+        password: Some(PASSWORD.to_string()),
+        backend,
+        check_tor: false,
+        nostr_relays: Vec::new(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut wallet = taker.get_wallet().write().unwrap();
+    if !resume_after_import {
+        wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+    }
+    assert_eq!(wallet.get_balances().unwrap().regular, amount);
+    let (coin, _) = wallet.list_descriptor_utxo_spend_info().pop().unwrap();
+    assert_eq!(OutPoint::new(coin.txid, coin.vout), outpoint);
+    assert!(!watch
+        .list_unspent(None, None, None, None, None)
+        .unwrap()
+        .is_empty());
+    let (store, _) =
+        load_sensitive_struct::<CborValue, SerdeCbor>(&wallet_path, Some(PASSWORD.to_string()))
+            .unwrap();
+    let CborValue::Map(fields) = store else {
+        panic!("expected a wallet map")
+    };
+    assert!(!fields.contains_key(&rescan_field));
+}

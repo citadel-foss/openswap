@@ -705,8 +705,10 @@ impl Wallet {
                 core.require_v22()?;
             }
             let mut wallet = Self::load_with_lock(path, blockchain, password, in_use)?;
-            if wallet.store.pending_restore.is_some() {
-                log::warn!("Wallet at {path:?} has an unfinished first scan; resuming it");
+            if wallet.store.pending_restore.is_some()
+                || (wallet.store.pending_core_rescan.is_some() && !wallet.blockchain.is_electrum())
+            {
+                log::warn!("Wallet at {path:?} has an unfinished scan; resuming it");
                 wallet.sync_and_save(&crate::utill::NO_SHUTDOWN)?;
             }
             log::info!("Wallet file at {path:?} successfully loaded.");
@@ -4791,7 +4793,17 @@ impl Wallet {
             self.sync_no_fail(shutdown)?;
         }
         self.store.pending_restore = None;
-        self.save_to_disk()?;
+        let pending_core_rescan = if self.blockchain.is_electrum() {
+            None
+        } else {
+            self.store.pending_core_rescan.take()
+        };
+        if let Err(error) = self.save_to_disk() {
+            if pending_core_rescan.is_some() {
+                self.store.pending_core_rescan = pending_core_rescan;
+            }
+            return Err(error);
+        }
         log::info!("Synced & Saved {:?}", self.store.file_name);
         Ok(())
     }
@@ -4884,6 +4896,31 @@ impl Wallet {
         )))
     }
 
+    /// A new Core wallet has no history for an existing OpenSwap wallet.
+    /// Record the scan before Core can persist the imported descriptors.
+    fn mark_core_rescan_if_needed(&mut self, descriptors: &[String]) -> Result<(), WalletError> {
+        if self.store.pending_core_rescan.is_some()
+            || self.store.pending_restore.is_some()
+            || self.store.last_synced_height.is_none()
+        {
+            return Ok(());
+        }
+
+        for descriptor in descriptors.iter().filter(|desc| desc.contains("/*")) {
+            // Coverage from index zero distinguishes a wider range from a
+            // descriptor that Core has never watched from the start.
+            if !self.blockchain.imported_range_covers(descriptor, 0)? {
+                self.store.pending_core_rescan = Some(self.store.wallet_birthday.unwrap_or(0));
+                if let Err(error) = self.save_to_disk() {
+                    self.store.pending_core_rescan = None;
+                    return Err(error);
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Bitcoin Core's importdescriptors + scan vs Electrum's scripthash-history walk.
     fn sync(&mut self, shutdown: &std::sync::atomic::AtomicBool) -> Result<(), WalletError> {
         Self::check_shutdown(shutdown)?;
@@ -4895,20 +4932,24 @@ impl Wallet {
             .prepare_backend_wallet(&self.store.file_name)?;
 
         let mut descriptors_to_import = self.descriptors_to_import()?;
+        self.mark_core_rescan_if_needed(&descriptors_to_import)?;
 
-        if descriptors_to_import.is_empty() && self.store.pending_restore.is_none() {
+        if descriptors_to_import.is_empty()
+            && self.store.pending_restore.is_none()
+            && self.store.pending_core_rescan.is_none()
+        {
             // Nothing new to import, but the chain may have moved: refresh state.
             Self::check_shutdown(shutdown)?;
             self.update_utxo_cache(self.get_all_utxo_from_blockchain()?)?;
             return self.post_sync_updates(shutdown);
         }
 
-        // Sometimes in tests multiple wallet scans can occur at the same time, resulting in error.
-        let mut last_synced_height = self
-            .store
-            .last_synced_height
-            .unwrap_or(0)
-            .max(self.store.wallet_birthday.unwrap_or(0));
+        let mut last_synced_height = self.store.pending_core_rescan.unwrap_or_else(|| {
+            self.store
+                .last_synced_height
+                .unwrap_or(0)
+                .max(self.store.wallet_birthday.unwrap_or(0))
+        });
         let node_synced = self.blockchain.get_block_count()?;
 
         // If the chain is shorter than the wallet's last synced height (e.g. node
@@ -4924,14 +4965,13 @@ impl Wallet {
         }
 
         log::info!("Re-scanning Blockchain from:{last_synced_height} to:{node_synced}");
-        // A resumed restore may have imported its full descriptor range before
-        // the process died. Recheck those already-imported scripts from the
-        // birthday instead of mistaking an empty import list for a full scan.
-        if self.store.pending_restore.is_some() && descriptors_to_import.is_empty() {
+        // A restore or rebuild interrupted after import may have descriptors
+        // on disk without a complete scan of their history.
+        if descriptors_to_import.is_empty()
+            && (self.store.pending_restore.is_some() || self.store.pending_core_rescan.is_some())
+        {
             Self::check_shutdown(shutdown)?;
             self.blockchain.rescan_wallet_from(last_synced_height)?;
-            // The rescan can reveal a UTXO near the old range boundary, so
-            // import the newly required range before testing for convergence.
             descriptors_to_import = self.descriptors_to_import()?;
         }
 
@@ -4939,8 +4979,14 @@ impl Wallet {
 
         // The import timestamp stays anchored to the pre-sync height so a
         // widened range is scanned over the same blocks on later passes.
+        let mut first_import = Some(descriptors_to_import);
         self.sync_with_rolling_gap_limit(shutdown, |w| {
             Self::check_shutdown(shutdown)?;
+            // Later passes use the UTXOs from the previous pass to pick the range.
+            let descriptors_to_import = match first_import.take() {
+                Some(descriptors) => descriptors,
+                None => w.descriptors_to_import()?,
+            };
             if !descriptors_to_import.is_empty() {
                 w.import_descriptors(&descriptors_to_import, Some(time), None)?;
             }
@@ -4965,7 +5011,6 @@ impl Wallet {
                     }
                 }
             }
-            descriptors_to_import = w.descriptors_to_import()?;
             Ok(())
         })?;
         self.post_sync_updates(shutdown)

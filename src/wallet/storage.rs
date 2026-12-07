@@ -306,6 +306,10 @@ pub(crate) struct WalletStore {
     #[serde(default)]
     pub(super) pending_restore: Option<RestoreOptions>,
 
+    /// Start height of a Core watch-only wallet rebuild that has not finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_core_rescan: Option<u64>,
+
     /// Maps transaction outpoints to their associated UTXO and spend information.
     #[serde(default, deserialize_with = "decodable_cache_entries")]
     pub(super) utxo_cache: HashMap<OutPoint, (ListUnspentResultEntry, UTXOSpendInfo)>,
@@ -364,6 +368,7 @@ impl Requires for WalletStore {
             wallet_birthday: _,
             // An older build that drops it rescans with its default gaps.
             pending_restore: _,
+            pending_core_rescan: _,
             // An entry this build can't read is dropped on load, never refused.
             utxo_cache: _,
             swap_locks,
@@ -664,6 +669,7 @@ impl WalletStore {
             last_synced_height: None,
             wallet_birthday,
             pending_restore,
+            pending_core_rescan: None,
             utxo_cache: HashMap::new(),
             swap_locks: HashMap::new(),
             ln_pending_swaps: HashMap::new(),
