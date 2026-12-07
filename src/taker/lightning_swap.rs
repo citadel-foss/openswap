@@ -621,6 +621,34 @@ fn confirmed_spend_state(
     Ok(Some(RecordState::LostToRefund))
 }
 
+/// The record of `tx` replacing `claim` at `rate`, written before `tx` is
+/// sent: `claim` joins the ones replaced, so whichever of them confirms reads
+/// as our claim, not the maker's refund.
+fn replacement_claim(
+    claim: &LnClaimBroadcast,
+    tx: bitcoin::Transaction,
+    rate: f64,
+    tip: u64,
+) -> LnClaimBroadcast {
+    let current = claim.tx.compute_txid();
+    LnClaimBroadcast {
+        tx,
+        fee_rate: rate,
+        broadcast_height: tip,
+        replaced: claim.replaced.iter().copied().chain([current]).collect(),
+        attempted: None,
+    }
+}
+
+/// `claim` back on record after the node refused its replacement `refused`:
+/// `claim` stays the one rebroadcast, and `refused` stays known, since a send
+/// that errored may still have reached the network.
+fn claim_after_refusal(claim: &LnClaimBroadcast, refused: Txid) -> LnClaimBroadcast {
+    let mut restored = claim.clone();
+    restored.replaced.push(refused);
+    restored
+}
+
 /// The chain tip as `(height, hash of the block at that height)`: what
 /// [`on_stable_tip`] compares. A new block or a reorg changes it.
 fn chain_tip_id(chain: &AnyBlockchain) -> Result<(u64, bitcoin::BlockHash), TakerError> {
@@ -1309,38 +1337,48 @@ impl Taker {
                     "{swap_id}: claim {current} is unconfirmed, but a replacement at {rate} \
                      sat/vB would spend over half the HTLC in fees; rebroadcasting it as is"
                 ),
-                Ok(tx) => match self.submit_ln_spend(chain, &tx) {
-                    Ok(txid) => {
-                        log::info!(
-                            "{swap_id}: claim {current} unconfirmed after {} blocks; replaced \
-                             by {txid} at {rate} sat/vB",
-                            tip.saturating_sub(claim.broadcast_height)
-                        );
-                        self.store_claim(
-                            swap_id,
-                            LnClaimBroadcast {
-                                tx,
-                                fee_rate: rate,
-                                broadcast_height: tip,
-                                replaced: claim.replaced.iter().copied().chain([current]).collect(),
-                                attempted: None,
-                            },
-                        )?;
-                        return Ok(txid);
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "{swap_id}: replacement claim at {rate} sat/vB not accepted: {e:?}; \
-                             rebroadcasting {current}"
-                        );
-                        // Remembered, so a later block tries above it rather
-                        // than this rate again. A failed save only costs
-                        // that: the claim itself is unchanged.
-                        if let Err(e) = self.note_claim_attempt(swap_id, current, rate, tip) {
-                            log::warn!("{swap_id}: could not record the refused rate: {e:?}");
+                Ok(tx) => {
+                    let replacement_txid = tx.compute_txid();
+                    // Recorded before it is sent: a replacement that goes out
+                    // and confirms while unrecorded (a crash, a failed save)
+                    // would read as the maker's refund, not our claim.
+                    self.store_claim(swap_id, replacement_claim(claim, tx.clone(), rate, tip))?;
+                    match self.submit_ln_spend(chain, &tx) {
+                        Ok(txid) => {
+                            log::info!(
+                                "{swap_id}: claim {current} unconfirmed after {} blocks; \
+                                 replaced by {txid} at {rate} sat/vB",
+                                tip.saturating_sub(claim.broadcast_height)
+                            );
+                            return Ok(txid);
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "{swap_id}: replacement claim at {rate} sat/vB not accepted: \
+                                 {e:?}; rebroadcasting {current}"
+                            );
+                            // Back to the claim that was accepted, which stays
+                            // the one rebroadcast. The refused replacement's
+                            // txid stays known: a send that errored may still
+                            // have reached the network, and if it confirms it
+                            // is our claim.
+                            if let Err(e) = self
+                                .store_claim(swap_id, claim_after_refusal(claim, replacement_txid))
+                            {
+                                log::warn!(
+                                    "{swap_id}: could not restore claim {current} on record, \
+                                     keeping the replacement there: {e:?}"
+                                );
+                            }
+                            // Remembered, so a later block tries above it rather
+                            // than this rate again. A failed save only costs
+                            // that: the claim itself is unchanged.
+                            if let Err(e) = self.note_claim_attempt(swap_id, current, rate, tip) {
+                                log::warn!("{swap_id}: could not record the refused rate: {e:?}");
+                            }
                         }
                     }
-                },
+                }
                 Err(e) => log::warn!("{swap_id}: could not build a replacement claim: {e:?}"),
             }
         }
@@ -2648,6 +2686,54 @@ mod tests {
             Some(RecordState::ClaimConfirmed(earlier))
         );
         assert_eq!(state(Vec::new(), true, None), Some(RecordState::Resolved));
+    }
+
+    /// A replacement claim is on record before it is sent, and a refused one
+    /// stays known: if either confirms, recovery reads our claim, not the
+    /// maker's refund. The cases are a crash between recording and sending
+    /// (the record already names the replacement) and a send that errored
+    /// but reached the network (the restored record still names it).
+    #[test]
+    fn a_replacement_claim_is_ours_whether_or_not_its_send_was_seen() {
+        let funding = OutPoint::new(Txid::from_byte_array([3; 32]), 0);
+        let original = sample_claim(2.0, 100);
+        let mut bumped_tx = original.tx.clone();
+        bumped_tx.lock_time = bitcoin::absolute::LockTime::from_consensus(1);
+        let bumped = bumped_tx.compute_txid();
+
+        let recorded = replacement_claim(&original, bumped_tx, 4.0, 103);
+        assert_eq!(recorded.tx.compute_txid(), bumped);
+        assert_eq!(recorded.replaced, vec![original.tx.compute_txid()]);
+        assert_eq!(recorded.broadcast_height, 103);
+
+        let restored = claim_after_refusal(&original, bumped);
+        assert_eq!(
+            restored.tx, original.tx,
+            "the accepted claim stays rebroadcast"
+        );
+        assert_eq!(restored.replaced, vec![bumped]);
+
+        let script = bitcoin::ScriptBuf::new();
+        for record in [&recorded, &restored] {
+            let chain = mock_chain(move |method, params| {
+                let mined = [bumped, funding.txid]
+                    .iter()
+                    .any(|txid| params[0] == serde_json::json!(txid));
+                match method {
+                    "gettxout" => Ok(serde_json::Value::Null),
+                    "getrawtransaction" if !mined => {
+                        Err(serde_json::json!({"code": -5, "message": "No such transaction"}))
+                    }
+                    other => mined_at(other, 100, [7; 32]).ok_or_else(
+                        || serde_json::json!({"code": -32601, "message": "unexpected"}),
+                    ),
+                }
+            });
+            assert_eq!(
+                confirmed_spend_state(&chain, &funding, &script, false, Some(record)).unwrap(),
+                Some(RecordState::ClaimConfirmed(bumped))
+            );
+        }
     }
 
     /// A claim whose save fails must not stay in memory: the next recovery

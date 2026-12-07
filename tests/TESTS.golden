@@ -232,6 +232,7 @@ openswap security::tests::sealed_secret_needs_the_password_on_every_open
 openswap security::tests::v2_container_is_refused_by_old_readers
 openswap security::tests::v2_container_refuses_unknown_versions_and_edited_headers
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
+openswap taker::api::tests::a_greeting_by_a_deadline_ends_by_it
 openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_given_timeout
 openswap taker::api::tests::clearnet_connect_enforces_the_supplied_timeout
 openswap taker::api::tests::compat_hello_accepts_many_future_names_and_fields
@@ -274,6 +275,7 @@ openswap taker::config::tests::unreadable_values_are_refused
 openswap taker::lightning_swap::tests::a_claim_that_fails_to_save_is_not_kept_in_memory
 openswap taker::lightning_swap::tests::a_confirmed_spend_is_ours_only_if_one_of_our_claims_is_mined
 openswap taker::lightning_swap::tests::a_refused_claim_replacement_is_followed_by_a_higher_one
+openswap taker::lightning_swap::tests::a_replacement_claim_is_ours_whether_or_not_its_send_was_seen
 openswap taker::lightning_swap::tests::a_settlement_with_the_wrong_preimage_does_not_lift_the_rule
 openswap taker::lightning_swap::tests::a_spend_check_across_a_reorg_does_not_count
 openswap taker::lightning_swap::tests::authorization_exchanges_run_within_the_window

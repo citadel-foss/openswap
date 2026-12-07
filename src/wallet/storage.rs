@@ -659,9 +659,10 @@ pub struct LnClaimBroadcast {
     /// Chain tip when it was built. Recovery replaces it once it has stayed
     /// unconfirmed for a few blocks past this.
     pub broadcast_height: u64,
-    /// Earlier claims this one replaced, oldest first. Any of them may still
-    /// confirm instead (a replacement need not reach every miner), and one
-    /// that does is our claim confirming, not the maker's refund.
+    /// Earlier claims this one replaced, oldest first, and replacements the
+    /// node refused (a send that errored may still have reached the
+    /// network). Any of them may still confirm instead, and one that does is
+    /// our claim confirming, not the maker's refund.
     #[serde(default)]
     pub replaced: Vec<bitcoin::Txid>,
     /// The last replacement tried and not accepted: its feerate, and the tip
