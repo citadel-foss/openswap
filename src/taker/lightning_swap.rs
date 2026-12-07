@@ -675,8 +675,12 @@ enum RecordedClaimStep {
     KeepAlive,
     /// Never accepted, and the first-claim rule allows it now: send it.
     SendFirst,
-    /// Never accepted, and the first-claim rule holds it back, for this
-    /// reason. The record keeps it.
+    /// Never marked accepted, but the node already holds it, in its mempool
+    /// or a block: a send that errored after all reached the network, so the
+    /// preimage is public. Mark it sent and keep it alive.
+    AdoptAsSent,
+    /// Never accepted, unknown to the node, and the first-claim rule holds it
+    /// back, for this reason. The record keeps it.
     Withhold(String),
 }
 
@@ -685,16 +689,24 @@ enum RecordedClaimStep {
 /// One that never was (a send that errored, or a crash between recording
 /// and sending) is still a first claim: `first_claim_gate` gives why it
 /// must wait, if it must, and is consulted only then.
+///
+/// A send error is ambiguous: a timeout can follow a broadcast that went
+/// through. So before withholding, `known_to_node` asks whether the node
+/// holds the claim. If it does, the preimage is out, and withholding would
+/// only stop the claim from being kept alive while the maker's refund nears.
+/// A failed lookup is an error, never an answer either way.
 fn recorded_claim_step(
     claim: &LnClaimBroadcast,
     first_claim_gate: impl FnOnce() -> Result<Option<String>, TakerError>,
+    known_to_node: impl FnOnce() -> Result<bool, TakerError>,
 ) -> Result<RecordedClaimStep, TakerError> {
     if claim.sent {
         return Ok(RecordedClaimStep::KeepAlive);
     }
     Ok(match first_claim_gate()? {
-        Some(reason) => RecordedClaimStep::Withhold(reason),
         None => RecordedClaimStep::SendFirst,
+        Some(_) if known_to_node()? => RecordedClaimStep::AdoptAsSent,
+        Some(reason) => RecordedClaimStep::Withhold(reason),
     })
 }
 
@@ -1331,11 +1343,21 @@ impl Taker {
                 .ok_or_else(|| general("swap-out record without preimage"))?,
         );
         if let Some(claim) = &record.claim {
-            let step = recorded_claim_step(claim, || {
-                Ok(self.claim_withheld_reason(chain, record, &funding.0)?.1)
-            })?;
+            let step = recorded_claim_step(
+                claim,
+                || Ok(self.claim_withheld_reason(chain, record, &funding.0)?.1),
+                || Ok(!chain.is_tx_unknown(&claim.tx.compute_txid())?),
+            )?;
+            if step == RecordedClaimStep::AdoptAsSent {
+                let txid = claim.tx.compute_txid();
+                log::warn!(
+                    "{swap_id}: claim {txid} was never marked accepted, but the node holds it; \
+                     the preimage is out, so keeping it alive"
+                );
+                self.mark_claim_sent(swap_id, txid);
+            }
             return Ok(match step {
-                RecordedClaimStep::KeepAlive => {
+                RecordedClaimStep::KeepAlive | RecordedClaimStep::AdoptAsSent => {
                     let tip = chain.get_block_count()?;
                     SpendStep::Sent(self.keep_claim_alive(
                         chain, swap_id, record, claim, &preimage, funding, htlc, tip,
@@ -1422,20 +1444,30 @@ impl Taker {
         tx: &bitcoin::Transaction,
     ) -> Result<Txid, TakerError> {
         let txid = self.submit_ln_spend(chain, tx)?;
-        let mut wallet = self.write_wallet()?;
-        let marked = update_pending_swap(&mut wallet, swap_id, |record| {
-            if let Some(claim) = &mut record.claim {
-                if claim.tx.compute_txid() == txid {
-                    claim.sent = true;
-                }
-            }
-        });
-        // The claim is out either way. Unmarked, the next pass judges it
-        // as a first claim again, and resends it if the rule allows.
-        if let Err(e) = marked {
-            log::warn!("{swap_id}: claim {txid} accepted, but marking it sent failed: {e:?}");
-        }
+        self.mark_claim_sent(swap_id, txid);
         Ok(txid)
+    }
+
+    /// Marks the recorded claim `txid` as accepted by the backend. The claim
+    /// is out either way; left unmarked, the next pass judges it as a first
+    /// claim again, finds the node holding it, and marks it then.
+    fn mark_claim_sent(&self, swap_id: &str, txid: Txid) {
+        let marked = self
+            .write_wallet()
+            .map_err(|e| format!("{e:?}"))
+            .and_then(|mut wallet| {
+                update_pending_swap(&mut wallet, swap_id, |record| {
+                    if let Some(claim) = &mut record.claim {
+                        if claim.tx.compute_txid() == txid {
+                            claim.sent = true;
+                        }
+                    }
+                })
+                .map_err(|e| format!("{e:?}"))
+            });
+        if let Err(e) = marked {
+            log::warn!("{swap_id}: claim {txid} accepted, but marking it sent failed: {e}");
+        }
     }
 
     /// Rebroadcasts a recorded claim, first replacing it at a higher fee if
@@ -2696,26 +2728,51 @@ mod tests {
     #[test]
     fn a_recorded_claim_never_accepted_must_pass_the_first_claim_rule() {
         let near_refund = || Ok(Some("the maker's refund opens too soon".to_string()));
+        let unknown = || Ok(false);
+        let not_asked = || -> Result<bool, TakerError> {
+            panic!("the node is asked only when the rule would withhold")
+        };
         let mut claim = sample_claim(SPEND_FEE_RATE, 100);
         claim.sent = false;
         assert_eq!(
-            recorded_claim_step(&claim, near_refund).unwrap(),
+            recorded_claim_step(&claim, near_refund, unknown).unwrap(),
             RecordedClaimStep::Withhold("the maker's refund opens too soon".into())
         );
         assert_eq!(
-            recorded_claim_step(&claim, || Ok(None)).unwrap(),
+            recorded_claim_step(&claim, || Ok(None), not_asked).unwrap(),
             RecordedClaimStep::SendFirst
         );
         // The rule's own failure is not taken as leave to send.
-        assert!(recorded_claim_step(&claim, || Err(general("tip unknown"))).is_err());
+        assert!(recorded_claim_step(&claim, || Err(general("tip unknown")), not_asked).is_err());
 
         claim.sent = true;
         assert_eq!(
-            recorded_claim_step(&claim, || -> Result<Option<String>, TakerError> {
-                panic!("an accepted claim must not be judged again")
-            })
+            recorded_claim_step(
+                &claim,
+                || -> Result<Option<String>, TakerError> {
+                    panic!("an accepted claim must not be judged again")
+                },
+                not_asked,
+            )
             .unwrap(),
             RecordedClaimStep::KeepAlive
+        );
+    }
+
+    /// A send can error yet reach the network. A claim never marked accepted
+    /// that the node already holds has made the preimage public, so near the
+    /// refund it is kept alive, not withheld; a failed lookup decides nothing.
+    #[test]
+    fn an_unmarked_claim_the_node_holds_is_kept_alive() {
+        let near_refund = || Ok(Some("the maker's refund opens too soon".to_string()));
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        claim.sent = false;
+        assert_eq!(
+            recorded_claim_step(&claim, near_refund, || Ok(true)).unwrap(),
+            RecordedClaimStep::AdoptAsSent
+        );
+        assert!(
+            recorded_claim_step(&claim, near_refund, || Err(general("node unreachable"))).is_err()
         );
     }
 

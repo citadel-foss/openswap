@@ -284,6 +284,7 @@ openswap taker::lightning_swap::tests::a_refused_claim_replacement_is_followed_b
 openswap taker::lightning_swap::tests::a_replacement_claim_is_ours_whether_or_not_its_send_was_seen
 openswap taker::lightning_swap::tests::a_settlement_with_the_wrong_preimage_does_not_lift_the_rule
 openswap taker::lightning_swap::tests::a_spend_check_across_a_reorg_does_not_count
+openswap taker::lightning_swap::tests::an_unmarked_claim_the_node_holds_is_kept_alive
 openswap taker::lightning_swap::tests::an_unmatched_spend_is_called_a_refund_only_a_block_later
 openswap taker::lightning_swap::tests::authorization_exchanges_run_within_the_window
 openswap taker::lightning_swap::tests::authorization_reply_read_stops_at_its_deadline
