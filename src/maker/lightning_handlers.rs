@@ -37,8 +37,9 @@ use crate::{
     lightning::{
         swap::{SwapHtlc, SPEND_FEE_RATE, SPEND_TX_VSIZE},
         swap_out::{
-            hold_cltv_delta, AUTH_FUNDING_DEPTH, CLAIM_CONF_BUDGET, FUNDING_CONF_BUDGET,
-            MAX_SWAP_OUT_LOCKTIME, POST_REFUND_SETTLE_WINDOW, REFUND_FINALITY_DEPTH, SETTLE_MARGIN,
+            hold_cltv_delta, AUTH_FUNDING_DEPTH, CLAIM_CONF_BUDGET, CLAIM_REFUND_HEADROOM,
+            FUNDING_CONF_BUDGET, MAX_SWAP_OUT_LOCKTIME, POST_REFUND_SETTLE_WINDOW,
+            REFUND_FINALITY_DEPTH, SETTLE_MARGIN,
         },
         ChannelInfo, LightningBackend, LnEvent, PaymentOutcome, Preimage,
     },
@@ -683,22 +684,26 @@ fn validate_terms<M: Maker>(
     // A swap-out claim is authorized only once the funding is
     // AUTH_FUNDING_DEPTH deep (or `min_confirmations`, if more), and only
     // while the refund is more than CLAIM_CONF_BUDGET blocks from opening.
-    // A locktime that leaves no room between the two can never be
-    // authorized: the swap would be funded and then only unwind. Leave the
-    // taker AUTH_REQUEST_ALLOWANCE blocks to ask once the depth is reached.
+    // The taker is stricter: it sends a first claim only while the refund is
+    // more than CLAIM_REFUND_HEADROOM blocks off, so an authorization past
+    // its cutoff buys nothing and the swap can only unwind. Size the floor
+    // against the taker's cutoff, the later of the two, and leave the taker
+    // AUTH_REQUEST_ALLOWANCE blocks under it to ask and claim once the depth
+    // is reached.
     if !swap_in {
         let depth = min_confirmations.max(AUTH_FUNDING_DEPTH);
         // Saturating, so the floor is safe to compute whatever the peer sent;
         // the range check above has already bounded `min_confirmations`.
-        let floor = CLAIM_CONF_BUDGET
+        let floor = CLAIM_REFUND_HEADROOM
             .saturating_add(depth)
             .saturating_sub(1)
             .saturating_add(AUTH_REQUEST_ALLOWANCE);
         if (locktime as u32) <= floor {
             return Err(format!(
                 "swap-out locktime {locktime} leaves no time to authorize the claim: it must \
-                 exceed {floor} ({CLAIM_CONF_BUDGET} near-refund cutoff + {depth} \
-                 confirmations - 1 + {AUTH_REQUEST_ALLOWANCE} blocks for the request)"
+                 exceed {floor} ({CLAIM_REFUND_HEADROOM} blocks the taker keeps before the \
+                 refund + {depth} confirmations - 1 + {AUTH_REQUEST_ALLOWANCE} blocks for the \
+                 request)"
             ));
         }
     }
@@ -4473,22 +4478,52 @@ mod tests {
     }
 
     /// A swap-out whose locktime leaves no room between the funding reaching
-    /// AUTH_FUNDING_DEPTH and the near-refund cutoff could be funded but never
-    /// authorized, so admission refuses it outright.
+    /// AUTH_FUNDING_DEPTH and the taker's first-claim cutoff could be funded
+    /// but never claimed, so admission refuses it outright. The floor keeps
+    /// AUTH_REQUEST_ALLOWANCE blocks under the taker's cutoff, which is
+    /// SETTLE_MARGIN blocks earlier than the maker's own: the shortest
+    /// locktime it admits still lets a request that many blocks after the
+    /// depth is reached be both authorized and claimed.
     #[test]
     fn swap_out_admission_refuses_a_locktime_that_cannot_be_authorized() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let (maker, _ln) = maker_with_capacity(dir.path());
-        let floor = CLAIM_CONF_BUDGET + AUTH_FUNDING_DEPTH - 1 + AUTH_REQUEST_ALLOWANCE;
-        let refusal = validate_terms(
+        assert_eq!(CLAIM_REFUND_HEADROOM, CLAIM_CONF_BUDGET + SETTLE_MARGIN);
+        let floor = CLAIM_REFUND_HEADROOM + AUTH_FUNDING_DEPTH - 1 + AUTH_REQUEST_ALLOWANCE;
+        // The maker's own cutoff alone would have admitted these.
+        for locktime in [
+            CLAIM_CONF_BUDGET + AUTH_FUNDING_DEPTH + AUTH_REQUEST_ALLOWANCE,
+            floor,
+        ] {
+            let refusal = validate_terms(
+                &maker,
+                LnDirection::SwapOut,
+                Amount::from_sat(50_000),
+                locktime as u16,
+                1,
+            )
+            .expect_err("a locktime at or under the floor must be refused");
+            assert!(refusal.contains("no time to authorize"), "{}", refusal);
+        }
+        // The shortest admitted locktime: funding confirmed at `c` reaches
+        // the depth at tip `c + depth - 1`; a request AUTH_REQUEST_ALLOWANCE
+        // blocks later is authorized by the maker (refund opens more than
+        // CLAIM_CONF_BUDGET off) and claimed by the taker (more than
+        // CLAIM_REFUND_HEADROOM off).
+        let shortest = floor + 1;
+        validate_terms(
             &maker,
             LnDirection::SwapOut,
             Amount::from_sat(50_000),
-            floor as u16,
+            shortest as u16,
             1,
         )
-        .expect_err("a locktime at the floor must be refused");
-        assert!(refusal.contains("no time to authorize"), "{}", refusal);
+        .expect("the shortest locktime over the floor is admitted");
+        let confirmed_at = 1_000;
+        let late_request = confirmed_at + AUTH_FUNDING_DEPTH - 1 + AUTH_REQUEST_ALLOWANCE;
+        let refund_opens = confirmed_at + shortest;
+        assert!(refund_opens > late_request + CLAIM_CONF_BUDGET);
+        assert!(refund_opens > late_request + CLAIM_REFUND_HEADROOM);
         // A peer's confirmation count is untrusted: an absurd one is refused
         // by the range check, never overflows the floor computed after it.
         let refusal = validate_terms(

@@ -136,6 +136,15 @@ pub const AUTH_FUNDING_DEPTH: u32 = REFUND_FINALITY_DEPTH;
 /// payment's claim deadline: spotting `P` on-chain and settling.
 pub const SETTLE_MARGIN: u32 = 6;
 
+/// Blocks a swap-out taker wants between the tip and the maker's refund
+/// opening before it sends a first claim: the claim's confirmation budget
+/// plus the settle margin. Nearer the refund than this, a claim would race
+/// the refund with the preimage already public, so the taker withholds it.
+/// The maker's admission sizes the shortest locktime against this, not its
+/// own [`CLAIM_CONF_BUDGET`] cutoff, so an authorization it grants still
+/// leaves the taker a window to claim in.
+pub const CLAIM_REFUND_HEADROOM: u32 = CLAIM_CONF_BUDGET + SETTLE_MARGIN;
+
 /// Blocks the held payment must stay settleable after the refund branch
 /// opens: the latest claim confirming, the refund that shuts it out reaching
 /// finality, and the settlement.

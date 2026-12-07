@@ -2368,8 +2368,9 @@ fn lightning_maker_does_not_record_an_immature_refund_against_a_late_funding(
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
-    // The shortest locktime admission accepts at one confirmation.
-    let locktime: u16 = 25;
+    // The shortest locktime admission accepts at one confirmation: over
+    // CLAIM_REFUND_HEADROOM (18) + AUTH_FUNDING_DEPTH (6) - 1 + 6 = 29.
+    let locktime: u16 = 30;
     let payment_hash = Preimage([0x6b; 32]).payment_hash();
     let swap_id = payment_hash.to_string();
     pause_block_generation(&framework);
@@ -2413,15 +2414,19 @@ fn lightning_maker_does_not_record_an_immature_refund_against_a_late_funding(
         "the funding confirmed early"
     );
 
-    // At the authorization depth the broadcast-height clock says the refund
-    // is due (broadcast + 25 has passed); the real CSV is about 20 blocks off.
+    // The funding is at the authorization depth and the broadcast-height
+    // clock says the refund is due (broadcast + locktime has passed); the
+    // real CSV is still more than CLAIM_CONF_BUDGET blocks off, so the claim
+    // can be authorized.
     mine_to(
         bitcoind,
-        confirmed_at as u64 + AUTH_FUNDING_DEPTH as u64 - 1,
+        (confirmed_at as u64 + AUTH_FUNDING_DEPTH as u64 - 1)
+            .max((broadcast_at + locktime as u32) as u64),
     );
     let tip = bitcoind.client.get_block_count().unwrap() as u32;
     assert!(tip >= broadcast_at + locktime as u32);
-    assert!(tip < confirmed_at + locktime as u32);
+    assert!(tip + 1 >= confirmed_at + AUTH_FUNDING_DEPTH);
+    assert!(tip + CLAIM_CONF_BUDGET < confirmed_at + locktime as u32);
     wait_until!(
         Duration::from_secs(30),
         every Duration::from_millis(500),
@@ -2500,7 +2505,7 @@ fn lightning_maker_does_not_record_a_refund_against_an_unconfirmed_funding(
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
-    let locktime: u16 = 25;
+    let locktime: u16 = 30;
     let payment_hash = Preimage([0x6c; 32]).payment_hash();
     let swap_id = payment_hash.to_string();
     pause_block_generation(&framework);
@@ -2564,7 +2569,7 @@ fn lightning_maker_reads_refund_maturity_from_the_output_when_the_height_lookup_
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
-    let locktime: u16 = 25;
+    let locktime: u16 = 30;
     let payment_hash = Preimage([0x6d; 32]).payment_hash();
     let swap_id = payment_hash.to_string();
     pause_block_generation(&framework);
