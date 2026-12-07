@@ -431,14 +431,28 @@ fn claim_window_open(confirmed_at: u64, locktime: u16, tip: u64) -> bool {
     confirmed_at.saturating_add(locktime as u64) > tip.saturating_add(CLAIM_REFUND_HEADROOM)
 }
 
-/// Whether the maker can no longer gain from learning the preimage, judged
-/// by our own payment's outcome. See [`claim_window_open`].
+/// Why the maker can no longer gain from learning the preimage, judged by
+/// the outcome of our payment to `payment_hash`: `"settled"` or `"failed"`,
+/// or `None` while the payment may still settle. See [`claim_window_open`].
+///
+/// A settlement counts only with a preimage that hashes to `payment_hash`:
+/// that is the proof we check ourselves, rather than the backend's word.
+///
+/// A fixed word, never the outcome itself: a settled outcome carries the
+/// preimage, and the reason goes to the log.
 #[cfg(feature = "lightning")]
-fn preimage_cannot_hurt_us(outcome: &crate::lightning::PaymentOutcome) -> bool {
+fn preimage_harmless_because(
+    outcome: &crate::lightning::PaymentOutcome,
+    payment_hash: &sha256::Hash,
+) -> Option<&'static str> {
     use crate::lightning::PaymentOutcome;
     match outcome {
-        PaymentOutcome::Settled(_) | PaymentOutcome::Failed => true,
-        PaymentOutcome::Pending | PaymentOutcome::NotFound => false,
+        PaymentOutcome::Settled(preimage) if preimage.payment_hash() == *payment_hash => {
+            Some("settled")
+        }
+        PaymentOutcome::Settled(_) => None,
+        PaymentOutcome::Failed => Some("failed"),
+        PaymentOutcome::Pending | PaymentOutcome::NotFound => None,
     }
 }
 
@@ -929,15 +943,17 @@ impl Taker {
         };
         #[cfg(feature = "lightning")]
         if let (Some(ln), Some(preimage)) = (&self.lightning, record.preimage) {
-            match ln.payment_outcome(Preimage(preimage).payment_hash()) {
-                Ok(outcome) if preimage_cannot_hurt_us(&outcome) => {
-                    log::info!(
-                        "claiming although {reason}: our payment is {outcome:?}, so the \
-                         preimage gains the maker nothing"
-                    );
-                    return Ok(None);
+            let payment_hash = Preimage(preimage).payment_hash();
+            match ln.payment_outcome(payment_hash) {
+                Ok(outcome) => {
+                    if let Some(status) = preimage_harmless_because(&outcome, &payment_hash) {
+                        log::info!(
+                            "claiming although {reason}: our payment {status}, so the \
+                             preimage gains the maker nothing"
+                        );
+                        return Ok(None);
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => log::warn!("could not read our payment's outcome: {e:?}"),
             }
         }
@@ -2036,17 +2052,42 @@ mod tests {
     }
 
     /// The rule yields only when our payment can no longer be settled
-    /// against us: settled already, or failed for good.
+    /// against us: settled already, or failed for good. The reason it gives
+    /// is a fixed word, since it is logged: a settled outcome carries the
+    /// preimage.
     #[cfg(feature = "lightning")]
     #[test]
     fn preimage_matters_only_while_our_payment_can_still_settle() {
         use crate::lightning::PaymentOutcome;
-        assert!(preimage_cannot_hurt_us(&PaymentOutcome::Settled(Preimage(
-            [1; 32]
-        ))));
-        assert!(preimage_cannot_hurt_us(&PaymentOutcome::Failed));
-        assert!(!preimage_cannot_hurt_us(&PaymentOutcome::Pending));
-        assert!(!preimage_cannot_hurt_us(&PaymentOutcome::NotFound));
+        let preimage = Preimage([1; 32]);
+        let hash = preimage.payment_hash();
+        assert_eq!(
+            preimage_harmless_because(&PaymentOutcome::Settled(preimage), &hash),
+            Some("settled")
+        );
+        assert_eq!(
+            preimage_harmless_because(&PaymentOutcome::Failed, &hash),
+            Some("failed")
+        );
+        assert_eq!(
+            preimage_harmless_because(&PaymentOutcome::Pending, &hash),
+            None
+        );
+        assert_eq!(
+            preimage_harmless_because(&PaymentOutcome::NotFound, &hash),
+            None
+        );
+    }
+
+    /// A settlement whose preimage does not hash to our payment proves
+    /// nothing, so the claim stays withheld.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn a_settlement_with_the_wrong_preimage_does_not_lift_the_rule() {
+        use crate::lightning::PaymentOutcome;
+        let ours = Preimage([1; 32]).payment_hash();
+        let other = PaymentOutcome::Settled(Preimage([2; 32]));
+        assert_eq!(preimage_harmless_because(&other, &ours), None);
     }
 
     /// Each replacement at least doubles the claim's rate, so it clears the

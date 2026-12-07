@@ -52,8 +52,18 @@ impl std::fmt::Display for ChannelId {
 }
 
 /// A 32-byte Lightning payment preimage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// `Debug` is redacted: the preimage is the secret a swap turns on, and it
+/// rides inside values that get logged (payment outcomes, events). Use
+/// [`Preimage::to_hex`] where the bytes are really wanted.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Preimage(pub [u8; 32]);
+
+impl std::fmt::Debug for Preimage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Preimage(<redacted>)")
+    }
+}
 
 impl Preimage {
     /// Returns the payment hash committed to by this preimage, i.e.
@@ -260,4 +270,34 @@ pub enum LnEvent {
     },
     /// An event kind we do not recognize (forward compatibility).
     Unknown(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Payment outcomes and events carry the preimage and get logged with
+    /// `{:?}`; neither its bytes nor its hex may reach the log.
+    #[test]
+    fn preimage_debug_output_is_redacted() {
+        let preimage = Preimage([0xab; 32]);
+        for printed in [
+            format!("{:?}", preimage),
+            format!("{:?}", PaymentOutcome::Settled(preimage)),
+            format!(
+                "{:?}",
+                LnEvent::PaymentSuccessful {
+                    payment_id: PaymentId("p".into()),
+                    payment_hash: Some(preimage.payment_hash()),
+                    preimage: Some(preimage),
+                    fee_paid_msat: None,
+                }
+            ),
+        ] {
+            for leaked in [preimage.to_hex(), format!("{:?}", preimage.0)] {
+                assert!(!printed.contains(&leaked), "{} leaks {}", printed, leaked);
+            }
+            assert!(printed.contains("<redacted>"), "{}", printed);
+        }
+    }
 }
