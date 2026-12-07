@@ -102,6 +102,7 @@ openswap maker::api::tests::stop_after_setup_only_starts_the_drain
 openswap maker::api::tests::stop_during_setup_stops_at_once
 openswap maker::api::tests::stopped_liquidity_wait_is_a_clean_stop
 openswap maker::api::tests::unpriceable_fees_are_refused_before_the_bond
+openswap maker::handlers::tests::a_required_transport_is_met_by_the_session
 openswap maker::handlers::tests::compat_maker_rejects_invalid_pins_before_admission
 openswap maker::handlers::tests::funding_guard_admits_one_handler_per_swap
 openswap maker::handlers::tests::incoming_must_match_the_declared_swap_amount
@@ -189,6 +190,8 @@ openswap protocol::contract::test::test_maker_pubkey_nonce_derviation
 openswap protocol::contract::test::test_pubkey_extraction_from_2of2_multisig
 openswap protocol::contract::test::test_read_hashlock_pubkey_from_contract
 openswap protocol::features::tests::a_higher_version_meets_a_lower_requirement
+openswap protocol::features::tests::a_taker_requiring_bip324_swaps_only_over_bip324
+openswap protocol::features::tests::a_transport_requirement_is_met_by_the_session_not_by_pins
 openswap protocol::features::tests::compat_pins_obey_flow_requirements_and_build_support
 openswap protocol::features::tests::compat_registry_keeps_names_flows_and_build_support
 openswap protocol::features::tests::compat_requirement_versions_do_not_cross_families
@@ -1076,6 +1079,8 @@ openswap::integration swap::too_few_makers::taproot_swap_fails_before_funding
 openswap::integration swap::transport_compat::a_maker_whose_bip324_is_stripped_is_never_used
 openswap::integration swap::transport_compat::a_route_mixes_current_makers_and_makers_from_before_bip324
 openswap::integration swap::transport_compat::a_taker_from_before_bip324_swaps_with_current_makers
+openswap::integration swap::transport_compat::a_taker_requiring_bip324_refuses_a_plaintext_maker
+openswap::integration swap::transport_compat::a_taker_requiring_bip324_swaps_with_current_makers
 openswap::integration test_framework::expect::tests::a_later_row_overrides_only_what_it_sets
 openswap::integration test_framework::expect::tests::a_list_must_cover_every_wallet
 openswap::integration test_framework::expect::tests::columns_give_one_value_per_wallet_or_skip

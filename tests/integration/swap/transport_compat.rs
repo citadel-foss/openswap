@@ -152,3 +152,82 @@ fn a_maker_whose_bip324_is_stripped_is_never_used(world: &mut World) {
     world.taker().sync();
     assert_balances!(world, since before; { taker: { contract: 0, loss: 0 } });
 }
+
+/// A taker that requires BIP324 swaps with current makers: the requirement is
+/// met by the encrypted session, not by a swap's pins. The balances are those
+/// of the standard Legacy swap.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal, Normal],
+    takers = [Normal],
+    setup = [
+        fund_taker_default(3),
+        fund_makers_default(),
+        start_makers(120),
+        verify_maker_pre_swap_balances(),
+    ],
+)]
+fn a_taker_requiring_bip324_swaps_with_current_makers(world: &mut World) {
+    let before = world.balances();
+    let params = SwapParams::new(ProtocolVersion::Legacy, Amount::from_sat(500_000), 2)
+        .with_tx_count(3)
+        .with_required_confirms(1);
+    world.taker_mut().require_features(&[BIP324]);
+    world.mine(1);
+
+    let report = world
+        .taker_mut()
+        .swap(params)
+        .expect("a taker requiring BIP324 completes a swap with current makers");
+
+    world.taker().sync();
+    world.mine(1);
+    world.sync_makers();
+    assert_balances!(world, since before; {
+        taker: { regular: 14_500_000, swap: 495_952, contract: 0, fidelity: 0, loss: 4_048 },
+        makers: {
+            regular: [14_501_360, 14_502_893],
+            swap: [499_055, 497_485],
+            contract: 0,
+            fidelity: BOND,
+            gain: [658, 621],
+        },
+    });
+    assert_taker_report_exact(&report, Amount::from_sat(500_000), Amount::from_sat(4_048));
+}
+
+/// A taker that requires BIP324 does not swap with a maker it can reach only
+/// in plaintext, and loses nothing.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal, PlaintextOnly],
+    takers = [Normal],
+    setup = [
+        fund_taker_default(3),
+        fund_makers_default(),
+        start_makers(120),
+        verify_maker_pre_swap_balances(),
+    ],
+)]
+fn a_taker_requiring_bip324_refuses_a_plaintext_maker(world: &mut World) {
+    let before = world.balances();
+    let params = SwapParams::new(ProtocolVersion::Legacy, Amount::from_sat(500_000), 2)
+        .with_tx_count(3)
+        .with_required_confirms(1);
+    world.taker_mut().require_features(&[BIP324]);
+    world.mine(1);
+
+    let err = world
+        .taker_mut()
+        .swap(params)
+        .expect_err("a route needs the plaintext maker, which the taker refuses");
+    assert!(
+        format!("{:?}", err).contains("cannot meet required features")
+            && format!("{:?}", err).contains(BIP324),
+        "the taker did not refuse the plaintext maker for BIP324: {:?}",
+        err
+    );
+
+    world.taker().sync();
+    assert_balances!(world, since before; { taker: { contract: 0, loss: 0 } });
+}

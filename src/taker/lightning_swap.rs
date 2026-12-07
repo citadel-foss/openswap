@@ -35,7 +35,7 @@ use crate::{
     },
     protocol::{
         common_messages::{GetOffer, MakerToTakerMessage, Offer, TakerToMakerMessage},
-        features::{choose_pins, unmet_for_flow},
+        features::{choose_pins, unmet_for_swap},
         lightning_messages::{
             LightningMakerMessage, LightningOffer, LightningTakerMessage, LnHtlcFunded,
             LnSwapInRequest, LnSwapOutClaimed, LnSwapOutPaid, LnSwapOutRequest,
@@ -379,9 +379,9 @@ impl Taker {
             .map_err(|e| general(format!("hello failed: {e:?}")))?;
         let pins = choose_pins(flow, &features);
         // Checked before anything is funded or paid.
-        unmet_for_flow(&self.require_features, &pins, flow).map_err(|missing| {
-            general(format!("maker cannot meet required features {missing:?}"))
-        })?;
+        unmet_for_swap(&self.require_features, &pins, flow, socket.is_encrypted()).map_err(
+            |missing| general(format!("maker cannot meet required features {missing:?}")),
+        )?;
 
         socket
             .send_message(&TakerToMakerMessage::GetOffer(GetOffer))

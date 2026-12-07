@@ -154,9 +154,19 @@ pub fn choose_pins(flow: &str, theirs: &[String]) -> Vec<String> {
     pins.into_iter().map(String::from).collect()
 }
 
+/// Whether `name` is in the family of a transport in [`TRANSPORTS`].
+fn is_transport(name: &str) -> bool {
+    let family = family_and_version(name).0;
+    TRANSPORTS.iter().any(|t| family_and_version(t).0 == family)
+}
+
 /// Whether a requirement constrains `flow`. A family this build doesn't know
 /// always does, so an unknown requirement refuses the swap instead of passing it.
+/// A transport never does: the session meets it, see [`unmet_by_session`].
 fn applies_to(required: &str, flow: &str) -> bool {
+    if is_transport(required) {
+        return false;
+    }
     let family = family_and_version(required).0;
     let mut known = KNOWN
         .iter()
@@ -166,15 +176,47 @@ fn applies_to(required: &str, flow: &str) -> bool {
 }
 
 /// The requirements the Hello can already judge: families this build doesn't
-/// know apply to every flow. Known families wait for the swap's pins.
+/// know apply to every flow. Known families wait for the swap's pins, and
+/// transports are met by the session, see [`unmet_by_session`].
 pub fn unmet_at_hello(required: &[String], offered: &[String]) -> Result<(), Vec<String>> {
     check_requires(
         required.iter().filter(|r| {
             let family = family_and_version(r).0;
-            !KNOWN.iter().any(|f| family_and_version(f.name).0 == family)
+            !is_transport(r) && !KNOWN.iter().any(|f| family_and_version(f.name).0 == family)
         }),
         offered,
     )
+}
+
+/// The transport requirements a session leaves unmet. An encrypted session
+/// meets every name in [`TRANSPORTS`]; a plaintext one meets none, whatever
+/// the peer lists.
+pub fn unmet_by_session(required: &[String], encrypted: bool) -> Result<(), Vec<String>> {
+    let served: &[&str] = if encrypted { TRANSPORTS } else { &[] };
+    check_requires(required.iter().filter(|r| is_transport(r)), served)
+}
+
+/// The requirements a swap on `flow` leaves unmet with these pins over this
+/// session: [`unmet_for_flow`] and [`unmet_by_session`] together.
+pub fn unmet_for_swap(
+    required: &[String],
+    pins: &[String],
+    flow: &str,
+    encrypted: bool,
+) -> Result<(), Vec<String>> {
+    let mut missing = unmet_for_flow(required, pins, flow)
+        .err()
+        .unwrap_or_default();
+    missing.extend(
+        unmet_by_session(required, encrypted)
+            .err()
+            .unwrap_or_default(),
+    );
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
 }
 
 /// The requirements a swap on `flow` leaves unmet with these pins.
@@ -276,6 +318,61 @@ mod tests {
             }
         }
         assert_eq!(family_and_version(BIP324), ("bip324", 1));
+    }
+
+    #[test]
+    fn a_transport_requirement_is_met_by_the_session_not_by_pins() {
+        let required = vec![BIP324.to_string(), "taproot".to_string()];
+        let pins = vec!["taproot".to_string()];
+        assert_eq!(unmet_for_flow(&required, &pins, "taproot"), Ok(()));
+        assert_eq!(check_pins(&pins, &required), Ok("taproot"));
+        assert_eq!(
+            unmet_for_flow(&required, &[], "taproot"),
+            Err(vec!["taproot".to_string()])
+        );
+        assert_eq!(
+            unmet_for_flow(
+                &[BIP324.to_string(), "future-v1".to_string()],
+                &pins,
+                "taproot"
+            ),
+            Err(vec!["future-v1".to_string()])
+        );
+        assert_eq!(unmet_at_hello(&required, &[]), Ok(()));
+        assert_eq!(unmet_by_session(&required, true), Ok(()));
+        assert_eq!(
+            unmet_by_session(&required, false),
+            Err(vec![BIP324.to_string()])
+        );
+        assert_eq!(
+            unmet_by_session(&["bip324-v2".to_string()], true),
+            Err(vec!["bip324-v2".to_string()])
+        );
+        assert_eq!(unmet_by_session(&["future-v1".to_string()], false), Ok(()));
+        assert_eq!(
+            unmet_at_hello(&["future-v1".to_string()], &[BIP324.to_string()]),
+            Err(vec!["future-v1".to_string()])
+        );
+    }
+
+    /// A taker that requires BIP324 swaps with a maker it reached over BIP324
+    /// and refuses one it reached in plaintext, whatever the flow.
+    #[test]
+    fn a_taker_requiring_bip324_swaps_only_over_bip324() {
+        let required = vec![BIP324.to_string()];
+        for flow in ["legacy", "taproot", "ln-swap-in", "ln-swap-out"] {
+            let pins = vec![flow.to_string()];
+            assert_eq!(unmet_for_swap(&required, &pins, flow, true), Ok(()));
+            assert_eq!(
+                unmet_for_swap(&required, &pins, flow, false),
+                Err(vec![BIP324.to_string()])
+            );
+        }
+        let required = vec![BIP324.to_string(), "taproot".to_string()];
+        assert_eq!(
+            unmet_for_swap(&required, &[], "taproot", false),
+            Err(vec!["taproot".to_string(), BIP324.to_string()])
+        );
     }
 
     #[test]

@@ -35,7 +35,7 @@ use crate::{
             SwapDetails, SwapPrivkey, TakerToMakerMessage,
         },
         contract::calculate_pubkey_from_nonce,
-        features::{choose_pins, recognized, supported, unmet_for_flow, BIP324},
+        features::{choose_pins, recognized, supported, unmet_for_swap, BIP324},
     },
     utill::{
         funding_fee_policy_sats, generate_maker_keys, get_taker_dir, set_config_key,
@@ -2068,12 +2068,14 @@ impl Taker {
         let pins = choose_pins(flow, &features);
         // Checked before anything is funded: a maker that can't meet our
         // requirements for this flow is skipped like any refusing maker.
-        unmet_for_flow(&self.require_features, &pins, flow).map_err(|missing| {
-            TakerError::General(format!(
-                "Maker {} cannot meet required features {:?}",
-                maker_idx, missing
-            ))
-        })?;
+        unmet_for_swap(&self.require_features, &pins, flow, stream.is_encrypted()).map_err(
+            |missing| {
+                TakerError::General(format!(
+                    "Maker {} cannot meet required features {:?}",
+                    maker_idx, missing
+                ))
+            },
+        )?;
         log::info!("Handshake complete, pins: {:?}", pins);
 
         // Fetch the maker's offer before proposing swap details.
@@ -4027,6 +4029,13 @@ impl Taker {
         self.offerbook.snapshot()
     }
 
+    /// Test hook: insist on `required`, as `require_features` in config.toml
+    /// would.
+    #[cfg(feature = "integration-test")]
+    pub fn test_set_require_features(&mut self, required: Vec<String>) {
+        self.require_features = required;
+    }
+
     /// Test hook: make the offerbook expect `point` as `address`'s tweakable
     /// key, as if whoever answers there is not the verified maker. Stops the
     /// offer sync first, so a refresh cannot restore the real key.
@@ -4895,7 +4904,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::protocol::features::KNOWN;
+    use crate::protocol::features::{unmet_for_flow, KNOWN};
     use serde_cbor::{value::to_value, Value};
 
     fn test_dial() -> PeerDial {

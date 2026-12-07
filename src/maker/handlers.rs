@@ -18,7 +18,7 @@ use crate::{
             AckSwapDetails, FidelityProof, GetOffer, Hello, MakerToTakerMessage, Offer,
             ProtocolVersion, SwapDetails, TakerToMakerMessage, UnsupportedMessage,
         },
-        features::{check_bounds, check_pins, supported, unmet_at_hello},
+        features::{check_bounds, check_pins, supported, unmet_at_hello, unmet_by_session},
         legacy_messages::LegacyTakerMessage,
         taproot_messages::TaprootTakerMessage,
     },
@@ -1155,7 +1155,8 @@ pub fn handle_message<M: Maker>(
 }
 
 /// Handle the taker's Hello: it must list every unknown-family feature we
-/// require. Known ones are checked per flow when the swap is pinned.
+/// require, and the session must meet every transport we require. Known
+/// ones are checked per flow when the swap is pinned.
 fn handle_hello<M: Maker>(
     maker: &Arc<M>,
     state: &mut ConnectionState,
@@ -1170,7 +1171,16 @@ fn handle_hello<M: Maker>(
         })));
     }
 
-    if let Err(missing) = unmet_at_hello(&maker.required_hello_features(), &hello.features) {
+    let required = maker.required_hello_features();
+    let mut missing = unmet_at_hello(&required, &hello.features)
+        .err()
+        .unwrap_or_default();
+    missing.extend(
+        unmet_by_session(&required, state.session_id.is_some())
+            .err()
+            .unwrap_or_default(),
+    );
+    if !missing.is_empty() {
         log::info!(
             "[{}] Refusing a taker without required features {:?}",
             Maker::network_port(maker.as_ref()),
@@ -1637,6 +1647,45 @@ mod tests {
             assert!(maker.get_connection_state("compat-pins").unwrap().is_none());
             maker.watch_service.shutdown();
         }
+    }
+
+    /// A maker that requires BIP324 refuses a plaintext taker at its Hello,
+    /// whatever that Hello lists, and serves an encrypted one.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn a_required_transport_is_met_by_the_session() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(
+            dir.path(),
+            vec![crate::protocol::features::BIP324.to_string()],
+        );
+        let hello = || {
+            TakerToMakerMessage::Hello(Hello {
+                features: supported().into_iter().map(String::from).collect(),
+                session_id_sig: None,
+            })
+        };
+        let mut plaintext = ConnectionState::default();
+        let reply = handle_message(&maker, &mut plaintext, hello()).unwrap();
+        assert!(
+            matches!(&reply, Some(MakerToTakerMessage::Unsupported(refusal)) if refusal.reason.contains(crate::protocol::features::BIP324)),
+            "{:?}",
+            reply
+        );
+        assert_eq!(plaintext.phase, SwapPhase::AwaitingHello);
+
+        let mut encrypted = ConnectionState {
+            session_id: Some(crate::bip324_stream::loopback_session_id()),
+            ..Default::default()
+        };
+        let reply = handle_message(&maker, &mut encrypted, hello()).unwrap();
+        assert!(
+            matches!(&reply, Some(MakerToTakerMessage::Hello(hello)) if hello.session_id_sig.is_some()),
+            "{:?}",
+            reply
+        );
+        assert_eq!(encrypted.phase, SwapPhase::AwaitingOfferRequest);
+        maker.watch_service.shutdown();
     }
 
     /// A second handler for a swap whose funding is running is refused; the
