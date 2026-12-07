@@ -20,7 +20,7 @@ use crate::{
     lock_debug,
     protocol::common_messages::TakerToMakerMessage,
     taker::{
-        api::{greet_maker, ConnectionType, Transport},
+        api::{ConnectionType, Transports},
         error::TakerError,
     },
     utill::HEART_BEAT_INTERVAL,
@@ -529,8 +529,6 @@ pub(crate) struct PeerDial {
 /// A route maker the heartbeat keeps warm.
 pub(crate) struct HeartbeatTarget {
     pub(crate) address: String,
-    /// How the taker may reach the maker.
-    pub(crate) transport: Transport,
     /// Names the maker's Hello must list for this swap.
     pub(crate) needed: Vec<String>,
     /// The tweakable point of the maker's offer, when known. The maker must
@@ -561,7 +559,13 @@ impl HeartbeatPeer {
 
     /// Reconnect if needed, then send one keepalive. Never returns an error:
     /// a heartbeat must not become a failure path of the swap.
-    fn tick(&mut self, keepalive: &TakerToMakerMessage, dial: PeerDial, dial_timeout: Duration) {
+    fn tick(
+        &mut self,
+        keepalive: &TakerToMakerMessage,
+        dial: PeerDial,
+        transports: &Transports,
+        dial_timeout: Duration,
+    ) {
         if self.stream.is_none() {
             if self.retry_in > 0 {
                 self.retry_in -= 1;
@@ -569,20 +573,20 @@ impl HeartbeatPeer {
             }
             // One budget for BIP324 and Hello: this thread serves every route
             // maker, so one stalled peer must not hold it longer.
-            match greet_maker(
-                dial,
-                &self.target.address,
-                self.target.transport,
-                &self.target.needed,
-                dial_timeout,
-                dial_timeout,
-            )
-            .and_then(|(stream, _)| {
-                if let Some(identity) = &self.target.identity {
-                    stream.authenticate(identity)?;
-                }
-                Ok(stream)
-            }) {
+            match transports
+                .greet(
+                    dial,
+                    &self.target.address,
+                    &self.target.needed,
+                    dial_timeout,
+                    dial_timeout,
+                )
+                .and_then(|(stream, _)| {
+                    if let Some(identity) = &self.target.identity {
+                        stream.authenticate(identity)?;
+                    }
+                    Ok(stream)
+                }) {
                 Ok(stream) => {
                     log::debug!("route heartbeat: connected to {}", self.target.address);
                     self.stream = Some(stream);
@@ -642,6 +646,7 @@ impl RouteHeartbeat {
         swap_id: &str,
         peers: Vec<HeartbeatTarget>,
         dial: PeerDial,
+        transports: Transports,
     ) -> std::io::Result<Self> {
         let (stop, stop_rx) = mpsc::channel();
         let keepalive =
@@ -658,7 +663,7 @@ impl RouteHeartbeat {
                         if stop_rx.try_recv().is_ok() {
                             return;
                         }
-                        peer.tick(&keepalive, dial, HEARTBEAT_DIAL_TIMEOUT);
+                        peer.tick(&keepalive, dial, &transports, HEARTBEAT_DIAL_TIMEOUT);
                     }
                     match stop_rx.recv_timeout(super::api::ROUTE_HEARTBEAT_INTERVAL) {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -946,7 +951,6 @@ mod tests {
     fn peer_on(address: &str) -> HeartbeatPeer {
         HeartbeatPeer::new(HeartbeatTarget {
             address: address.to_string(),
-            transport: Transport::Bip324,
             needed: Vec::new(),
             identity: None,
         })
@@ -958,6 +962,17 @@ mod tests {
             socks_port: 0,
             network: bitcoin::Network::Regtest,
         }
+    }
+
+    fn test_transports() -> Transports {
+        let dir = std::env::temp_dir().join(format!(
+            "heartbeat-transports-{}",
+            bip39::rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Transports::from_offerbook(
+            crate::taker::offers::OfferBookHandle::load_or_create(&dir).unwrap(),
+        )
     }
 
     fn keepalive() -> TakerToMakerMessage {
@@ -1002,11 +1017,15 @@ mod tests {
         let point = PublicKey::new(SecpPublicKey::from_secret_key(&Secp256k1::new(), &expected));
         let mut peer = HeartbeatPeer::new(HeartbeatTarget {
             address,
-            transport: Transport::Bip324,
             needed: Vec::new(),
             identity: Some(point),
         });
-        peer.tick(&keepalive(), test_dial(), HEARTBEAT_DIAL_TIMEOUT);
+        peer.tick(
+            &keepalive(),
+            test_dial(),
+            &test_transports(),
+            HEARTBEAT_DIAL_TIMEOUT,
+        );
         let authenticated = peer.stream.is_some();
         drop(peer);
         let received = maker.join().unwrap();
@@ -1025,6 +1044,68 @@ mod tests {
         assert!(!keepalive_reaches_maker(None, maker_key));
     }
 
+    /// A heartbeat reconnect reads the maker's transport when it dials, not
+    /// when the swap started. Once the maker is known for BIP324, a peer that
+    /// breaks the handshake and answers a plaintext Hello without BIP324 gets
+    /// no plaintext retry, and no keepalive.
+    #[test]
+    fn a_heartbeat_reconnect_never_downgrades_a_maker_known_for_bip324() {
+        use crate::{
+            bip324_stream::PlaintextStream,
+            protocol::{common_messages::MakerToTakerMessage, features::BIP324},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let stripped_maker = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let count = accepted.clone();
+            let hello =
+                serde_cbor::to_vec(&MakerToTakerMessage::Hello(Default::default())).unwrap();
+            thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let Ok(socket) = socket else { return };
+                    count.fetch_add(1, Ordering::SeqCst);
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut peer = PlaintextStream::new(socket).unwrap();
+                    if peer.read_frame(None).is_ok() {
+                        let _ = peer.send_frame(&hello);
+                    }
+                }
+            });
+            (address, accepted)
+        };
+        let transports = test_transports();
+
+        let (address, accepted) = stripped_maker();
+        let mut peer = peer_on(&address);
+        peer.tick(
+            &keepalive(),
+            test_dial(),
+            &transports,
+            HEARTBEAT_DIAL_TIMEOUT,
+        );
+        assert!(peer.stream.is_some());
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+        let (address, accepted) = stripped_maker();
+        let mut peer = peer_on(&address);
+        transports
+            .offerbook()
+            .learn_transport(&address, &[BIP324.to_string()])
+            .unwrap();
+        peer.tick(
+            &keepalive(),
+            test_dial(),
+            &transports,
+            HEARTBEAT_DIAL_TIMEOUT,
+        );
+        assert!(peer.stream.is_none());
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
     /// A maker that cannot be reached must be retried on a widening backoff
     /// rather than abandoned (the old code dropped it from the route entirely)
     /// or hammered once per tick.
@@ -1038,7 +1119,12 @@ mod tests {
         let mut peer = peer_on(&format!("127.0.0.1:{port}"));
 
         // First tick attempts immediately and fails, arming one tick of backoff.
-        peer.tick(&keepalive(), test_dial(), HEARTBEAT_DIAL_TIMEOUT);
+        peer.tick(
+            &keepalive(),
+            test_dial(),
+            &test_transports(),
+            HEARTBEAT_DIAL_TIMEOUT,
+        );
         assert!(peer.stream.is_none());
         assert_eq!(peer.retry_in, RECONNECT_BACKOFF_MIN_TICKS);
 
@@ -1047,7 +1133,12 @@ mod tests {
         let mut attempts = 0;
         for _ in 0..200 {
             let retrying = peer.retry_in == 0;
-            peer.tick(&keepalive(), test_dial(), HEARTBEAT_DIAL_TIMEOUT);
+            peer.tick(
+                &keepalive(),
+                test_dial(),
+                &test_transports(),
+                HEARTBEAT_DIAL_TIMEOUT,
+            );
             attempts += u32::from(retrying);
             assert!(peer.stream.is_none());
             assert!(peer.backoff <= RECONNECT_BACKOFF_MAX_TICKS);
@@ -1077,7 +1168,7 @@ mod tests {
         let dial_timeout = Duration::from_millis(300);
         let mut peer = peer_on(&address);
         let started = std::time::Instant::now();
-        peer.tick(&keepalive(), test_dial(), dial_timeout);
+        peer.tick(&keepalive(), test_dial(), &test_transports(), dial_timeout);
         let elapsed = started.elapsed();
 
         assert!(
@@ -1116,7 +1207,7 @@ mod tests {
         let dial_timeout = Duration::from_millis(500);
         let mut peer = peer_on(&address);
         let started = std::time::Instant::now();
-        peer.tick(&keepalive(), test_dial(), dial_timeout);
+        peer.tick(&keepalive(), test_dial(), &test_transports(), dial_timeout);
         let elapsed = started.elapsed();
         drop(release);
         maker.join().unwrap();
@@ -1164,7 +1255,6 @@ mod tests {
         let mut peer = HeartbeatPeer {
             target: HeartbeatTarget {
                 address,
-                transport: Transport::Bip324,
                 needed: Vec::new(),
                 identity: None,
             },
@@ -1172,7 +1262,12 @@ mod tests {
             retry_in: 0,
             backoff: RECONNECT_BACKOFF_MAX_TICKS,
         };
-        peer.tick(&keepalive(), test_dial(), HEARTBEAT_DIAL_TIMEOUT);
+        peer.tick(
+            &keepalive(),
+            test_dial(),
+            &test_transports(),
+            HEARTBEAT_DIAL_TIMEOUT,
+        );
 
         assert!(peer.stream.is_none(), "dead stream must not be kept");
         assert_eq!(peer.retry_in, 0, "reconnect must not wait out a backoff");

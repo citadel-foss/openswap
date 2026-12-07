@@ -213,6 +213,7 @@ openswap security::tests::v2_container_refuses_unknown_versions_and_edited_heade
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
 openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_given_timeout
 openswap taker::api::tests::a_maker_known_for_bip324_is_never_reached_in_plaintext
+openswap taker::api::tests::a_maker_met_over_bip324_is_never_downgraded_by_a_stripped_hello
 openswap taker::api::tests::a_plaintext_hello_that_lists_bip324_is_refused
 openswap taker::api::tests::a_probe_reaches_a_maker_from_before_bip324_in_plaintext
 openswap taker::api::tests::a_probe_stays_on_bip324_with_a_maker_that_serves_it
@@ -231,6 +232,7 @@ openswap taker::api::tests::hello_sent_slowly_fails_within_the_assembly_limit
 openswap taker::api::tests::init_taker_config_persists_lightning_settings
 openswap taker::api::tests::taker_config_debug_hides_wallet_password
 openswap taker::api::tests::the_read_timeout_applies_after_the_hello
+openswap taker::background_services::tests::a_heartbeat_reconnect_never_downgrades_a_maker_known_for_bip324
 openswap taker::background_services::tests::abort_flag_clears_once_the_watcher_answers
 openswap taker::background_services::tests::compat_handover_save_failure_keeps_the_live_slot
 openswap taker::background_services::tests::compat_recovery_scope_excludes_live_coins_until_durable_handover
@@ -269,6 +271,7 @@ openswap taker::offers::tests::a_corrupt_offerbook_stops_the_taker_and_is_never_
 openswap taker::offers::tests::a_disputed_maker_is_tied_to_the_bond_it_proves
 openswap taker::offers::tests::a_forged_bond_claim_cannot_remove_an_authenticated_maker
 openswap taker::offers::tests::a_lone_claim_against_the_cached_bond_is_proven_not_trusted
+openswap taker::offers::tests::a_maker_met_over_bip324_keeps_it_for_good
 openswap taker::offers::tests::a_violation_clears_the_suppression_record
 openswap taker::offers::tests::an_unpriceable_offer_does_not_ban_its_maker
 openswap taker::offers::tests::backend_down_leaves_maker_state_unchanged

@@ -2899,14 +2899,9 @@ impl Taker {
             Some(maker) => maker.needed(),
             None => vec![swap.params.protocol.feature_name().to_string()],
         };
-        let (stream, _) = greet_maker(
-            self.dial(),
-            address,
-            self.maker_transport(address)?,
-            &needed,
-            hello_timeout,
-            read_timeout,
-        )?;
+        let (stream, _) =
+            self.transports()
+                .greet(self.dial(), address, &needed, hello_timeout, read_timeout)?;
         self.authenticate_route_maker(&stream, address)?;
         Ok(stream)
     }
@@ -2948,19 +2943,13 @@ impl Taker {
             .map(|offer| offer.tweakable_point))
     }
 
-    /// How to reach `address`: BIP324 only once its offerbook record lists
-    /// it, else a probe.
-    pub(crate) fn maker_transport(&self, address: &str) -> Result<Transport, TakerError> {
-        #[cfg(feature = "integration-test")]
-        if self.behavior == TakerBehavior::PlaintextOnly {
-            return Ok(Transport::PlaintextOnly);
+    /// How this taker chooses and learns the transport to each maker.
+    pub(crate) fn transports(&self) -> Transports {
+        Transports {
+            offerbook: self.offerbook.clone(),
+            #[cfg(feature = "integration-test")]
+            plaintext_only: self.behavior == TakerBehavior::PlaintextOnly,
         }
-        Ok(self
-            .offerbook
-            .all_makers()?
-            .into_iter()
-            .find(|m| m.address.to_string() == address)
-            .map_or(Transport::Probe, |m| Transport::for_features(&m.features)))
     }
 
     /// How this taker reaches makers.
@@ -2981,14 +2970,77 @@ impl Taker {
         address: &str,
         needed: &[String],
     ) -> Result<(PeerStream, Vec<String>), TakerError> {
-        greet_maker(
+        self.transports().greet(
             self.dial(),
             address,
-            self.maker_transport(address)?,
             needed,
             HELLO_TIMEOUT,
             Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS),
         )
+    }
+}
+
+/// Chooses how to reach each maker and remembers which serve BIP324. Cheap
+/// to clone, so a background thread reads the current choice at every
+/// reconnect.
+#[derive(Clone)]
+pub(crate) struct Transports {
+    offerbook: OfferBookHandle,
+    /// Test only: a taker from before BIP324.
+    #[cfg(feature = "integration-test")]
+    plaintext_only: bool,
+}
+
+impl Transports {
+    /// The makers this offerbook knows for BIP324.
+    #[cfg(test)]
+    pub(crate) fn from_offerbook(offerbook: OfferBookHandle) -> Self {
+        Self {
+            offerbook,
+            #[cfg(feature = "integration-test")]
+            plaintext_only: false,
+        }
+    }
+
+    /// The offerbook that records which makers serve BIP324.
+    #[cfg(test)]
+    pub(crate) fn offerbook(&self) -> &OfferBookHandle {
+        &self.offerbook
+    }
+
+    /// How to reach `address`: BIP324 once it has answered over BIP324 with a
+    /// Hello listing it, else a probe. First contact is authenticated by the
+    /// maker's onion address, which nobody on the path can impersonate.
+    pub(crate) fn of(&self, address: &str) -> Result<Transport, TakerError> {
+        #[cfg(feature = "integration-test")]
+        if self.plaintext_only {
+            return Ok(Transport::PlaintextOnly);
+        }
+        self.offerbook.transport(address)
+    }
+
+    /// [`greet_maker`] over the transport for `address`. A maker whose Hello
+    /// over BIP324 lists it is never reached in plaintext again.
+    pub(crate) fn greet(
+        &self,
+        dial: PeerDial,
+        address: &str,
+        needed: &[String],
+        hello_timeout: Duration,
+        read_timeout: Duration,
+    ) -> Result<(PeerStream, Vec<String>), TakerError> {
+        let (stream, features) = greet_maker(
+            dial,
+            address,
+            self.of(address)?,
+            needed,
+            hello_timeout,
+            read_timeout,
+        )?;
+        if stream.is_encrypted() {
+            self.offerbook.learn_transport(address, &features)?;
+        }
+        Ok((stream, features))
     }
 }
 
@@ -3006,17 +3058,6 @@ pub(crate) enum Transport {
     /// Test only: a taker from before BIP324.
     #[cfg(feature = "integration-test")]
     PlaintextOnly,
-}
-
-impl Transport {
-    /// The transport for a maker whose last Hello listed `features`.
-    pub(crate) fn for_features(features: &[String]) -> Self {
-        if features.iter().any(|f| f == BIP324) {
-            Self::Bip324
-        } else {
-            Self::Probe
-        }
-    }
 }
 
 /// Exchange Hellos over a connected stream. The maker must list every name in
@@ -3212,16 +3253,20 @@ impl Taker {
             .map(|maker| {
                 let address = maker.address.to_string();
                 Ok(super::background_services::HeartbeatTarget {
-                    transport: self.maker_transport(&address)?,
                     needed: maker.needed(),
-                    identity: maker.offer.as_ref().map(|offer| offer.tweakable_point),
+                    identity: self.maker_identity(&address)?,
                     address,
                 })
             })
             .collect::<Result<Vec<_>, TakerError>>()
             .ok()?;
         let dial = self.dial();
-        match super::background_services::RouteHeartbeat::start(swap_id, peers, dial) {
+        match super::background_services::RouteHeartbeat::start(
+            swap_id,
+            peers,
+            dial,
+            self.transports(),
+        ) {
             Ok(heartbeat) => Some(heartbeat),
             Err(e) => {
                 log::warn!("route heartbeat failed to start: {e:?}");
@@ -4458,6 +4503,85 @@ mod tests {
         )
     }
 
+    /// A maker that answers its first connection over BIP324, listing it, and
+    /// every later one the way an on-path peer would downgrade it: it breaks
+    /// the handshake and answers a plaintext Hello that drops BIP324. Counts
+    /// the connections after the first.
+    fn downgraded_after_first_contact() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let later = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = later.clone();
+        let stripped = serde_cbor::to_vec(&MakerToTakerMessage::Hello(Hello {
+            features: vec!["taproot".to_string()],
+            ..Default::default()
+        }))
+        .unwrap();
+        thread::spawn(move || {
+            let mut incoming = listener.incoming();
+            let Some(Ok(socket)) = incoming.next() else {
+                return;
+            };
+            let mut server = Bip324Stream::new(
+                socket,
+                bitcoin::Network::Regtest,
+                bip324::Role::Responder,
+                None,
+            )
+            .unwrap();
+            let _: TakerToMakerMessage = server.read_message().unwrap();
+            let reply = MakerToTakerMessage::Hello(Hello {
+                features: supported().into_iter().map(String::from).collect(),
+                ..Default::default()
+            });
+            server.send_message(&reply).unwrap();
+            for socket in incoming {
+                let Ok(socket) = socket else { return };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut peer = PlaintextStream::new(socket).unwrap();
+                if peer.read_frame(None).is_ok() {
+                    let _ = peer.send_frame(&stripped);
+                }
+            }
+        });
+        (address, later)
+    }
+
+    /// Once a maker answered over BIP324 listing it, a reset handshake and a
+    /// plaintext Hello that drops BIP324 get no plaintext session, from this
+    /// taker or after a restart.
+    #[test]
+    fn a_maker_met_over_bip324_is_never_downgraded_by_a_stripped_hello() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let transports =
+            Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
+        let (address, later) = downgraded_after_first_contact();
+        let needed = ["taproot".to_string()];
+        let greet = |transports: &Transports| {
+            transports.greet(
+                test_dial(),
+                &address,
+                &needed,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+        };
+
+        assert_eq!(transports.of(&address).unwrap(), Transport::Probe);
+        let (stream, _) = greet(&transports).unwrap();
+        assert!(stream.is_encrypted());
+        assert_eq!(transports.of(&address).unwrap(), Transport::Bip324);
+
+        assert!(greet(&transports).is_err());
+        let restarted =
+            Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
+        assert!(greet(&restarted).is_err());
+        assert_eq!(later.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     /// New taker, old maker: the maker hangs up on the BIP324 preamble, so
     /// a probe connects again and talks plaintext.
     #[test]
@@ -4494,7 +4618,7 @@ mod tests {
         let (stream, features) = open_test_session(&address, Transport::Probe).unwrap();
         maker.join().unwrap();
         assert!(stream.is_encrypted());
-        assert_eq!(Transport::for_features(&features), Transport::Bip324);
+        assert!(features.iter().any(|f| f == BIP324));
     }
 
     /// A maker that has listed BIP324 is never reached in plaintext, even when

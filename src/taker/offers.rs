@@ -6,7 +6,7 @@
 //! It uses asynchronous channels for concurrent processing of maker offers.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     convert::TryFrom,
     fmt,
     path::{Path, PathBuf},
@@ -35,6 +35,7 @@ use crate::{
         },
         contract::calculate_swap_fee,
         error::ProtocolError,
+        features::BIP324,
     },
     wallet::{
         verify_fidelity_checks, AnyBlockchain, Blockchain, FidelityBond, FidelityError, WalletError,
@@ -560,6 +561,28 @@ impl OfferBookHandle {
         lock_debug!(self.inner.read())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
             .write_to_disk(&self.path)
+    }
+
+    /// How to reach `address`, see [`OfferBook::transport`].
+    pub(crate) fn transport(&self, address: &str) -> Result<Transport, TakerError> {
+        Ok(lock_debug!(self.inner.read())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
+            .transport(&MakerAddress(address.to_string())))
+    }
+
+    /// Records BIP324 for `address` when `features`, from a Hello it sent over
+    /// BIP324, list it, and persists a new record at once.
+    pub(crate) fn learn_transport(
+        &self,
+        address: &str,
+        features: &[String],
+    ) -> Result<(), TakerError> {
+        let mut book = lock_debug!(self.inner.write())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        if book.learn_transport(&MakerAddress(address.to_string()), features) {
+            book.write_to_disk(&self.path)?;
+        }
+        Ok(())
     }
 
     /// Test hook: overwrite the tweakable point of `address`'s stored offer.
@@ -1455,6 +1478,13 @@ pub struct OfferBook {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     suppressed_makers: HashMap<MakerAddress, SuppressedMaker>,
 
+    /// Makers that answered a Hello listing BIP324 over BIP324. Nothing
+    /// removes an address: not a later Hello without the name, pruning,
+    /// rediscovery or removal. Such a maker is never reached in plaintext
+    /// again, and one that stops serving BIP324 stays unreachable.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    bip324_makers: BTreeSet<MakerAddress>,
+
     /// Addresses whose live discovered bonds disagree with each other or with
     /// the cached bond. Rebuilt on every sync, never persisted.
     #[serde(skip)]
@@ -1821,6 +1851,7 @@ impl OfferBook {
         features: Vec<String>,
         now_ts: u64,
     ) {
+        self.learn_transport(address, &features);
         if let Some(m) = self.makers.iter_mut().find(|m| &m.address == address) {
             m.mark_success(offer, protocol, features, now_ts);
         }
@@ -1946,12 +1977,20 @@ impl OfferBook {
         self.makers.to_vec()
     }
 
-    /// How to reach `address`: BIP324 only once its record lists it.
+    /// How to reach `address`: BIP324 once it has answered over BIP324 with a
+    /// Hello listing it, else a probe.
     pub(crate) fn transport(&self, address: &MakerAddress) -> Transport {
-        self.makers
-            .iter()
-            .find(|m| &m.address == address)
-            .map_or(Transport::Probe, |m| Transport::for_features(&m.features))
+        if self.bip324_makers.contains(address) {
+            Transport::Bip324
+        } else {
+            Transport::Probe
+        }
+    }
+
+    /// Records BIP324 for `address` when `features`, from a Hello it sent over
+    /// BIP324, list it. Returns whether that is new.
+    fn learn_transport(&mut self, address: &MakerAddress, features: &[String]) -> bool {
+        features.iter().any(|f| f == BIP324) && self.bip324_makers.insert(address.clone())
     }
 
     /// Gets the list of banned makers.
@@ -3725,6 +3764,92 @@ pub(crate) mod tests {
         legacy.as_object_mut().unwrap().remove("suppressed_makers");
         let decoded_legacy: OfferBook = serde_json::from_value(legacy).unwrap();
         assert!(decoded_legacy.suppressed_makers.is_empty());
+    }
+
+    /// A maker met over BIP324 keeps BIP324 through a later Hello without
+    /// it, stale pruning, rediscovery, a manual poll, removal and a restart.
+    /// An offerbook from before this record loads with no maker pinned.
+    #[test]
+    fn a_maker_met_over_bip324_keeps_it_for_good() {
+        let ttl = STALE_MAKER_AGE.as_secs();
+        let prune_ts = ttl * 2;
+        let pinned = addr("6201");
+        let unknown = addr("6202");
+        let outpoint = Some(OutPoint::new(Txid::from_slice(&[8; 32]).unwrap(), 0));
+        let dir =
+            std::env::temp_dir().join(format!("offerbook-bip324-{}", bip39::rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = OfferBookHandle::load_or_create(&dir).unwrap();
+        let address = pinned.to_string();
+        let transport = |handle: &OfferBookHandle, address: &MakerAddress| {
+            handle.transport(&address.to_string()).unwrap()
+        };
+
+        {
+            let mut book = lock_debug!(handle.inner.write()).unwrap();
+            book.insert_candidate(pinned.clone(), outpoint, Some(500), prune_ts - ttl, None);
+            book.insert_candidate(unknown.clone(), outpoint, Some(500), prune_ts - ttl, None);
+            book.mark_success(
+                &pinned,
+                dummy_offer(&address),
+                MakerProtocol::Unified,
+                vec!["taproot".to_string(), BIP324.to_string()],
+                prune_ts - ttl,
+            );
+        }
+        assert_eq!(transport(&handle, &pinned), Transport::Bip324);
+        assert_eq!(transport(&handle, &unknown), Transport::Probe);
+
+        {
+            let mut book = lock_debug!(handle.inner.write()).unwrap();
+            book.mark_success(
+                &pinned,
+                dummy_offer(&address),
+                MakerProtocol::Unified,
+                vec!["taproot".to_string()],
+                prune_ts - ttl,
+            );
+            assert!(book.makers[0].features.iter().all(|f| f != BIP324));
+            assert_eq!(book.prune_stale_makers(prune_ts), 2);
+            assert!(book.makers.is_empty());
+        }
+        assert_eq!(transport(&handle, &pinned), Transport::Bip324);
+
+        {
+            let mut book = lock_debug!(handle.inner.write()).unwrap();
+            assert!(book.upsert_discovered(pinned.clone(), outpoint, Some(500), prune_ts + ttl));
+            assert!(book.upsert_for_poll(unknown.clone(), prune_ts + ttl));
+            assert!(book.makers.iter().all(|m| m.features.is_empty()));
+        }
+        assert_eq!(transport(&handle, &pinned), Transport::Bip324);
+        assert_eq!(transport(&handle, &unknown), Transport::Probe);
+
+        assert!(handle.remove(&pinned).unwrap());
+        {
+            let mut book = lock_debug!(handle.inner.write()).unwrap();
+            assert!(book.upsert_for_poll(pinned.clone(), prune_ts + ttl));
+        }
+        assert_eq!(transport(&handle, &pinned), Transport::Bip324);
+
+        handle
+            .learn_transport(&unknown.to_string(), &["taproot".to_string()])
+            .unwrap();
+        handle.persist().unwrap();
+        let reloaded = OfferBookHandle::load_or_create(&dir).unwrap();
+        assert_eq!(transport(&reloaded, &pinned), Transport::Bip324);
+        assert_eq!(transport(&reloaded, &unknown), Transport::Probe);
+
+        let mut before: serde_json::Value =
+            serde_json::to_value(&*lock_debug!(reloaded.inner.read()).unwrap()).unwrap();
+        assert!(before
+            .as_object_mut()
+            .unwrap()
+            .remove("bip324_makers")
+            .is_some());
+        let decoded: OfferBook = serde_json::from_value(before).unwrap();
+        assert_eq!(decoded.transport(&pinned), Transport::Probe);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
