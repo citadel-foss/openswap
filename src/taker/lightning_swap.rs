@@ -37,7 +37,7 @@ use crate::{
     lightning::{
         invoice::verify_invoice,
         swap::{SwapHtlc, SPEND_FEE_RATE},
-        swap_out::{swap_out_route_cltv_bound, CLAIM_CONF_BUDGET, SETTLE_MARGIN},
+        swap_out::{swap_out_route_cltv_bound, CLAIM_CONF_BUDGET},
         Preimage,
     },
     protocol::{
@@ -106,8 +106,10 @@ const CLAIM_BUMP_INTERVAL: u64 = 3;
 const MAX_CLAIM_FEE_RATE: f64 = 500.0;
 
 /// Blocks a first swap-out claim needs between the tip and the opening of the
-/// maker's refund branch; see [`claim_window_open`].
-const CLAIM_REFUND_HEADROOM: u64 = (CLAIM_CONF_BUDGET + SETTLE_MARGIN) as u64;
+/// maker's refund branch; see [`claim_window_open`]. The maker sizes its
+/// swap-out admission floor on the same shared constant, so the two cannot
+/// drift apart.
+const CLAIM_REFUND_HEADROOM: u64 = crate::lightning::swap_out::CLAIM_REFUND_HEADROOM as u64;
 
 /// How often the wait for a swap-out claim to confirm checks the tip.
 const CLAIM_POLL_INTERVAL: Duration = Duration::from_secs(5);
