@@ -2414,8 +2414,10 @@ fn send_swap_out_refund(
             replaced,
         });
         swap.refund_txid = Some(refund_txid);
-        // A claim may have closed the swap since the snapshot.
-        if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutFunded, swap.clone())? {
+        // A claim may have closed the swap since the snapshot. Only the
+        // refund is written: an authorization recorded since the snapshot
+        // is kept, not overwritten with this copy's.
+        if !maker.store_ln_swap_out_refund(swap_id, swap.clone())? {
             return Ok(());
         }
     }
@@ -2446,7 +2448,7 @@ fn send_swap_out_refund(
             if bump.replaced.is_empty() {
                 swap.touch();
             }
-            maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutFunded, swap)?;
+            maker.store_ln_swap_out_refund(swap_id, swap)?;
         }
         Err(e) => {
             log::debug!("swap-out {swap_id} refund not yet broadcastable: {e:?}");
@@ -2464,7 +2466,7 @@ fn send_swap_out_refund(
             };
             bump.refused = true;
             bump.height = tip;
-            maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutFunded, swap)?;
+            maker.store_ln_swap_out_refund(swap_id, swap)?;
         }
     }
     Ok(())
@@ -3359,6 +3361,41 @@ mod tests {
         assert_eq!(bump.height, 100, "the clock started after the send");
         assert!(bump.missed_a_block(101), "the block mined during the send");
         maker.watch_service.shutdown();
+    }
+
+    /// The watchdog builds its refund on a snapshot taken before its chain
+    /// reads. An authorization recorded in that window must survive the
+    /// refund's writes, both the record before the send and the one after
+    /// it; only the refund fields come from the snapshot.
+    #[test]
+    fn a_refund_keeps_an_authorization_recorded_meanwhile() {
+        for accept in [false, true] {
+            let (_dir, maker, _rpc, id) = refund_rpc_maker(accept, 100);
+            let snapshot = maker.get_ln_swap(&id).unwrap().unwrap();
+            let (outpoint, value) = snapshot.funding.unwrap();
+            let mut authorized = snapshot.clone();
+            authorized.authorized_height = Some(90);
+            maker.store_ln_swap(&id, authorized).unwrap();
+
+            send_swap_out_refund(&maker, &id, snapshot, outpoint, value, 100).unwrap();
+            let stored = maker.get_ln_swap(&id).unwrap().unwrap();
+            let bump = stored.refund_bump.clone().unwrap();
+            assert_eq!(stored.refund_txid, Some(bump.txid));
+            assert!(bump.sent == accept && bump.refused != accept, "{:?}", bump);
+            assert_eq!(
+                stored.authorized_height,
+                Some(90),
+                "the refund erased the authorization (send accepted: {})",
+                accept
+            );
+            let wallet = maker.wallet.read().unwrap();
+            let record = &wallet.store.ln_maker_swaps[&id];
+            assert_eq!(record.authorized_height, Some(90));
+            assert_eq!(record.refund_txid, Some(bump.txid));
+            assert_eq!(wallet.store.ln_maker_refunds.get(&id), Some(&bump));
+            drop(wallet);
+            maker.watch_service.shutdown();
+        }
     }
 
     /// A first refund the node refuses (its fee below the mempool floor,

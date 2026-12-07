@@ -2665,6 +2665,45 @@ fn store_ln_refund(
     }
 }
 
+/// Writes a swap, record and refund bookkeeping, to disk and then to the
+/// swap map, with both locks held by the caller. A failed save puts the old
+/// record back, so the wallet store still matches the map and the disk.
+#[cfg(feature = "lightning")]
+fn persist_ln_swap(
+    wallet: &mut Wallet,
+    swaps: &mut HashMap<String, super::lightning_handlers::LnMakerSwap>,
+    swap_id: &str,
+    swap: super::lightning_handlers::LnMakerSwap,
+) -> Result<(), MakerError> {
+    // Persist first, as store_ln_swap does: the caller's next step may be
+    // a payment, and a crash after it must still find this record.
+    let previous = wallet
+        .store
+        .ln_maker_swaps
+        .insert(swap_id.to_string(), swap.to_record());
+    let previous_refund = store_ln_refund(wallet, swap_id, &swap);
+    if let Err(e) = wallet.save_to_disk() {
+        // Put the old record back, so the swap can still be refused or
+        // expired.
+        if let Some(previous) = previous {
+            wallet
+                .store
+                .ln_maker_swaps
+                .insert(swap_id.to_string(), previous);
+        }
+        match previous_refund {
+            Some(refund) => wallet
+                .store
+                .ln_maker_refunds
+                .insert(swap_id.to_string(), refund),
+            None => wallet.store.ln_maker_refunds.remove(swap_id),
+        };
+        return Err(MakerError::Wallet(e));
+    }
+    swaps.insert(swap_id.to_string(), swap);
+    Ok(())
+}
+
 impl MakerTrait for MakerServer {
     fn network_port(&self) -> u16 {
         self.config.network_port
@@ -4007,32 +4046,43 @@ impl MakerTrait for MakerServer {
         if !ln_swap_in_phase(&wallet, &swaps, swap_id, expected) {
             return Ok(false);
         }
-        // Persist first, as store_ln_swap does: the caller's next step may be
-        // a payment, and a crash after it must still find this record.
-        let previous = wallet
-            .store
-            .ln_maker_swaps
-            .insert(swap_id.to_string(), swap.to_record());
-        let previous_refund = store_ln_refund(&mut wallet, swap_id, &swap);
-        if let Err(e) = wallet.save_to_disk() {
-            // Put the old record back, so the wallet store still matches the
-            // map and the disk, and the swap can still be refused or expired.
-            if let Some(previous) = previous {
-                wallet
-                    .store
-                    .ln_maker_swaps
-                    .insert(swap_id.to_string(), previous);
-            }
-            match previous_refund {
-                Some(refund) => wallet
-                    .store
-                    .ln_maker_refunds
-                    .insert(swap_id.to_string(), refund),
-                None => wallet.store.ln_maker_refunds.remove(swap_id),
-            };
-            return Err(MakerError::Wallet(e));
+        persist_ln_swap(&mut wallet, &mut swaps, swap_id, swap)?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn store_ln_swap_out_refund(
+        &self,
+        swap_id: &str,
+        swap: super::lightning_handlers::LnMakerSwap,
+    ) -> Result<bool, MakerError> {
+        use super::lightning_handlers::LnMakerPhase;
+        // Same lock order as store_ln_swap_if_phase, so the check, the merge
+        // and the write are one step for every other writer.
+        let mut wallet = lock_debug!(self.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        let mut swaps = lock_debug!(self.ln_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        if !ln_swap_in_phase(&wallet, &swaps, swap_id, LnMakerPhase::OutFunded) {
+            return Ok(false);
         }
-        swaps.insert(swap_id.to_string(), swap);
+        let (Some(stored), Some(record)) =
+            (swaps.get(swap_id), wallet.store.ln_maker_swaps.get(swap_id))
+        else {
+            return Ok(false);
+        };
+        // The caller's copy is a snapshot taken before its chain reads. Only
+        // what the refund is made of comes from it; the rest, notably an
+        // authorization recorded meanwhile, is kept as stored.
+        let mut merged = stored.clone();
+        merged.authorized_height = stored.authorized_height.or(record.authorized_height);
+        merged.refund_txid = swap.refund_txid;
+        merged.refund_bump = swap.refund_bump;
+        if swap.payout_script.is_some() {
+            merged.payout_script = swap.payout_script;
+        }
+        merged.funding_height = merged.funding_height.or(swap.funding_height);
+        merged.updated_at = merged.updated_at.max(swap.updated_at);
+        persist_ln_swap(&mut wallet, &mut swaps, swap_id, merged)?;
         Ok(true)
     }
 

@@ -763,6 +763,21 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
+    /// Record a swap-out refund: `swap`'s refund txid and bookkeeping, and
+    /// the payout script and funding height the refund was built with, but
+    /// only while the stored swap is still a funded swap-out. Everything else
+    /// is kept as currently stored, so an authorization another writer
+    /// recorded since the caller's read survives. Returns whether the refund
+    /// was stored.
+    #[cfg(feature = "lightning")]
+    fn store_ln_swap_out_refund(
+        &self,
+        _swap_id: &str,
+        _swap: super::lightning_handlers::LnMakerSwap,
+    ) -> Result<bool, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
     /// How many Lightning swaps are currently in flight.
     #[cfg(feature = "lightning")]
     fn ln_swap_count(&self) -> usize {
