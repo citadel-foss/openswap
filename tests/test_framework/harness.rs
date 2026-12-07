@@ -729,6 +729,13 @@ impl TakerHandle {
         &mut self.taker
     }
 
+    /// Makes the taker insist on `required`, as `require_features` in its
+    /// config.toml would.
+    pub fn require_features(&mut self, required: &[&str]) {
+        self.taker
+            .test_set_require_features(required.iter().map(|name| name.to_string()).collect());
+    }
+
     /// Sets the taker's test behavior for its next swap.
     pub fn set_behavior(&mut self, behavior: TakerBehavior) {
         self.taker.behavior = behavior;
