@@ -13,7 +13,7 @@ The `maker-cli` is a command-line application that allows you to operate and man
 
 ### Peer Connections
 
-Takers connect over [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki). The connection is encrypted, and the Maker's first reply signs the session with its offer's key, so the Taker knows it reached the Maker whose offer it holds. The same port still serves Takers from releases before BIP324, in the plaintext framing they speak. The Maker's Hello lists `bip324-v1`. A Taker that has seen it never talks plaintext to this Maker again. Nothing needs configuring.
+Takers connect over [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki). The connection is encrypted, and the Maker's first reply signs the session with its offer's key, so the Taker knows it reached the Maker whose offer it holds. The same port still serves Takers from releases before BIP324, in the plaintext framing they speak. The Maker's Hello lists `bip324-v1`. A Taker that has seen it over BIP324 never talks plaintext to this Maker again. Nothing needs configuring.
 
 ## Data, Configuration, and Wallets
 

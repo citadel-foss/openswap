@@ -2,7 +2,9 @@
 
 The **Taker** is the party that initiates the openswap. It discovers makers, requests offers from them and selects suitable makers for the swap.
 
-The Taker talks to makers over [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki): the connection is encrypted, and each maker must sign the session with its offer's key before it learns a swap id. A maker from a release before BIP324 hangs up on the handshake, and the Taker then talks to it in plaintext, as older releases did. Once a maker has listed `bip324-v1`, the Taker refuses plaintext with it, so nobody on the path can strip the encryption.
+BIP324 is opt-in. The Taker talks to makers that serve [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki) over it: the connection is encrypted, and the maker must sign the session with its offer's key before it learns a swap id. A maker from a release before BIP324 hangs up on the handshake, and the Taker then talks to it in plaintext, as older releases did. A plaintext connection has neither encryption nor that signature.
+
+Every maker is reached through its onion address, which authenticates the maker on first contact, and Tor encrypts the connection end to end, so nobody on the path can break the handshake to fake an older maker. Once a maker has answered over BIP324 with a Hello that lists `bip324-v1`, the offerbook records it for good: stale pruning, rediscovery, removal and a restart all keep that record. The Taker never talks plaintext to that maker again, and a maker that stops serving BIP324 stays unreachable. Plaintext is only for makers that have never listed `bip324-v1`.
 
 In this tutorial, we will guide you through the process of setting up and running the taker, and conducting a openswap.
 
