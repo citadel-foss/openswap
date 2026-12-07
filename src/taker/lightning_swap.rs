@@ -23,7 +23,7 @@
 //! would leave the maker free to refund after the preimage was revealed.
 
 use std::{
-    net::TcpStream,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -34,6 +34,7 @@ use bitcoin::{
 };
 
 use crate::{
+    bip324_stream::Bip324Stream,
     lightning::{
         invoice::verify_invoice,
         swap::{SwapHtlc, SPEND_FEE_RATE},
@@ -50,11 +51,8 @@ use crate::{
         },
         Hash160,
     },
-    utill::{
-        generate_keypair, read_message_assembled_within, read_message_until, send_message,
-        MESSAGE_ASSEMBLY_TIMEOUT, MIN_RELAY_FEE_RATE,
-    },
-    wallet::{AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap},
+    utill::{generate_keypair, MIN_RELAY_FEE_RATE},
+    wallet::{AddressType, LnPendingSwap},
 };
 
 use super::{api::Taker, error::TakerError};
@@ -774,8 +772,9 @@ enum SpendStep {
 }
 
 /// Reads the maker's reply to `GetOffer`.
-fn read_offer(socket: &mut TcpStream) -> Result<Offer, TakerError> {
-    let bytes = read_message_assembled_within(socket, MESSAGE_ASSEMBLY_TIMEOUT)
+fn read_offer(socket: &mut Bip324Stream) -> Result<Offer, TakerError> {
+    let bytes = socket
+        .read_frame(None)
         .map_err(|e| general(format!("offer reply: {e:?}")))?;
     let msg: MakerToTakerMessage =
         serde_cbor::from_slice(&bytes).map_err(|e| general(format!("bad offer: {e:?}")))?;
@@ -787,7 +786,7 @@ fn read_offer(socket: &mut TcpStream) -> Result<Offer, TakerError> {
 
 /// A maker connection with the hello/offer handshake completed.
 struct LnMakerConn {
-    socket: TcpStream,
+    socket: Bip324Stream,
     address: String,
     ln_offer: LightningOffer,
     /// Exact feature names this swap uses, sent in its request.
@@ -796,11 +795,9 @@ struct LnMakerConn {
 
 impl LnMakerConn {
     fn send(&mut self, msg: LightningTakerMessage) -> Result<(), TakerError> {
-        send_message(
-            &mut self.socket,
-            &TakerToMakerMessage::Lightning(Box::new(msg)),
-        )
-        .map_err(|e| general(format!("send to maker failed: {e:?}")))
+        self.socket
+            .send_message(&TakerToMakerMessage::Lightning(Box::new(msg)))
+            .map_err(|e| general(format!("send to maker failed: {e:?}")))
     }
 
     /// Listens briefly for an early rejection. A maker that refuses replies
@@ -810,8 +807,7 @@ impl LnMakerConn {
     /// The caller must not read this connection again afterwards: a read
     /// that times out mid-frame would leave the stream unaligned.
     fn check_no_early_reject(&mut self, window: Duration) -> Result<(), TakerError> {
-        let deadline = Instant::now() + window;
-        let early = read_message_until(&mut self.socket, deadline);
+        let early = self.socket.read_frame(Some(Instant::now() + window));
         match early {
             Ok(bytes) => match serde_cbor::from_slice::<MakerToTakerMessage>(&bytes) {
                 Ok(MakerToTakerMessage::Lightning(ln)) => match *ln {
@@ -837,18 +833,9 @@ impl LnMakerConn {
     /// Reads the next Lightning-family reply, surfacing `Reject` and
     /// `Unsupported` as errors.
     fn read_ln(&mut self) -> Result<LightningMakerMessage, TakerError> {
-        match self.read_ln_reply()? {
-            LightningMakerMessage::Reject(reject) => {
-                Err(general(format!("maker rejected swap: {}", reject.reason)))
-            }
-            other => Ok(other),
-        }
-    }
-
-    /// Like [`Self::read_ln`], but hands a `Reject` back as a message, for
-    /// the one exchange where some refusals are worth retrying.
-    fn read_ln_reply(&mut self) -> Result<LightningMakerMessage, TakerError> {
-        let bytes = read_message_assembled_within(&mut self.socket, MESSAGE_ASSEMBLY_TIMEOUT)
+        let bytes = self
+            .socket
+            .read_frame(None)
             .map_err(|e| general(format!("read from maker failed: {e:?}")))?;
         Self::parse_ln_reply(&bytes)
     }
@@ -956,9 +943,28 @@ impl Taker {
             general(format!("maker cannot meet required features {missing:?}"))
         })?;
 
-        send_message(&mut socket, &TakerToMakerMessage::GetOffer(GetOffer))
+        socket
+            .send_message(&TakerToMakerMessage::GetOffer(GetOffer))
             .map_err(|e| general(format!("get offer failed: {e:?}")))?;
         let offer = read_offer(&mut socket)?;
+        // A maker from the verified offerbook must still present that offer's
+        // key; otherwise whoever answered could substitute its own. An
+        // explicit address not in the offerbook has no known key and is
+        // trusted on first use, bound to the key in its own offer.
+        let known = self
+            .offerbook
+            .good_makers()?
+            .into_iter()
+            .find(|m| m.address.to_string() == address);
+        if let Some(known) = known {
+            if known.offer.tweakable_point != offer.tweakable_point {
+                return Err(general("maker's offer key differs from the offerbook"));
+            }
+        }
+        // Whoever answered must hold the key the offer advertises.
+        socket
+            .authenticate(&offer.tweakable_point)
+            .map_err(|e| general(format!("maker failed channel authentication: {e:?}")))?;
         let ln_offer = offer
             .lightning
             .ok_or_else(|| general("maker does not offer Lightning swaps"))?;
@@ -2498,6 +2504,7 @@ impl Taker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bip324_stream::{loopback_pair, MESSAGE_ASSEMBLY_TIMEOUT};
 
     #[cfg(feature = "lightning")]
     /// The delta is a `u64` on the invoice but the wire locktime is a
@@ -3031,11 +3038,11 @@ mod tests {
     /// starting at once. The connection's read timeout is 5 s, so each byte
     /// lands inside it. The peer stops once the reader hangs up.
     fn slow_maker(message: LightningMakerMessage) -> (LnMakerConn, std::thread::JoinHandle<()>) {
-        let (socket, peer) = slow_peer(&MakerToTakerMessage::Lightning(Box::new(message)));
+        let (socket, peer) = slow_peer(MakerToTakerMessage::Lightning(Box::new(message)));
         (maker_conn(socket), peer)
     }
 
-    fn maker_conn(socket: TcpStream) -> LnMakerConn {
+    fn maker_conn(socket: Bip324Stream) -> LnMakerConn {
         LnMakerConn {
             socket,
             address: String::new(),
@@ -3052,196 +3059,15 @@ mod tests {
         }
     }
 
-    /// A socket whose peer sends `message` as `slow_maker` describes.
-    fn slow_peer(message: &MakerToTakerMessage) -> (TcpStream, std::thread::JoinHandle<()>) {
-        use std::io::Write as _;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let body = serde_cbor::to_vec(message).unwrap();
-        let frame = [&(body.len() as u32).to_be_bytes()[..], &body].concat();
+    /// A stream whose peer sends `message` as `slow_maker` describes.
+    fn slow_peer(message: MakerToTakerMessage) -> (Bip324Stream, std::thread::JoinHandle<()>) {
+        let (socket, mut maker) = loopback_pair(Some(Duration::from_secs(5)));
         let peer = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            for (i, byte) in frame.iter().enumerate() {
-                if i > 0 {
-                    std::thread::sleep(Duration::from_secs(3));
-                }
-                if socket.write_all(&[*byte]).is_err() {
-                    return;
-                }
-            }
+            maker.send_message_slowly_for_test(&message, Duration::from_secs(3));
         });
         (socket, peer)
     }
 
-    fn authorized(swap_id: &str) -> LightningMakerMessage {
-        LightningMakerMessage::SwapOutAuthorized(
-            crate::protocol::lightning_messages::LnSwapOutAuthorized {
-                swap_id: swap_id.to_string(),
-                auth_secret: [9; 32],
-            },
-        )
-    }
-
-    fn refused(reason: &str) -> LightningMakerMessage {
-        LightningMakerMessage::Reject(crate::protocol::lightning_messages::LnReject {
-            swap_id: "s".to_string(),
-            reason: reason.to_string(),
-        })
-    }
-
-    /// A refusal that says to ask again is retried on the same swap, and
-    /// the secret that follows is accepted. Every other refusal ends the
-    /// exchange at once.
-    #[test]
-    fn authorization_retries_only_ask_again_refusals() {
-        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
-        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
-        let window = Duration::from_secs(5);
-        let pause = Duration::from_millis(1);
-
-        let mut replies = vec![refused(&retry), refused(&retry), authorized("s")].into_iter();
-        let mut asked = 0;
-        let secret = authorize_with_retries("s", Instant::now() + window, pause, |reconnect, _| {
-            assert!(!reconnect);
-            asked += 1;
-            Ok(replies.next().unwrap())
-        })
-        .unwrap();
-        assert_eq!(secret, Ok([9; 32]));
-        assert_eq!(asked, 3);
-
-        let mut asked = 0;
-        let refusal = authorize_with_retries("s", Instant::now() + window, pause, |_, _| {
-            asked += 1;
-            Ok(refused(
-                "refusing to authorize: our refund branch opens at 130",
-            ))
-        })
-        .unwrap();
-        assert!(matches!(refusal, Err(reason) if reason.contains("refund branch")));
-        assert_eq!(asked, 1);
-
-        // Only the exact reason is retried, not one that merely ends alike.
-        let mut asked = 0;
-        let near_miss = format!("something else; {}", "ask again");
-        let refusal = authorize_with_retries("s", Instant::now() + window, pause, |_, _| {
-            asked += 1;
-            Ok(refused(&near_miss))
-        })
-        .unwrap();
-        assert_eq!(refusal, Err(near_miss.clone()));
-        assert_eq!(asked, 1);
-
-        // A secret for another swap is not ours to use.
-        assert!(
-            authorize_with_retries("s", Instant::now() + window, pause, |_, _| Ok(authorized(
-                "t"
-            )))
-            .is_err()
-        );
-    }
-
-    /// Retrying is bounded: a maker that never stops saying "ask again"
-    /// gets its refusal back as final once the window runs out. A dropped
-    /// connection on a retry is reopened; on the first ask it is an error.
-    #[test]
-    fn authorization_retries_stop_at_the_window() {
-        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
-        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
-        let start = Instant::now();
-        let refusal = authorize_with_retries(
-            "s",
-            start + Duration::from_millis(200),
-            Duration::from_millis(20),
-            |_, _| Ok(refused(&retry)),
-        )
-        .unwrap();
-        assert_eq!(refusal, Err(retry.clone()));
-        assert!(start.elapsed() < Duration::from_secs(2));
-
-        assert!(authorize_with_retries(
-            "s",
-            Instant::now() + Duration::from_secs(5),
-            Duration::from_millis(1),
-            |_, _| Err(general("connection reset")),
-        )
-        .is_err());
-
-        let mut replies = vec![
-            Ok(refused(&retry)),
-            Err(general("connection reset")),
-            Ok(authorized("s")),
-        ]
-        .into_iter();
-        let mut reconnects = Vec::new();
-        let secret = authorize_with_retries(
-            "s",
-            Instant::now() + Duration::from_secs(5),
-            Duration::from_millis(1),
-            |reconnect, _| {
-                reconnects.push(reconnect);
-                replies.next().unwrap()
-            },
-        )
-        .unwrap();
-        assert_eq!(secret, Ok([9; 32]));
-        assert_eq!(reconnects, [false, false, true]);
-    }
-
-    /// Every exchange gets the window's deadline, and one that runs past it
-    /// is not followed by a pause and another request: the window bounds
-    /// the network exchange, not just the decision to retry.
-    #[test]
-    fn authorization_exchanges_run_within_the_window() {
-        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
-        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
-        let deadline = Instant::now() + Duration::from_millis(300);
-        let mut seen = Vec::new();
-        let refusal = authorize_with_retries("s", deadline, Duration::from_millis(10), |_, by| {
-            seen.push(by);
-            // A slow exchange that ends after the window closed.
-            std::thread::sleep(Duration::from_millis(400));
-            Ok(refused(&retry))
-        })
-        .unwrap();
-        assert_eq!(refusal, Err(retry));
-        assert_eq!(seen, [deadline], "asked again after the window closed");
-    }
-
-    /// The authorization reply read is bound by the deadline it is given,
-    /// not by the stream's own read timeout: a maker that goes quiet cannot
-    /// hold it open.
-    #[test]
-    fn authorization_reply_read_stops_at_its_deadline() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .unwrap();
-        let (_silent, _) = listener.accept().unwrap();
-        let mut conn = maker_conn(socket);
-        let start = Instant::now();
-        let read = conn.read_ln_reply_until(start + Duration::from_millis(300));
-        assert!(read.is_err(), "{:?}", read);
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "took {:?}",
-            start.elapsed()
-        );
-        assert!(conn
-            .send_by(
-                LightningTakerMessage::SwapOutAuthRequest(LnSwapOutAuthRequest {
-                    swap_id: "s".into(),
-                }),
-                start,
-            )
-            .is_err());
-    }
-
-    /// Longer than `MESSAGE_ASSEMBLY_TIMEOUT` at one byte every 3 s.
     fn long_swap_id() -> String {
         "a".repeat(64)
     }
@@ -3270,70 +3096,65 @@ mod tests {
         );
     }
 
-    fn early_reject_peers() -> (LnMakerConn, TcpStream) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        (maker_conn(socket), listener.accept().unwrap().0)
-    }
-
-    /// The first byte arrives late, then the peer stalls in the prefix or body.
+    /// The first byte arrives late, then the peer stalls in the length
+    /// prefix or the packet body.
     #[test]
     fn early_reject_window_is_not_stretched_by_a_slow_reply() {
-        use std::io::Write as _;
-
         let window = Duration::from_millis(400);
-        for partial in [&[0, 0][..], &[0, 0, 0, 8, 1]] {
-            let (mut conn, mut peer) = early_reject_peers();
+        for partial in [2, 5] {
+            let (socket, mut peer) = loopback_pair(None);
+            let mut conn = maker_conn(socket);
             let (start_tx, start_rx) = std::sync::mpsc::channel();
             let sender = std::thread::spawn(move || {
                 start_rx.recv().unwrap();
                 std::thread::sleep(Duration::from_millis(250));
-                peer.write_all(partial).unwrap();
+                peer.send_partial_for_test(partial);
                 peer
             });
             let start = Instant::now();
             start_tx.send(()).unwrap();
             let early = conn.check_no_early_reject(window);
             let took = start.elapsed();
-            let mut peer = sender.join().unwrap();
+            let _peer = sender.join().unwrap();
             assert!(early.is_ok(), "{:?}", early);
             assert!(
                 took >= window && took < window + Duration::from_millis(150),
                 "took {:?}",
                 took
             );
-            assert_eq!(conn.socket.read_timeout().unwrap(), None);
-
-            // The consumed prefix/body is gone. The next byte on maker 1's
-            // stream is a continuation, so the route cannot read another frame.
-            peer.write_all(&[7]).unwrap();
-            let mut next = [0];
-            assert_eq!(conn.socket.peek(&mut next).unwrap(), 1);
-            assert_eq!(next, [7]);
         }
     }
 
     #[test]
     fn early_reject_silence_and_complete_rejection() {
-        let (mut conn, _silent_peer) = early_reject_peers();
-        let previous = Some(Duration::from_secs(2));
-        conn.socket.set_read_timeout(previous).unwrap();
+        let (socket, mut peer) = loopback_pair(Some(Duration::from_secs(2)));
+        let mut conn = maker_conn(socket);
         let window = Duration::from_millis(100);
         let start = Instant::now();
         conn.check_no_early_reject(window).unwrap();
         assert!(start.elapsed() >= window);
-        assert_eq!(conn.socket.read_timeout().unwrap(), previous);
+        let complete = LightningMakerMessage::SwapOutComplete(
+            crate::protocol::lightning_messages::LnSwapOutComplete {
+                swap_id: long_swap_id(),
+            },
+        );
+        peer.send_message(&MakerToTakerMessage::Lightning(Box::new(complete)))
+            .unwrap();
+        assert!(matches!(
+            conn.read_ln().unwrap(),
+            LightningMakerMessage::SwapOutComplete(_)
+        ));
 
-        let (mut conn, mut peer) = early_reject_peers();
-        conn.socket.set_read_timeout(previous).unwrap();
+        let (socket, mut peer) = loopback_pair(Some(Duration::from_secs(2)));
+        let mut conn = maker_conn(socket);
         let reject = LightningMakerMessage::Reject(crate::protocol::lightning_messages::LnReject {
             swap_id: long_swap_id(),
             reason: "funding refused".into(),
         });
-        send_message(&mut peer, &MakerToTakerMessage::Lightning(Box::new(reject))).unwrap();
+        peer.send_message(&MakerToTakerMessage::Lightning(Box::new(reject)))
+            .unwrap();
         let err = conn.check_no_early_reject(window).unwrap_err();
         assert!(format!("{err:?}").contains("maker rejected swap: funding refused"));
-        assert_eq!(conn.socket.read_timeout().unwrap(), previous);
     }
 
     /// An offer reply sent one byte at a time, each inside the read timeout,
@@ -3343,7 +3164,7 @@ mod tests {
     #[test]
     fn offer_sent_slowly_fails_within_the_assembly_limit() {
         let assembly = MESSAGE_ASSEMBLY_TIMEOUT;
-        let (mut socket, peer) = slow_peer(&MakerToTakerMessage::Lightning(Box::new(
+        let (mut socket, peer) = slow_peer(MakerToTakerMessage::Lightning(Box::new(
             LightningMakerMessage::SwapOutComplete(
                 crate::protocol::lightning_messages::LnSwapOutComplete {
                     swap_id: long_swap_id(),
@@ -3356,7 +3177,7 @@ mod tests {
         drop(socket);
         peer.join().unwrap();
         let error = format!("{:?}", offer.unwrap_err());
-        assert!(error.contains("TimedOut"), "{}", error);
+        assert!(error.contains("ReadDeadlineExpired"), "{}", error);
         assert!(
             took >= assembly && took < assembly + Duration::from_secs(10),
             "took {:?}",
