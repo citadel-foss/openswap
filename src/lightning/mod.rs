@@ -29,7 +29,7 @@ mod types;
 
 pub use backend::LightningBackend;
 #[cfg(feature = "lightning")]
-pub use config::backend_from_settings;
+pub use config::{backend_from_settings, try_backend_from_settings};
 pub use config::{
     default_cert_path, LightningConfig, DEFAULT_LDK_SERVER_URL, DEFAULT_TIMEOUT_SECS,
 };
