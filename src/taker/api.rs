@@ -2898,6 +2898,9 @@ impl Taker {
         self.connect_and_greet(address, needed, None, timeout)
     }
 
+    // Only the Lightning swap-out's authorization exchange bounds its
+    // reconnect this way.
+    #[cfg(feature = "lightning-core")]
     /// [`net_connect_with`](Self::net_connect_with), with the whole Hello
     /// reply, first byte included, due within `hello_timeout`. Later reads
     /// keep the ordinary per-read timeout.
