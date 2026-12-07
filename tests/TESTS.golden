@@ -31,6 +31,7 @@ openswap lightning::ldk_server::tests::converts_payment_successful_event_with_pr
 openswap lightning::ldk_server::tests::hold_invoices_below_the_requested_delta_are_refused
 openswap lightning::ldk_server::tests::parses_hashes_and_preimages
 openswap lightning::ldk_server::tests::payment_fields_from_malformed_payment_degrade_gracefully
+openswap lightning::ldk_server::tests::payment_outcome_needs_a_preimage_matching_the_hash
 openswap lightning::ldk_server::tests::payment_outcome_trusts_only_outbound_records
 openswap lightning::mock::tests::channel_lifecycle
 openswap lightning::mock::tests::claim_with_wrong_or_unregistered_preimage_fails
@@ -53,6 +54,7 @@ openswap lightning::swap::tests::hashlock_spend_witness_and_sequence
 openswap lightning::swap::tests::preimage_links_lightning_and_onchain_hashlocks
 openswap lightning::swap::tests::script_parameters_round_trip
 openswap lightning::swap::tests::spend_fails_when_fee_exceeds_input
+openswap lightning::swap::tests::spend_fee_covers_the_destination_it_pays
 openswap lightning::swap::tests::swap_out_claim_is_replaceable_at_a_higher_rate
 openswap lightning::swap::tests::swap_out_htlc_script_differs_from_swap_in
 openswap lightning::swap::tests::timelock_spend_witness_and_sequence
@@ -69,6 +71,7 @@ openswap lightning::swap_out::tests::taker_rejects_tampered_accept
 openswap lightning::swap_out::tests::taker_route_bound_accepts_only_the_hold_the_swap_needs
 openswap lightning::swap_out::tests::the_longest_swap_out_hold_still_fits_a_default_route
 openswap lightning::swap_out::tests::verify_htlc_checks_script_value_and_confirmations
+openswap lightning::types::tests::preimage_debug_output_is_redacted
 openswap maker::api::admission_cap_tests::claimed_txids_stay_unfunded_and_completed_swaps_are_not_counted
 openswap maker::api::admission_cap_tests::funded_swaps_fill_the_funded_cap
 openswap maker::api::admission_cap_tests::unfunded_admissions_do_not_fill_the_funded_cap
@@ -268,15 +271,25 @@ openswap taker::config::tests::test_missing_fields
 openswap taker::config::tests::test_missing_file
 openswap taker::config::tests::test_valid_config
 openswap taker::config::tests::unreadable_values_are_refused
+openswap taker::lightning_swap::tests::a_claim_that_fails_to_save_is_not_kept_in_memory
+openswap taker::lightning_swap::tests::a_confirmed_spend_is_ours_only_if_one_of_our_claims_is_mined
+openswap taker::lightning_swap::tests::a_refused_claim_replacement_is_followed_by_a_higher_one
+openswap taker::lightning_swap::tests::a_settlement_with_the_wrong_preimage_does_not_lift_the_rule
+openswap taker::lightning_swap::tests::a_spend_check_across_a_reorg_does_not_count
+openswap taker::lightning_swap::tests::authorization_exchanges_run_within_the_window
+openswap taker::lightning_swap::tests::authorization_reply_read_stops_at_its_deadline
 openswap taker::lightning_swap::tests::authorization_retries_only_ask_again_refusals
 openswap taker::lightning_swap::tests::authorization_retries_stop_at_the_window
+openswap taker::lightning_swap::tests::claim_records_from_before_the_attempt_field_load
 openswap taker::lightning_swap::tests::claim_replacements_double_up_to_the_cap
 openswap taker::lightning_swap::tests::cltv_delta_above_u16_is_rejected_not_truncated
 openswap taker::lightning_swap::tests::early_reject_silence_and_complete_rejection
 openswap taker::lightning_swap::tests::early_reject_window_is_not_stretched_by_a_slow_reply
+openswap taker::lightning_swap::tests::first_claim_check_reads_the_tip_after_the_funding_height
 openswap taker::lightning_swap::tests::first_claim_needs_the_refund_beyond_the_headroom
 openswap taker::lightning_swap::tests::ln_reply_sent_slowly_fails_within_the_assembly_limit
 openswap taker::lightning_swap::tests::offer_sent_slowly_fails_within_the_assembly_limit
+openswap taker::lightning_swap::tests::one_failing_record_does_not_stop_the_others
 openswap taker::lightning_swap::tests::oversized_amounts_are_rejected_not_wrapped
 openswap taker::lightning_swap::tests::preimage_matters_only_while_our_payment_can_still_settle
 openswap taker::offers::tests::a_ban_is_never_pruned_or_polled
@@ -695,6 +708,7 @@ openswap wallet::storage::tests::sealed_master_key_roundtrips
 openswap wallet::storage::tests::sealed_master_key_survives_encrypted_store_roundtrip
 openswap wallet::storage::tests::sealed_mnemonic_survives_save_and_load_unopened
 openswap wallet::storage::tests::secret_entropy_roundtrips_every_phrase_length
+openswap wallet::storage::tests::swap_out_records_with_a_claim_refuse_builds_without_the_field
 openswap wallet::storage::tests::test_write_and_read_wallet_to_disk
 openswap wallet::storage::tests::unknown_fields_survive_and_unreadable_cache_entries_drop
 openswap wallet::storage::tests::unserved_names_refuse_untouched_and_stripped_names_fail_decryption
