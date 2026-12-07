@@ -118,6 +118,7 @@ openswap maker::handlers::tests::taproot_refund_deadline_is_exact_at_the_boundar
 openswap maker::legacy_verification::tests::locktime_that_overflows_the_refund_step_is_rejected
 openswap maker::legacy_verification::tests::normal_locktime_is_accepted
 openswap maker::lightning_handlers::tests::a_draining_maker_refuses_new_lightning_swaps
+openswap maker::lightning_handlers::tests::a_maker_without_a_backend_refuses_lightning_swaps_in_flight
 openswap maker::lightning_handlers::tests::a_refund_keeps_an_authorization_recorded_meanwhile
 openswap maker::lightning_handlers::tests::a_refused_first_refund_is_bumped_after_the_next_block
 openswap maker::lightning_handlers::tests::a_sent_or_refused_refund_misses_a_block

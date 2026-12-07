@@ -2977,6 +2977,40 @@ mod tests {
         }
     }
 
+    /// A `lightning` build whose backend is missing or unreachable must not
+    /// serve while Lightning swaps are in flight, and must say why; with no
+    /// swaps, or with a backend, it serves as before.
+    #[test]
+    fn a_maker_without_a_backend_refuses_lightning_swaps_in_flight() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut maker = compat_test_maker(dir.path(), vec![]);
+        assert!(maker.lightning.is_none());
+        // Lightning off and nothing in flight: on-chain business goes on.
+        maker.refuse_unserved_ln_swaps().unwrap();
+
+        let swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        maker
+            .ln_swaps
+            .lock()
+            .unwrap()
+            .insert(swap.payment_hash.to_string(), swap);
+        let refusal = format!("{:?}", maker.refuse_unserved_ln_swaps().unwrap_err());
+        assert!(refusal.contains("1 Lightning swap(s)"), "{}", refusal);
+        assert!(refusal.contains("ldk_server_url is not set"), "{}", refusal);
+
+        let inner = Arc::get_mut(&mut maker).unwrap();
+        inner.ln_unavailable =
+            Some("Lightning backend at https://127.0.0.1:1 is unreachable".to_string());
+        let refusal = format!("{:?}", maker.refuse_unserved_ln_swaps().unwrap_err());
+        assert!(refusal.contains("is unreachable"), "{}", refusal);
+
+        let inner = Arc::get_mut(&mut maker).unwrap();
+        inner.lightning = Some(Arc::new(crate::lightning::MockLightningBackend::new()));
+        inner.ln_unavailable = None;
+        maker.refuse_unserved_ln_swaps().unwrap();
+        maker.watch_service.shutdown();
+    }
+
     #[test]
     fn compat_lightning_pins_require_exact_direction_and_requirements() {
         let dir = bitcoind::tempfile::tempdir().unwrap();

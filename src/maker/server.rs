@@ -239,6 +239,10 @@ pub fn start_server(maker: Arc<MakerServer>) -> Result<(), MakerError> {
 
 fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
     log::info!("[{}] Starting maker server", maker.config.network_port);
+    // Before anything is served: Lightning swaps in flight with no backend
+    // to settle or refund them would leave their HTLCs unwatched.
+    #[cfg(feature = "lightning")]
+    maker.refuse_unserved_ln_swaps()?;
 
     #[cfg(feature = "integration-test")]
     if maker.behavior == super::handlers::MakerBehavior::StopWatcherOnStartup {

@@ -893,6 +893,10 @@ pub struct MakerServer {
     /// handling is disabled when this is `None`.
     #[cfg(feature = "lightning")]
     pub lightning: Option<std::sync::Arc<dyn crate::lightning::LightningBackend>>,
+    /// Why `lightning` is `None`, for the startup refusal when Lightning
+    /// swaps are in flight. `None` while a backend is present.
+    #[cfg(feature = "lightning")]
+    pub(crate) ln_unavailable: Option<String>,
     /// Router distributing Lightning node events to per-swap mailboxes.
     #[cfg(feature = "lightning")]
     pub ln_router: Option<std::sync::Arc<super::lightning_handlers::LnEventRouter>>,
@@ -1077,9 +1081,15 @@ impl MakerServer {
         // long-lived server config.
         let mut wallet =
             Wallet::load_or_init_with_lock(&wallet_path, blockchain, password.take(), wallet_lock)?;
+        // A `lightning` build checks its backend in `serve` instead, once it
+        // is known and before anything is served.
+        #[cfg(not(feature = "lightning"))]
         refuse_unserved_ln_swaps(
             wallet.store.ln_maker_swaps.len(),
-            cfg!(feature = "lightning"),
+            Some(
+                "this makerd was built without the `lightning` feature; rebuild with \
+                 `--features lightning` and start again (`lightning-core` is for takers only)",
+            ),
         )?;
         let data_dir = config.data_dir.clone();
         log::info!("Sync at:----MakerServer init----");
@@ -1169,7 +1179,10 @@ impl MakerServer {
         let nostr_relays = config.nostr_relays.clone();
 
         #[cfg(feature = "lightning")]
-        let lightning = Self::init_lightning_backend(&config);
+        let (lightning, ln_unavailable) = match Self::init_lightning_backend(&config) {
+            Ok(backend) => (Some(backend), None),
+            Err(reason) => (None, Some(reason)),
+        };
         #[cfg(feature = "lightning")]
         let ln_router = lightning
             .as_ref()
@@ -1212,6 +1225,8 @@ impl MakerServer {
             nostr_relays,
             #[cfg(feature = "lightning")]
             lightning,
+            #[cfg(feature = "lightning")]
+            ln_unavailable,
             #[cfg(feature = "lightning")]
             ln_router,
             #[cfg(feature = "lightning")]
@@ -1268,18 +1283,44 @@ impl MakerServer {
         Ok(())
     }
 
-    /// Builds the Lightning backend from config, if configured. Shared with
-    /// the taker so a fix to one reaches both.
+    /// Builds the Lightning backend from config, or says why there is none.
+    /// The config path is shared with the taker so a fix to one reaches both.
     #[cfg(feature = "lightning")]
     fn init_lightning_backend(
         config: &MakerServerConfig,
-    ) -> Option<std::sync::Arc<dyn crate::lightning::LightningBackend>> {
-        crate::lightning::backend_from_settings(
+    ) -> Result<std::sync::Arc<dyn crate::lightning::LightningBackend>, String> {
+        match crate::lightning::try_backend_from_settings(
             config.ldk_server_url.as_ref(),
             config.ldk_api_key_path.as_ref(),
             config.ldk_tls_cert_path.as_ref(),
             config.network,
-        )
+        ) {
+            Ok(Some(backend)) => Ok(backend),
+            Ok(None) => Err("ldk_server_url is not set".to_string()),
+            Err(reason) => {
+                log::error!("{reason}; Lightning disabled");
+                Err(reason)
+            }
+        }
+    }
+
+    /// Refuses to serve while Lightning swaps are in flight and no backend
+    /// can settle or refund them. Run at the top of `serve`, after a test
+    /// has had its chance to inject a backend.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn refuse_unserved_ln_swaps(&self) -> Result<(), MakerError> {
+        let swaps = lock_debug!(self.ln_swaps.lock())
+            .map_err(|_| MakerError::MutexPossion)?
+            .len();
+        let missing = match (&self.lightning, &self.ln_unavailable) {
+            (Some(_), _) => None,
+            (None, reason) => Some(format!(
+                "no Lightning backend is available ({}); fix the ldk_* settings in config.toml \
+                 or bring the LDK sidecar up, and start again",
+                reason.as_deref().unwrap_or("unknown reason")
+            )),
+        };
+        refuse_unserved_ln_swaps(swaps, missing.as_deref())
     }
 
     /// Check if shutdown has been requested.
@@ -2501,6 +2542,7 @@ impl MakerServer {
         }
         self.ln_router = Some(router);
         self.lightning = Some(backend);
+        self.ln_unavailable = None;
     }
 
     /// Lightning swap terms for the offer, derived from the coinswap fee
@@ -4618,30 +4660,48 @@ fn funding_spender(
 /// reads the preimage or settles the held payment before it expires, and
 /// the maker would lose the swap amount. (A build with no Lightning at all
 /// already refuses such a wallet, as it does not know the record layouts.)
-fn refuse_unserved_ln_swaps(swaps: usize, has_lightning: bool) -> Result<(), MakerError> {
-    if swaps == 0 || has_lightning {
+///
+/// A full `lightning` build is in the same position when its backend is
+/// missing or unreachable: the pump and watchdog never start and
+/// `ln-recover` has no node to act through. With no swaps in flight a
+/// maker still starts with Lightning disabled, so a sidecar outage does
+/// not take its on-chain business offline.
+///
+/// `missing` is `None` when the swaps can be served, and otherwise says
+/// what is missing and how to fix it.
+fn refuse_unserved_ln_swaps(swaps: usize, missing: Option<&str>) -> Result<(), MakerError> {
+    let Some(missing) = missing else {
+        return Ok(());
+    };
+    if swaps == 0 {
         return Ok(());
     }
     Err(WalletError::General(format!(
-        "this wallet holds {swaps} Lightning swap(s) in flight, and this makerd was built \
-         without the `lightning` feature, so it could not settle or refund them; rebuild with \
-         `--features lightning` and start again (`lightning-core` is for takers only)"
+        "this wallet holds {swaps} Lightning swap(s) in flight that this makerd could not \
+         settle or refund: {missing}"
     ))
     .into())
 }
 
-/// A maker without the full `lightning` feature must not start with
-/// Lightning swaps in flight: it would leave their HTLCs unwatched.
+/// A maker that cannot serve Lightning swaps, for want of the `lightning`
+/// feature or of a working backend, must not start with any in flight: it
+/// would leave their HTLCs unwatched.
 #[cfg(test)]
 #[test]
 fn a_maker_without_lightning_refuses_swaps_it_cannot_serve() {
-    assert!(refuse_unserved_ln_swaps(0, false).is_ok());
-    assert!(refuse_unserved_ln_swaps(0, true).is_ok());
-    assert!(refuse_unserved_ln_swaps(2, true).is_ok());
-    let refusal = refuse_unserved_ln_swaps(2, false)
-        .expect_err("swaps in flight without the node backend must be refused");
-    let refusal = format!("{refusal:?}");
-    assert!(refusal.contains("--features lightning"), "{}", refusal);
+    let no_feature = "built without the `lightning` feature; rebuild with `--features lightning`";
+    let no_backend = "no Lightning backend is available (ldk_api_key_path missing)";
+    assert!(refuse_unserved_ln_swaps(0, Some(no_feature)).is_ok());
+    assert!(refuse_unserved_ln_swaps(0, Some(no_backend)).is_ok());
+    assert!(refuse_unserved_ln_swaps(0, None).is_ok());
+    assert!(refuse_unserved_ln_swaps(2, None).is_ok());
+    for missing in [no_feature, no_backend] {
+        let refusal = refuse_unserved_ln_swaps(2, Some(missing))
+            .expect_err("swaps in flight without a way to serve them must be refused");
+        let refusal = format!("{refusal:?}");
+        assert!(refusal.contains("2 Lightning swap(s)"), "{}", refusal);
+        assert!(refusal.contains(missing), "{}", refusal);
+    }
 }
 
 #[cfg(test)]
@@ -4944,6 +5004,8 @@ pub(crate) mod tests {
             config,
             #[cfg(feature = "lightning")]
             lightning: None,
+            #[cfg(feature = "lightning")]
+            ln_unavailable: Some("ldk_server_url is not set".to_string()),
             #[cfg(feature = "lightning")]
             ln_router: None,
             #[cfg(feature = "lightning")]

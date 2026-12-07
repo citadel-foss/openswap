@@ -549,7 +549,15 @@ impl World {
         let maker = &mut self.makers[index];
         let mut config = maker.server.config.clone();
         config.password = Some("integration-test".to_string());
-        maker.server = Arc::new(MakerServer::init(config).unwrap());
+        #[allow(unused_mut)]
+        let mut server = MakerServer::init(config).unwrap();
+        // The node outlives the process, as a sidecar would: without it a
+        // maker with Lightning swaps in flight refuses to start.
+        #[cfg(feature = "lightning")]
+        if let Some(node) = maker.server.lightning.clone() {
+            server.set_lightning_backend(node);
+        }
+        maker.server = Arc::new(server);
         maker.thread = spawn_makers(std::slice::from_ref(&maker.server)).pop();
         wait_for_makers_setup(std::slice::from_ref(&maker.server), setup_timeout_secs);
     }
