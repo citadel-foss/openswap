@@ -664,6 +664,26 @@ enum ClaimWait {
     Pending(Option<Txid>),
 }
 
+/// Runs `recover` over every record, whatever the others did, and returns
+/// a line per record and how many failed. A failed record's line says so;
+/// the record itself is left as it was.
+fn recover_each<T>(
+    records: &[(String, T)],
+    mut recover: impl FnMut(&str, &T) -> Result<String, TakerError>,
+) -> (Vec<String>, usize) {
+    let mut failed = 0;
+    let outcomes = records
+        .iter()
+        .map(|(swap_id, record)| {
+            recover(swap_id, record).unwrap_or_else(|e| {
+                failed += 1;
+                format!("{swap_id}: recovery failed: {e:?}; the record is kept for the next run")
+            })
+        })
+        .collect();
+    (outcomes, failed)
+}
+
 /// What one pass did about a record's spend.
 enum SpendStep {
     /// A swap-out whose script needs the maker's secret, which it never
@@ -2301,6 +2321,11 @@ impl Taker {
     /// A swap-out claim already broadcast is rebroadcast, and replaced at a
     /// higher fee once it has stayed unconfirmed `CLAIM_BUMP_INTERVAL` (3)
     /// blocks. Every record stays until a spend of its HTLC confirms.
+    ///
+    /// One record failing (a backend lookup erroring, say) does not stop the
+    /// others: it is reported, kept, and the rest still get their pass. If
+    /// any failed, the result is an error carrying every record's line, so
+    /// `ln-recover` exits non-zero only after all of them ran.
     pub fn recover_lightning_swaps(&self) -> Result<Vec<String>, TakerError> {
         let records: Vec<(String, LnPendingSwap)> = self
             .read_wallet()?
@@ -2309,13 +2334,23 @@ impl Taker {
             .iter()
             .map(|(id, record)| (id.clone(), record.clone()))
             .collect();
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let chain = self.ln_chain()?;
-        let mut outcomes = Vec::new();
-        for (swap_id, record) in records {
-            outcomes.push(self.recover_ln_record(&chain, &swap_id, &record)?.0);
-        }
+        let (outcomes, failed) = recover_each(&records, |swap_id, record| {
+            Ok(self.recover_ln_record(&chain, swap_id, record)?.0)
+        });
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        if failed > 0 {
+            return Err(general(format!(
+                "Lightning recovery failed for {failed} of {} record(s); every record was \
+                 tried, and the failed ones are kept:\n{}",
+                outcomes.len(),
+                outcomes.join("\n")
+            )));
+        }
         Ok(outcomes)
     }
 }
@@ -2640,6 +2675,30 @@ mod tests {
         let record = &wallet.store.ln_pending_swaps["s"];
         assert!(record.claim.is_none(), "an unsaved claim stayed in memory");
         assert_eq!(record.locktime, 31, "the saved change must stay");
+    }
+
+    /// One record's failure must not cost the others their pass: each still
+    /// runs, and the failure is counted and reported, not raised.
+    #[test]
+    fn one_failing_record_does_not_stop_the_others() {
+        let records = vec![("a".to_string(), 1), ("b".to_string(), 2)];
+        let mut ran = Vec::new();
+        let (outcomes, failed) = recover_each(&records, |swap_id, n| {
+            ran.push(swap_id.to_string());
+            if *n == 1 {
+                Err(general("funding lookup failed"))
+            } else {
+                Ok(format!("{swap_id}: done"))
+            }
+        });
+        assert_eq!(ran, ["a", "b"]);
+        assert_eq!(failed, 1);
+        assert!(
+            outcomes[0].starts_with("a: recovery failed"),
+            "{:?}",
+            outcomes
+        );
+        assert_eq!(outcomes[1], "b: done");
     }
 
     /// Each replacement at least doubles the claim's rate, so it clears the

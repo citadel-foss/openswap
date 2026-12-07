@@ -289,6 +289,9 @@ enum Commands {
     /// so a record may already be resolved before this command acts, and it
     /// then reports only what is left. Beyond that it acts only on the
     /// Lightning records.
+    ///
+    /// A record whose recovery fails is reported and kept, and the others
+    /// still run; the command then exits with an error.
     #[cfg(feature = "lightning-core")]
     LnRecover,
     /// Swap Lightning balance for on-chain BTC via a maker (reverse submarine swap).
