@@ -678,9 +678,10 @@ fn run() -> Result<(), TakerError> {
         args.command,
         Commands::BlocklistAdd { .. } | Commands::BlocklistRemove { .. }
     ) {
-        lock_debug!(taker.get_wallet().write())
-            .unwrap()
-            .sync_and_save(&openswap::utill::NO_SHUTDOWN)?;
+        openswap::wallet::Wallet::sync_and_save_shared(
+            taker.get_wallet(),
+            &openswap::utill::NO_SHUTDOWN,
+        )?;
     }
 
     match &args.command {

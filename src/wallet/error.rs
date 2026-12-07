@@ -87,6 +87,9 @@ pub enum WalletError {
     /// Waiting was interrupted by an external signal (shutdown/abort).
     Interrupted(&'static str),
 
+    /// A wallet or sync coordination lock was poisoned.
+    SyncLockPoisoned,
+
     /// The address window to watch ends past the absolute cap.
     /// Fixed by the counters and gap, so retrying cannot help.
     WatchWindowCap {
@@ -332,6 +335,7 @@ impl std::fmt::Display for WalletError {
                 write!(f, "Transactions never broadcast: {txids:?}")
             }
             WalletError::Interrupted(reason) => write!(f, "Interrupted: {}", reason),
+            WalletError::SyncLockPoisoned => write!(f, "Wallet sync lock poisoned"),
             WalletError::WatchWindowCap { window, cap } => write!(
                 f,
                 "watch window ends at index {window}, past the cap {cap}; if restoring, lower --address-gap"

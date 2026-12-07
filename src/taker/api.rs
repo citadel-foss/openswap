@@ -1633,8 +1633,7 @@ impl Taker {
             Some(&incoming_contract_txids),
         )?;
         log::info!("Swept {} incoming swapcoins", swept.resolved.len());
-        self.write_wallet()?
-            .sync_and_save(&crate::utill::NO_SHUTDOWN)?;
+        Wallet::sync_and_save_shared(&self.wallet, &crate::utill::NO_SHUTDOWN)?;
         if expected_incoming_swapcoins == 0 || swept.resolved.len() < expected_incoming_swapcoins {
             let err = TakerError::General(format!(
                 "Swap finalization swept {}/{} incoming swapcoins",

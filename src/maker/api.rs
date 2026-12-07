@@ -1609,10 +1609,7 @@ impl MakerServer {
 
             while !self.shutdown.load(Ordering::Relaxed) {
                 log::info!("Sync at:----setup_fidelity_bond----");
-                lock_debug!(self.wallet.write())
-                    .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                    .sync_and_save(&self.shutdown)
-                    .map_err(MakerError::Wallet)?;
+                self.sync_and_save_wallet()?;
 
                 // Re-planned after every sync: a refused bond may have reached
                 // the backend, or its coins been freed, while funds were awaited.
@@ -1790,10 +1787,7 @@ impl MakerServer {
                             Some(highest_proof);
 
                         log::info!("Sync at end:----setup_fidelity_bond----");
-                        lock_debug!(self.wallet.write())
-                            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                            .sync_and_save(&self.shutdown)
-                            .map_err(MakerError::Wallet)?;
+                        self.sync_and_save_wallet()?;
                         break;
                     }
                 }
@@ -1829,10 +1823,7 @@ impl MakerServer {
 
         while !self.shutdown.load(Ordering::Relaxed) {
             log::info!("Sync at:----check_swap_liquidity----");
-            lock_debug!(self.wallet.write())
-                .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                .sync_and_save(&self.shutdown)
-                .map_err(MakerError::Wallet)?;
+            self.sync_and_save_wallet()?;
 
             let offer_max_size = lock_debug!(self.wallet.read())
                 .map_err(|_| MakerError::General("Failed to lock wallet"))?
@@ -3083,10 +3074,7 @@ impl MakerTrait for MakerServer {
     }
 
     fn sync_and_save_wallet(&self) -> Result<(), MakerError> {
-        lock_debug!(self.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-            .sync_and_save(&self.shutdown)
-            .map_err(MakerError::Wallet)
+        Wallet::sync_and_save_shared(&self.wallet, &self.shutdown).map_err(MakerError::Wallet)
     }
 
     fn get_raw_transaction(&self, txid: &bitcoin::Txid) -> Result<Transaction, MakerError> {
@@ -3144,10 +3132,7 @@ impl MakerTrait for MakerServer {
             "[{}] Sync at:----sweep_incoming_swapcoins----",
             self.config.network_port
         );
-        lock_debug!(self.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-            .sync_and_save(&self.shutdown)
-            .map_err(MakerError::Wallet)?;
+        self.sync_and_save_wallet()?;
 
         Ok(sweep_outcome)
     }
@@ -3774,17 +3759,16 @@ impl MakerTrait for MakerServer {
             plan
         };
 
-        let (openswap_addresses, my_multisig_privkeys): (Vec<_>, Vec<_>) = {
-            let mut wallet = lock_debug!(self.wallet.write())
-                .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-            next_multisig_pubkeys
-                .iter()
-                .map(|other_key| wallet.create_and_import_swap_address(other_key))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(MakerError::Wallet)?
-                .into_iter()
-                .unzip()
-        };
+        let (openswap_addresses, my_multisig_privkeys): (Vec<_>, Vec<_>) =
+            Wallet::with_sync_lock(&self.wallet, &self.shutdown, || {
+                let mut wallet =
+                    lock_debug!(self.wallet.write()).map_err(|_| WalletError::SyncLockPoisoned)?;
+                next_multisig_pubkeys
+                    .iter()
+                    .map(|other_key| wallet.create_and_import_swap_address(other_key))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|addresses| addresses.into_iter().unzip())
+            })?;
 
         let (funding_txes, payment_output_positions, total_miner_fee) = self.execute_frozen_plan(
             swap_id,

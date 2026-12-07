@@ -289,7 +289,7 @@ fn handle_request<M: MakerRpc>(
                 let txid = lock_debug!(maker.wallet().read())?.send_tx(&tx)?;
 
                 log::info!("Sync at:----handle_request----");
-                lock_debug!(maker.wallet().write())?.sync_and_save(maker.shutdown())?;
+                Wallet::sync_and_save_shared(maker.wallet(), maker.shutdown())?;
 
                 RpcMsgResp::SendToAddressResp(txid.to_string())
             }
@@ -325,8 +325,7 @@ fn handle_request<M: MakerRpc>(
         }
         RpcMsgReq::SyncWallet => {
             log::info!("Initializing wallet sync");
-            let mut wallet = lock_debug!(maker.wallet().write())?;
-            if let Err(e) = wallet.sync_and_save(maker.shutdown()) {
+            if let Err(e) = Wallet::sync_and_save_shared(maker.wallet(), maker.shutdown()) {
                 RpcMsgResp::ServerError(e.to_string())
             } else {
                 log::info!("Completed wallet sync");

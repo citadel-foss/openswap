@@ -45,7 +45,7 @@ use crate::{
         generate_keypair, read_message_assembled_within, read_message_until, send_message,
         MESSAGE_ASSEMBLY_TIMEOUT, MIN_RELAY_FEE_RATE,
     },
-    wallet::{AddressType, LnPendingSwap},
+    wallet::{AddressType, LnPendingSwap, Wallet, WalletError},
 };
 
 use super::{
@@ -332,6 +332,15 @@ impl LnMakerConn {
 }
 
 impl Taker {
+    fn sync_lightning_wallet(&self) -> Result<(), TakerError> {
+        match Wallet::sync_and_save_shared(&self.wallet, &crate::utill::NO_SHUTDOWN) {
+            Err(WalletError::SyncLockPoisoned) => {
+                Err(TakerError::General("Failed to lock wallet".to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Injects a Lightning backend (tests only).
     #[cfg(feature = "integration-test")]
     pub fn set_lightning_backend(&mut self, backend: Arc<dyn LightningBackend>) {
@@ -850,7 +859,7 @@ impl Taker {
         }
 
         self.remove_pending_swap(&swap_id)?;
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_lightning_wallet()?;
         Ok(LnSwapReport {
             swap_id,
             maker: conn.address,
@@ -1096,7 +1105,7 @@ impl Taker {
 
         self.remove_pending_swap(&out_key)?;
         self.remove_pending_swap(&in_key)?;
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_lightning_wallet()?;
 
         Ok(LnRoutedSwapReport {
             swap_id,
@@ -1197,7 +1206,7 @@ impl Taker {
                 Err(e) => outcomes.push(format!("{swap_id}: spend status unknown: {e:?}")),
             }
         }
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_lightning_wallet()?;
         Ok(outcomes)
     }
 }

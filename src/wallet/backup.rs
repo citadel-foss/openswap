@@ -523,6 +523,7 @@ impl Wallet {
             store,
             store_enc_material: restored_enc_material,
             locked_utxos: std::collections::HashSet::new(),
+            sync_lock: Default::default(),
             _in_use: Some(in_use),
         })
     }
