@@ -271,7 +271,9 @@ Lightning swap state lives in your wallet file. A build without Lightning refuse
   refund signals BIP125 replaceability, and each block it misses unconfirmed
   the maker replaces it at a higher feerate (at least the replacement
   increment, and the backend's urgent estimate where it has one), escalating
-  towards its cap, half the HTLC value and never a dust output, by the end
+  towards its cap, half the HTLC value, never a dust output and never
+  above the 10,000 sat/vB a node relays by default (bitcoind's
+  `maxfeerate`, which an Electrum server's bitcoind applies too), by the end
   of those 12 blocks. A replacement must pay at least one increment more
   than the refund it replaces, so when the next step would pass the cap the
   current refund is kept: the fee can stop up to one replacement increment
