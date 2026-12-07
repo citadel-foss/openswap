@@ -411,7 +411,7 @@ impl LightningBackend for LdkServerBackend {
         payment_hash: sha256::Hash,
     ) -> Result<PaymentOutcome, LightningError> {
         let payment = self.payment_record(payment_hash)?;
-        Ok(payment_outcome_of(payment.as_ref()))
+        Ok(payment_outcome_of(payment.as_ref(), payment_hash))
     }
 
     fn has_payment_record(&self, payment_hash: sha256::Hash) -> Result<bool, LightningError> {
@@ -539,8 +539,12 @@ fn extract_payment_fields(payment: Option<&proto_types::Payment>) -> PaymentFiel
     }
 }
 
-/// Reads an outbound payment's outcome from the server's record for its id.
-fn payment_outcome_of(payment: Option<&proto_types::Payment>) -> PaymentOutcome {
+/// Reads the outcome of our outbound payment to `payment_hash` from the
+/// server's record for its id.
+fn payment_outcome_of(
+    payment: Option<&proto_types::Payment>,
+    payment_hash: sha256::Hash,
+) -> PaymentOutcome {
     // The server answers an unknown id with no payment.
     let Some(payment) = payment else {
         return PaymentOutcome::NotFound;
@@ -554,9 +558,18 @@ fn payment_outcome_of(payment: Option<&proto_types::Payment>) -> PaymentOutcome 
         return PaymentOutcome::NotFound;
     }
     // A preimage proves settlement whatever the status says: LDK can report
-    // a failure after a success, and the success then stands.
+    // a failure after a success, and the success then stands. But only a
+    // preimage that hashes to the payment's hash is a proof; any other is the
+    // server's word alone, and proves neither settlement nor failure.
     if let Some(preimage) = extract_payment_fields(Some(payment)).preimage {
-        return PaymentOutcome::Settled(preimage);
+        if preimage.payment_hash() == payment_hash {
+            return PaymentOutcome::Settled(preimage);
+        }
+        log::warn!(
+            "payment {payment_hash}: the node's record holds a preimage for another \
+             hash; treating the payment as pending"
+        );
+        return PaymentOutcome::Pending;
     }
     // LDK reports a failure only once no HTLC of the payment is left
     // pending. A success without a preimage proves nothing, so it counts as
@@ -752,10 +765,13 @@ mod tests {
     #[test]
     fn payment_outcome_trusts_only_outbound_records() {
         use proto_types::{PaymentDirection, PaymentStatus};
-        let outcome =
-            |direction, status| payment_outcome_of(Some(&unsettled_payment(direction, status)));
+        let preimage = Preimage([5u8; 32]);
+        let hash = preimage.payment_hash();
+        let outcome = |direction, status| {
+            payment_outcome_of(Some(&unsettled_payment(direction, status)), hash)
+        };
 
-        assert_eq!(payment_outcome_of(None), PaymentOutcome::NotFound);
+        assert_eq!(payment_outcome_of(None, hash), PaymentOutcome::NotFound);
         assert_eq!(
             outcome(PaymentDirection::Outbound, PaymentStatus::Pending),
             PaymentOutcome::Pending
@@ -783,22 +799,45 @@ mod tests {
         // A status this client does not know reads as pending.
         let mut unknown = unsettled_payment(PaymentDirection::Outbound, PaymentStatus::Pending);
         unknown.status = 7;
-        assert_eq!(payment_outcome_of(Some(&unknown)), PaymentOutcome::Pending);
+        assert_eq!(
+            payment_outcome_of(Some(&unknown), hash),
+            PaymentOutcome::Pending
+        );
 
         // An outbound preimage proves settlement whatever the status says.
-        let preimage = Preimage([5u8; 32]);
         let mut settled = bolt11_payment(Some(&preimage));
         settled.direction = PaymentDirection::Outbound.into();
         settled.status = PaymentStatus::Failed.into();
         assert_eq!(
-            payment_outcome_of(Some(&settled)),
+            payment_outcome_of(Some(&settled), hash),
             PaymentOutcome::Settled(preimage)
         );
         // An inbound preimage for the hash proves only that someone paid us,
         // as a completed swap-out's hold invoice leaves behind.
         settled.direction = PaymentDirection::Inbound.into();
         settled.status = PaymentStatus::Succeeded.into();
-        assert_eq!(payment_outcome_of(Some(&settled)), PaymentOutcome::NotFound);
+        assert_eq!(
+            payment_outcome_of(Some(&settled), hash),
+            PaymentOutcome::NotFound
+        );
+    }
+
+    /// A preimage that does not hash to the payment's hash proves nothing:
+    /// the record reads as pending, whatever its status says.
+    #[test]
+    fn payment_outcome_needs_a_preimage_matching_the_hash() {
+        use proto_types::{PaymentDirection, PaymentStatus};
+        let ours = Preimage([5u8; 32]).payment_hash();
+        for status in [PaymentStatus::Succeeded, PaymentStatus::Failed] {
+            let mut wrong = bolt11_payment(Some(&Preimage([6u8; 32])));
+            wrong.direction = PaymentDirection::Outbound.into();
+            wrong.status = status.into();
+            assert_eq!(
+                payment_outcome_of(Some(&wrong), ours),
+                PaymentOutcome::Pending,
+                "status {status:?}"
+            );
+        }
     }
 
     #[test]
