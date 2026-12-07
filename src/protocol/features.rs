@@ -25,8 +25,9 @@ pub struct Feature {
     pub lightning: bool,
 }
 
-/// Protocol features this build recognizes. Disk format names are listed in
-/// `crate::security::FORMAT_NAMES` and included by [`supported`].
+/// Protocol features this build recognizes. Transport names are in
+/// [`TRANSPORTS`] and disk format names in `crate::security::FORMAT_NAMES`;
+/// [`supported`] includes both.
 pub const KNOWN: &[Feature] = &[
     Feature {
         name: "legacy",
@@ -55,6 +56,13 @@ pub const KNOWN: &[Feature] = &[
     },
 ];
 
+/// The peer serves BIP324 connections. A transport, not a flow: it is never
+/// pinned, and a taker that has seen it never talks plaintext to that maker.
+pub const BIP324: &str = "bip324-v1";
+
+/// Transport names this build serves, listed in `Hello` beside [`KNOWN`].
+pub const TRANSPORTS: &[&str] = &[BIP324];
+
 /// Taproot hashlock leaves check the preimage size.
 ///
 /// Earlier builds use a leaf any preimage hashing to the hash opens, which
@@ -70,40 +78,6 @@ pub const TAPROOT_SIZED_HASHLOCK: &str = "taproot-sized-hashlock";
 /// Requirements every swap of their flow has, on top of any configured.
 pub const BUILT_IN_REQUIRES: &[&str] = &[TAPROOT_SIZED_HASHLOCK];
 
-/// Required by a stored swap-out record that holds an authorization secret.
-///
-/// Older builds read such a record but ignore the secret and the fields
-/// beside it, then drop them on their next save: the maker loses the only
-/// copy of the secret its funded script commits to, the taker its claim. A
-/// name they do not know makes them refuse the wallet instead.
-pub const LN_SWAP_OUT_AUTH: &str = "ln-swap-out-auth";
-
-/// Required by a stored taker swap-out record that holds a broadcast claim.
-///
-/// The claim's broadcast made the preimage public. An older build reads the
-/// record but drops the claim on its next save; once upgraded again, the
-/// taker would no longer know the preimage is out, and could withhold the
-/// claim near the refund while the maker holds both the preimage and the
-/// refund. A name the older build does not know makes it refuse the wallet
-/// until the claim confirms and the record goes.
-pub const LN_SWAP_OUT_CLAIM: &str = "ln-swap-out-claim";
-
-/// Names only stored records require. They mark a record layout an older
-/// build would misread, never a protocol flow, so they stay out of [`KNOWN`]
-/// and its pin negotiation; the same append-only rules apply.
-pub const RECORD_ONLY: &[Feature] = &[
-    Feature {
-        name: LN_SWAP_OUT_AUTH,
-        flows: &[],
-        lightning: true,
-    },
-    Feature {
-        name: LN_SWAP_OUT_CLAIM,
-        flows: &[],
-        lightning: true,
-    },
-];
-
 /// Names this build can serve.
 pub fn supported() -> Vec<&'static str> {
     KNOWN
@@ -111,8 +85,18 @@ pub fn supported() -> Vec<&'static str> {
         .chain(RECORD_ONLY)
         .filter(|f| cfg!(feature = "lightning-core") || !f.lightning)
         .map(|f| f.name)
+        .chain(TRANSPORTS.iter().copied())
         .chain(crate::security::FORMAT_NAMES.iter().copied())
         .collect()
+}
+
+/// Names from a peer's Hello that this build keeps, in registry order:
+/// [`KNOWN`] features, then [`TRANSPORTS`].
+pub fn recognized() -> impl Iterator<Item = &'static str> {
+    KNOWN
+        .iter()
+        .map(|f| f.name)
+        .chain(TRANSPORTS.iter().copied())
 }
 
 /// Most names a peer's feature list may hold.
@@ -309,6 +293,22 @@ mod tests {
             assert!(!feature.flows.is_empty());
             assert!(!KNOWN[..i].iter().any(|f| f.name == feature.name));
         }
+    }
+
+    #[test]
+    fn transports_are_kept_but_never_change_a_flow() {
+        for name in TRANSPORTS {
+            assert!(is_valid_name(name));
+            assert!(supported().contains(name));
+            assert!(recognized().any(|n| n == *name));
+            assert!(!KNOWN
+                .iter()
+                .any(|f| family_and_version(f.name).0 == family_and_version(name).0));
+            for flow in ["legacy", "taproot", "ln-swap-in", "ln-swap-out"] {
+                assert!(choose_pins(flow, &[name.to_string()]).is_empty());
+            }
+        }
+        assert_eq!(family_and_version(BIP324), ("bip324", 1));
     }
 
     #[test]

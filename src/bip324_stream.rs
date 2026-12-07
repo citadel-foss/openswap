@@ -4,7 +4,8 @@
 //! then carries one CBOR message per genuine BIP324 packet.
 //!
 //! Both the Taker (as BIP324 *initiator*) and the Maker (as BIP324 *responder*)
-//! speak through this module. The stream does its own packet framing on top of
+//! speak through this module. [`PeerStream`] also carries the plaintext framing
+//! of releases before BIP324, which a maker still serves on the same port. The stream does its own packet framing on top of
 //! the crate's ciphers so that it can cap packet sizes before allocating and
 //! bound how long a peer may take to deliver a packet, the same way the
 //! plaintext framing did.
@@ -31,6 +32,13 @@ use crate::{error::NetError, utill::MAX_RPC_MESSAGE_SIZE};
 /// Maximum time to finish a packet after its first byte arrives.
 pub(crate) const MESSAGE_ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// What a BIP324 initiator sends before its handshake. Every plaintext frame
+/// starts with a zero byte, since frames are capped far below 2^24 bytes, so a
+/// maker tells the two apart by the first byte and serves both on one port. A
+/// maker that predates BIP324 reads these bytes as an oversized length and
+/// closes the connection before it allocates anything.
+pub(crate) const BIP324_PREAMBLE: [u8; 4] = [0xff, b'3', b'2', b'4'];
+
 /// Poly1305 tag appended to every BIP324 packet.
 const NUM_TAG_BYTES: usize = 16;
 
@@ -52,6 +60,8 @@ pub enum Bip324Error {
     ConnectionClosed,
     /// The peer did not deliver the handshake or a packet before its deadline.
     ReadDeadlineExpired,
+    /// A connection that is not plaintext did not open with the BIP324 preamble.
+    UnexpectedPreamble,
 }
 
 impl From<bip324::io::ProtocolError> for Bip324Error {
@@ -168,13 +178,25 @@ impl Bip324Stream {
     ) -> Result<Self, NetError> {
         let deadline = Arc::new(Mutex::new(deadline));
         let idle_timeout = stream.read_timeout()?;
-        let reader = BufReader::new(DeadlineReader {
+        let mut reader = BufReader::new(DeadlineReader {
             idle_timeout,
             applied: None,
             socket: stream.try_clone()?,
             deadline: deadline.clone(),
         });
         let mut writer = stream;
+        match role {
+            bip324::Role::Initiator => {
+                writer.write_all(&BIP324_PREAMBLE)?;
+            }
+            bip324::Role::Responder => {
+                let mut preamble = [0u8; BIP324_PREAMBLE.len()];
+                read_exact_from(&mut reader, &mut preamble, true)?;
+                if preamble != BIP324_PREAMBLE {
+                    return Err(Bip324Error::UnexpectedPreamble.into());
+                }
+            }
+        }
         let (inbound, outbound, reader, session_id) = bip324::io::handshake(
             network.magic(),
             role,
@@ -235,21 +257,13 @@ impl Bip324Stream {
         let idle_end = self.idle_timeout.map(|t| started + t);
         loop {
             let mut len_bytes = [0u8; NUM_LENGTH_BYTES];
-            self.set_deadline(deadline.or(idle_end));
-            match self.read_exact(&mut len_bytes[..1], true) {
-                // The idle window ran out: the same retryable timeout a plain
-                // idle socket gives, not a fatal deadline.
-                Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
-                    if deadline.is_none() =>
-                {
-                    return Err(NetError::IO(ErrorKind::TimedOut.into()));
-                }
-                result => result?,
-            }
-
-            let assembly = Instant::now() + MESSAGE_ASSEMBLY_TIMEOUT;
-            self.set_deadline(Some(deadline.map_or(assembly, |d| d.min(assembly))));
-            self.read_exact(&mut len_bytes[1..], false)?;
+            read_frame_start(
+                &mut self.reader,
+                &self.deadline,
+                &mut len_bytes,
+                deadline,
+                idle_end,
+            )?;
 
             let packet_len = self.inbound.decrypt_packet_len(len_bytes);
             if packet_len > MAX_PACKET_LEN {
@@ -280,19 +294,11 @@ impl Bip324Stream {
     }
 
     fn read_exact(&mut self, buf: &mut [u8], at_boundary: bool) -> Result<(), NetError> {
-        self.reader.read_exact(buf).map_err(|e| {
-            if is_deadline_expired(&e) {
-                Bip324Error::ReadDeadlineExpired.into()
-            } else if at_boundary && e.kind() == ErrorKind::UnexpectedEof {
-                Bip324Error::ConnectionClosed.into()
-            } else {
-                NetError::IO(e)
-            }
-        })
+        read_exact_from(&mut self.reader, buf, at_boundary)
     }
 
     fn set_deadline(&self, deadline: Option<Instant>) {
-        *self.deadline.lock().unwrap_or_else(PoisonError::into_inner) = deadline;
+        set_shared_deadline(&self.deadline, deadline);
     }
 
     /// Serialize a message to CBOR and send it as a genuine BIP324 packet.
@@ -356,6 +362,237 @@ impl Bip324Stream {
             .as_ref()
             .ok_or(Bip324Error::MissingSessionIdSig)?;
         verify_session_sig(&self.session_id, sig, tweakable_point)
+    }
+}
+
+fn set_shared_deadline(shared: &SharedDeadline, deadline: Option<Instant>) {
+    *shared.lock().unwrap_or_else(PoisonError::into_inner) = deadline;
+}
+
+/// Fills `buf` under the shared deadline. A passed deadline and, at a message
+/// boundary, a clean close get their own [`Bip324Error`] variants.
+fn read_exact_from(
+    reader: &mut impl Read,
+    buf: &mut [u8],
+    at_boundary: bool,
+) -> Result<(), NetError> {
+    reader.read_exact(buf).map_err(|e| {
+        if is_deadline_expired(&e) {
+            Bip324Error::ReadDeadlineExpired.into()
+        } else if at_boundary && e.kind() == ErrorKind::UnexpectedEof {
+            Bip324Error::ConnectionClosed.into()
+        } else {
+            NetError::IO(e)
+        }
+    })
+}
+
+/// Reads the opening `first` bytes of a frame. The first byte must arrive
+/// before `deadline`, or else before `idle_end`, which is reported as the
+/// retryable timeout an idle socket gives. The rest must follow within
+/// [`MESSAGE_ASSEMBLY_TIMEOUT`] and before `deadline`, which stays armed for
+/// the rest of the frame.
+fn read_frame_start(
+    reader: &mut impl Read,
+    shared: &SharedDeadline,
+    first: &mut [u8],
+    deadline: Option<Instant>,
+    idle_end: Option<Instant>,
+) -> Result<(), NetError> {
+    set_shared_deadline(shared, deadline.or(idle_end));
+    match read_exact_from(reader, &mut first[..1], true) {
+        Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired)) if deadline.is_none() => {
+            return Err(NetError::IO(ErrorKind::TimedOut.into()));
+        }
+        result => result?,
+    }
+    let assembly = Instant::now() + MESSAGE_ASSEMBLY_TIMEOUT;
+    set_shared_deadline(shared, Some(deadline.map_or(assembly, |d| d.min(assembly))));
+    read_exact_from(reader, &mut first[1..], false)
+}
+
+/// The length-prefixed plaintext framing of releases before BIP324: a 4 byte
+/// big-endian length, then one CBOR message. Reads keep the same deadlines as
+/// [`Bip324Stream::read_frame`].
+pub struct PlaintextStream {
+    reader: BufReader<DeadlineReader>,
+    writer: TcpStream,
+    deadline: SharedDeadline,
+    idle_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for PlaintextStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaintextStream").finish_non_exhaustive()
+    }
+}
+
+impl PlaintextStream {
+    /// Wrap a connected TCP stream. Its read timeout is the wait between messages.
+    pub fn new(stream: TcpStream) -> Result<Self, NetError> {
+        let deadline = Arc::new(Mutex::new(None));
+        let idle_timeout = stream.read_timeout()?;
+        let reader = BufReader::new(DeadlineReader {
+            idle_timeout,
+            applied: None,
+            socket: stream.try_clone()?,
+            deadline: deadline.clone(),
+        });
+        Ok(Self {
+            reader,
+            writer: stream,
+            deadline,
+            idle_timeout,
+        })
+    }
+
+    /// Read the next message's raw bytes, with the deadlines of
+    /// [`Bip324Stream::read_frame`].
+    pub fn read_frame(&mut self, deadline: Option<Instant>) -> Result<Vec<u8>, NetError> {
+        let result = self.read_frame_inner(deadline);
+        set_shared_deadline(&self.deadline, None);
+        result
+    }
+
+    fn read_frame_inner(&mut self, deadline: Option<Instant>) -> Result<Vec<u8>, NetError> {
+        let idle_end = self.idle_timeout.map(|t| Instant::now() + t);
+        let mut len_bytes = [0u8; 4];
+        read_frame_start(
+            &mut self.reader,
+            &self.deadline,
+            &mut len_bytes,
+            deadline,
+            idle_end,
+        )?;
+        let len = u32::from_be_bytes(len_bytes) as usize;
+        if len > MAX_RPC_MESSAGE_SIZE {
+            return Err(NetError::MessageTooLarge);
+        }
+        let mut message = vec![0u8; len];
+        read_exact_from(&mut self.reader, &mut message, false)?;
+        Ok(message)
+    }
+
+    /// Send already-encoded message bytes as one length-prefixed frame.
+    pub fn send_frame(&mut self, frame: &[u8]) -> Result<(), NetError> {
+        if frame.len() > MAX_RPC_MESSAGE_SIZE {
+            return Err(NetError::MessageTooLarge);
+        }
+        self.writer.write_all(&(frame.len() as u32).to_be_bytes())?;
+        self.writer.write_all(frame)?;
+        self.writer.flush()?;
+        Ok(())
+    }
+}
+
+/// A connection to a peer: BIP324 when both ends support it, else the
+/// plaintext framing that releases before BIP324 speak.
+#[derive(Debug)]
+pub enum PeerStream {
+    /// BIP324, its session bound to the maker's identity by the Hello.
+    Encrypted(Box<Bip324Stream>),
+    /// Plaintext, only with a peer that does not list BIP324.
+    Plaintext(PlaintextStream),
+}
+
+impl PeerStream {
+    /// Maker side: serve a new connection in whichever framing the taker
+    /// opened it with. Choosing, and a BIP324 handshake, end by `deadline`.
+    pub(crate) fn accept(
+        socket: TcpStream,
+        network: Network,
+        deadline: Instant,
+    ) -> Result<Self, NetError> {
+        let idle_timeout = socket.read_timeout()?;
+        let first = peek_first_byte(&socket, deadline);
+        socket.set_read_timeout(idle_timeout)?;
+        if first? == 0 {
+            return Ok(Self::Plaintext(PlaintextStream::new(socket)?));
+        }
+        Ok(Bip324Stream::new(socket, network, bip324::Role::Responder, Some(deadline))?.into())
+    }
+
+    /// Whether this connection runs BIP324.
+    pub(crate) fn is_encrypted(&self) -> bool {
+        matches!(self, Self::Encrypted(_))
+    }
+
+    /// The BIP324 session id; plaintext connections have none.
+    pub(crate) fn session_id(&self) -> Option<&SessionId> {
+        match self {
+            Self::Encrypted(stream) => Some(stream.session_id()),
+            Self::Plaintext(_) => None,
+        }
+    }
+
+    /// Read the next message and decode it as `T`.
+    pub fn read_message<T: DeserializeOwned>(&mut self) -> Result<T, NetError> {
+        Ok(serde_cbor::from_slice(&self.read_frame(None)?)?)
+    }
+
+    /// Read the next message's raw bytes; see [`Bip324Stream::read_frame`].
+    pub fn read_frame(&mut self, deadline: Option<Instant>) -> Result<Vec<u8>, NetError> {
+        match self {
+            Self::Encrypted(stream) => stream.read_frame(deadline),
+            Self::Plaintext(stream) => stream.read_frame(deadline),
+        }
+    }
+
+    /// Serialize a message to CBOR and send it.
+    pub fn send_message(&mut self, message: &impl Serialize) -> Result<(), NetError> {
+        self.send_frame(&serde_cbor::ser::to_vec(message)?)
+    }
+
+    /// Send already-encoded message bytes.
+    pub(crate) fn send_frame(&mut self, frame: &[u8]) -> Result<(), NetError> {
+        match self {
+            Self::Encrypted(stream) => stream.send_frame(frame),
+            Self::Plaintext(stream) => stream.send_frame(frame),
+        }
+    }
+
+    /// Record the `session_id_sig` from the maker's Hello.
+    pub(crate) fn set_maker_session_sig(&mut self, sig: Option<Signature>) {
+        if let Self::Encrypted(stream) = self {
+            stream.set_maker_session_sig(sig);
+        }
+    }
+
+    /// Check that the maker holding `tweakable_point` signed this session id.
+    /// A plaintext connection carries no identity to check, as before BIP324;
+    /// the taker opens one only to a maker that does not list BIP324.
+    pub(crate) fn authenticate(&self, tweakable_point: &PublicKey) -> Result<(), NetError> {
+        match self {
+            Self::Encrypted(stream) => stream.authenticate(tweakable_point),
+            Self::Plaintext(_) => Ok(()),
+        }
+    }
+}
+
+impl From<Bip324Stream> for PeerStream {
+    fn from(stream: Bip324Stream) -> Self {
+        Self::Encrypted(Box::new(stream))
+    }
+}
+
+/// Waits until the peer's first byte is readable and returns it unread.
+fn peek_first_byte(socket: &TcpStream, deadline: Instant) -> Result<u8, NetError> {
+    let mut first = [0u8; 1];
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(Bip324Error::ReadDeadlineExpired)?;
+        socket.set_read_timeout(Some(left))?;
+        match socket.peek(&mut first) {
+            Ok(0) => return Err(Bip324Error::ConnectionClosed.into()),
+            Ok(_) => return Ok(first[0]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(Bip324Error::ReadDeadlineExpired.into())
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 
@@ -620,5 +857,135 @@ mod tests {
         ));
         drop(maker);
         writer.join().unwrap();
+    }
+
+    /// The maker's side of the connection `client` opens, accepted with a 2 s
+    /// deadline.
+    fn accepted(client: impl FnOnce(TcpStream) + Send + 'static) -> Result<PeerStream, NetError> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let taker = thread::spawn(move || client(TcpStream::connect(addr).unwrap()));
+        let (socket, _) = listener.accept().unwrap();
+        let maker = PeerStream::accept(
+            socket,
+            Network::Regtest,
+            Instant::now() + Duration::from_secs(2),
+        );
+        taker.join().unwrap();
+        maker
+    }
+
+    #[test]
+    fn accept_tells_plaintext_from_bip324_by_the_first_byte() {
+        let mut plaintext = accepted(|socket| {
+            PlaintextStream::new(socket)
+                .unwrap()
+                .send_frame(b"hello")
+                .unwrap();
+        })
+        .unwrap();
+        assert!(!plaintext.is_encrypted());
+        assert!(plaintext.session_id().is_none());
+        assert_eq!(plaintext.read_frame(None).unwrap(), b"hello");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let taker = thread::spawn(move || {
+            let mut taker = Bip324Stream::new(
+                TcpStream::connect(addr).unwrap(),
+                Network::Regtest,
+                bip324::Role::Initiator,
+                None,
+            )
+            .unwrap();
+            taker.send_frame(b"hello").unwrap();
+            *taker.session_id()
+        });
+        let (socket, _) = listener.accept().unwrap();
+        let mut encrypted = PeerStream::accept(
+            socket,
+            Network::Regtest,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(encrypted.is_encrypted());
+        assert_eq!(encrypted.session_id(), Some(&taker.join().unwrap()));
+        assert_eq!(encrypted.read_frame(None).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn a_connection_that_is_neither_plaintext_nor_bip324_is_refused() {
+        let result = accepted(|mut socket| {
+            socket.write_all(&[0x01; 68]).unwrap();
+        });
+        assert!(matches!(
+            result,
+            Err(NetError::Bip324Error(Bip324Error::UnexpectedPreamble))
+        ));
+    }
+
+    #[test]
+    fn a_silent_connection_is_refused_at_the_accept_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _taker = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let result = PeerStream::accept(
+            socket,
+            Network::Regtest,
+            started + Duration::from_millis(300),
+        );
+        assert!(matches!(
+            result,
+            Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Plaintext reads end the way BIP324 reads do: a close between frames,
+    /// a frame stalled past its deadline, and an idle socket.
+    #[test]
+    fn plaintext_reads_end_like_bip324_reads() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut taker = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut maker = PlaintextStream::new(socket).unwrap();
+
+        assert!(matches!(
+            maker.read_frame(None),
+            Err(NetError::IO(e)) if e.kind() == ErrorKind::TimedOut
+        ));
+        taker.write_all(&[0, 0]).unwrap();
+        assert!(matches!(
+            maker.read_frame(Some(Instant::now() + Duration::from_millis(300))),
+            Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
+        ));
+        drop(taker);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let taker = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let mut maker = PlaintextStream::new(socket).unwrap();
+        drop(taker);
+        assert!(matches!(
+            maker.read_frame(None),
+            Err(NetError::Bip324Error(Bip324Error::ConnectionClosed))
+        ));
+    }
+
+    #[test]
+    fn plaintext_refuses_an_oversized_frame_before_allocating() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut taker = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let mut maker = PlaintextStream::new(socket).unwrap();
+        taker.write_all(&BIP324_PREAMBLE).unwrap();
+        assert!(matches!(
+            maker.read_frame(None),
+            Err(NetError::MessageTooLarge)
+        ));
     }
 }
