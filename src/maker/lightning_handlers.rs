@@ -1474,6 +1474,34 @@ fn handle_swap_out_paid<M: Maker>(
 /// several in a row within a few backend round trips rarer still.
 const SNAPSHOT_ATTEMPTS: usize = 3;
 
+/// The chain a swap-out authorization was judged on: the funding, the
+/// height it confirmed at and the tip, as [`swap_out_chain_snapshot`] read
+/// them. `authorize_ln_swap_out` checks it is still the chain before it
+/// records the authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapOutChainView {
+    /// The HTLC funding transaction.
+    pub funding_txid: bitcoin::Txid,
+    /// The height the funding confirmed at.
+    pub confirmed_at: u32,
+    /// The chain tip.
+    pub tip: u32,
+}
+
+/// What `authorize_ln_swap_out` decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapOutAuthorization {
+    /// The claim is authorized, now or by an earlier request.
+    Authorized,
+    /// The stored swap is no longer a funded swap-out, or a refund is under
+    /// way.
+    Refused,
+    /// The chain no longer matches the view the request was judged on: a
+    /// block or a reorg arrived while it waited for the wallet. Nothing was
+    /// recorded; the request can be asked again and judged afresh.
+    ChainMoved,
+}
+
 /// The funding's confirmation height and the tip, as one chain saw them.
 enum ChainSnapshot {
     /// Both reads agreed with a re-read of each, so they describe one chain.
@@ -1657,13 +1685,31 @@ fn handle_swap_out_auth_request<M: Maker>(
     // recorded meanwhile (see `authorize_ln_swap_out`). A repeat keeps the
     // first authorization's height. The secret never changes after
     // acceptance, so the one read above is the one the script commits to.
+    //
+    // The authorization waits for the wallet lock, which a wallet sync can
+    // hold for a long time, and blocks can pass the checks' bounds in the
+    // meantime. So once it holds the lock it reads the tip and the funding
+    // height again, and records nothing unless they still match the view
+    // judged above. A changed chain is refused with the retry reason: the
+    // taker's next request takes a fresh snapshot and every check runs on it.
     let repeat = swap.authorized_height.is_some();
-    if !maker.authorize_ln_swap_out(swap_id, tip)? {
-        return Ok(reject(
-            swap_id,
-            "refusing to authorize: our refund is under way, or the swap-out changed while \
-             being checked",
-        ));
+    let view = SwapOutChainView {
+        funding_txid: outpoint.txid,
+        confirmed_at,
+        tip,
+    };
+    match maker.authorize_ln_swap_out(swap_id, view)? {
+        SwapOutAuthorization::Authorized => {}
+        SwapOutAuthorization::Refused => {
+            return Ok(reject(
+                swap_id,
+                "refusing to authorize: our refund is under way, or the swap-out changed \
+                 while being checked",
+            ))
+        }
+        SwapOutAuthorization::ChainMoved => {
+            return Ok(reject(swap_id, SWAP_OUT_AUTH_RETRY_REASON));
+        }
     }
     if !repeat {
         log::info!(
@@ -3905,6 +3951,37 @@ mod tests {
                     heights, tips, expected, other
                 ),
             }
+        }
+    }
+
+    /// The authorization waits for the wallet lock after the checks, and a
+    /// wallet sync can hold that lock for long. Once it has the lock it
+    /// reads the tip and the funding again, and a chain that moved in the
+    /// meantime records nothing and is refused with the retry reason, so
+    /// the taker's next request is judged on a fresh snapshot. Here a block
+    /// arrives, or the funding moves, after the snapshot's last read: the
+    /// third tip read, or the fourth height read, is the one under the lock.
+    #[test]
+    fn swap_out_authorization_rereads_the_chain_under_the_wallet_lock() {
+        let cases: [(&[u64], &[u64]); 2] = [
+            // A block arrives during the wait.
+            (&[102], &[110, 110, 111]),
+            // The funding moves during the wait, the tip height unchanged.
+            (&[102, 102, 102, 101], &[110]),
+        ];
+        for (heights, tips) in cases {
+            let (reply, stored) = scripted_authorization(heights.to_vec(), tips.to_vec(), 1);
+            match reply {
+                LightningMakerMessage::Reject(reject) => {
+                    assert_eq!(reject.reason, SWAP_OUT_AUTH_RETRY_REASON);
+                }
+                other => panic!(
+                    "case {:?} {:?}: a chain that moved during the wait must not be \
+                     authorized, got {}",
+                    heights, tips, other
+                ),
+            }
+            assert_eq!(stored, None, "a refusal recorded an authorization");
         }
     }
 

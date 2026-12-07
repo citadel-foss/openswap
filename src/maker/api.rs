@@ -4166,28 +4166,60 @@ impl MakerTrait for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
-    fn authorize_ln_swap_out(&self, swap_id: &str, height: u32) -> Result<bool, MakerError> {
-        use super::lightning_handlers::LnMakerPhase;
+    fn authorize_ln_swap_out(
+        &self,
+        swap_id: &str,
+        chain: super::lightning_handlers::SwapOutChainView,
+    ) -> Result<super::lightning_handlers::SwapOutAuthorization, MakerError> {
+        use super::lightning_handlers::{LnMakerPhase, SwapOutAuthorization};
+        use crate::wallet::Blockchain;
         // Same lock order as store_ln_swap_if_phase, so the check and the
         // write are one step for every other writer.
         let mut wallet = lock_debug!(self.wallet.write())
             .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        // The caller's checks ran on `chain`, before this lock, which a
+        // wallet sync can hold for a long time. Read the tip and then the
+        // funding's height again (the funding last, as the snapshot does)
+        // and refuse to record anything on a chain that has moved since: a
+        // block arriving during the wait could have taken the refund's
+        // opening inside the claim budget. Comparing, rather than re-judging
+        // here, keeps the lock to these two reads; the caller's retry runs
+        // every check on a fresh snapshot. Read before the swap map is
+        // locked, so the map is never held across backend I/O.
+        let tip = wallet
+            .blockchain
+            .get_block_count()
+            .map_err(MakerError::Wallet)?;
+        let confirmed_at = wallet
+            .blockchain
+            .tx_block_height(&chain.funding_txid)
+            .map_err(MakerError::Wallet)?;
+        if tip != u64::from(chain.tip) || confirmed_at != Some(u64::from(chain.confirmed_at)) {
+            log::info!(
+                "Swap-out {swap_id}: the chain moved while the authorization waited for the \
+                 wallet (tip {} -> {tip}, funding at {} -> {confirmed_at:?}); not authorizing",
+                chain.tip,
+                chain.confirmed_at
+            );
+            return Ok(SwapOutAuthorization::ChainMoved);
+        }
+        let height = chain.tip;
         let mut swaps = lock_debug!(self.ln_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
         if !ln_swap_in_phase(&wallet, &swaps, swap_id, LnMakerPhase::OutFunded) {
-            return Ok(false);
+            return Ok(SwapOutAuthorization::Refused);
         }
         let (Some(swap), Some(record)) =
             (swaps.get(swap_id), wallet.store.ln_maker_swaps.get(swap_id))
         else {
-            return Ok(false);
+            return Ok(SwapOutAuthorization::Refused);
         };
         // A refund under way means the maker is reclaiming the output.
         // Releasing the secret now would hand the taker a race against it.
         if swap.refund_txid.is_some() || record.refund_txid.is_some() {
-            return Ok(false);
+            return Ok(SwapOutAuthorization::Refused);
         }
         if swap.authorized_height.is_some() && record.authorized_height.is_some() {
-            return Ok(true);
+            return Ok(SwapOutAuthorization::Authorized);
         }
         // Persist first, as the other stores do. Only the authorization
         // changes, on the records already stored, so nothing newer is lost.
@@ -4205,7 +4237,7 @@ impl MakerTrait for MakerServer {
             swap.authorized_height.get_or_insert(height);
             swap.touch();
         }
-        Ok(true)
+        Ok(SwapOutAuthorization::Authorized)
     }
 
     #[cfg(feature = "lightning")]

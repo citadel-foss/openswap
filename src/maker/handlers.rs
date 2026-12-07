@@ -752,14 +752,26 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
-    /// Record that a swap-out's claim was authorized at `height`, on the
+    /// Record that a swap-out's claim was authorized at `chain.tip`, on the
     /// record as currently stored. Only `authorized_height` changes, so state
     /// another writer stored since the caller's read (a refund txid, say) is
-    /// kept. Returns whether the swap is authorized: `true` if it now is,
-    /// including when another writer got there first, `false` if the stored
-    /// swap is no longer a funded swap-out or a refund has been recorded.
+    /// kept.
+    ///
+    /// The caller judged the request on `chain`, but may have waited a long
+    /// time for the wallet lock since. Once the lock is held the tip and the
+    /// funding height are read again, and nothing is recorded unless they
+    /// still match `chain`.
+    ///
+    /// Returns `Authorized` if the swap now is, including when another
+    /// writer got there first; `Refused` if the stored swap is no longer a
+    /// funded swap-out or a refund has been recorded; `ChainMoved` if the
+    /// chain no longer matches `chain`.
     #[cfg(feature = "lightning")]
-    fn authorize_ln_swap_out(&self, _swap_id: &str, _height: u32) -> Result<bool, MakerError> {
+    fn authorize_ln_swap_out(
+        &self,
+        _swap_id: &str,
+        _chain: super::lightning_handlers::SwapOutChainView,
+    ) -> Result<super::lightning_handlers::SwapOutAuthorization, MakerError> {
         Err(MakerError::General("lightning swaps not supported"))
     }
 

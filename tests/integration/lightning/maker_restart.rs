@@ -33,7 +33,8 @@ use openswap::{
         lightning_handlers::{
             ln_watchdog_tick_now, refuse_swap_in_after_wait, watchdog_expire_swap_in_snapshot,
             watchdog_finish_swap_in_snapshot, watchdog_resolve_swap_out_snapshot, LnDirection,
-            LnMakerPhase, LnMakerSwap, SwapSwitch, HIDE_HTLC_SPENDS,
+            LnMakerPhase, LnMakerSwap, SwapOutAuthorization, SwapOutChainView, SwapSwitch,
+            HIDE_HTLC_SPENDS,
         },
         AuthenticatedRpcRequest, MakerBehavior, MakerError, MakerServer, RpcMsgReq, RpcMsgResp,
     },
@@ -2025,10 +2026,21 @@ fn lightning_maker_authorization_keeps_a_refund_recorded_meanwhile(
 ) {
     let framework = world.framework().clone();
     let maker = world.makers()[0].inner().clone();
+    // The test mines every block itself, so the chain view it hands the
+    // authorization stays current until it moves it on purpose.
+    pause_block_generation(&framework);
     let payment_hash = Preimage([0x67; 32]).payment_hash();
     let swap_id = payment_hash.to_string();
-    fund_swap_out(&maker, &ln, payment_hash, Amount::from_sat(40_000), 30);
+    let funded = fund_swap_out(&maker, &ln, payment_hash, Amount::from_sat(40_000), 30);
     generate_blocks(&framework.bitcoind, 1);
+    let view = || SwapOutChainView {
+        funding_txid: funded.outpoint.txid,
+        confirmed_at: maker
+            .tx_confirmation_height(&funded.outpoint.txid)
+            .unwrap()
+            .expect("funding confirmed"),
+        tip: maker.get_current_height().unwrap(),
+    };
 
     // The handler's snapshot, then the watchdog's write behind its back.
     let snapshot = maker.get_ln_swap(&swap_id).unwrap().unwrap();
@@ -2041,8 +2053,9 @@ fn lightning_maker_authorization_keeps_a_refund_recorded_meanwhile(
     refunding.refund_txid = Some(refund);
     maker.store_ln_swap(&swap_id, refunding).unwrap();
 
-    assert!(
-        !maker.authorize_ln_swap_out(&swap_id, 500).unwrap(),
+    assert_eq!(
+        maker.authorize_ln_swap_out(&swap_id, view()).unwrap(),
+        SwapOutAuthorization::Refused,
         "authorized a swap-out whose refund is under way"
     );
     let stored = maker.get_ln_swap(&swap_id).unwrap().unwrap();
@@ -2059,11 +2072,39 @@ fn lightning_maker_authorization_keeps_a_refund_recorded_meanwhile(
     clean.refund_txid = None;
     clean.claim_deadline = Some(12_345);
     maker.store_ln_swap(&swap_id, clean).unwrap();
-    assert!(maker.authorize_ln_swap_out(&swap_id, 500).unwrap());
-    assert!(maker.authorize_ln_swap_out(&swap_id, 501).unwrap());
+
+    // A view the chain has moved past (a block arrived while the request
+    // waited for the wallet) records nothing.
+    let first = view();
+    generate_blocks(&framework.bitcoind, 1);
+    assert_eq!(
+        maker.authorize_ln_swap_out(&swap_id, first).unwrap(),
+        SwapOutAuthorization::ChainMoved,
+        "authorized on a chain view a block had overtaken"
+    );
+    assert_eq!(
+        maker
+            .get_ln_swap(&swap_id)
+            .unwrap()
+            .unwrap()
+            .authorized_height,
+        None
+    );
+
+    let current = view();
+    assert_eq!(
+        maker.authorize_ln_swap_out(&swap_id, current).unwrap(),
+        SwapOutAuthorization::Authorized
+    );
+    generate_blocks(&framework.bitcoind, 1);
+    assert_eq!(
+        maker.authorize_ln_swap_out(&swap_id, view()).unwrap(),
+        SwapOutAuthorization::Authorized
+    );
     let stored = maker.get_ln_swap(&swap_id).unwrap().unwrap();
-    assert_eq!(stored.authorized_height, Some(500));
+    assert_eq!(stored.authorized_height, Some(current.tip));
     assert_eq!(stored.claim_deadline, Some(12_345));
+    framework.set_block_gen_paused(false);
 }
 
 /// Once the refund branch is within `CLAIM_CONF_BUDGET` blocks of opening, a
