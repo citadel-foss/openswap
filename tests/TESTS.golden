@@ -1,10 +1,15 @@
 openswap atomic_file::tests::compat_wallet_lock_is_exclusive_until_its_process_exits
 openswap atomic_file::tests::compat_wallet_lock_survives_atomic_wallet_replacement
+openswap bip324_stream::tests::a_connection_that_is_neither_plaintext_nor_bip324_is_refused
 openswap bip324_stream::tests::a_late_decoy_does_not_restart_the_idle_window
+openswap bip324_stream::tests::a_silent_connection_is_refused_at_the_accept_deadline
+openswap bip324_stream::tests::accept_tells_plaintext_from_bip324_by_the_first_byte
 openswap bip324_stream::tests::clean_close_is_connection_closed
 openswap bip324_stream::tests::decoys_do_not_extend_the_idle_wait
 openswap bip324_stream::tests::idle_timeout_leaves_stream_usable
 openswap bip324_stream::tests::oversized_packet_is_refused_before_allocating
+openswap bip324_stream::tests::plaintext_reads_end_like_bip324_reads
+openswap bip324_stream::tests::plaintext_refuses_an_oversized_frame_before_allocating
 openswap bip324_stream::tests::roundtrip_and_session_binding
 openswap bip324_stream::tests::stalled_handshake_hits_deadline
 openswap blocklist::tests::add_rejects_all_entries_when_any_address_is_invalid
@@ -147,6 +152,7 @@ openswap maker::server::tests::established_connections_are_bounded
 openswap maker::server::tests::heartbeat_admission_rejects_throttles_and_promotes
 openswap maker::server::tests::heartbeat_socket_cannot_switch_swap_id
 openswap maker::server::tests::maker_hello_checks_features_while_wallet_is_write_locked
+openswap maker::server::tests::maker_serves_plaintext_and_bip324_takers_on_one_port
 openswap maker::server::tests::pending_connections_are_bounded
 openswap maker::server::tests::pending_deadline_stops_slow_reads
 openswap maker::server::tests::preimage_check_stops_on_an_unknown_answer
@@ -193,6 +199,7 @@ openswap protocol::features::tests::pins_take_only_mutual_names_for_the_flow
 openswap protocol::features::tests::registry_names_are_valid_and_lightning_needs_the_cargo_feature
 openswap protocol::features::tests::require_features_fails_closed_on_bad_names
 openswap protocol::features::tests::requirements_bind_only_their_own_flows_but_unknown_ones_bind_all
+openswap protocol::features::tests::transports_are_kept_but_never_change_a_flow
 openswap protocol::features::tests::versions_split_only_on_a_canonical_suffix
 openswap protocol::lightning_messages::tests::compat_lightning_requests_keep_pins_and_bitcoin_fields
 openswap protocol::lightning_messages::tests::lightning_offer_field_is_forward_and_backward_compatible
@@ -205,6 +212,10 @@ openswap security::tests::v2_container_is_refused_by_old_readers
 openswap security::tests::v2_container_refuses_unknown_versions_and_edited_headers
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
 openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_given_timeout
+openswap taker::api::tests::a_maker_known_for_bip324_is_never_reached_in_plaintext
+openswap taker::api::tests::a_plaintext_hello_that_lists_bip324_is_refused
+openswap taker::api::tests::a_probe_reaches_a_maker_from_before_bip324_in_plaintext
+openswap taker::api::tests::a_probe_stays_on_bip324_with_a_maker_that_serves_it
 openswap taker::api::tests::clearnet_connect_enforces_the_supplied_timeout
 openswap taker::api::tests::compat_hello_accepts_many_future_names_and_fields
 openswap taker::api::tests::compat_hello_keeps_recognized_names_bounded_by_registry
@@ -1051,6 +1062,9 @@ openswap::integration swap::standard::taproot_swap_survives_unconfirmed_confirma
 openswap::integration swap::taproot::taproot_two_maker_swap_completes
 openswap::integration swap::taproot::uneven_per_hop_splits_land_on_chain
 openswap::integration swap::too_few_makers::taproot_swap_fails_before_funding
+openswap::integration swap::transport_compat::a_maker_whose_bip324_is_stripped_is_never_used
+openswap::integration swap::transport_compat::a_route_mixes_current_makers_and_makers_from_before_bip324
+openswap::integration swap::transport_compat::a_taker_from_before_bip324_swaps_with_current_makers
 openswap::integration test_framework::expect::tests::a_later_row_overrides_only_what_it_sets
 openswap::integration test_framework::expect::tests::a_list_must_cover_every_wallet
 openswap::integration test_framework::expect::tests::columns_give_one_value_per_wallet_or_skip

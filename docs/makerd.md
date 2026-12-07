@@ -11,6 +11,10 @@ The `makerd` server should run 24/7 to ensure it can process Taker requests and 
 
 The `maker-cli` is a command-line application that allows you to operate and manage `makerd` through RPC commands.
 
+### Peer Connections
+
+Takers connect over [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki). The connection is encrypted, and the Maker's first reply signs the session with its offer's key, so the Taker knows it reached the Maker whose offer it holds. The same port still serves Takers from releases before BIP324, in the plaintext framing they speak. The Maker's Hello lists `bip324-v1`. A Taker that has seen it never talks plaintext to this Maker again. Nothing needs configuring.
+
 ## Data, Configuration, and Wallets
 
 Maker stores all its data in a directory located by default at `$HOME/.openswap/maker`. This directory contains the following important files:

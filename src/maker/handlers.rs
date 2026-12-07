@@ -111,6 +111,12 @@ pub enum MakerBehavior {
     /// Drop the first handover response and keep the connection open, the
     /// way a stalled Tor stream loses both the reply and the close.
     StallHandoverResponse,
+    /// Act like a release before BIP324: serve every connection in plaintext
+    /// and list no BIP324 in Hello.
+    PlaintextOnly,
+    /// Act like a maker whose BIP324 handshakes someone strips on the way:
+    /// serve every connection in plaintext but still list BIP324.
+    StripBip324,
     /// Close after sending the successful handover response, before sweeping
     /// incoming swapcoins.
     CloseAfterHandoverResponse,
@@ -1173,17 +1179,33 @@ fn handle_hello<M: Maker>(
     }
 
     // Sign the BIP324 session id with our tweakable key so the taker can bind
-    // this encrypted channel to the tweakable point our offer advertises.
-    let session_id = state
+    // this encrypted channel to the tweakable point our offer advertises. A
+    // plaintext connection, from a taker that predates BIP324, has none.
+    let session_id_sig = state
         .session_id
-        .ok_or(MakerError::General("Hello before the BIP324 handshake"))?;
-    let session_id_sig = maker.sign_session_id(&session_id);
+        .as_ref()
+        .map(|session_id| maker.sign_session_id(session_id));
 
     state.phase = SwapPhase::AwaitingOfferRequest;
     Ok(Some(MakerToTakerMessage::Hello(Hello {
-        features: supported().into_iter().map(String::from).collect(),
-        session_id_sig: Some(session_id_sig),
+        features: hello_features(maker.as_ref()),
+        session_id_sig,
     })))
+}
+
+/// The names the maker's Hello lists.
+fn hello_features<M: Maker>(maker: &M) -> Vec<String> {
+    #[cfg(feature = "integration-test")]
+    if maker.behavior() == MakerBehavior::PlaintextOnly {
+        return supported()
+            .into_iter()
+            .filter(|name| *name != crate::protocol::features::BIP324)
+            .map(String::from)
+            .collect();
+    }
+    #[cfg(not(feature = "integration-test"))]
+    let _ = maker;
+    supported().into_iter().map(String::from).collect()
 }
 
 /// Handle GetOffer message.

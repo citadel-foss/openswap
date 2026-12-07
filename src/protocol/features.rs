@@ -21,8 +21,9 @@ pub struct Feature {
     pub lightning: bool,
 }
 
-/// Protocol features this build recognizes. Disk format names are listed in
-/// `crate::security::FORMAT_NAMES` and included by [`supported`].
+/// Protocol features this build recognizes. Transport names are in
+/// [`TRANSPORTS`] and disk format names in `crate::security::FORMAT_NAMES`;
+/// [`supported`] includes both.
 pub const KNOWN: &[Feature] = &[
     Feature {
         name: "legacy",
@@ -46,14 +47,31 @@ pub const KNOWN: &[Feature] = &[
     },
 ];
 
+/// The peer serves BIP324 connections. A transport, not a flow: it is never
+/// pinned, and a taker that has seen it never talks plaintext to that maker.
+pub const BIP324: &str = "bip324-v1";
+
+/// Transport names this build serves, listed in `Hello` beside [`KNOWN`].
+pub const TRANSPORTS: &[&str] = &[BIP324];
+
 /// Names this build can serve.
 pub fn supported() -> Vec<&'static str> {
     KNOWN
         .iter()
         .filter(|f| cfg!(feature = "lightning") || !f.lightning)
         .map(|f| f.name)
+        .chain(TRANSPORTS.iter().copied())
         .chain(crate::security::FORMAT_NAMES.iter().copied())
         .collect()
+}
+
+/// Names from a peer's Hello that this build keeps, in registry order:
+/// [`KNOWN`] features, then [`TRANSPORTS`].
+pub fn recognized() -> impl Iterator<Item = &'static str> {
+    KNOWN
+        .iter()
+        .map(|f| f.name)
+        .chain(TRANSPORTS.iter().copied())
 }
 
 /// Most names a peer's feature list may hold.
@@ -242,6 +260,22 @@ mod tests {
             assert!(!feature.flows.is_empty());
             assert!(!KNOWN[..i].iter().any(|f| f.name == feature.name));
         }
+    }
+
+    #[test]
+    fn transports_are_kept_but_never_change_a_flow() {
+        for name in TRANSPORTS {
+            assert!(is_valid_name(name));
+            assert!(supported().contains(name));
+            assert!(recognized().any(|n| n == *name));
+            assert!(!KNOWN
+                .iter()
+                .any(|f| family_and_version(f.name).0 == family_and_version(name).0));
+            for flow in ["legacy", "taproot", "ln-swap-in", "ln-swap-out"] {
+                assert!(choose_pins(flow, &[name.to_string()]).is_empty());
+            }
+        }
+        assert_eq!(family_and_version(BIP324), ("bip324", 1));
     }
 
     #[test]

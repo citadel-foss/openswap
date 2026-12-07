@@ -17,7 +17,7 @@ use bitcoin::OutPoint;
 #[cfg(not(feature = "integration-test"))]
 use crate::maker::rpc::server::MakerRpc;
 use crate::{
-    bip324_stream::{Bip324Error, Bip324Stream},
+    bip324_stream::{Bip324Error, PeerStream, PlaintextStream},
     error::NetError,
     lock_debug,
     maker::nostr::broadcast_bond_on_nostr,
@@ -677,14 +677,22 @@ fn handle_connection(
         maker.config.network_port
     );
 
-    // The handshake counts against the admission deadline like any other read.
-    let mut encrypted_stream = Bip324Stream::new(
-        stream.as_ref().try_clone().map_err(MakerError::IO)?,
-        maker.network(),
-        bip324::Role::Responder,
-        Some(pending_deadline),
-    )?;
-    state.session_id = Some(*encrypted_stream.session_id());
+    // Choosing the framing and any handshake count against the admission
+    // deadline like any other read.
+    let socket = stream.as_ref().try_clone().map_err(MakerError::IO)?;
+    #[cfg(feature = "integration-test")]
+    let plaintext_only = matches!(
+        maker.behavior,
+        super::handlers::MakerBehavior::PlaintextOnly | super::handlers::MakerBehavior::StripBip324
+    );
+    #[cfg(not(feature = "integration-test"))]
+    let plaintext_only = false;
+    let mut peer = if plaintext_only {
+        PeerStream::Plaintext(PlaintextStream::new(socket)?)
+    } else {
+        PeerStream::accept(socket, maker.network(), pending_deadline)?
+    };
+    state.session_id = peer.session_id().copied();
 
     loop {
         // Check for shutdown
@@ -701,7 +709,7 @@ fn handle_connection(
             break;
         }
 
-        let frame = match encrypted_stream.read_frame(permit.pending.then_some(pending_deadline)) {
+        let frame = match peer.read_frame(permit.pending.then_some(pending_deadline)) {
             Ok(frame) => frame,
             Err(NetError::Bip324Error(Bip324Error::ConnectionClosed)) => {
                 log::debug!("[{}] Client disconnected", maker.config.network_port);
@@ -741,7 +749,7 @@ fn handle_connection(
                         what,
                         reason: "cannot decode".to_string(),
                     });
-                    let _ = encrypted_stream.send_message(&refusal);
+                    let _ = peer.send_message(&refusal);
                 }
                 break;
             }
@@ -865,7 +873,7 @@ fn handle_connection(
                 response
             );
 
-            if let Err(e) = encrypted_stream.send_message(&response) {
+            if let Err(e) = peer.send_message(&response) {
                 log::error!(
                     "[{}] Failed to send response: {:?}",
                     maker.config.network_port,
@@ -2130,8 +2138,12 @@ pub fn bind_port_retry(port: u16) -> Result<(TcpListener, u16), MakerError> {
 mod tests {
     use super::*;
     use crate::{
+        bip324_stream::Bip324Stream,
         maker::api::tests::compat_test_maker,
-        protocol::common_messages::{Hello, PrivateKeyHandover},
+        protocol::{
+            common_messages::{Hello, PrivateKeyHandover},
+            features::BIP324,
+        },
         watch_tower::service::answering,
     };
     use bitcoin::{hashes::Hash, Network, Txid};
@@ -2158,12 +2170,31 @@ mod tests {
         },
     }
 
-    /// Sends `frames` to a maker connection over BIP324, the way any taker
-    /// does, and collects every reply until the maker closes.
+    /// How a test taker frames its connection.
+    #[derive(Clone, Copy)]
+    enum Wire {
+        /// A release before BIP324.
+        Plaintext,
+        Bip324,
+    }
+
+    /// Sends `frames` to a maker connection over BIP324, the way a current
+    /// taker does, and collects every reply until the maker closes.
     fn compat_connection_replies(
         maker: &Arc<MakerServer>,
         frames: &[Vec<u8>],
         close_input: bool,
+    ) -> Vec<MakerToTakerMessage> {
+        connection_replies(maker, frames, close_input, Wire::Bip324)
+    }
+
+    /// Sends `frames` to a maker connection over `wire` and collects every
+    /// reply until the maker closes.
+    fn connection_replies(
+        maker: &Arc<MakerServer>,
+        frames: &[Vec<u8>],
+        close_input: bool,
+        wire: Wire,
     ) -> Vec<MakerToTakerMessage> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2175,13 +2206,19 @@ mod tests {
         let maker = maker.clone();
         let permit = ConnectionLimiter::new().try_acquire().unwrap();
         let handler = thread::spawn(move || handle_connection(maker, Arc::new(server), permit));
-        let mut client = Bip324Stream::new(
-            socket.try_clone().unwrap(),
-            network,
-            bip324::Role::Initiator,
-            None,
-        )
-        .unwrap();
+        let mut client = match wire {
+            Wire::Plaintext => {
+                PeerStream::Plaintext(PlaintextStream::new(socket.try_clone().unwrap()).unwrap())
+            }
+            Wire::Bip324 => Bip324Stream::new(
+                socket.try_clone().unwrap(),
+                network,
+                bip324::Role::Initiator,
+                None,
+            )
+            .unwrap()
+            .into(),
+        };
         for frame in frames {
             client.send_frame(frame).unwrap();
         }
@@ -2201,12 +2238,32 @@ mod tests {
         replies
     }
 
+    /// One port serves both: a taker from before BIP324 gets a plaintext Hello
+    /// with no session signature, and a current taker gets one over BIP324
+    /// that is signed by the offer's tweakable key. Both list BIP324, so a
+    /// current taker that somehow ended up on plaintext refuses it.
+    #[test]
+    fn maker_serves_plaintext_and_bip324_takers_on_one_port() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), vec![]);
+        let hello = serde_cbor::to_vec(&TakerToMakerMessage::Hello(Hello::default())).unwrap();
+        for wire in [Wire::Plaintext, Wire::Bip324] {
+            let replies = connection_replies(&maker, std::slice::from_ref(&hello), true, wire);
+            let [MakerToTakerMessage::Hello(reply)] = replies.as_slice() else {
+                panic!("expected one Hello: {:?}", replies)
+            };
+            assert!(reply.features.iter().any(|f| f == BIP324));
+            assert_eq!(reply.session_id_sig.is_some(), matches!(wire, Wire::Bip324));
+        }
+        maker.watch_service.shutdown();
+    }
+
     #[test]
     fn compat_v023_taker_gets_readable_refusal_and_connection_close() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let maker = compat_test_maker(dir.path(), vec![]);
         let old_hello = serde_cbor::to_vec(&CompatV023TakerMessage::TakerHello(())).unwrap();
-        let replies = compat_connection_replies(&maker, &[old_hello], false);
+        let replies = connection_replies(&maker, &[old_hello], false, Wire::Plaintext);
         let [refusal] = replies.as_slice() else {
             panic!("expected one refusal: {:?}", replies)
         };
@@ -2229,10 +2286,11 @@ mod tests {
             what: "Hello".into(),
             reason: "unsupported".into(),
         };
-        assert!(compat_connection_replies(
+        assert!(connection_replies(
             &maker,
             &[serde_cbor::to_vec(&old_refusal).unwrap()],
             false,
+            Wire::Plaintext,
         )
         .is_empty());
         maker.watch_service.shutdown();

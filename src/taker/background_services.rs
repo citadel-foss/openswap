@@ -16,11 +16,11 @@ use std::{
 use bitcoin::{OutPoint, PublicKey, ScriptBuf, Txid};
 
 use crate::{
-    bip324_stream::Bip324Stream,
+    bip324_stream::PeerStream,
     lock_debug,
     protocol::common_messages::TakerToMakerMessage,
     taker::{
-        api::{greet_maker, ConnectionType},
+        api::{greet_maker, ConnectionType, Transport},
         error::TakerError,
     },
     utill::HEART_BEAT_INTERVAL,
@@ -526,16 +526,23 @@ pub(crate) struct PeerDial {
     pub(crate) network: bitcoin::Network,
 }
 
-/// One maker in the route, with its keepalive stream and reconnect state.
-struct HeartbeatPeer {
-    address: String,
+/// A route maker the heartbeat keeps warm.
+pub(crate) struct HeartbeatTarget {
+    pub(crate) address: String,
+    /// How the taker may reach the maker.
+    pub(crate) transport: Transport,
     /// Names the maker's Hello must list for this swap.
-    needed: Vec<String>,
+    pub(crate) needed: Vec<String>,
     /// The tweakable point of the maker's offer, when known. The maker must
     /// prove it holds this key before it receives the swap id.
-    identity: Option<PublicKey>,
+    pub(crate) identity: Option<PublicKey>,
+}
+
+/// One maker in the route, with its keepalive stream and reconnect state.
+struct HeartbeatPeer {
+    target: HeartbeatTarget,
     /// `None` while disconnected and waiting to retry.
-    stream: Option<Bip324Stream>,
+    stream: Option<PeerStream>,
     /// Ticks still to wait before the next connect attempt.
     retry_in: u32,
     /// Ticks to wait after the next failure; doubles up to the ceiling.
@@ -543,11 +550,9 @@ struct HeartbeatPeer {
 }
 
 impl HeartbeatPeer {
-    fn new((address, needed, identity): (String, Vec<String>, Option<PublicKey>)) -> Self {
+    fn new(target: HeartbeatTarget) -> Self {
         Self {
-            address,
-            needed,
-            identity,
+            target,
             stream: None,
             retry_in: 0,
             backoff: RECONNECT_BACKOFF_MIN_TICKS,
@@ -565,29 +570,28 @@ impl HeartbeatPeer {
             // One budget for BIP324 and Hello: this thread serves every route
             // maker, so one stalled peer must not hold it longer.
             match greet_maker(
-                &self.address,
-                dial.connection_type,
-                dial.socks_port,
-                dial.network,
-                &self.needed,
+                dial,
+                &self.target.address,
+                self.target.transport,
+                &self.target.needed,
                 dial_timeout,
                 dial_timeout,
             )
             .and_then(|(stream, _)| {
-                if let Some(identity) = &self.identity {
+                if let Some(identity) = &self.target.identity {
                     stream.authenticate(identity)?;
                 }
                 Ok(stream)
             }) {
                 Ok(stream) => {
-                    log::debug!("route heartbeat: connected to {}", self.address);
+                    log::debug!("route heartbeat: connected to {}", self.target.address);
                     self.stream = Some(stream);
                     self.backoff = RECONNECT_BACKOFF_MIN_TICKS;
                 }
                 Err(e) => {
                     log::debug!(
                         "route heartbeat: connect to {} failed, retrying in {} tick(s): {e:?}",
-                        self.address,
+                        self.target.address,
                         self.backoff
                     );
                     self.retry_in = self.backoff;
@@ -604,7 +608,7 @@ impl HeartbeatPeer {
                 // would never notice. Drop it and reconnect on the next tick.
                 log::debug!(
                     "route heartbeat: keepalive to {} failed, reconnecting: {e:?}",
-                    self.address
+                    self.target.address
                 );
                 self.stream = None;
                 self.retry_in = 0;
@@ -636,7 +640,7 @@ impl RouteHeartbeat {
     /// that is unreachable at start is retried instead of dropped from the route.
     pub(crate) fn start(
         swap_id: &str,
-        peers: Vec<(String, Vec<String>, Option<PublicKey>)>,
+        peers: Vec<HeartbeatTarget>,
         dial: PeerDial,
     ) -> std::io::Result<Self> {
         let (stop, stop_rx) = mpsc::channel();
@@ -688,9 +692,12 @@ impl Drop for RouteHeartbeat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wallet::{
-        swapcoin::{IncomingSwapCoin, OutgoingSwapCoin, WatchOnlySwapCoin},
-        test_wallet, LnMakerDirection, LnMakerPhase, LnMakerSwapRecord, LnPendingSwap,
+    use crate::{
+        bip324_stream::Bip324Stream,
+        wallet::{
+            swapcoin::{IncomingSwapCoin, OutgoingSwapCoin, WatchOnlySwapCoin},
+            test_wallet, LnMakerDirection, LnMakerPhase, LnMakerSwapRecord, LnPendingSwap,
+        },
     };
     use bitcoin::{
         absolute::LockTime,
@@ -937,7 +944,12 @@ mod tests {
     }
 
     fn peer_on(address: &str) -> HeartbeatPeer {
-        HeartbeatPeer::new((address.to_string(), Vec::new(), None))
+        HeartbeatPeer::new(HeartbeatTarget {
+            address: address.to_string(),
+            transport: Transport::Bip324,
+            needed: Vec::new(),
+            identity: None,
+        })
     }
 
     fn test_dial() -> PeerDial {
@@ -988,7 +1000,12 @@ mod tests {
             )
         });
         let point = PublicKey::new(SecpPublicKey::from_secret_key(&Secp256k1::new(), &expected));
-        let mut peer = HeartbeatPeer::new((address, Vec::new(), Some(point)));
+        let mut peer = HeartbeatPeer::new(HeartbeatTarget {
+            address,
+            transport: Transport::Bip324,
+            needed: Vec::new(),
+            identity: Some(point),
+        });
         peer.tick(&keepalive(), test_dial(), HEARTBEAT_DIAL_TIMEOUT);
         let authenticated = peer.stream.is_some();
         drop(peer);
@@ -1145,10 +1162,13 @@ mod tests {
         write_half.shutdown(Shutdown::Write).unwrap();
 
         let mut peer = HeartbeatPeer {
-            address,
-            needed: Vec::new(),
-            identity: None,
-            stream: Some(stream),
+            target: HeartbeatTarget {
+                address,
+                transport: Transport::Bip324,
+                needed: Vec::new(),
+                identity: None,
+            },
+            stream: Some(stream.into()),
             retry_in: 0,
             backoff: RECONNECT_BACKOFF_MAX_TICKS,
         };

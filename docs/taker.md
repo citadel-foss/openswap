@@ -2,6 +2,8 @@
 
 The **Taker** is the party that initiates the openswap. It discovers makers, requests offers from them and selects suitable makers for the swap.
 
+The Taker talks to makers over [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki): the connection is encrypted, and each maker must sign the session with its offer's key before it learns a swap id. A maker from a release before BIP324 hangs up on the handshake, and the Taker then talks to it in plaintext, as older releases did. Once a maker has listed `bip324-v1`, the Taker refuses plaintext with it, so nobody on the path can strip the encryption.
+
 In this tutorial, we will guide you through the process of setting up and running the taker, and conducting a openswap.
 
 ## Setup

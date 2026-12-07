@@ -29,7 +29,7 @@ use bitcoin::{
 };
 
 use crate::{
-    bip324_stream::Bip324Stream,
+    bip324_stream::PeerStream,
     lightning::{
         invoice::verify_invoice, swap::SwapHtlc, InvoiceParams, LightningBackend, LnEvent, Preimage,
     },
@@ -245,7 +245,7 @@ fn general(msg: impl Into<String>) -> TakerError {
 }
 
 /// Reads the maker's reply to `GetOffer`.
-fn read_offer(socket: &mut Bip324Stream) -> Result<Offer, TakerError> {
+fn read_offer(socket: &mut PeerStream) -> Result<Offer, TakerError> {
     let bytes = socket
         .read_frame(None)
         .map_err(|e| general(format!("offer reply: {e:?}")))?;
@@ -259,7 +259,7 @@ fn read_offer(socket: &mut Bip324Stream) -> Result<Offer, TakerError> {
 
 /// A maker connection with the hello/offer handshake completed.
 struct LnMakerConn {
-    socket: Bip324Stream,
+    socket: PeerStream,
     address: String,
     ln_offer: LightningOffer,
     /// Exact feature names this swap uses, sent in its request.
@@ -1221,7 +1221,7 @@ impl Taker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bip324_stream::{loopback_pair, MESSAGE_ASSEMBLY_TIMEOUT};
+    use crate::bip324_stream::{loopback_pair, Bip324Stream, MESSAGE_ASSEMBLY_TIMEOUT};
 
     /// The delta is a `u64` on the invoice but the wire locktime is a
     /// `u16`. A truncating cast maps 65,536 to 0, which then satisfies
@@ -1256,9 +1256,9 @@ mod tests {
         (maker_conn(socket), peer)
     }
 
-    fn maker_conn(socket: Bip324Stream) -> LnMakerConn {
+    fn maker_conn(socket: crate::bip324_stream::Bip324Stream) -> LnMakerConn {
         LnMakerConn {
-            socket,
+            socket: socket.into(),
             address: String::new(),
             ln_offer: LightningOffer {
                 swap_in: true,
@@ -1378,7 +1378,7 @@ mod tests {
     #[test]
     fn offer_sent_slowly_fails_within_the_assembly_limit() {
         let assembly = MESSAGE_ASSEMBLY_TIMEOUT;
-        let (mut socket, peer) = slow_peer(MakerToTakerMessage::Lightning(Box::new(
+        let (socket, peer) = slow_peer(MakerToTakerMessage::Lightning(Box::new(
             LightningMakerMessage::SwapOutComplete(
                 crate::protocol::lightning_messages::LnSwapOutComplete {
                     swap_id: long_swap_id(),
@@ -1386,6 +1386,7 @@ mod tests {
             ),
         )));
         let start = Instant::now();
+        let mut socket = PeerStream::from(socket);
         let offer = read_offer(&mut socket);
         let took = start.elapsed();
         drop(socket);

@@ -22,9 +22,11 @@ use bitcoin::{
 use bitcoind::bitcoincore_rpc::json::ListUnspentResultEntry;
 use zeroize::Zeroizing;
 
+use super::background_services::PeerDial;
 use crate::{
-    bip324_stream::Bip324Stream,
+    bip324_stream::{Bip324Error, Bip324Stream, PeerStream, PlaintextStream},
     blocklist::{AddOutcome, AddressBlocklist, BlocklistEntry},
+    error::NetError,
     lock_debug,
     maker::nostr::NOSTR_RELAYS,
     protocol::{
@@ -33,7 +35,7 @@ use crate::{
             SwapDetails, SwapPrivkey, TakerToMakerMessage,
         },
         contract::calculate_pubkey_from_nonce,
-        features::{choose_pins, supported, unmet_for_flow, KNOWN},
+        features::{choose_pins, recognized, supported, unmet_for_flow, BIP324},
     },
     utill::{
         funding_fee_policy_sats, generate_maker_keys, get_taker_dir, set_config_key,
@@ -2874,7 +2876,7 @@ impl Taker {
     /// Connect to a maker on the live swap and exchange Hellos. The maker must
     /// still list this hop's pins, and once its offer is known, must prove it
     /// holds the offer's tweakable key for this BIP324 session.
-    pub(crate) fn net_connect(&self, address: &str) -> Result<Bip324Stream, TakerError> {
+    pub(crate) fn net_connect(&self, address: &str) -> Result<PeerStream, TakerError> {
         let read_timeout = Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS);
         self.net_connect_within(address, HELLO_TIMEOUT, read_timeout)
     }
@@ -2887,7 +2889,7 @@ impl Taker {
         address: &str,
         hello_timeout: Duration,
         read_timeout: Duration,
-    ) -> Result<Bip324Stream, TakerError> {
+    ) -> Result<PeerStream, TakerError> {
         let swap = self.swap_state()?;
         let maker = swap
             .makers
@@ -2898,10 +2900,9 @@ impl Taker {
             None => vec![swap.params.protocol.feature_name().to_string()],
         };
         let (stream, _) = greet_maker(
+            self.dial(),
             address,
-            self.config.connection_type,
-            self.config.socks_port,
-            self.network,
+            self.maker_transport(address)?,
             &needed,
             hello_timeout,
             read_timeout,
@@ -2915,7 +2916,7 @@ impl Taker {
     /// an abort), of its verified offer in the offerbook, when one is known.
     fn authenticate_route_maker(
         &self,
-        stream: &Bip324Stream,
+        stream: &PeerStream,
         address: &str,
     ) -> Result<(), TakerError> {
         if let Some(tweakable_point) = self.maker_identity(address)? {
@@ -2947,24 +2948,74 @@ impl Taker {
             .map(|offer| offer.tweakable_point))
     }
 
+    /// How to reach `address`: BIP324 only once its offerbook record lists
+    /// it, else a probe.
+    pub(crate) fn maker_transport(&self, address: &str) -> Result<Transport, TakerError> {
+        #[cfg(feature = "integration-test")]
+        if self.behavior == TakerBehavior::PlaintextOnly {
+            return Ok(Transport::PlaintextOnly);
+        }
+        Ok(self
+            .offerbook
+            .all_makers()?
+            .into_iter()
+            .find(|m| m.address.to_string() == address)
+            .map_or(Transport::Probe, |m| Transport::for_features(&m.features)))
+    }
+
+    /// How this taker reaches makers.
+    pub(crate) fn dial(&self) -> PeerDial {
+        PeerDial {
+            connection_type: self.config.connection_type,
+            socks_port: self.config.socks_port,
+            network: self.network,
+        }
+    }
+
     /// Connect to a maker directly or through Tor and exchange Hellos. The
     /// maker must list every name in `needed`; returns the names it listed.
     /// The channel is not yet bound to the maker's identity: callers that know
-    /// its tweakable point check it with [`Bip324Stream::authenticate`].
+    /// its tweakable point check it with [`PeerStream::authenticate`].
     pub(crate) fn net_connect_with(
         &self,
         address: &str,
         needed: &[String],
-    ) -> Result<(Bip324Stream, Vec<String>), TakerError> {
+    ) -> Result<(PeerStream, Vec<String>), TakerError> {
         greet_maker(
+            self.dial(),
             address,
-            self.config.connection_type,
-            self.config.socks_port,
-            self.network,
+            self.maker_transport(address)?,
             needed,
             HELLO_TIMEOUT,
             Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS),
         )
+    }
+}
+
+/// How the taker may reach a maker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transport {
+    /// The maker has listed BIP324, so it never gets plaintext: anyone able
+    /// to break the handshake could otherwise strip the encryption and the
+    /// identity check.
+    Bip324,
+    /// Nothing is known yet: BIP324, or plaintext when the maker closes
+    /// during the handshake, as a release before BIP324 does. A plaintext
+    /// Hello that lists BIP324 is still refused.
+    Probe,
+    /// Test only: a taker from before BIP324.
+    #[cfg(feature = "integration-test")]
+    PlaintextOnly,
+}
+
+impl Transport {
+    /// The transport for a maker whose last Hello listed `features`.
+    pub(crate) fn for_features(features: &[String]) -> Self {
+        if features.iter().any(|f| f == BIP324) {
+            Self::Bip324
+        } else {
+            Self::Probe
+        }
     }
 }
 
@@ -2974,7 +3025,7 @@ impl Taker {
 /// With a `deadline`, the maker's whole Hello must arrive before it; pass the
 /// one the BIP324 handshake used, so the two share a single budget.
 pub(crate) fn handshake_with_maker(
-    stream: &mut Bip324Stream,
+    stream: &mut PeerStream,
     needed: &[String],
     deadline: Option<Instant>,
 ) -> Result<Vec<String>, TakerError> {
@@ -3003,10 +3054,9 @@ pub(crate) fn handshake_with_maker(
         }
     };
     // Registry order, each name once: repeats can't grow what we keep.
-    let features: Vec<String> = KNOWN
-        .iter()
-        .filter(|f| features.iter().any(|name| name == f.name))
-        .map(|f| f.name.to_string())
+    let features: Vec<String> = recognized()
+        .filter(|known| features.iter().any(|name| name == known))
+        .map(String::from)
         .collect();
     let missing: Vec<&String> = needed.iter().filter(|n| !features.contains(n)).collect();
     if !missing.is_empty() {
@@ -3017,24 +3067,86 @@ pub(crate) fn handshake_with_maker(
     Ok(features)
 }
 
-/// Connect to a maker directly or through Tor, run the BIP324 handshake and
-/// exchange Hellos. Once connected, the maker gets `hello_timeout` for the
-/// handshake and its whole Hello together; later reads wait up to
-/// `read_timeout`. Free of `Taker` so background threads can reconnect.
+/// Connect to a maker directly or through Tor over `transport` and exchange
+/// Hellos. Once connected, the maker gets `hello_timeout` for the handshake and
+/// its whole Hello together; later reads wait up to `read_timeout`. Free of
+/// `Taker` so background threads can reconnect.
 pub(crate) fn greet_maker(
+    dial: PeerDial,
     address: &str,
-    connection_type: ConnectionType,
-    socks_port: u16,
-    network: bitcoin::Network,
+    transport: Transport,
     needed: &[String],
     hello_timeout: Duration,
     read_timeout: Duration,
-) -> Result<(Bip324Stream, Vec<String>), TakerError> {
-    let socket = dial_maker(address, connection_type, socks_port, read_timeout)?;
-    let deadline = Instant::now() + hello_timeout;
-    let mut stream = Bip324Stream::new(socket, network, bip324::Role::Initiator, Some(deadline))?;
+) -> Result<(PeerStream, Vec<String>), TakerError> {
+    open_maker_session(
+        || dial_maker(address, dial.connection_type, dial.socks_port, read_timeout),
+        dial.network,
+        transport,
+        needed,
+        hello_timeout,
+    )
+}
+
+/// Open a session over a connection from `connect` and exchange Hellos. The
+/// maker gets `hello_timeout` from the connect for the BIP324 handshake and
+/// its whole Hello. A [`Transport::Probe`] that the maker closes during the
+/// handshake connects again in plaintext.
+pub(crate) fn open_maker_session(
+    connect: impl Fn() -> Result<TcpStream, TakerError>,
+    network: bitcoin::Network,
+    transport: Transport,
+    needed: &[String],
+    hello_timeout: Duration,
+) -> Result<(PeerStream, Vec<String>), TakerError> {
+    let socket = connect()?;
+    let mut deadline = Instant::now() + hello_timeout;
+    #[cfg(feature = "integration-test")]
+    if transport == Transport::PlaintextOnly {
+        let mut stream = PeerStream::Plaintext(PlaintextStream::new(socket)?);
+        let features = handshake_with_maker(&mut stream, needed, Some(deadline))?;
+        return Ok((stream, features));
+    }
+    let mut stream =
+        match Bip324Stream::new(socket, network, bip324::Role::Initiator, Some(deadline)) {
+            Ok(stream) => stream.into(),
+            Err(e) if transport == Transport::Probe && closed_during_handshake(&e) => {
+                log::info!("Maker closed the BIP324 handshake; retrying in plaintext");
+                let socket = connect()?;
+                deadline = Instant::now() + hello_timeout;
+                PeerStream::Plaintext(PlaintextStream::new(socket)?)
+            }
+            Err(e) => return Err(e.into()),
+        };
     let features = handshake_with_maker(&mut stream, needed, Some(deadline))?;
+    if !stream.is_encrypted() && features.iter().any(|f| f == BIP324) {
+        return Err(TakerError::General(
+            "Maker lists BIP324 but answered in plaintext; refusing the downgrade".to_string(),
+        ));
+    }
     Ok((stream, features))
+}
+
+/// Whether the peer hung up during the BIP324 handshake, which is how a
+/// maker that predates BIP324 refuses the preamble.
+fn closed_during_handshake(error: &NetError) -> bool {
+    let closed = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        )
+    };
+    match error {
+        NetError::Bip324Error(Bip324Error::ConnectionClosed) => true,
+        NetError::Bip324Error(Bip324Error::ProtocolError(bip324::io::ProtocolError::Io(e, _))) => {
+            closed(e)
+        }
+        NetError::IO(e) => closed(e),
+        _ => false,
+    }
 }
 
 /// Dial a direct maker endpoint within the same TCP budget as Tor.
@@ -3094,22 +3206,21 @@ impl Taker {
         swap_id: &str,
     ) -> Option<super::background_services::RouteHeartbeat> {
         let state = self.swap_state().ok()?;
-        let peers: Vec<(String, Vec<String>, Option<PublicKey>)> = state
+        let peers = state
             .makers
             .iter()
             .map(|maker| {
-                (
-                    maker.address.to_string(),
-                    maker.needed(),
-                    maker.offer.as_ref().map(|offer| offer.tweakable_point),
-                )
+                let address = maker.address.to_string();
+                Ok(super::background_services::HeartbeatTarget {
+                    transport: self.maker_transport(&address)?,
+                    needed: maker.needed(),
+                    identity: maker.offer.as_ref().map(|offer| offer.tweakable_point),
+                    address,
+                })
             })
-            .collect();
-        let dial = super::background_services::PeerDial {
-            connection_type: self.config.connection_type,
-            socks_port: self.config.socks_port,
-            network: self.network,
-        };
+            .collect::<Result<Vec<_>, TakerError>>()
+            .ok()?;
+        let dial = self.dial();
         match super::background_services::RouteHeartbeat::start(swap_id, peers, dial) {
             Ok(heartbeat) => Some(heartbeat),
             Err(e) => {
@@ -4103,6 +4214,9 @@ pub enum TakerBehavior {
     /// Send each funding-step message to the route's first maker a second
     /// time, on another connection, while the first is still being handled.
     RaceFundingStep,
+    /// Act like a release before BIP324: plaintext with every maker, and no
+    /// check of what its Hello lists.
+    PlaintextOnly,
     /// Close connection early (after maker selection).
     CloseEarly,
     /// Drop after funds/contracts are broadcast but before finalization.
@@ -4230,10 +4344,9 @@ mod tests {
         thread::spawn(move || {
             let started = std::time::Instant::now();
             let result = greet_maker(
+                test_dial(),
                 &address,
-                ConnectionType::Clearnet,
-                9050,
-                bitcoin::Network::Regtest,
+                Transport::Bip324,
                 &[],
                 Duration::from_millis(300),
                 Duration::from_secs(60),
@@ -4275,10 +4388,9 @@ mod tests {
 
         let started = Instant::now();
         let result = greet_maker(
+            test_dial(),
             &address,
-            ConnectionType::Clearnet,
-            9050,
-            bitcoin::Network::Regtest,
+            Transport::Bip324,
             &[],
             Duration::from_millis(400),
             Duration::from_secs(3),
@@ -4297,6 +4409,116 @@ mod tests {
         assert!(took >= Duration::from_millis(400) && took < Duration::from_secs(2));
         done.send(()).unwrap();
         maker.join().unwrap();
+    }
+
+    /// A maker on its own thread that answers each connection's Hello in
+    /// plaintext with `features`, the way a release before BIP324 does. It
+    /// reads the BIP324 preamble as an oversized length and hangs up. Returns
+    /// its address and how many connections it accepted.
+    fn plaintext_maker(features: &[&str]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        let hello = serde_cbor::to_vec(&MakerToTakerMessage::Hello(Hello {
+            features: features.iter().map(|f| f.to_string()).collect(),
+            ..Default::default()
+        }))
+        .unwrap();
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(socket) = socket else { return };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut peer = PlaintextStream::new(socket).unwrap();
+                if peer.read_frame(None).is_ok() {
+                    let _ = peer.send_frame(&hello);
+                }
+            }
+        });
+        (address, accepted)
+    }
+
+    fn open_test_session(
+        address: &str,
+        transport: Transport,
+    ) -> Result<(PeerStream, Vec<String>), TakerError> {
+        open_maker_session(
+            || {
+                let socket = TcpStream::connect(address)?;
+                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+                Ok(socket)
+            },
+            bitcoin::Network::Regtest,
+            transport,
+            &["taproot".to_string()],
+            Duration::from_secs(2),
+        )
+    }
+
+    /// New taker, old maker: the maker hangs up on the BIP324 preamble, so
+    /// a probe connects again and talks plaintext.
+    #[test]
+    fn a_probe_reaches_a_maker_from_before_bip324_in_plaintext() {
+        let (address, accepted) = plaintext_maker(&["legacy", "taproot"]);
+        let (stream, features) = open_test_session(&address, Transport::Probe).unwrap();
+        assert!(!stream.is_encrypted());
+        assert_eq!(features, ["legacy", "taproot"]);
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// New taker, new maker: a probe stays on BIP324 and keeps the maker's
+    /// BIP324 name, so later connections require it.
+    #[test]
+    fn a_probe_stays_on_bip324_with_a_maker_that_serves_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let maker = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut server = Bip324Stream::new(
+                socket,
+                bitcoin::Network::Regtest,
+                bip324::Role::Responder,
+                None,
+            )
+            .unwrap();
+            let _: TakerToMakerMessage = server.read_message().unwrap();
+            let reply = MakerToTakerMessage::Hello(Hello {
+                features: supported().into_iter().map(String::from).collect(),
+                ..Default::default()
+            });
+            server.send_message(&reply).unwrap();
+        });
+        let (stream, features) = open_test_session(&address, Transport::Probe).unwrap();
+        maker.join().unwrap();
+        assert!(stream.is_encrypted());
+        assert_eq!(Transport::for_features(&features), Transport::Bip324);
+    }
+
+    /// A maker that has listed BIP324 is never reached in plaintext, even when
+    /// the handshake fails the way an old maker's would.
+    #[test]
+    fn a_maker_known_for_bip324_is_never_reached_in_plaintext() {
+        let (address, accepted) = plaintext_maker(&["taproot", BIP324]);
+        assert!(open_test_session(&address, Transport::Bip324).is_err());
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Someone who breaks the handshake of a maker the taker has not met yet
+    /// still cannot downgrade it: the plaintext Hello lists BIP324 and the
+    /// taker refuses it.
+    #[test]
+    fn a_plaintext_hello_that_lists_bip324_is_refused() {
+        let (address, accepted) = plaintext_maker(&["taproot", BIP324]);
+        let error = open_test_session(&address, Transport::Probe).unwrap_err();
+        assert!(
+            matches!(&error, TakerError::General(msg) if msg.contains("downgrade")),
+            "{:?}",
+            error
+        );
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// Once the Hello is answered, later reads get their own, longer timeout.
@@ -4322,21 +4544,32 @@ mod tests {
             server
         });
         let (stream, _) = greet_maker(
+            test_dial(),
             &address,
-            ConnectionType::Clearnet,
-            9050,
-            bitcoin::Network::Regtest,
+            Transport::Bip324,
             &[],
             Duration::from_millis(300),
             Duration::from_secs(60),
         )
         .expect("a maker that answers the Hello");
+        let PeerStream::Encrypted(stream) = stream else {
+            panic!("a BIP324 maker gets an encrypted stream");
+        };
         assert_eq!(stream.idle_timeout(), Some(Duration::from_secs(60)));
         drop(maker.join().unwrap());
     }
 
     use super::*;
+    use crate::protocol::features::KNOWN;
     use serde_cbor::{value::to_value, Value};
+
+    fn test_dial() -> PeerDial {
+        PeerDial {
+            connection_type: ConnectionType::Clearnet,
+            socks_port: 9050,
+            network: bitcoin::Network::Regtest,
+        }
+    }
     use std::{collections::BTreeMap, net::TcpListener, thread};
 
     fn compat_hello_reply(reply: Value, needed: &[String]) -> Result<Vec<String>, TakerError> {
@@ -4365,13 +4598,15 @@ mod tests {
             assert_eq!(hello.session_id_sig, None);
             server.send_message(&reply).unwrap();
         });
-        let mut client = Bip324Stream::new(
-            client,
-            bitcoin::Network::Regtest,
-            bip324::Role::Initiator,
-            None,
-        )
-        .unwrap();
+        let mut client = PeerStream::from(
+            Bip324Stream::new(
+                client,
+                bitcoin::Network::Regtest,
+                bip324::Role::Initiator,
+                None,
+            )
+            .unwrap(),
+        );
         let result = handshake_with_maker(&mut client, needed, None);
         peer.join().unwrap();
         result
@@ -4434,7 +4669,7 @@ mod tests {
     #[test]
     fn hello_sent_slowly_fails_within_the_assembly_limit() {
         let assembly = crate::bip324_stream::MESSAGE_ASSEMBLY_TIMEOUT;
-        let (mut client, mut server) =
+        let (client, mut server) =
             crate::bip324_stream::loopback_pair(Some(Duration::from_secs(5)));
         let hello = MakerToTakerMessage::Hello(Hello {
             features: vec!["x".repeat(40)],
@@ -4444,6 +4679,7 @@ mod tests {
             let _: TakerToMakerMessage = server.read_message().unwrap();
             server.send_message_slowly_for_test(&hello, Duration::from_secs(3));
         });
+        let mut client = PeerStream::from(client);
         let start = Instant::now();
         let result = handshake_with_maker(&mut client, &[], None);
         let took = start.elapsed();

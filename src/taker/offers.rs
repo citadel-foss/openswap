@@ -26,7 +26,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     atomic_file::{read_json, write_json_atomically},
-    bip324_stream::Bip324Stream,
     lock_debug,
     protocol::{
         common_messages::{
@@ -57,7 +56,10 @@ const FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC: u64 = 30;
 /// Sleep delay in milliseconds between connection retry attempts.
 const FIRST_CONNECT_SLEEP_DELAY_SEC: u64 = 1000;
 
-use super::{api::handshake_with_maker, error::TakerError};
+use super::{
+    api::{open_maker_session, Transport},
+    error::TakerError,
+};
 
 enum SyncCommand {
     SyncNow(mpsc::Sender<()>),
@@ -968,8 +970,8 @@ impl OfferSyncService {
         if shutdown.load(Ordering::Relaxed) {
             return None;
         }
-        let expected_bonds = match lock_debug!(offerbook.read()) {
-            Ok(book) => book.expected_bonds(&addr),
+        let (expected_bonds, transport) = match lock_debug!(offerbook.read()) {
+            Ok(book) => (book.expected_bonds(&addr), book.transport(&addr)),
             Err(_) => {
                 log::error!("offerbook lock poisoned; skipping maker {addr}");
                 return None;
@@ -977,7 +979,7 @@ impl OfferSyncService {
         };
         let downloaded = addr
             .clone()
-            .download_offer_with_retries(socks_port, network, shutdown);
+            .download_offer_with_retries(socks_port, network, transport, shutdown);
         // Verify before taking the guard. The backend calls in here can block on a
         // slow server, which would serialize every worker in the pool behind it.
         let outcome = downloaded.map(|mut oa| {
@@ -1944,6 +1946,14 @@ impl OfferBook {
         self.makers.to_vec()
     }
 
+    /// How to reach `address`: BIP324 only once its record lists it.
+    pub(crate) fn transport(&self, address: &MakerAddress) -> Transport {
+        self.makers
+            .iter()
+            .find(|m| &m.address == address)
+            .map_or(Transport::Probe, |m| Transport::for_features(&m.features))
+    }
+
     /// Gets the list of banned makers.
     /// Makers are included for both Legacy and Taproot requests.
     fn get_bad_makers(&self, protocol: &MakerProtocol) -> Vec<OfferAndAddress> {
@@ -2003,13 +2013,17 @@ impl MakerAddress {
         self,
         socks_port: u16,
         network: Network,
+        transport: Transport,
         shutdown: &AtomicBool,
     ) -> Option<OfferAndAddress> {
         for attempt in 1..=FIRST_CONNECT_ATTEMPTS {
             if shutdown.load(Ordering::Relaxed) {
                 return None;
             }
-            match self.clone().download_offer_auto(socks_port, network) {
+            match self
+                .clone()
+                .download_offer_auto(socks_port, network, transport)
+            {
                 Ok(offer) => return Some(offer),
                 Err(e) if attempt < FIRST_CONNECT_ATTEMPTS => {
                     log::debug!(
@@ -2042,8 +2056,9 @@ impl MakerAddress {
         self,
         socks_port: u16,
         network: Network,
+        transport: Transport,
     ) -> Result<OfferAndAddress, TakerError> {
-        let (offer, protocol, features) = self.fetch_offer(socks_port, network)?;
+        let (offer, protocol, features) = self.fetch_offer(socks_port, network, transport)?;
         Ok(OfferAndAddress {
             offer,
             address: self,
@@ -2058,44 +2073,46 @@ impl MakerAddress {
         &self,
         socks_port: u16,
         network: Network,
+        transport: Transport,
     ) -> Result<(Offer, MakerProtocol, Vec<String>), TakerError> {
         if !is_valid_maker_address(&self.0) {
             return Err(TakerError::General("invalid maker address".into()));
         }
         log::debug!("Downloading offer from maker: {}", self);
 
-        #[cfg(feature = "integration-test")]
-        let socket = {
-            let _ = socks_port;
-            // Integration test: self.0 is "ip:port"
-            TcpStream::connect(self.to_string())?
+        let connect = || -> Result<std::net::TcpStream, TakerError> {
+            #[cfg(feature = "integration-test")]
+            let socket = {
+                let _ = socks_port;
+                // Integration test: self.0 is "ip:port"
+                TcpStream::connect(self.to_string())?
+            };
+            #[cfg(not(feature = "integration-test"))]
+            let socket = {
+                use crate::protocol::common_messages::OPENSWAP_PORT;
+
+                // Production: self.0 is a .onion hostname, connect via the Tor proxy
+                socks5_connect(
+                    socks_port,
+                    &self.0,
+                    OPENSWAP_PORT,
+                    None,
+                    Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC),
+                )?
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
+            socket
+                .set_write_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
+            Ok(socket)
         };
-        #[cfg(not(feature = "integration-test"))]
-        let socket = {
-            use crate::protocol::common_messages::OPENSWAP_PORT;
-
-            // Production: self.0 is a .onion hostname, connect via the Tor proxy
-            socks5_connect(
-                socks_port,
-                &self.0,
-                OPENSWAP_PORT,
-                None,
-                Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC),
-            )?
-        };
-
-        socket.set_read_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
-        socket.set_write_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
-
-        let handshake_deadline =
-            std::time::Instant::now() + Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC);
-        let mut socket = Bip324Stream::new(
-            socket,
+        let (mut socket, features) = open_maker_session(
+            connect,
             network,
-            bip324::Role::Initiator,
-            Some(handshake_deadline),
+            transport,
+            &[],
+            Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC),
         )?;
-        let features = handshake_with_maker(&mut socket, &[], Some(handshake_deadline))?;
 
         // Send GetOffer
         let get_offer = RouterTakerToMakerMessage::GetOffer(RouterGetOffer);
