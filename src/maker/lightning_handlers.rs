@@ -1491,10 +1491,14 @@ enum ChainSnapshot {
 /// The two are separate backend reads. A reorg between them would pair a
 /// stale height with a fresh tip, and every authorization check would be
 /// judged on a chain that no longer exists. So the height is read again once
-/// the tip is known, and then the tip again: blocks above the funding can be
-/// disconnected while the funding block survives, which leaves the height
-/// unchanged but makes the first tip too high, overstating the depth. Only
-/// when both re-reads match is the pair returned.
+/// the tip is known, then the tip again, then the height a last time. The
+/// second tip read catches blocks above the funding disconnected while the
+/// funding block survives, which leaves the height unchanged but makes the
+/// first tip too high, overstating the depth. The last height read catches
+/// a reorg that replaces the funding block while the tip height stays the
+/// same: compared only on its tip, that chain would be paired with the old
+/// funding height and an early refund opening. Only when every re-read
+/// matches is the pair returned, and the funding height is the last read.
 fn swap_out_chain_snapshot<M: Maker>(
     maker: &Arc<M>,
     txid: &bitcoin::Txid,
@@ -1511,6 +1515,9 @@ fn swap_out_chain_snapshot<M: Maker>(
             continue;
         }
         if maker.get_current_height()? != tip {
+            continue;
+        }
+        if maker.tx_confirmation_height(txid)? != Some(confirmed_at) {
             continue;
         }
         return Ok(ChainSnapshot::Consistent { confirmed_at, tip });
@@ -3856,8 +3863,9 @@ mod tests {
         }
     }
 
-    /// Authorization reads the funding's height, the tip, then both again,
-    /// and judges the request only once the second reads match the first. A
+    /// Authorization reads the funding's height, the tip, both again, then
+    /// the height a last time, and judges the request only once the re-reads
+    /// match the first. A
     /// reorg between the reads (the funding moving, or blocks above it
     /// disconnected while it survives) would otherwise mix two chains: a
     /// stale height or a stale, too-high tip could pass the depth and
@@ -3898,6 +3906,32 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// The funding's height is the snapshot's last read. A reorg that
+    /// replaces the funding block while the tip height stays the same moves
+    /// the funding after both tip reads have matched; judged on the old
+    /// height, the funding would look deep enough and the refund would look
+    /// further off than it is. Here the funding moves from 9 confirmations
+    /// to 5, short of the 6 required, between the second tip read and the
+    /// last height read: the snapshot is read again and the request refused.
+    #[test]
+    fn swap_out_authorization_rereads_a_funding_moved_at_the_same_tip() {
+        let (reply, stored) = scripted_authorization(vec![102, 102, 106], vec![110], 6);
+        match reply {
+            LightningMakerMessage::Reject(reject) => {
+                assert!(
+                    reject.reason.contains("funding is 5 confirmation(s) deep"),
+                    "{}",
+                    reject.reason
+                );
+            }
+            other => panic!(
+                "a funding moved to 5 confirmations at the same tip must be refused, got {}",
+                other
+            ),
+        }
+        assert_eq!(stored, None, "a refusal recorded an authorization");
     }
 
     /// The secret waits for the agreed `min_confirmations` when that is
