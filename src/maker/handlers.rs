@@ -6,6 +6,7 @@ use std::{
     time::Instant,
 };
 
+use bip324::SessionId;
 use bitcoin::{bip32::ChainCode, Amount, OutPoint, PublicKey, Transaction, Txid};
 
 use bitcoind::bitcoincore_rpc::{jsonrpc::error::Error as JsonRpcError, Error as BitcoinRpcError};
@@ -237,6 +238,8 @@ pub(crate) fn past_refund_deadline(
 pub struct ConnectionState {
     /// Protocol version being used for this connection.
     pub protocol: ProtocolVersion,
+    /// BIP324 session id of this connection; `None` until the handshake is done.
+    pub session_id: Option<SessionId>,
     /// Current phase of the swap.
     pub phase: SwapPhase,
     /// Unique swap identifier.
@@ -297,10 +300,23 @@ pub enum SwapPhase {
     Completed,
 }
 
+impl ConnectionState {
+    /// A fresh state carrying a real BIP324 session id, for tests that call
+    /// the handlers directly instead of through the encrypted TCP server.
+    #[cfg(feature = "integration-test")]
+    pub fn with_test_session() -> Self {
+        ConnectionState {
+            session_id: Some(crate::bip324_stream::loopback_session_id()),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for ConnectionState {
     fn default() -> Self {
         ConnectionState {
             protocol: ProtocolVersion::Legacy,
+            session_id: None,
             phase: SwapPhase::AwaitingHello,
             swap_id: None,
             swap_amount: Amount::ZERO,
@@ -456,6 +472,13 @@ pub trait Maker: Send + Sync {
     fn get_tweakable_keypair(
         &self,
     ) -> Result<(bitcoin::secp256k1::SecretKey, PublicKey, ChainCode), MakerError>;
+
+    /// Sign a BIP324 session id with the tweakable key, without the wallet
+    /// lock, so a Hello is answered while the wallet is busy.
+    fn sign_session_id(
+        &self,
+        session_id: &bip324::SessionId,
+    ) -> bitcoin::secp256k1::ecdsa::Signature;
 
     /// Get the highest fidelity proof.
     fn get_fidelity_proof(&self) -> Result<FidelityProof, MakerError>;
@@ -1149,9 +1172,17 @@ fn handle_hello<M: Maker>(
         })));
     }
 
+    // Sign the BIP324 session id with our tweakable key so the taker can bind
+    // this encrypted channel to the tweakable point our offer advertises.
+    let session_id = state
+        .session_id
+        .ok_or(MakerError::General("Hello before the BIP324 handshake"))?;
+    let session_id_sig = maker.sign_session_id(&session_id);
+
     state.phase = SwapPhase::AwaitingOfferRequest;
     Ok(Some(MakerToTakerMessage::Hello(Hello {
         features: supported().into_iter().map(String::from).collect(),
+        session_id_sig: Some(session_id_sig),
     })))
 }
 
