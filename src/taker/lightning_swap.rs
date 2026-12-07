@@ -457,24 +457,28 @@ fn preimage_harmless_because(
 }
 
 /// Asks for a swap-out's authorization secret through `ask`, asking again
-/// while the maker refuses with a retryable reason, until `window` runs out.
+/// while the maker refuses with a retryable reason, until `deadline`.
 ///
-/// `ask(reconnect)` sends one `SwapOutAuthRequest` and returns the reply;
-/// `reconnect` asks for a fresh connection first, after a failed exchange
-/// on a retry. Returns the secret, or the reason of a final refusal; any
-/// other reply, or a failed first exchange, is an error.
+/// `ask(reconnect, deadline)` sends one `SwapOutAuthRequest` and returns the
+/// reply, all of it (reconnecting, sending, reading the whole reply) by
+/// `deadline`; `reconnect` asks for a fresh connection first, after a failed
+/// exchange on a retry. Returns the secret, or the reason of a final
+/// refusal; any other reply, or a failed first exchange, is an error.
+///
+/// Whether to try again is decided after each exchange, so one that used up
+/// the window is not followed by a pause and another request.
 fn authorize_with_retries(
     swap_id: &str,
-    window: Duration,
+    deadline: Instant,
     pause: Duration,
-    mut ask: impl FnMut(bool) -> Result<LightningMakerMessage, TakerError>,
+    mut ask: impl FnMut(bool, Instant) -> Result<LightningMakerMessage, TakerError>,
 ) -> Result<Result<[u8; 32], String>, TakerError> {
-    let deadline = Instant::now() + window;
     let mut reconnect = false;
     let mut retrying = false;
     loop {
+        let reply = ask(reconnect, deadline);
         let can_retry = Instant::now() + pause < deadline;
-        match ask(reconnect) {
+        match reply {
             Ok(LightningMakerMessage::SwapOutAuthorized(auth)) if auth.swap_id == swap_id => {
                 return Ok(Ok(auth.auth_secret))
             }
@@ -594,7 +598,43 @@ impl LnMakerConn {
     fn read_ln_reply(&mut self) -> Result<LightningMakerMessage, TakerError> {
         let bytes = read_message_assembled_within(&mut self.socket, MESSAGE_ASSEMBLY_TIMEOUT)
             .map_err(|e| general(format!("read from maker failed: {e:?}")))?;
-        let msg: MakerToTakerMessage = serde_cbor::from_slice(&bytes)
+        Self::parse_ln_reply(&bytes)
+    }
+
+    /// Like [`Self::read_ln_reply`], but the whole reply, its first byte
+    /// included, must arrive by `deadline`, whatever the stream's own read
+    /// timeout.
+    fn read_ln_reply_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<LightningMakerMessage, TakerError> {
+        let bytes = read_message_until(&mut self.socket, deadline)
+            .map_err(|e| general(format!("read from maker failed: {e:?}")))?;
+        Self::parse_ln_reply(&bytes)
+    }
+
+    /// Sends `msg`, giving up if the write cannot finish by `deadline`. The
+    /// stream's own write timeout is back in place afterwards.
+    fn send_by(&mut self, msg: LightningTakerMessage, deadline: Instant) -> Result<(), TakerError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(general("no time left to send to the maker"));
+        }
+        let timeout = self
+            .socket
+            .write_timeout()
+            .map_err(|e| general(format!("socket: {e}")))?;
+        self.socket
+            .set_write_timeout(Some(left))
+            .map_err(|e| general(format!("socket: {e}")))?;
+        let sent = self.send(msg);
+        let restored = self.socket.set_write_timeout(timeout);
+        sent?;
+        restored.map_err(|e| general(format!("socket: {e}")))
+    }
+
+    fn parse_ln_reply(bytes: &[u8]) -> Result<LightningMakerMessage, TakerError> {
+        let msg: MakerToTakerMessage = serde_cbor::from_slice(bytes)
             .map_err(|e| general(format!("bad maker message: {e:?}")))?;
         match msg {
             MakerToTakerMessage::Lightning(ln) => Ok(*ln),
@@ -777,9 +817,21 @@ impl Taker {
     /// could refuse a swap that is already funded.
     ///
     /// [`AUTH_FUNDING_DEPTH`]: crate::lightning::swap_out::AUTH_FUNDING_DEPTH
-    fn reconnect_ln_maker(&self, conn: &mut LnMakerConn) -> Result<(), TakerError> {
+    ///
+    /// The handshake reply must arrive by `deadline`. The TCP connect itself
+    /// is bounded by its own `CONNECT_TIMEOUT_SECS` and is not started once
+    /// `deadline` has passed. Later reads keep the ordinary reply timeout.
+    fn reconnect_ln_maker(
+        &self,
+        conn: &mut LnMakerConn,
+        deadline: Instant,
+    ) -> Result<(), TakerError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(general("no time left to reconnect to the maker"));
+        }
         let (socket, _) = self
-            .net_connect_with(&conn.address, &["ln-swap-out".to_string()])
+            .net_connect_with_within(&conn.address, &["ln-swap-out".to_string()], left)
             .map_err(|e| general(format!("reconnecting to maker failed: {e:?}")))?;
         conn.socket = socket;
         Ok(())
@@ -789,23 +841,34 @@ impl Taker {
     /// fresh connection (see [`Self::reconnect_ln_maker`]), repeating the
     /// request while it refuses with a retryable reason. Returns the secret
     /// or the reason of a final refusal.
+    ///
+    /// The whole exchange, every reconnect, send and reply read included,
+    /// runs within [`AUTH_RETRY_WINDOW`]: a maker that goes quiet after a
+    /// refusal cannot hold the swap for the ordinary reply timeout.
     fn request_swap_out_authorization(
         &self,
         conn: &mut LnMakerConn,
         swap_id: &str,
     ) -> Result<Result<[u8; 32], String>, TakerError> {
-        self.reconnect_ln_maker(conn)?;
-        authorize_with_retries(swap_id, AUTH_RETRY_WINDOW, AUTH_RETRY_PAUSE, |reconnect| {
-            if reconnect {
-                self.reconnect_ln_maker(conn)?;
-            }
-            conn.send(LightningTakerMessage::SwapOutAuthRequest(
-                LnSwapOutAuthRequest {
-                    swap_id: swap_id.to_string(),
-                },
-            ))?;
-            conn.read_ln_reply()
-        })
+        let deadline = Instant::now() + AUTH_RETRY_WINDOW;
+        self.reconnect_ln_maker(conn, deadline)?;
+        authorize_with_retries(
+            swap_id,
+            deadline,
+            AUTH_RETRY_PAUSE,
+            |reconnect, deadline| {
+                if reconnect {
+                    self.reconnect_ln_maker(conn, deadline)?;
+                }
+                conn.send_by(
+                    LightningTakerMessage::SwapOutAuthRequest(LnSwapOutAuthRequest {
+                        swap_id: swap_id.to_string(),
+                    }),
+                    deadline,
+                )?;
+                conn.read_ln_reply_until(deadline)
+            },
+        )
     }
 
     /// How many Lightning recovery spends this taker has handed to its
@@ -2189,7 +2252,7 @@ mod tests {
 
         let mut replies = vec![refused(&retry), refused(&retry), authorized("s")].into_iter();
         let mut asked = 0;
-        let secret = authorize_with_retries("s", window, pause, |reconnect| {
+        let secret = authorize_with_retries("s", Instant::now() + window, pause, |reconnect, _| {
             assert!(!reconnect);
             asked += 1;
             Ok(replies.next().unwrap())
@@ -2199,7 +2262,7 @@ mod tests {
         assert_eq!(asked, 3);
 
         let mut asked = 0;
-        let refusal = authorize_with_retries("s", window, pause, |_| {
+        let refusal = authorize_with_retries("s", Instant::now() + window, pause, |_, _| {
             asked += 1;
             Ok(refused(
                 "refusing to authorize: our refund branch opens at 130",
@@ -2212,7 +2275,7 @@ mod tests {
         // Only the exact reason is retried, not one that merely ends alike.
         let mut asked = 0;
         let near_miss = format!("something else; {}", "ask again");
-        let refusal = authorize_with_retries("s", window, pause, |_| {
+        let refusal = authorize_with_retries("s", Instant::now() + window, pause, |_, _| {
             asked += 1;
             Ok(refused(&near_miss))
         })
@@ -2221,7 +2284,12 @@ mod tests {
         assert_eq!(asked, 1);
 
         // A secret for another swap is not ours to use.
-        assert!(authorize_with_retries("s", window, pause, |_| Ok(authorized("t"))).is_err());
+        assert!(
+            authorize_with_retries("s", Instant::now() + window, pause, |_, _| Ok(authorized(
+                "t"
+            )))
+            .is_err()
+        );
     }
 
     /// Retrying is bounded: a maker that never stops saying "ask again"
@@ -2234,9 +2302,9 @@ mod tests {
         let start = Instant::now();
         let refusal = authorize_with_retries(
             "s",
-            Duration::from_millis(200),
+            start + Duration::from_millis(200),
             Duration::from_millis(20),
-            |_| Ok(refused(&retry)),
+            |_, _| Ok(refused(&retry)),
         )
         .unwrap();
         assert_eq!(refusal, Err(retry.clone()));
@@ -2244,9 +2312,9 @@ mod tests {
 
         assert!(authorize_with_retries(
             "s",
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             Duration::from_millis(1),
-            |_| Err(general("connection reset")),
+            |_, _| Err(general("connection reset")),
         )
         .is_err());
 
@@ -2259,9 +2327,9 @@ mod tests {
         let mut reconnects = Vec::new();
         let secret = authorize_with_retries(
             "s",
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             Duration::from_millis(1),
-            |reconnect| {
+            |reconnect, _| {
                 reconnects.push(reconnect);
                 replies.next().unwrap()
             },
@@ -2269,6 +2337,56 @@ mod tests {
         .unwrap();
         assert_eq!(secret, Ok([9; 32]));
         assert_eq!(reconnects, [false, false, true]);
+    }
+
+    /// Every exchange gets the window's deadline, and one that runs past it
+    /// is not followed by a pause and another request: the window bounds
+    /// the network exchange, not just the decision to retry.
+    #[test]
+    fn authorization_exchanges_run_within_the_window() {
+        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
+        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut seen = Vec::new();
+        let refusal = authorize_with_retries("s", deadline, Duration::from_millis(10), |_, by| {
+            seen.push(by);
+            // A slow exchange that ends after the window closed.
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(refused(&retry))
+        })
+        .unwrap();
+        assert_eq!(refusal, Err(retry));
+        assert_eq!(seen, [deadline], "asked again after the window closed");
+    }
+
+    /// The authorization reply read is bound by the deadline it is given,
+    /// not by the stream's own read timeout: a maker that goes quiet cannot
+    /// hold it open.
+    #[test]
+    fn authorization_reply_read_stops_at_its_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let (_silent, _) = listener.accept().unwrap();
+        let mut conn = maker_conn(socket);
+        let start = Instant::now();
+        let read = conn.read_ln_reply_until(start + Duration::from_millis(300));
+        assert!(read.is_err(), "{:?}", read);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert!(conn
+            .send_by(
+                LightningTakerMessage::SwapOutAuthRequest(LnSwapOutAuthRequest {
+                    swap_id: "s".into(),
+                }),
+                start,
+            )
+            .is_err());
     }
 
     /// Longer than `MESSAGE_ASSEMBLY_TIMEOUT` at one byte every 3 s.

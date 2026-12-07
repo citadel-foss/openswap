@@ -2898,6 +2898,19 @@ impl Taker {
         self.connect_and_greet(address, needed, None, timeout)
     }
 
+    /// [`net_connect_with`](Self::net_connect_with), with the whole Hello
+    /// reply, first byte included, due within `hello_timeout`. Later reads
+    /// keep the ordinary per-read timeout.
+    pub(crate) fn net_connect_with_within(
+        &self,
+        address: &str,
+        needed: &[String],
+        hello_timeout: Duration,
+    ) -> Result<(TcpStream, Vec<String>), TakerError> {
+        let timeout = Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS);
+        self.connect_and_greet(address, needed, Some(hello_timeout), timeout)
+    }
+
     /// Connect and exchange Hellos, optionally with a whole-frame timeout.
     fn connect_and_greet(
         &self,
