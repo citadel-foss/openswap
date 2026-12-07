@@ -114,6 +114,10 @@ pub enum MakerBehavior {
     /// Act like a release before BIP324: serve every connection in plaintext
     /// and list no BIP324 in Hello.
     PlaintextOnly,
+    /// Sign the BIP324 session id with a key other than the offer's.
+    SignSessionWithForeignKey,
+    /// Ack SwapDetails naming a tweakable point other than the offer's.
+    AckWithForeignPoint,
     /// Act like a maker whose BIP324 handshakes someone strips on the way:
     /// serve every connection in plaintext but still list BIP324.
     StripBip324,
@@ -1185,12 +1189,25 @@ fn handle_hello<M: Maker>(
         .session_id
         .as_ref()
         .map(|session_id| maker.sign_session_id(session_id));
+    #[cfg(feature = "integration-test")]
+    let session_id_sig = match (maker.behavior(), state.session_id.as_ref()) {
+        (MakerBehavior::SignSessionWithForeignKey, Some(session_id)) => Some(
+            crate::bip324_stream::sign_session_id(session_id, &foreign_test_key()),
+        ),
+        _ => session_id_sig,
+    };
 
     state.phase = SwapPhase::AwaitingOfferRequest;
     Ok(Some(MakerToTakerMessage::Hello(Hello {
         features: hello_features(maker.as_ref()),
         session_id_sig,
     })))
+}
+
+/// A key that is not the maker's, for behaviors that claim another identity.
+#[cfg(feature = "integration-test")]
+fn foreign_test_key() -> bitcoin::secp256k1::SecretKey {
+    bitcoin::secp256k1::SecretKey::from_slice(&[0x07; 32]).expect("valid secret key")
 }
 
 /// The names the maker's Hello lists.
@@ -1441,6 +1458,13 @@ fn handle_swap_details<M: Maker>(
         );
         return Err(MakerError::General("Test: closing after ack response"));
     }
+
+    #[cfg(feature = "integration-test")]
+    let tweakable_point = if maker.behavior() == MakerBehavior::AckWithForeignPoint {
+        PublicKey::new(foreign_test_key().public_key(&bitcoin::secp256k1::Secp256k1::new()))
+    } else {
+        tweakable_point
+    };
 
     Ok(Some(MakerToTakerMessage::AckSwapDetails(
         AckSwapDetails::accept(tweakable_point, funding_splits),

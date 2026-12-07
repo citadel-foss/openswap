@@ -802,6 +802,7 @@ openswap::integration fidelity::timelock_violation::fidelity_limit_violation
 openswap::integration lightning::draining_maker::a_draining_maker_refuses_new_lightning_swaps
 openswap::integration lightning::draining_maker::a_lightning_swap_in_progress_does_not_hold_the_drain
 openswap::integration lightning::e2e::lightning_submarine_swaps_e2e
+openswap::integration lightning::e2e::lightning_swap_in_refuses_a_maker_that_signs_its_session_with_another_key
 openswap::integration lightning::e2e::lightning_swap_in_refuses_announced_value_mismatch
 openswap::integration lightning::e2e::lightning_swap_in_refuses_blocklisted_funding
 openswap::integration lightning::e2e::lightning_swap_out_refuses_blocklisted_funding
@@ -1044,6 +1045,7 @@ openswap::integration swap::payswap::legacy_exact_payment
 openswap::integration swap::payswap::negotiation_guards_abort_before_funding
 openswap::integration swap::payswap::quotes_on_per_hop_counts
 openswap::integration swap::payswap::taproot_exact_payment
+openswap::integration swap::spare_maker::legacy_first_maker_acks_with_a_foreign_key
 openswap::integration swap::spare_maker::legacy_first_maker_drops_before_sender_sigs
 openswap::integration swap::spare_maker::legacy_middle_maker_drops_before_sender_sigs
 openswap::integration swap::spare_maker::legacy_spare_survives_slow_funding_confirm
