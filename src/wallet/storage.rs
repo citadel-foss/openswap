@@ -639,10 +639,12 @@ pub struct LnPendingSwap {
     /// Swap-out only: the claim last broadcast for this HTLC, kept until a
     /// claim confirms.
     ///
-    /// Stored before it is broadcast. Once set, the preimage must be taken
-    /// as public, so recovery keeps this claim alive (rebroadcasting it, and
-    /// replacing it at a higher fee when it lingers) rather than judging
-    /// afresh whether to claim at all. A record holding one requires
+    /// Stored before it is broadcast. Once the backend has accepted it
+    /// ([`LnClaimBroadcast::sent`]), the preimage must be taken as public, so
+    /// recovery keeps this claim alive (rebroadcasting it, and replacing it
+    /// at a higher fee when it lingers) rather than judging afresh whether to
+    /// claim at all. Until then it is still a first claim, and is sent only
+    /// if the first-claim rule allows. A record holding one requires
     /// [`LN_SWAP_OUT_CLAIM`], so a build that would drop it refuses the
     /// wallet instead.
     #[serde(default)]
@@ -679,6 +681,28 @@ pub struct LnClaimBroadcast {
     /// later block, after the index has had time to catch up.
     #[serde(default)]
     pub unrecognized_spend_at: Option<u64>,
+    /// Whether the preimage may be public: a send of this claim, or of one
+    /// it replaced, was accepted by the backend.
+    ///
+    /// A first claim is recorded with this false before it is sent, and it
+    /// turns true once the backend accepts it. While false, the claim never
+    /// reached the network as far as we know, so recovery puts it through
+    /// the first-claim rule again before sending its witness: sending it
+    /// regardless, after a restart near the maker's refund, would publish
+    /// the preimage too late. A send that errored leaves it false even
+    /// though an ambiguous error (a timeout, a dropped connection) may hide
+    /// a claim that did reach the network: such a claim is only withheld
+    /// from rebroadcast, never forgotten, and still counts as ours if it
+    /// confirms. Records from before this field were possibly broadcast, so
+    /// they read as true.
+    #[serde(default = "claim_possibly_sent")]
+    pub sent: bool,
+}
+
+/// What [`LnClaimBroadcast::sent`] reads as in a record written before the
+/// field existed: such a claim may have been broadcast.
+fn claim_possibly_sent() -> bool {
+    true
 }
 
 impl LnClaimBroadcast {
@@ -698,6 +722,7 @@ impl std::fmt::Debug for LnClaimBroadcast {
             .field("broadcast_height", &self.broadcast_height)
             .field("replaced", &self.replaced)
             .field("attempted", &self.attempted)
+            .field("sent", &self.sent)
             .finish()
     }
 }
@@ -2275,6 +2300,7 @@ mod tests {
             replaced: Vec::new(),
             attempted: None,
             unrecognized_spend_at: None,
+            sent: true,
         };
         // A preimage-only script, which needs no authorization name.
         let legacy = LnPendingSwap {

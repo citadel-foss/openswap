@@ -844,6 +844,80 @@ fn lightning_taker_recovery_withholds_a_claim_near_the_refund(world: &mut World)
     framework.set_block_gen_paused(false);
 }
 
+/// A claim recorded before its send but never accepted by the backend (the
+/// send failed, or we crashed in between) may never have published the
+/// preimage, so near the refund recovery must withhold it, as it would a
+/// first claim, and keep it on record. Once accepted, the same claim is
+/// sent whatever the window: the preimage may then be public.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_taker_recovery_withholds_an_unsent_claim_near_the_refund(world: &mut World) {
+    use openswap::wallet::LnClaimBroadcast;
+
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    framework.set_block_gen_paused(true);
+    let amount = Amount::from_sat(50_000);
+    let taker = world.taker_mut().inner_mut();
+    // Locktime 10: the refund opens inside the 18-block headroom.
+    let outpoint = plant_authorized_swap_out(bitcoind, taker, "unsent", 10, amount);
+    let mut record = taker.pending_swap_record("unsent").unwrap().unwrap();
+    let tx = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime)
+        .create_authorized_hashlock_spend_at(
+            outpoint,
+            amount,
+            &record.privkey,
+            &Preimage(record.preimage.unwrap()),
+            &record.auth_secret.unwrap(),
+            miner_spk(bitcoind),
+            2.0,
+        )
+        .unwrap();
+    let txid = tx.compute_txid();
+    record.claim = Some(LnClaimBroadcast {
+        tx,
+        fee_rate: 2.0,
+        broadcast_height: bitcoind.client.get_block_count().unwrap(),
+        replaced: Vec::new(),
+        attempted: None,
+        unrecognized_spend_at: None,
+        sent: false,
+    });
+    taker.plant_pending_swap("unsent", record.clone()).unwrap();
+    let in_mempool = || bitcoind.client.get_mempool_entry(&txid).is_ok();
+
+    // ---- Never accepted: withheld, kept on record, nothing submitted ----
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("claim withheld"),
+        "{:?}",
+        outcomes
+    );
+    assert_eq!(
+        taker.ln_recovery_submissions(),
+        0,
+        "an unsent claim was submitted near the refund"
+    );
+    assert!(!in_mempool());
+    let kept = taker
+        .pending_swap_record("unsent")
+        .unwrap()
+        .expect("the record is kept")
+        .claim
+        .expect("the claim stays on record");
+    assert!(!kept.sent && kept.tx.compute_txid() == txid);
+
+    // ---- Accepted before: kept alive whatever the window ----
+    record.claim.as_mut().unwrap().sent = true;
+    taker.plant_pending_swap("unsent", record).unwrap();
+    taker.recover_lightning_swaps().unwrap();
+    assert!(in_mempool(), "an accepted claim was not sent again");
+    framework.set_block_gen_paused(false);
+}
+
 /// A maker that releases its secret only once its refund is close leaves a
 /// claim racing that refund with the preimage already public. The taker
 /// must refuse to claim, keep the record and the secret, and reveal
