@@ -7,7 +7,10 @@
 //! [`WalletStore::sealed_mnemonic`].
 
 use crate::{
-    protocol::{contract::ln_swapout_claim_needs_auth, features::LN_SWAP_OUT_AUTH},
+    protocol::{
+        contract::ln_swapout_claim_needs_auth,
+        features::{LN_SWAP_OUT_AUTH, LN_SWAP_OUT_CLAIM},
+    },
     security::{
         decrypt_struct, decrypt_with_password, encrypt_struct, encrypt_struct_v2,
         is_versioned_container, load_sensitive_struct_from_slice, EncryptedData, EncryptedDataV2,
@@ -639,7 +642,9 @@ pub struct LnPendingSwap {
     /// Stored before it is broadcast. Once set, the preimage must be taken
     /// as public, so recovery keeps this claim alive (rebroadcasting it, and
     /// replacing it at a higher fee when it lingers) rather than judging
-    /// afresh whether to claim at all.
+    /// afresh whether to claim at all. A record holding one requires
+    /// [`LN_SWAP_OUT_CLAIM`], so a build that would drop it refuses the
+    /// wallet instead.
     #[serde(default)]
     pub claim: Option<LnClaimBroadcast>,
 }
@@ -748,12 +753,15 @@ impl Requires for LnPendingSwap {
             // in a spend this script rejects, on every recovery run. So the
             // script, not just a held secret, decides the requirement.
             auth_secret,
-            // An older build drops this and rebuilds its own claim, which
-            // conflicts with ours at no higher fee and so changes nothing:
-            // no name needed. A claim-bearing swap-out record needs the
-            // secret anyway, or holds a preimage-only script any build can
-            // claim.
-            claim: _,
+            // A broadcast claim marks the preimage as public. An older build
+            // drops it on its next save, and after an upgrade the record
+            // reads as never claimed, so the refund-proximity rule could
+            // withhold a claim whose preimage the maker already has. A
+            // record holding an authorized claim already needs a name the
+            // older build lacks, but a preimage-only one does not; so a
+            // claim requires its own name, whatever the script. A record
+            // without one opens in older builds as before.
+            claim,
         } = self;
         out.insert(if *is_swap_in {
             "ln-swap-in"
@@ -762,6 +770,9 @@ impl Requires for LnPendingSwap {
         });
         if !*is_swap_in && (auth_secret.is_some() || ln_swapout_claim_needs_auth(redeemscript)) {
             out.insert(LN_SWAP_OUT_AUTH);
+        }
+        if claim.is_some() {
+            out.insert(LN_SWAP_OUT_CLAIM);
         }
     }
 }
@@ -2211,6 +2222,77 @@ mod tests {
         store.write_to_disk(&path, &material).unwrap();
         let file: EncryptedDataV2 = serde_cbor::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(file.requires, [WALLET_STORE_FORMAT]);
+    }
+
+    /// A broadcast claim marks the preimage as public. A build that predates
+    /// the field would drop it on its next save, and once upgraded again the
+    /// taker could withhold a claim the maker already holds the preimage
+    /// of. So a record with a claim, preimage-only script included, must keep
+    /// that build out; one without a claim must still open in it.
+    #[test]
+    fn swap_out_records_with_a_claim_refuse_builds_without_the_field() {
+        let dir = tempdir().unwrap();
+        let (path, mut store, material) = stored_wallet(dir.path());
+        let claim = LnClaimBroadcast {
+            tx: bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: Vec::new(),
+                output: Vec::new(),
+            },
+            fee_rate: 2.0,
+            broadcast_height: 100,
+        };
+        // A preimage-only script, which needs no authorization name.
+        let legacy = LnPendingSwap {
+            is_swap_in: false,
+            preimage: Some([8; 32]),
+            redeemscript: ScriptBuf::from_bytes(vec![0x51]),
+            locktime: 60,
+            privkey: SecretKey::from_slice(&[9; 32]).unwrap(),
+            outpoint: Some(cache_entry(0).0),
+            value: Some(Amount::from_sat(50_000)),
+            auth_secret: None,
+            claim: None,
+        };
+        // Every name this build knows but the claim's, as a build from
+        // before the claim field (which also predates the secret) would.
+        let older: Vec<&str> = crate::protocol::features::supported()
+            .into_iter()
+            .filter(|n| *n != LN_SWAP_OUT_CLAIM && *n != LN_SWAP_OUT_AUTH)
+            .chain(["ln-swap-in", "ln-swap-out"])
+            .collect();
+        for (claim, refused) in [(None, false), (Some(claim), true)] {
+            let record = LnPendingSwap {
+                claim,
+                ..legacy.clone()
+            };
+            let mut names = BTreeSet::new();
+            record.requires(&mut names);
+            assert_eq!(names.contains(LN_SWAP_OUT_CLAIM), refused);
+            assert!(!names.contains(LN_SWAP_OUT_AUTH));
+
+            store.ln_pending_swaps.clear();
+            store.ln_pending_swaps.insert("taker".into(), record);
+            store.write_to_disk(&path, &material).unwrap();
+            let file: EncryptedDataV2 =
+                serde_cbor::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                crate::protocol::features::check_requires(&file.requires, &older),
+                if refused {
+                    Err(vec![LN_SWAP_OUT_CLAIM.to_string()])
+                } else {
+                    Ok(())
+                },
+                "claim on record: {refused}"
+            );
+            let read = WalletStore::read_from_disk(&path, Some(PASSWORD.into()));
+            if cfg!(feature = "lightning-core") {
+                assert_eq!(read.unwrap().0, store, "this build must keep the claim");
+            } else {
+                assert!(matches!(read, Err(WalletError::NeedsUpgrade(_))));
+            }
+        }
     }
 
     /// A swap-out record holding an authorization secret must keep a build
