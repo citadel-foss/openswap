@@ -568,6 +568,33 @@ fn update_pending_swap(
     Ok(())
 }
 
+/// Whether the HTLC at `outpoint` (paying `script`) has a confirmed spend,
+/// and if so where its record stands: `None` while it has none.
+///
+/// A swap-in's HTLC is resolved by any spend. A swap-out's pays us only if
+/// one of our claims (`claim` and the claims it replaced) confirmed; any
+/// other spend is the maker's refund.
+fn confirmed_spend_state(
+    chain: &AnyBlockchain,
+    outpoint: &OutPoint,
+    script: &bitcoin::Script,
+    is_swap_in: bool,
+    claim: Option<&LnClaimBroadcast>,
+) -> Result<Option<RecordState>, TakerError> {
+    if !chain.is_confirmed_spend(outpoint, script)? {
+        return Ok(None);
+    }
+    if is_swap_in {
+        return Ok(Some(RecordState::Resolved));
+    }
+    for txid in claim.into_iter().flat_map(LnClaimBroadcast::txids) {
+        if chain.tx_block_height(&txid)?.is_some() {
+            return Ok(Some(RecordState::ClaimConfirmed(txid)));
+        }
+    }
+    Ok(Some(RecordState::LostToRefund))
+}
+
 /// The chain tip as `(height, hash of the block at that height)`: what
 /// [`on_stable_tip`] compares. A new block or a reorg changes it.
 fn chain_tip_id(chain: &AnyBlockchain) -> Result<(u64, bitcoin::BlockHash), TakerError> {
@@ -585,6 +612,32 @@ fn on_stable_tip<T, Tip: PartialEq>(
     let before = tip()?;
     let answer = check()?;
     Ok((tip()? == before).then_some(answer))
+}
+
+/// Where a recovery record stands after a pass over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordState {
+    /// Still on record: no confirmed spend yet, or none could be shown.
+    Pending,
+    /// Gone, with nothing more to tell: nothing was ever committed, or a
+    /// swap-in's HTLC was spent (our refund or the maker's claim).
+    Resolved,
+    /// Gone: our swap-out claim confirmed, in this transaction.
+    ClaimConfirmed(Txid),
+    /// Gone: a spend of the swap-out HTLC that is none of our claims
+    /// confirmed, which can only be the maker's refund. Nothing was paid.
+    LostToRefund,
+}
+
+/// How [`Taker::await_swap_out_claim`] saw a swap-out claim end.
+enum ClaimWait {
+    /// Our claim confirmed, in this transaction.
+    Confirmed(Txid),
+    /// The maker's refund confirmed instead.
+    LostToRefund,
+    /// Neither yet; the latest claim's txid, if one is on record. The
+    /// record stays for recovery.
+    Pending(Option<Txid>),
 }
 
 /// What one pass did about a record's spend.
@@ -1149,6 +1202,7 @@ impl Taker {
                 tx: tx.clone(),
                 fee_rate: SPEND_FEE_RATE,
                 broadcast_height: tip,
+                replaced: Vec::new(),
             },
         )?;
         Ok(SpendStep::Sent(self.submit_ln_spend(chain, &tx)))
@@ -1204,6 +1258,7 @@ impl Taker {
                                 tx,
                                 fee_rate: rate,
                                 broadcast_height: tip,
+                                replaced: claim.replaced.iter().copied().chain([current]).collect(),
                             },
                         )?;
                         return Ok(txid);
@@ -1220,13 +1275,13 @@ impl Taker {
     }
 
     /// Resolves one recovery record as [`Self::recover_lightning_swaps`]
-    /// describes, returning its outcome line and whether the record is gone.
+    /// describes, returning its outcome line and where the record stands.
     fn recover_ln_record(
         &self,
         chain: &AnyBlockchain,
         swap_id: &str,
         record: &LnPendingSwap,
-    ) -> Result<(String, bool), TakerError> {
+    ) -> Result<(String, RecordState), TakerError> {
         let (outpoint, value) = match (record.outpoint, record.value) {
             (Some(outpoint), Some(value)) => (outpoint, value),
             _ => {
@@ -1234,7 +1289,7 @@ impl Taker {
                 self.remove_pending_swap(swap_id)?;
                 return Ok((
                     format!("{swap_id}: no on-chain commitment; forgotten"),
-                    true,
+                    RecordState::Resolved,
                 ));
             }
         };
@@ -1274,9 +1329,18 @@ impl Taker {
         let script = htlc
             .script_pubkey()
             .map_err(|e| general(format!("htlc spk: {e}")))?;
+        //
+        // A swap-out's HTLC can go two ways, and which one matters: only our
+        // claim confirming pays us. Any other spend is the maker's refund.
+        //
+        // The claim on record now: this pass may have replaced it.
+        let claim = match self.pending_swap(swap_id)? {
+            Some(now) => now.claim,
+            None => record.claim.clone(),
+        };
         let settled = on_stable_tip(
             || chain_tip_id(chain),
-            || Ok(chain.is_confirmed_spend(&outpoint, &script)?),
+            || confirmed_spend_state(chain, &outpoint, &script, record.is_swap_in, claim.as_ref()),
         );
         Ok(match settled {
             Ok(None) => (
@@ -1284,17 +1348,26 @@ impl Taker {
                     "{swap_id}: the chain tip moved while checking for a confirmed spend; \
                      kept, checked again on the next pass"
                 ),
-                false,
+                RecordState::Pending,
             ),
-            Ok(Some(true)) => {
+            // The HTLC is spent for good, so the key in the record reaches
+            // nothing any more, whichever way it went.
+            Ok(Some(Some(state))) => {
                 self.remove_pending_swap(swap_id)?;
-                let line = match step {
-                    SpendStep::Sent(Ok(txid)) => format!("{swap_id}: recovered via {txid}"),
+                let line = match (state, step) {
+                    (RecordState::ClaimConfirmed(txid), _) => {
+                        format!("{swap_id}: recovered via our claim {txid}")
+                    }
+                    (RecordState::LostToRefund, _) => format!(
+                        "{swap_id}: the maker's refund confirmed, not our claim; our Lightning \
+                         payment fails back unless the maker learned the preimage"
+                    ),
+                    (_, SpendStep::Sent(Ok(txid))) => format!("{swap_id}: recovered via {txid}"),
                     _ => format!("{swap_id}: already resolved on-chain"),
                 };
-                (line, true)
+                (line, state)
             }
-            Ok(Some(false)) => (
+            Ok(Some(None)) => (
                 match step {
                     SpendStep::AwaitingAuthorization => format!(
                         "{swap_id}: maker never authorized the claim; waiting for its refund \
@@ -1315,11 +1388,14 @@ impl Taker {
                     }
                     SpendStep::Sent(Err(e)) => format!("{swap_id}: not yet recovered: {e:?}"),
                 },
-                false,
+                RecordState::Pending,
             ),
             // The chain query itself failed, which says nothing about the
             // outpoint. Keep the record and retry later.
-            Err(e) => (format!("{swap_id}: spend status unknown: {e:?}"), false),
+            Err(e) => (
+                format!("{swap_id}: spend status unknown: {e:?}"),
+                RecordState::Pending,
+            ),
         })
     }
 
@@ -1327,39 +1403,50 @@ impl Taker {
     /// confirm, rebroadcasting and replacing it as recovery would on each new
     /// block, for up to [`CLAIM_CONF_BUDGET`] blocks.
     ///
-    /// Returns the latest claim's txid and whether the record resolved. One
-    /// that did not stays for recovery, which carries on the same way.
-    fn await_swap_out_claim(&self, swap_id: &str) -> Result<(Option<Txid>, bool), TakerError> {
-        let claim_txid =
-            |record: &LnPendingSwap| record.claim.as_ref().map(|c| c.tx.compute_txid());
+    /// Returns how the claim ended: confirmed (in which transaction), lost
+    /// to the maker's refund, or still pending with the latest claim's txid.
+    /// A pending one stays on record for recovery, which carries on the same
+    /// way.
+    fn await_swap_out_claim(&self, swap_id: &str) -> Result<ClaimWait, TakerError> {
         let chain = self.ln_chain()?;
         let start = chain.get_block_count()?;
         let deadline = Instant::now() + crate::utill::TX_CONFIRMATION_TIMEOUT;
-        let mut latest = None;
+        let mut latest: Option<LnClaimBroadcast> = None;
         let mut last_tip = None;
         loop {
             let tip = chain.get_block_count()?;
             if last_tip != Some(tip) {
                 last_tip = Some(tip);
                 let Some(record) = self.pending_swap(swap_id)? else {
-                    return Ok((latest, true));
+                    // Another recovery pass resolved it, which it does only
+                    // on a confirmed spend: ours if one of our claims is
+                    // mined, the maker's refund otherwise.
+                    for txid in latest.iter().flat_map(LnClaimBroadcast::txids) {
+                        if chain.tx_block_height(&txid)?.is_some() {
+                            return Ok(ClaimWait::Confirmed(txid));
+                        }
+                    }
+                    return Ok(ClaimWait::LostToRefund);
                 };
-                latest = claim_txid(&record).or(latest);
-                let (outcome, resolved) = self.recover_ln_record(&chain, swap_id, &record)?;
+                latest = record.claim.clone().or(latest);
+                let (outcome, state) = self.recover_ln_record(&chain, swap_id, &record)?;
                 log::debug!("{outcome}");
-                if resolved {
-                    return Ok((latest, true));
+                match state {
+                    RecordState::ClaimConfirmed(txid) => return Ok(ClaimWait::Confirmed(txid)),
+                    RecordState::LostToRefund => return Ok(ClaimWait::LostToRefund),
+                    RecordState::Resolved | RecordState::Pending => {}
                 }
                 if let Some(record) = self.pending_swap(swap_id)? {
-                    latest = claim_txid(&record).or(latest);
+                    latest = record.claim.or(latest);
                 }
             }
             if tip >= start.saturating_add(CLAIM_CONF_BUDGET as u64) || Instant::now() > deadline {
+                let latest = latest.map(|claim| claim.tx.compute_txid());
                 log::warn!(
                     "{swap_id}: claim {latest:?} not confirmed yet; the record is kept, and \
                      Lightning recovery keeps rebroadcasting the claim and raising its fee"
                 );
-                return Ok((latest, false));
+                return Ok(ClaimWait::Pending(latest));
             }
             std::thread::sleep(CLAIM_POLL_INTERVAL);
         }
@@ -1773,16 +1860,27 @@ impl Taker {
         }
 
         // The record stays until the claim confirms; see `LnPendingSwap::claim`.
-        let (latest_claim, _) = self.await_swap_out_claim(&swap_id)?;
+        let waited = self.await_swap_out_claim(&swap_id)?;
         self.run_ln_recovery("after a swap-out claim");
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        let claim_txid = match waited {
+            ClaimWait::Confirmed(txid) => txid,
+            ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
+            // Never report a claim that lost as the payout.
+            ClaimWait::LostToRefund => {
+                return Err(general(format!(
+                    "swap-out {swap_id}: the maker's refund confirmed instead of our claim \
+                     {claim_txid}; nothing was received on-chain"
+                )))
+            }
+        };
         Ok(LnSwapReport {
             swap_id,
             maker: conn.address,
             amount: params.amount,
             fee: accept.fee,
             funding_outpoint: funded.outpoint,
-            claim_txid: Some(latest_claim.unwrap_or(claim_txid)),
+            claim_txid: Some(claim_txid),
         })
     }
 
@@ -2050,16 +2148,27 @@ impl Taker {
         }
 
         // Hop 2's record stays until its claim confirms. Hop 1's goes with
-        // it: once the claim confirms our payout is safe, and hop 1 is maker
+        // it: once our claim confirms our payout is safe, and hop 1 is maker
         // 1's to sweep with the preimage that claim published. Until then
-        // both stay, so recovery can still refund hop 1 if hop 2 unwinds.
-        let (latest_claim, resolved) = self.await_swap_out_claim(&out_key)?;
-        if resolved {
+        // both stay, so recovery can still refund hop 1 if hop 2 unwinds,
+        // and hop 1's stays for good if maker 2's refund took hop 2.
+        let waited = self.await_swap_out_claim(&out_key)?;
+        if let ClaimWait::Confirmed(_) = waited {
             self.remove_pending_swap(&in_key)?;
         }
-        let claim_txid = latest_claim.unwrap_or(claim_txid);
         self.run_ln_recovery("after a swap-out claim");
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        let claim_txid = match waited {
+            ClaimWait::Confirmed(txid) => txid,
+            ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
+            ClaimWait::LostToRefund => {
+                return Err(general(format!(
+                    "routed swap {swap_id}: the second maker's refund confirmed instead of our \
+                     claim {claim_txid}; hop 1's record is kept, so recovery refunds it once its \
+                     locktime passes"
+                )))
+            }
+        };
 
         Ok(LnRoutedSwapReport {
             swap_id,
@@ -2251,6 +2360,7 @@ mod tests {
             },
             fee_rate,
             broadcast_height,
+            replaced: Vec::new(),
         }
     }
 
@@ -2400,6 +2510,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!((held, calls.get()), (Some(true), 1));
+    }
+
+    /// A confirmed spend of a swap-out HTLC pays us only if it is one of our
+    /// claims, the current one or one it replaced. Any other spend is the
+    /// maker's refund, which a routed swap must not take as its payout.
+    #[test]
+    fn a_confirmed_spend_is_ours_only_if_one_of_our_claims_is_mined() {
+        let funding = OutPoint::new(Txid::from_byte_array([3; 32]), 0);
+        let earlier = Txid::from_byte_array([4; 32]);
+        let mut claim = sample_claim(4.0, 100);
+        claim.replaced = vec![earlier];
+        let current = claim.tx.compute_txid();
+        let script = bitcoin::ScriptBuf::new();
+        let state = |mined: Vec<Txid>, is_swap_in: bool, claim: Option<&LnClaimBroadcast>| {
+            let chain = mock_chain(move |method, params| {
+                let mined_tx = mined
+                    .iter()
+                    .chain([&funding.txid])
+                    .any(|txid| params[0] == serde_json::json!(txid));
+                match method {
+                    // The funding's output is gone from the UTXO set.
+                    "gettxout" => Ok(serde_json::Value::Null),
+                    "getrawtransaction" if !mined_tx => {
+                        Err(serde_json::json!({"code": -5, "message": "No such transaction"}))
+                    }
+                    other => mined_at(other, 100, [7; 32]).ok_or_else(
+                        || serde_json::json!({"code": -32601, "message": "unexpected"}),
+                    ),
+                }
+            });
+            confirmed_spend_state(&chain, &funding, &script, is_swap_in, claim).unwrap()
+        };
+        assert_eq!(
+            state(Vec::new(), false, Some(&claim)),
+            Some(RecordState::LostToRefund)
+        );
+        assert_eq!(
+            state(Vec::new(), false, None),
+            Some(RecordState::LostToRefund)
+        );
+        assert_eq!(
+            state(vec![current], false, Some(&claim)),
+            Some(RecordState::ClaimConfirmed(current))
+        );
+        assert_eq!(
+            state(vec![earlier], false, Some(&claim)),
+            Some(RecordState::ClaimConfirmed(earlier))
+        );
+        assert_eq!(state(Vec::new(), true, None), Some(RecordState::Resolved));
     }
 
     /// A claim whose save fails must not stay in memory: the next recovery

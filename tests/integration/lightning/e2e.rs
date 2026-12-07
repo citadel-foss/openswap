@@ -581,9 +581,11 @@ fn lightning_taker_recovery_never_claims_without_authorization(world: &mut World
     bitcoind.client.send_raw_transaction(&refund).unwrap();
     generate_blocks(bitcoind, 1);
 
+    // The record goes, and recovery says the refund took the HTLC: that is
+    // no payout, and must not read as one.
     let outcomes = taker.recover_lightning_swaps().unwrap();
     assert!(
-        outcomes.len() == 1 && outcomes[0].contains("already resolved"),
+        outcomes.len() == 1 && outcomes[0].contains("the maker's refund confirmed, not our claim"),
         "{:?}",
         outcomes
     );

@@ -659,6 +659,19 @@ pub struct LnClaimBroadcast {
     /// Chain tip when it was built. Recovery replaces it once it has stayed
     /// unconfirmed for a few blocks past this.
     pub broadcast_height: u64,
+    /// Earlier claims this one replaced, oldest first. Any of them may still
+    /// confirm instead (a replacement need not reach every miner), and one
+    /// that does is our claim confirming, not the maker's refund.
+    #[serde(default)]
+    pub replaced: Vec<bitcoin::Txid>,
+}
+
+impl LnClaimBroadcast {
+    /// Every claim of ours this record knows: the current one, then the
+    /// ones it replaced, newest first.
+    pub fn txids(&self) -> impl Iterator<Item = bitcoin::Txid> + '_ {
+        std::iter::once(self.tx.compute_txid()).chain(self.replaced.iter().rev().copied())
+    }
 }
 
 /// Redacted: the claim's witness carries the preimage.
@@ -668,6 +681,7 @@ impl std::fmt::Debug for LnClaimBroadcast {
             .field("txid", &self.tx.compute_txid())
             .field("fee_rate", &self.fee_rate)
             .field("broadcast_height", &self.broadcast_height)
+            .field("replaced", &self.replaced)
             .finish()
     }
 }
@@ -2242,6 +2256,7 @@ mod tests {
             },
             fee_rate: 2.0,
             broadcast_height: 100,
+            replaced: Vec::new(),
         };
         // A preimage-only script, which needs no authorization name.
         let legacy = LnPendingSwap {
