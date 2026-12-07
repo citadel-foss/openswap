@@ -637,6 +637,9 @@ fn replacement_claim(
         broadcast_height: tip,
         replaced: claim.replaced.iter().copied().chain([current]).collect(),
         attempted: None,
+        // A spend already seen unmatched keeps its clock: replacing the claim
+        // does not make that spend any newer.
+        unrecognized_spend_at: claim.unrecognized_spend_at,
     }
 }
 
@@ -647,6 +650,29 @@ fn claim_after_refusal(claim: &LnClaimBroadcast, refused: Txid) -> LnClaimBroadc
     let mut restored = claim.clone();
     restored.replaced.push(refused);
     restored
+}
+
+/// What to make of a confirmed HTLC spend that none of our claims match,
+/// at `tip`. With no claim on record it is the maker's refund. With one, the
+/// node's transaction index may simply not show our claim yet, so the first
+/// sighting is only marked, and the refund is concluded at a later block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnrecognizedSpend {
+    /// Call it the maker's refund.
+    LostToRefund,
+    /// Keep the record; mark the first sighting at this tip.
+    MarkAndWait(u64),
+    /// Keep the record; already marked at this block.
+    Wait,
+}
+
+fn judge_unrecognized_spend(claim: Option<&LnClaimBroadcast>, tip: u64) -> UnrecognizedSpend {
+    match claim.map(|claim| claim.unrecognized_spend_at) {
+        None => UnrecognizedSpend::LostToRefund,
+        Some(None) => UnrecognizedSpend::MarkAndWait(tip),
+        Some(Some(at)) if tip > at => UnrecognizedSpend::LostToRefund,
+        Some(Some(_)) => UnrecognizedSpend::Wait,
+    }
 }
 
 /// The chain tip as `(height, hash of the block at that height)`: what
@@ -1295,6 +1321,7 @@ impl Taker {
                 broadcast_height: tip,
                 replaced: Vec::new(),
                 attempted: None,
+                unrecognized_spend_at: None,
             },
         )?;
         Ok(SpendStep::Sent(self.submit_ln_spend(chain, &tx)))
@@ -1453,6 +1480,43 @@ impl Taker {
             || chain_tip_id(chain),
             || confirmed_spend_state(chain, &outpoint, &script, record.is_swap_in, claim.as_ref()),
         );
+        // A spend none of our claims match may be our claim the node's
+        // transaction index has not caught up with: conclude the refund only
+        // at a later block than the first sighting.
+        let settled = match settled {
+            Ok(Some(Some(RecordState::LostToRefund))) => {
+                match judge_unrecognized_spend(claim.as_ref(), chain.get_block_count()?) {
+                    UnrecognizedSpend::LostToRefund => settled,
+                    UnrecognizedSpend::MarkAndWait(tip) => {
+                        let mut wallet = self.write_wallet()?;
+                        update_pending_swap(&mut wallet, swap_id, |record| {
+                            if let Some(claim) = &mut record.claim {
+                                claim.unrecognized_spend_at.get_or_insert(tip);
+                            }
+                        })?;
+                        return Ok((
+                            format!(
+                                "{swap_id}: the HTLC is spent by a transaction none of our \
+                                 claims match yet; kept, and called the maker's refund only if \
+                                 that still holds after the next block"
+                            ),
+                            RecordState::Pending,
+                        ));
+                    }
+                    UnrecognizedSpend::Wait => {
+                        return Ok((
+                            format!(
+                                "{swap_id}: the HTLC is spent by a transaction none of our \
+                                 claims match yet; waiting a block before calling it the \
+                                 maker's refund"
+                            ),
+                            RecordState::Pending,
+                        ))
+                    }
+                }
+            }
+            other => other,
+        };
         Ok(match settled {
             Ok(None) => (
                 format!(
@@ -2488,6 +2552,7 @@ mod tests {
             broadcast_height,
             replaced: Vec::new(),
             attempted: None,
+            unrecognized_spend_at: None,
         }
     }
 
@@ -2734,6 +2799,35 @@ mod tests {
                 Some(RecordState::ClaimConfirmed(bumped))
             );
         }
+    }
+
+    /// An HTLC spend none of our claims match is the maker's refund only if
+    /// no claim is on record, or once it has stayed unmatched past the block
+    /// it was first seen at: the node's transaction index can lag its UTXO
+    /// set, so a claim that paid us may not resolve on the first pass.
+    #[test]
+    fn an_unmatched_spend_is_called_a_refund_only_a_block_later() {
+        assert_eq!(
+            judge_unrecognized_spend(None, 100),
+            UnrecognizedSpend::LostToRefund
+        );
+        let mut claim = sample_claim(2.0, 90);
+        assert_eq!(
+            judge_unrecognized_spend(Some(&claim), 100),
+            UnrecognizedSpend::MarkAndWait(100)
+        );
+        claim.unrecognized_spend_at = Some(100);
+        assert_eq!(
+            judge_unrecognized_spend(Some(&claim), 100),
+            UnrecognizedSpend::Wait
+        );
+        assert_eq!(
+            judge_unrecognized_spend(Some(&claim), 101),
+            UnrecognizedSpend::LostToRefund
+        );
+        // Replacing the claim does not restart the clock.
+        let replaced = replacement_claim(&claim, claim.tx.clone(), 4.0, 100);
+        assert_eq!(replaced.unrecognized_spend_at, Some(100));
     }
 
     /// A claim whose save fails must not stay in memory: the next recovery

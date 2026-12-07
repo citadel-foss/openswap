@@ -672,6 +672,13 @@ pub struct LnClaimBroadcast {
     /// the same one on every pass. Cleared once a replacement is accepted.
     #[serde(default)]
     pub attempted: Option<(f64, u64)>,
+    /// The tip at which the HTLC was first seen spent by a transaction none
+    /// of this record's claims match. Bitcoin Core's UTXO set can show the
+    /// spend before its transaction index shows our claim, so that alone does
+    /// not prove the maker's refund won: recovery calls it lost only at a
+    /// later block, after the index has had time to catch up.
+    #[serde(default)]
+    pub unrecognized_spend_at: Option<u64>,
 }
 
 impl LnClaimBroadcast {
@@ -2267,6 +2274,7 @@ mod tests {
             broadcast_height: 100,
             replaced: Vec::new(),
             attempted: None,
+            unrecognized_spend_at: None,
         };
         // A preimage-only script, which needs no authorization name.
         let legacy = LnPendingSwap {
