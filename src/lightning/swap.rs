@@ -59,10 +59,35 @@ use super::{
     types::{InvoiceParams, LnEvent, PaymentId, Preimage},
 };
 
-/// Virtual size (vB) assumed for HTLC spend transactions when computing the
-/// fee. An upper bound on the real spends, so a fee priced from it never pays
-/// less than the feerate it names.
+/// Virtual size (vB) HTLC spends are priced at, at least. A spend is priced
+/// at the larger of this and an upper bound on its own size, worked out from
+/// its destination and witness (with a worst-case 73-byte signature),
+/// so a fee priced this way never pays less than the feerate it names, for
+/// any destination.
+///
+/// This covers every spend to a P2WPKH destination, and the refund and
+/// preimage-only claim to any standard destination (P2WPKH, P2WSH, P2TR),
+/// so those pay exactly `feerate * SPEND_TX_VSIZE`. Only a longer spend pays
+/// more: the authorized claim to a 34-byte destination, or any spend to a
+/// longer, non-standard one.
 pub const SPEND_TX_VSIZE: u64 = 150;
+
+/// Bytes a signature in a spend's witness may take: a DER ECDSA signature
+/// of up to 72 bytes plus its sighash byte.
+const MAX_SIG_WITNESS_LEN: usize = 73;
+
+/// The vsize a spend is priced at: [`SPEND_TX_VSIZE`], or the skeleton
+/// `unsigned`'s size once a witness of `witness` item lengths is added, if
+/// that is larger.
+fn priced_vsize(unsigned: &Transaction, witness: &[usize]) -> u64 {
+    let varint = |n: usize| bitcoin::consensus::encode::VarInt(n as u64).size();
+    // The segwit marker and flag, the item count, then each item with its
+    // length prefix. Witness bytes weigh one each.
+    let witness_weight =
+        2 + varint(witness.len()) + witness.iter().map(|len| varint(*len) + len).sum::<usize>();
+    let weight = unsigned.base_size() * 4 + witness_weight;
+    SPEND_TX_VSIZE.max(weight.div_ceil(4) as u64)
+}
 
 /// Feerate (sat/vB) HTLC spends are built at unless the caller names one.
 /// The swap-out maker's refund and the taker's swap-out claim are priced
@@ -334,8 +359,15 @@ impl SwapHtlc {
         destination: ScriptBuf,
         fee_rate: f64,
     ) -> Result<Transaction, SwapError> {
-        let mut tx =
-            self.build_spend_at(outpoint, input_value, Sequence::ZERO, destination, fee_rate)?;
+        let witness = [MAX_SIG_WITNESS_LEN, 32, self.redeemscript.len()];
+        let mut tx = self.build_spend_at(
+            outpoint,
+            input_value,
+            Sequence::ZERO,
+            destination,
+            fee_rate,
+            &witness,
+        )?;
         let sig = self.sign_input(&tx, input_value, hashlock_privkey)?;
         let witness = &mut tx.input[0].witness;
         witness.push(sig.to_vec());
@@ -388,8 +420,15 @@ impl SwapHtlc {
         destination: ScriptBuf,
         fee_rate: f64,
     ) -> Result<Transaction, SwapError> {
-        let mut tx =
-            self.build_spend_at(outpoint, input_value, Sequence::ZERO, destination, fee_rate)?;
+        let witness = [MAX_SIG_WITNESS_LEN, 32, 32, self.redeemscript.len()];
+        let mut tx = self.build_spend_at(
+            outpoint,
+            input_value,
+            Sequence::ZERO,
+            destination,
+            fee_rate,
+            &witness,
+        )?;
         let sig = self.sign_input(&tx, input_value, hashlock_privkey)?;
         let witness = &mut tx.input[0].witness;
         witness.push(sig.to_vec());
@@ -422,7 +461,7 @@ impl SwapHtlc {
     }
 
     /// [`Self::create_timelock_spend`] paying `feerate` sat/vB of
-    /// [`SPEND_TX_VSIZE`] instead of [`SPEND_FEE_RATE`].
+    /// [`SPEND_TX_VSIZE`] (or more, see there) instead of [`SPEND_FEE_RATE`].
     ///
     /// The CSV sequence is below `0xfffffffe`, so every timelock spend
     /// signals BIP125 replaceability, and a rebuild at a higher feerate can
@@ -436,12 +475,14 @@ impl SwapHtlc {
         destination: ScriptBuf,
         feerate: f64,
     ) -> Result<Transaction, SwapError> {
+        let witness = [MAX_SIG_WITNESS_LEN, 0, self.redeemscript.len()];
         let mut tx = self.build_spend_at(
             outpoint,
             input_value,
             Sequence::from_height(self.locktime),
             destination,
             feerate,
+            &witness,
         )?;
         let sig = self.sign_input(&tx, input_value, timelock_privkey)?;
         let witness = &mut tx.input[0].witness;
@@ -477,8 +518,10 @@ impl SwapHtlc {
     }
 
     /// Builds the unsigned single-input single-output spend skeleton, paying
-    /// `feerate` sat/vB of [`SPEND_TX_VSIZE`] (callers without a reason to
-    /// price it otherwise pass [`SPEND_FEE_RATE`]).
+    /// `feerate` sat/vB of [`SPEND_TX_VSIZE`], or of the spend's own size
+    /// once signed with a witness of `witness` item lengths if that is larger
+    /// (callers without a reason to price it otherwise pass
+    /// [`SPEND_FEE_RATE`]).
     fn build_spend_at(
         &self,
         outpoint: OutPoint,
@@ -486,15 +529,9 @@ impl SwapHtlc {
         sequence: Sequence,
         destination: ScriptBuf,
         feerate: f64,
+        witness: &[usize],
     ) -> Result<Transaction, SwapError> {
-        let fee = Amount::from_sat(
-            fee_at_rate_sats(SPEND_TX_VSIZE, feerate)
-                .ok_or_else(|| SwapError::Validation(format!("unusable feerate {feerate}")))?,
-        );
-        let output_value = input_value.checked_sub(fee).ok_or_else(|| {
-            SwapError::Validation(format!("fee {fee} exceeds input value {input_value}"))
-        })?;
-        Ok(Transaction {
+        let mut tx = Transaction {
             version: Version::TWO,
             lock_time: LockTime::ZERO,
             input: vec![TxIn {
@@ -504,10 +541,18 @@ impl SwapHtlc {
                 witness: Witness::default(),
             }],
             output: vec![TxOut {
-                value: output_value,
+                value: Amount::ZERO,
                 script_pubkey: destination,
             }],
-        })
+        };
+        let fee = Amount::from_sat(
+            fee_at_rate_sats(priced_vsize(&tx, witness), feerate)
+                .ok_or_else(|| SwapError::Validation(format!("unusable feerate {feerate}")))?,
+        );
+        tx.output[0].value = input_value.checked_sub(fee).ok_or_else(|| {
+            SwapError::Validation(format!("fee {fee} exceeds input value {input_value}"))
+        })?;
+        Ok(tx)
     }
 
     /// Produces the P2WSH ECDSA signature for input 0 of `tx`.
@@ -1147,5 +1192,71 @@ mod tests {
             ScriptBuf::new(),
         );
         assert!(matches!(result, Err(SwapError::Validation(_))));
+    }
+
+    /// The public builders take any destination. A long one must raise the
+    /// fee with the spend's size, or the spend pays less than the feerate it
+    /// names; one that fits keeps the flat [`SPEND_TX_VSIZE`] fee. The
+    /// authorized claim, the largest witness, already outgrows 150 vB at a
+    /// 34-byte destination (161 vB), so only P2WPKH keeps it flat there.
+    #[test]
+    fn spend_fee_covers_the_destination_it_pays() {
+        let (htlc, preimage, auth_secret, _) = test_swapout_htlc();
+        // The preimage-only claim spends the older script, which has no
+        // authorization branch.
+        let (legacy, ..) = test_htlc();
+        let (_, privkey) = generate_keypair();
+        let value = Amount::from_sat(1_000_000);
+        let rate = 2.0;
+        // P2WPKH, P2WSH/P2TR, then longer than any standard output, the last
+        // past the one-byte length prefix.
+        for len in [22, 34, 35, 100, 300] {
+            let destination = ScriptBuf::from_bytes(vec![0x51; len]);
+            let spends = vec![
+                htlc.create_authorized_hashlock_spend_at(
+                    OutPoint::default(),
+                    value,
+                    &privkey,
+                    &preimage,
+                    &auth_secret,
+                    destination.clone(),
+                    rate,
+                ),
+                legacy.create_hashlock_spend_at(
+                    OutPoint::default(),
+                    value,
+                    &privkey,
+                    &preimage,
+                    destination.clone(),
+                    rate,
+                ),
+                htlc.create_timelock_spend_at(
+                    OutPoint::default(),
+                    value,
+                    &privkey,
+                    destination.clone(),
+                    rate,
+                ),
+            ];
+            for (kind, tx) in spends.into_iter().enumerate() {
+                let tx = tx.unwrap();
+                let fee = (value - tx.output[0].value).to_sat();
+                let needed = fee_at_rate_sats(tx.vsize() as u64, rate).unwrap();
+                assert!(
+                    fee >= needed,
+                    "{len}-byte destination, spend {kind}: fee {fee} under {needed} for {} vB",
+                    tx.vsize()
+                );
+                // Unchanged where 150 vB was already enough: every spend to
+                // P2WPKH, and the refund and preimage-only claim to P2TR.
+                if len == 22 || (len == 34 && kind > 0) {
+                    assert_eq!(
+                        fee,
+                        fee_at_rate_sats(SPEND_TX_VSIZE, rate).unwrap(),
+                        "{len}-byte destination, spend {kind}"
+                    );
+                }
+            }
+        }
     }
 }
