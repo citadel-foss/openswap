@@ -145,6 +145,21 @@ pub(crate) fn run_reboot_recovery(world: &mut World, params: SwapParams, restart
     if restart == Restart::Serving {
         world.wait_for_makers_setup(120);
         let restarted = world.makers()[0].inner();
+        // The control for the recovery-only cases, which check these lines are
+        // absent after `restart_mark`: a maker that set up does log them there.
+        let port = restarted.config.network_port;
+        for line in [
+            format!("[{}] Spawning nostr background task", port),
+            format!("[{}] Fidelity bond renewal loop started", port),
+        ] {
+            wait_until!(
+                Duration::from_secs(120),
+                every Duration::from_secs(1),
+                "the restarted maker to log its bond announce and renewal",
+                std::fs::read_to_string(world.taker_log_path()).unwrap()[restart_mark..]
+                    .contains(&line)
+            );
+        }
         wait_logged!(
             world,
             "Incomplete swaps detected on startup",
@@ -241,7 +256,7 @@ pub(crate) fn run_reboot_recovery(world: &mut World, params: SwapParams, restart
                 Ok(()) => panic!("a maker whose setup failed must report it once recovery is done"),
             }
             let log = std::fs::read_to_string(world.taker_log_path()).unwrap();
-            let since_restart = log.get(restart_mark..).unwrap_or_default();
+            let since_restart = &log[restart_mark..];
             let announcing = format!("[{}] Spawning nostr background task", port);
             assert!(
                 !since_restart.contains(&announcing),
