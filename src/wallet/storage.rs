@@ -664,6 +664,13 @@ pub struct LnClaimBroadcast {
     /// that does is our claim confirming, not the maker's refund.
     #[serde(default)]
     pub replaced: Vec<bitcoin::Txid>,
+    /// The last replacement tried and not accepted: its feerate, and the tip
+    /// it was tried at. Kept apart from `fee_rate`, which is what the claim
+    /// on record (`tx`, still the one rebroadcast) pays, so a refused
+    /// replacement is followed by a higher one on a later block, instead of
+    /// the same one on every pass. Cleared once a replacement is accepted.
+    #[serde(default)]
+    pub attempted: Option<(f64, u64)>,
 }
 
 impl LnClaimBroadcast {
@@ -682,6 +689,7 @@ impl std::fmt::Debug for LnClaimBroadcast {
             .field("fee_rate", &self.fee_rate)
             .field("broadcast_height", &self.broadcast_height)
             .field("replaced", &self.replaced)
+            .field("attempted", &self.attempted)
             .finish()
     }
 }
@@ -2257,6 +2265,7 @@ mod tests {
             fee_rate: 2.0,
             broadcast_height: 100,
             replaced: Vec::new(),
+            attempted: None,
         };
         // A preimage-only script, which needs no authorization name.
         let legacy = LnPendingSwap {

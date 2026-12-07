@@ -396,6 +396,30 @@ fn next_claim_fee_rate(current: f64) -> Option<f64> {
     (next > current).then_some(next)
 }
 
+/// The feerate a lingering `claim` is replaced at on a pass at `tip`, or
+/// `None` when it already pays the most a claim may.
+///
+/// Each step goes up from the higher of what the claim pays and the last
+/// replacement tried and refused, so a node that refuses one rate (its
+/// floor rose, say) is offered the next on a later block, up to
+/// [`MAX_CLAIM_FEE_RATE`]; without that, every pass would start again from
+/// the claim's own rate and offer the same refused replacement forever.
+/// Within the block a refusal happened in, that rate is tried again, as a
+/// refusal can be passing.
+fn replacement_fee_rate(claim: &LnClaimBroadcast, tip: u64) -> Option<f64> {
+    match claim.attempted {
+        Some((rate, at)) if rate > claim.fee_rate => {
+            if tip > at {
+                // At the cap, the cap is offered again.
+                next_claim_fee_rate(rate).or(Some(rate))
+            } else {
+                Some(rate)
+            }
+        }
+        _ => next_claim_fee_rate(claim.fee_rate),
+    }
+}
+
 /// The refund-proximity rule for a first swap-out claim: send it only while
 /// the maker's refund branch opens more than [`CLAIM_REFUND_HEADROOM`] blocks
 /// after the tip (`CLAIM_CONF_BUDGET` for the claim to confirm, plus
@@ -1062,6 +1086,26 @@ impl Taker {
         update_pending_swap(&mut wallet, swap_id, |record| record.claim = Some(claim))
     }
 
+    /// Records that a replacement of the claim `current` at `rate` was not
+    /// accepted at `tip`; see [`LnClaimBroadcast::attempted`]. Does nothing
+    /// if the claim on record is no longer `current`.
+    fn note_claim_attempt(
+        &self,
+        swap_id: &str,
+        current: Txid,
+        rate: f64,
+        tip: u64,
+    ) -> Result<(), TakerError> {
+        let mut wallet = self.write_wallet()?;
+        update_pending_swap(&mut wallet, swap_id, |record| {
+            if let Some(claim) = &mut record.claim {
+                if claim.tx.compute_txid() == current {
+                    claim.attempted = Some((rate, tip));
+                }
+            }
+        })
+    }
+
     /// A backend connection of its own for Lightning recovery's chain reads
     /// and broadcasts, so no wallet guard is held across a network call: a
     /// slow backend would otherwise block every wallet writer behind it.
@@ -1203,6 +1247,7 @@ impl Taker {
                 fee_rate: SPEND_FEE_RATE,
                 broadcast_height: tip,
                 replaced: Vec::new(),
+                attempted: None,
             },
         )?;
         Ok(SpendStep::Sent(self.submit_ln_spend(chain, &tx)))
@@ -1234,7 +1279,7 @@ impl Taker {
             && chain.tx_block_height(&current)?.is_none();
         let destination = claim.tx.output.first().map(|out| out.script_pubkey.clone());
         if let (true, Some(rate), Some(destination)) =
-            (lingering, next_claim_fee_rate(claim.fee_rate), destination)
+            (lingering, replacement_fee_rate(claim, tip), destination)
         {
             let value = funding.1;
             match build_swap_out_claim(htlc, record, preimage, funding, destination, rate) {
@@ -1259,14 +1304,23 @@ impl Taker {
                                 fee_rate: rate,
                                 broadcast_height: tip,
                                 replaced: claim.replaced.iter().copied().chain([current]).collect(),
+                                attempted: None,
                             },
                         )?;
                         return Ok(txid);
                     }
-                    Err(e) => log::warn!(
-                        "{swap_id}: replacement claim at {rate} sat/vB not accepted: {e:?}; \
-                         rebroadcasting {current}"
-                    ),
+                    Err(e) => {
+                        log::warn!(
+                            "{swap_id}: replacement claim at {rate} sat/vB not accepted: {e:?}; \
+                             rebroadcasting {current}"
+                        );
+                        // Remembered, so a later block tries above it rather
+                        // than this rate again. A failed save only costs
+                        // that: the claim itself is unchanged.
+                        if let Err(e) = self.note_claim_attempt(swap_id, current, rate, tip) {
+                            log::warn!("{swap_id}: could not record the refused rate: {e:?}");
+                        }
+                    }
                 },
                 Err(e) => log::warn!("{swap_id}: could not build a replacement claim: {e:?}"),
             }
@@ -2361,6 +2415,7 @@ mod tests {
             fee_rate,
             broadcast_height,
             replaced: Vec::new(),
+            attempted: None,
         }
     }
 
@@ -2594,6 +2649,56 @@ mod tests {
         assert_eq!(next_claim_fee_rate(SPEND_FEE_RATE), Some(4.0));
         assert_eq!(next_claim_fee_rate(300.0), Some(MAX_CLAIM_FEE_RATE));
         assert_eq!(next_claim_fee_rate(MAX_CLAIM_FEE_RATE), None);
+    }
+
+    /// A refused replacement must not be offered again on every later pass:
+    /// the next block tries the step above it. A node that refuses 2 and 4
+    /// sat/vB but takes 8 gets 8, though the claim on record still pays 2.
+    #[test]
+    fn a_refused_claim_replacement_is_followed_by_a_higher_one() {
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        assert_eq!(replacement_fee_rate(&claim, 103), Some(4.0));
+        // 4 sat/vB refused at 103: tried again within that block, then 8.
+        claim.attempted = Some((4.0, 103));
+        assert_eq!(replacement_fee_rate(&claim, 103), Some(4.0));
+        assert_eq!(replacement_fee_rate(&claim, 104), Some(8.0));
+        // Still within the cap, and the cap is offered again once reached.
+        claim.attempted = Some((300.0, 104));
+        assert_eq!(replacement_fee_rate(&claim, 105), Some(MAX_CLAIM_FEE_RATE));
+        claim.attempted = Some((MAX_CLAIM_FEE_RATE, 105));
+        assert_eq!(replacement_fee_rate(&claim, 106), Some(MAX_CLAIM_FEE_RATE));
+        // An attempt at or below what the claim pays says nothing new.
+        claim.fee_rate = 16.0;
+        claim.attempted = Some((8.0, 103));
+        assert_eq!(replacement_fee_rate(&claim, 104), Some(32.0));
+    }
+
+    /// Claim records written before the replaced claims and the refused
+    /// rate were kept still load, with neither.
+    #[test]
+    fn claim_records_from_before_the_attempt_field_load() {
+        #[derive(serde::Serialize)]
+        struct OldClaim {
+            tx: bitcoin::Transaction,
+            fee_rate: f64,
+            broadcast_height: u64,
+        }
+        let claim = sample_claim(4.0, 100);
+        let old = serde_cbor::to_vec(&OldClaim {
+            tx: claim.tx.clone(),
+            fee_rate: 4.0,
+            broadcast_height: 100,
+        })
+        .unwrap();
+        let read: LnClaimBroadcast = serde_cbor::from_slice(&old).unwrap();
+        assert_eq!(read, claim);
+        let round = serde_cbor::to_vec(&LnClaimBroadcast {
+            attempted: Some((8.0, 101)),
+            ..claim.clone()
+        })
+        .unwrap();
+        let read: LnClaimBroadcast = serde_cbor::from_slice(&round).unwrap();
+        assert_eq!(read.attempted, Some((8.0, 101)));
     }
 
     /// `amount + fee` and the millisatoshi conversion both take an amount
