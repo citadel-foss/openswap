@@ -1480,8 +1480,8 @@ fn handle_swap_out_paid<M: Maker>(
 const SNAPSHOT_ATTEMPTS: usize = 3;
 
 /// The chain a swap-out authorization was judged on: the funding, the
-/// height it confirmed at and the tip, as [`swap_out_chain_snapshot`] read
-/// them. `authorize_ln_swap_out` checks it is still the chain before it
+/// height it confirmed at and the tip, as the authorization handler's chain
+/// snapshot read them. `authorize_ln_swap_out` checks it is still the chain before it
 /// records the authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SwapOutChainView {
