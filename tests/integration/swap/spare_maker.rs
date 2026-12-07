@@ -116,6 +116,32 @@ fn complete_with_spare(
     });
 }
 
+/// The first maker acks with a tweakable point that is not its offer's. The
+/// taker refuses the Ack itself, before any funding, and completes with the
+/// spare, so the balances match a first maker that drops. The other spare
+/// tests are the control: their Acks name the offer's key and are accepted.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [AckWithForeignPoint, Normal, Normal],
+    takers = [Normal],
+)]
+fn legacy_first_maker_acks_with_a_foreign_key(world: &mut World) {
+    complete_with_spare(
+        world,
+        ProtocolVersion::Legacy,
+        "Failed to prepare openswap",
+        &SpareMakerExpect {
+            taker_spendable: 14995952,
+            maker_spendable: [14999757, 15000378, 15000415],
+        },
+    );
+    let log = std::fs::read_to_string(world.taker_log_path()).unwrap();
+    assert!(
+        log.contains("Maker 0 acked with tweakable point"),
+        "the Ack's foreign key was not refused at the Ack"
+    );
+}
+
 /// The middle maker drops before sending the sender's sigs; the taker
 /// substitutes the spare, completes, and blames nobody for the drop.
 #[world_test(
