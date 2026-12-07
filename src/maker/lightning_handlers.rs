@@ -2437,10 +2437,12 @@ fn send_swap_out_refund(
                 "Swap-out {swap_id} refund broadcast: {txid} at {feerate} sat/vB (held until \
                  confirmed)"
             );
-            // Its block clock starts once it is in the mempool: a refund
-            // recorded but never sent has missed no block.
+            // Its block clock starts once it is tried: a refund recorded but
+            // never tried has missed no block. The clock runs from the tip
+            // read before the send, not one read after it, so a block mined
+            // during the send that leaves the refund out counts as missed.
             bump.sent = true;
-            bump.height = maker.get_current_height().unwrap_or(tip).max(tip);
+            bump.height = tip;
             if bump.replaced.is_empty() {
                 swap.touch();
             }
@@ -3261,27 +3263,51 @@ mod tests {
         );
     }
 
-    /// A first refund the node refuses (its fee below the mempool floor,
-    /// say) is replaced at a higher feerate once a block has passed, rather
-    /// than rebuilt at the same feerate and refused again every block. A
-    /// refund recorded but never tried is still sent as it is first.
-    #[test]
-    fn a_refused_first_refund_is_bumped_after_the_next_block() {
+    /// What a [`refund_rpc_maker`] node does, shared with its mock RPC.
+    struct RefundRpc {
+        /// Whether `sendrawtransaction` accepts.
+        accept: bool,
+        /// The tip `getblockcount` answers.
+        tip: Arc<std::sync::atomic::AtomicU64>,
+        /// How many `sendrawtransaction` calls arrived.
+        sends: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// A maker on a mock Core RPC that refuses (or, with `accept`, takes)
+    /// every broadcast, has no fee estimate and answers `tip` for the tip,
+    /// holding a funded swap-out with a payout script. Returns the swap id.
+    fn refund_rpc_maker(
+        accept: bool,
+        tip: u64,
+    ) -> (
+        bitcoind::tempfile::TempDir,
+        Arc<MakerServer>,
+        RefundRpc,
+        String,
+    ) {
         use crate::{wallet::CoreRpcConfig, watch_tower::watcher::tests::mock_core_rpc};
         use serde_json::json;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let mut maker = compat_test_maker(dir.path(), vec![]);
-        let sends = Arc::new(AtomicUsize::new(0));
+        let rpc = RefundRpc {
+            accept,
+            tip: Arc::new(AtomicU64::new(tip)),
+            sends: Arc::new(AtomicUsize::new(0)),
+        };
         let (url, _) = mock_core_rpc({
-            let sends = sends.clone();
+            let (sends, tip) = (rpc.sends.clone(), rpc.tip.clone());
             move |method, _| match method {
                 "sendrawtransaction" => {
                     sends.fetch_add(1, Ordering::SeqCst);
-                    Err(json!({"code": -26, "message": "mempool min fee not met"}))
+                    if accept {
+                        Ok(json!("00".repeat(32)))
+                    } else {
+                        Err(json!({"code": -26, "message": "mempool min fee not met"}))
+                    }
                 }
-                "getblockcount" => Ok(json!(100)),
+                "getblockcount" => Ok(json!(tip.load(Ordering::SeqCst))),
                 "getrawtransaction" => Err(json!({"code": -5, "message": "not indexed"})),
                 "estimatesmartfee" => Ok(json!({"errors": ["Insufficient data"], "blocks": 0})),
                 other => Err(json!({ "code": -32601, "message": format!("unexpected {}", other) })),
@@ -3303,9 +3329,48 @@ mod tests {
         swap.payout_script = Some(ScriptBuf::new_p2wpkh(
             &bitcoin::WPubkeyHash::from_byte_array([1; 20]),
         ));
-        let (outpoint, value) = swap.funding.unwrap();
         let id = swap.payment_hash.to_string();
         maker.store_ln_swap(&id, swap).unwrap();
+        (dir, maker, rpc, id)
+    }
+
+    /// A sent refund's block clock runs from the tip read before the send.
+    /// A block mined while the send was under way that left the refund out
+    /// is a block it missed: reading the tip after the send would hide it,
+    /// and cost the refund a block before its replacement.
+    #[test]
+    fn a_sent_refund_counts_from_the_tip_before_the_send() {
+        use std::sync::atomic::Ordering;
+        let (_dir, maker, rpc, id) = refund_rpc_maker(true, 100);
+        let swap = maker.get_ln_swap(&id).unwrap().unwrap();
+        let (outpoint, value) = swap.funding.unwrap();
+        assert!(rpc.accept);
+        // The block arrives during the send: the node already reports it.
+        rpc.tip.store(101, Ordering::SeqCst);
+        send_swap_out_refund(&maker, &id, swap, outpoint, value, 100).unwrap();
+        let bump = maker
+            .get_ln_swap(&id)
+            .unwrap()
+            .unwrap()
+            .refund_bump
+            .unwrap();
+        assert_eq!(rpc.sends.load(Ordering::SeqCst), 1);
+        assert!(bump.sent);
+        assert_eq!(bump.height, 100, "the clock started after the send");
+        assert!(bump.missed_a_block(101), "the block mined during the send");
+        maker.watch_service.shutdown();
+    }
+
+    /// A first refund the node refuses (its fee below the mempool floor,
+    /// say) is replaced at a higher feerate once a block has passed, rather
+    /// than rebuilt at the same feerate and refused again every block. A
+    /// refund recorded but never tried is still sent as it is first.
+    #[test]
+    fn a_refused_first_refund_is_bumped_after_the_next_block() {
+        use std::sync::atomic::Ordering;
+        let (_dir, maker, rpc, id) = refund_rpc_maker(false, 100);
+        let sends = rpc.sends.clone();
+        let (outpoint, value) = maker.get_ln_swap(&id).unwrap().unwrap().funding.unwrap();
         let stored = |maker: &Arc<MakerServer>| maker.get_ln_swap(&id).unwrap().unwrap();
 
         // Tip 100: the first refund is recorded, tried and refused.
