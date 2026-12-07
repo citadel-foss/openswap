@@ -211,10 +211,14 @@ openswap security::tests::sealed_secret_needs_the_password_on_every_open
 openswap security::tests::v2_container_is_refused_by_old_readers
 openswap security::tests::v2_container_refuses_unknown_versions_and_edited_headers
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
+openswap taker::api::tests::a_bip324_hello_from_an_unproven_peer_records_nothing
+openswap taker::api::tests::a_hello_refused_for_a_missing_feature_still_records_bip324
 openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_given_timeout
 openswap taker::api::tests::a_maker_known_for_bip324_is_never_reached_in_plaintext
 openswap taker::api::tests::a_maker_met_over_bip324_is_never_downgraded_by_a_stripped_hello
+openswap taker::api::tests::a_maker_recorded_during_a_probe_gets_no_plaintext_retry
 openswap taker::api::tests::a_plaintext_hello_that_lists_bip324_is_refused
+openswap taker::api::tests::a_plaintext_retry_shares_the_hello_budget
 openswap taker::api::tests::a_probe_reaches_a_maker_from_before_bip324_in_plaintext
 openswap taker::api::tests::a_probe_stays_on_bip324_with_a_maker_that_serves_it
 openswap taker::api::tests::clearnet_connect_enforces_the_supplied_timeout
@@ -267,6 +271,7 @@ openswap taker::lightning_swap::tests::oversized_amounts_are_rejected_not_wrappe
 openswap taker::offers::tests::a_ban_is_never_pruned_or_polled
 openswap taker::offers::tests::a_ban_is_terminal_and_persists
 openswap taker::offers::tests::a_ban_is_visible_by_address_wherever_it_sits
+openswap taker::offers::tests::a_bip324_record_that_failed_to_save_is_saved_by_the_next_hello
 openswap taker::offers::tests::a_corrupt_offerbook_stops_the_taker_and_is_never_overwritten
 openswap taker::offers::tests::a_disputed_maker_is_tied_to_the_bond_it_proves
 openswap taker::offers::tests::a_forged_bond_claim_cannot_remove_an_authenticated_maker
@@ -296,6 +301,7 @@ openswap taker::offers::tests::manual_offer_does_not_gain_a_registry_outpoint
 openswap taker::offers::tests::manual_poll_preserves_suppression_evidence
 openswap taker::offers::tests::mark_failure_keeps_one_unbroken_run
 openswap taker::offers::tests::mark_success_clears_an_unavailable_state
+openswap taker::offers::tests::offer_sync_records_bip324_before_the_offer_arrives
 openswap taker::offers::tests::offerbook_load_removes_invalid_persisted_addresses
 openswap taker::offers::tests::offered_fidelity_outpoint_must_match_discovery
 openswap taker::offers::tests::only_a_manual_delete_lifts_a_ban

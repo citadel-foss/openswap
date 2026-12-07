@@ -577,6 +577,7 @@ impl HeartbeatPeer {
                 .greet(
                     dial,
                     &self.target.address,
+                    self.target.identity.as_ref(),
                     &self.target.needed,
                     dial_timeout,
                     dial_timeout,
@@ -1070,8 +1071,8 @@ mod tests {
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
                     let mut peer = PlaintextStream::new(socket).unwrap();
-                    if peer.read_frame(None).is_ok() {
-                        let _ = peer.send_frame(&hello);
+                    if peer.read_frame(None).is_ok() && peer.send_frame(&hello).is_ok() {
+                        let _ = peer.read_frame(None);
                     }
                 }
             });
