@@ -431,6 +431,36 @@ fn claim_window_open(confirmed_at: u64, locktime: u16, tip: u64) -> bool {
     confirmed_at.saturating_add(locktime as u64) > tip.saturating_add(CLAIM_REFUND_HEADROOM)
 }
 
+/// The refund-proximity rule of [`claim_window_open`] for a first claim of
+/// a swap-out with refund `locktime` funded at `funding`, read at the
+/// decision point: the funding's confirmation height first, then the tip.
+///
+/// Read the other way round, a block mined during the height lookup would
+/// leave the check on a tip lower than the current one, and admit a claim
+/// with less headroom than the rule allows. Returns the tip it decided at,
+/// and why the claim must wait, if it must.
+fn refund_headroom_check(
+    chain: &AnyBlockchain,
+    locktime: u16,
+    funding: &OutPoint,
+) -> Result<(u64, Option<String>), TakerError> {
+    let confirmed_at = chain.tx_block_height(&funding.txid)?;
+    let tip = chain.get_block_count()?;
+    let reason = match confirmed_at {
+        Some(at) if claim_window_open(at, locktime, tip) => return Ok((tip, None)),
+        Some(at) => format!(
+            "the maker's refund opens at block {} (funding confirmed at {at} + locktime \
+             {locktime}), not more than {CLAIM_REFUND_HEADROOM} blocks after the tip {tip}, so \
+             a claim could lose the race and reveal the preimage for nothing",
+            at.saturating_add(locktime as u64),
+        ),
+        None => "the funding is not confirmed on the active chain, so when the maker's \
+                 refund opens is unknown"
+            .to_string(),
+    };
+    Ok((tip, Some(reason)))
+}
+
 /// Why the maker can no longer gain from learning the preimage, judged by
 /// the outcome of our payment to `payment_hash`: `"settled"` or `"failed"`,
 /// or `None` while the payment may still settle. See [`claim_window_open`].
@@ -1010,27 +1040,17 @@ impl Taker {
     }
 
     /// Why a first claim of this swap-out must wait, or `None` to send it
-    /// now, under the rule [`claim_window_open`] describes.
+    /// now, under the rule [`claim_window_open`] describes, with the tip the
+    /// decision was made at.
     fn claim_withheld_reason(
         &self,
         chain: &AnyBlockchain,
         record: &LnPendingSwap,
         funding: &OutPoint,
-        tip: u64,
-    ) -> Result<Option<String>, TakerError> {
-        let confirmed_at = chain.tx_block_height(&funding.txid)?;
-        let reason = match confirmed_at {
-            Some(at) if claim_window_open(at, record.locktime, tip) => return Ok(None),
-            Some(at) => format!(
-                "the maker's refund opens at block {} (funding confirmed at {at} + locktime \
-                 {}), not more than {CLAIM_REFUND_HEADROOM} blocks after the tip {tip}, so a \
-                 claim could lose the race and reveal the preimage for nothing",
-                at.saturating_add(record.locktime as u64),
-                record.locktime
-            ),
-            None => "the funding is not confirmed on the active chain, so when the maker's \
-                     refund opens is unknown"
-                .to_string(),
+    ) -> Result<(u64, Option<String>), TakerError> {
+        let (tip, reason) = refund_headroom_check(chain, record.locktime, funding)?;
+        let Some(reason) = reason else {
+            return Ok((tip, None));
         };
         #[cfg(feature = "lightning")]
         if let (Some(ln), Some(preimage)) = (&self.lightning, record.preimage) {
@@ -1042,13 +1062,13 @@ impl Taker {
                             "claiming although {reason}: our payment {status}, so the \
                              preimage gains the maker nothing"
                         );
-                        return Ok(None);
+                        return Ok((tip, None));
                     }
                 }
                 Err(e) => log::warn!("could not read our payment's outcome: {e:?}"),
             }
         }
-        Ok(Some(reason))
+        Ok((tip, Some(reason)))
     }
 
     /// The swap-out half of a recovery pass: the first claim, or keeping an
@@ -1066,8 +1086,8 @@ impl Taker {
                 .preimage
                 .ok_or_else(|| general("swap-out record without preimage"))?,
         );
-        let tip = chain.get_block_count()?;
         if let Some(claim) = &record.claim {
+            let tip = chain.get_block_count()?;
             return Ok(SpendStep::Sent(self.keep_claim_alive(
                 chain, swap_id, record, claim, &preimage, funding, htlc, tip,
             )));
@@ -1085,7 +1105,8 @@ impl Taker {
         {
             return Ok(SpendStep::AwaitingAuthorization);
         }
-        if let Some(reason) = self.claim_withheld_reason(chain, record, &funding.0, tip)? {
+        let (tip, withheld) = self.claim_withheld_reason(chain, record, &funding.0)?;
+        if let Some(reason) = withheld {
             log::warn!("{swap_id}: claim withheld: {reason}");
             return Ok(SpendStep::Withheld(reason));
         }
@@ -2196,6 +2217,98 @@ mod tests {
             fee_rate,
             broadcast_height,
         }
+    }
+
+    /// A Core backend over a mock RPC served by `answer`.
+    fn mock_chain(
+        answer: impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, serde_json::Value>
+            + Send
+            + Sync
+            + 'static,
+    ) -> AnyBlockchain {
+        let (url, _) = crate::watch_tower::watcher::tests::mock_core_rpc(answer);
+        AnyBlockchain::CoreRPC(
+            crate::wallet::CoreRPC::new(&crate::wallet::CoreRpcConfig {
+                url,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    }
+
+    /// Core's answers for a transaction mined at `height` in block `block`.
+    fn mined_at(method: &str, height: u64, block: [u8; 32]) -> Option<serde_json::Value> {
+        use bitcoin::consensus::encode::serialize_hex;
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: Vec::new(),
+        };
+        let block = bitcoin::BlockHash::from_byte_array(block);
+        match method {
+            "getrawtransaction" => Some(serde_json::json!({
+                "hex": serialize_hex(&tx),
+                "txid": tx.compute_txid(),
+                "hash": tx.compute_wtxid(),
+                "size": tx.total_size(),
+                "vsize": tx.vsize(),
+                "version": 2,
+                "locktime": 0,
+                "vin": [{ "txid": tx.input[0].previous_output.txid, "vout": 0, "sequence": tx.input[0].sequence.0 }],
+                "vout": [],
+                "blockhash": block,
+                "confirmations": 1,
+            })),
+            "getblockheader" => Some(serde_json::json!({
+                "hash": block,
+                "confirmations": 1,
+                "height": height,
+                "version": 0x2000_0000,
+                "merkleroot": tx.compute_txid(),
+                "time": 0,
+                "mediantime": 0,
+                "nonce": 0,
+                "bits": "207fffff",
+                "difficulty": 1.0,
+                "chainwork": "00",
+                "nTx": 1,
+            })),
+            _ => None,
+        }
+    }
+
+    /// The first-claim check must use the tip current when it decides, read
+    /// after the funding's height. Here a block arrives during the height
+    /// lookup: with funding at 100 and locktime 30 the refund opens at 130,
+    /// which a stale tip of 111 would admit and the current 112 must not.
+    #[test]
+    fn first_claim_check_reads_the_tip_after_the_funding_height() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            Arc,
+        };
+        let looked_up = Arc::new(AtomicBool::new(false));
+        let chain = mock_chain({
+            let looked_up = looked_up.clone();
+            move |method, _| match method {
+                "getblockcount" if looked_up.load(SeqCst) => Ok(serde_json::json!(112)),
+                "getblockcount" => Ok(serde_json::json!(111)),
+                other => {
+                    looked_up.store(true, SeqCst);
+                    mined_at(other, 100, [7; 32])
+                        .ok_or_else(|| serde_json::json!({"code": -32601, "message": "unexpected"}))
+                }
+            }
+        });
+        let funding = OutPoint::new(Txid::from_byte_array([3; 32]), 0);
+        let (tip, reason) = refund_headroom_check(&chain, 30, &funding).unwrap();
+        assert_eq!(tip, 112);
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("tip 112")),
+            "{:?}",
+            reason
+        );
     }
 
     /// A claim whose save fails must not stay in memory: the next recovery
