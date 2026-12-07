@@ -54,7 +54,7 @@ use crate::{
         generate_keypair, read_message_assembled_within, read_message_until, send_message,
         MESSAGE_ASSEMBLY_TIMEOUT, MIN_RELAY_FEE_RATE,
     },
-    wallet::{AddressType, LnClaimBroadcast, LnPendingSwap},
+    wallet::{AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap},
 };
 
 use super::{api::Taker, error::TakerError};
@@ -960,17 +960,24 @@ impl Taker {
         update_pending_swap(&mut wallet, swap_id, |record| record.claim = Some(claim))
     }
 
-    fn chain_tip(&self) -> Result<u64, TakerError> {
-        use crate::wallet::blockchain::Blockchain;
-        Ok(self.read_wallet()?.blockchain.get_block_count()?)
+    /// A backend connection of its own for Lightning recovery's chain reads
+    /// and broadcasts, so no wallet guard is held across a network call: a
+    /// slow backend would otherwise block every wallet writer behind it.
+    /// [`Self::wait_for_confirmations`] connects the same way.
+    fn ln_chain(&self) -> Result<AnyBlockchain, TakerError> {
+        Ok(self.backend.connect()?)
     }
 
-    /// Hands a Lightning HTLC spend to the wallet backend.
-    fn submit_ln_spend(&self, tx: &bitcoin::Transaction) -> Result<Txid, TakerError> {
+    /// Hands a Lightning HTLC spend to the backend, over `chain`.
+    fn submit_ln_spend(
+        &self,
+        chain: &AnyBlockchain,
+        tx: &bitcoin::Transaction,
+    ) -> Result<Txid, TakerError> {
         #[cfg(feature = "integration-test")]
         self.ln_recovery_submissions
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(self.read_wallet()?.send_tx(tx)?)
+        Ok(chain.send_raw_transaction(tx)?)
     }
 
     /// Broadcasts the claim of the swap-out recorded under `swap_id`, after
@@ -984,7 +991,8 @@ impl Taker {
             _ => return Err(general("swap-out record has no funding to claim")),
         };
         let htlc = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime);
-        match self.swap_out_spend_step(swap_id, &record, funding, &htlc)? {
+        let chain = self.ln_chain()?;
+        match self.swap_out_spend_step(&chain, swap_id, &record, funding, &htlc)? {
             SpendStep::Sent(Ok(txid)) => Ok(txid),
             SpendStep::Sent(Err(e)) => Err(general(format!(
                 "claim broadcast failed: {e:?}; the claim stays on record and recovery \
@@ -1005,16 +1013,12 @@ impl Taker {
     /// now, under the rule [`claim_window_open`] describes.
     fn claim_withheld_reason(
         &self,
+        chain: &AnyBlockchain,
         record: &LnPendingSwap,
         funding: &OutPoint,
         tip: u64,
     ) -> Result<Option<String>, TakerError> {
-        let confirmed_at = {
-            use crate::wallet::blockchain::Blockchain;
-            self.read_wallet()?
-                .blockchain
-                .tx_block_height(&funding.txid)?
-        };
+        let confirmed_at = chain.tx_block_height(&funding.txid)?;
         let reason = match confirmed_at {
             Some(at) if claim_window_open(at, record.locktime, tip) => return Ok(None),
             Some(at) => format!(
@@ -1051,6 +1055,7 @@ impl Taker {
     /// earlier one alive.
     fn swap_out_spend_step(
         &self,
+        chain: &AnyBlockchain,
         swap_id: &str,
         record: &LnPendingSwap,
         funding: (OutPoint, Amount),
@@ -1061,10 +1066,10 @@ impl Taker {
                 .preimage
                 .ok_or_else(|| general("swap-out record without preimage"))?,
         );
-        let tip = self.chain_tip()?;
+        let tip = chain.get_block_count()?;
         if let Some(claim) = &record.claim {
             return Ok(SpendStep::Sent(self.keep_claim_alive(
-                swap_id, record, claim, &preimage, funding, htlc, tip,
+                chain, swap_id, record, claim, &preimage, funding, htlc, tip,
             )));
         }
         // A swap-out whose claim branch needs the maker's secret, which
@@ -1080,7 +1085,7 @@ impl Taker {
         {
             return Ok(SpendStep::AwaitingAuthorization);
         }
-        if let Some(reason) = self.claim_withheld_reason(record, &funding.0, tip)? {
+        if let Some(reason) = self.claim_withheld_reason(chain, record, &funding.0, tip)? {
             log::warn!("{swap_id}: claim withheld: {reason}");
             return Ok(SpendStep::Withheld(reason));
         }
@@ -1106,7 +1111,7 @@ impl Taker {
                 broadcast_height: tip,
             },
         )?;
-        Ok(SpendStep::Sent(self.submit_ln_spend(&tx)))
+        Ok(SpendStep::Sent(self.submit_ln_spend(chain, &tx)))
     }
 
     /// Rebroadcasts a recorded claim, first replacing it at a higher fee if
@@ -1121,6 +1126,7 @@ impl Taker {
     #[allow(clippy::too_many_arguments)]
     fn keep_claim_alive(
         &self,
+        chain: &AnyBlockchain,
         swap_id: &str,
         record: &LnPendingSwap,
         claim: &LnClaimBroadcast,
@@ -1130,13 +1136,8 @@ impl Taker {
         tip: u64,
     ) -> Result<Txid, TakerError> {
         let current = claim.tx.compute_txid();
-        let lingering = tip >= claim.broadcast_height.saturating_add(CLAIM_BUMP_INTERVAL) && {
-            use crate::wallet::blockchain::Blockchain;
-            self.read_wallet()?
-                .blockchain
-                .tx_block_height(&current)?
-                .is_none()
-        };
+        let lingering = tip >= claim.broadcast_height.saturating_add(CLAIM_BUMP_INTERVAL)
+            && chain.tx_block_height(&current)?.is_none();
         let destination = claim.tx.output.first().map(|out| out.script_pubkey.clone());
         if let (true, Some(rate), Some(destination)) =
             (lingering, next_claim_fee_rate(claim.fee_rate), destination)
@@ -1150,7 +1151,7 @@ impl Taker {
                     "{swap_id}: claim {current} is unconfirmed, but a replacement at {rate} \
                      sat/vB would spend over half the HTLC in fees; rebroadcasting it as is"
                 ),
-                Ok(tx) => match self.submit_ln_spend(&tx) {
+                Ok(tx) => match self.submit_ln_spend(chain, &tx) {
                     Ok(txid) => {
                         log::info!(
                             "{swap_id}: claim {current} unconfirmed after {} blocks; replaced \
@@ -1175,13 +1176,14 @@ impl Taker {
                 Err(e) => log::warn!("{swap_id}: could not build a replacement claim: {e:?}"),
             }
         }
-        self.submit_ln_spend(&claim.tx)
+        self.submit_ln_spend(chain, &claim.tx)
     }
 
     /// Resolves one recovery record as [`Self::recover_lightning_swaps`]
     /// describes, returning its outcome line and whether the record is gone.
     fn recover_ln_record(
         &self,
+        chain: &AnyBlockchain,
         swap_id: &str,
         record: &LnPendingSwap,
     ) -> Result<(String, bool), TakerError> {
@@ -1206,9 +1208,9 @@ impl Taker {
             let spend = htlc
                 .create_timelock_spend(outpoint, value, &record.privkey, destination)
                 .map_err(|e| general(format!("recovery spend build: {e}")))?;
-            SpendStep::Sent(self.submit_ln_spend(&spend))
+            SpendStep::Sent(self.submit_ln_spend(chain, &spend))
         } else {
-            self.swap_out_spend_step(swap_id, record, (outpoint, value), &htlc)?
+            self.swap_out_spend_step(chain, swap_id, record, (outpoint, value), &htlc)?
         };
         match &step {
             SpendStep::Sent(Ok(txid)) => {
@@ -1226,12 +1228,7 @@ impl Taker {
         let script = htlc
             .script_pubkey()
             .map_err(|e| general(format!("htlc spk: {e}")))?;
-        let settled = {
-            use crate::wallet::blockchain::Blockchain;
-            self.read_wallet()?
-                .blockchain
-                .is_confirmed_spend(&outpoint, &script)
-        };
+        let settled = chain.is_confirmed_spend(&outpoint, &script);
         Ok(match settled {
             Ok(true) => {
                 self.remove_pending_swap(swap_id)?;
@@ -1279,19 +1276,20 @@ impl Taker {
     fn await_swap_out_claim(&self, swap_id: &str) -> Result<(Option<Txid>, bool), TakerError> {
         let claim_txid =
             |record: &LnPendingSwap| record.claim.as_ref().map(|c| c.tx.compute_txid());
-        let start = self.chain_tip()?;
+        let chain = self.ln_chain()?;
+        let start = chain.get_block_count()?;
         let deadline = Instant::now() + crate::utill::TX_CONFIRMATION_TIMEOUT;
         let mut latest = None;
         let mut last_tip = None;
         loop {
-            let tip = self.chain_tip()?;
+            let tip = chain.get_block_count()?;
             if last_tip != Some(tip) {
                 last_tip = Some(tip);
                 let Some(record) = self.pending_swap(swap_id)? else {
                     return Ok((latest, true));
                 };
                 latest = claim_txid(&record).or(latest);
-                let (outcome, resolved) = self.recover_ln_record(swap_id, &record)?;
+                let (outcome, resolved) = self.recover_ln_record(&chain, swap_id, &record)?;
                 log::debug!("{outcome}");
                 if resolved {
                     return Ok((latest, true));
@@ -1638,12 +1636,9 @@ impl Taker {
 
         // Verify the funding against our own script derivation, then claim.
         self.wait_for_confirmations(&[funded.outpoint.txid], params.min_confirmations)?;
-        let funding_tx = {
-            use crate::wallet::blockchain::Blockchain;
-            self.read_wallet()?
-                .blockchain
-                .get_raw_transaction(&funded.outpoint.txid, None)?
-        };
+        let funding_tx = self
+            .ln_chain()?
+            .get_raw_transaction(&funded.outpoint.txid, None)?;
         let output = funding_tx
             .output
             .get(funded.outpoint.vout as usize)
@@ -1931,12 +1926,9 @@ impl Taker {
             return Err(general("funding announced for a different swap"));
         }
         self.wait_for_confirmations(&[funded2.outpoint.txid], params.min_confirmations)?;
-        let funding_tx = {
-            use crate::wallet::blockchain::Blockchain;
-            self.read_wallet()?
-                .blockchain
-                .get_raw_transaction(&funded2.outpoint.txid, None)?
-        };
+        let funding_tx = self
+            .ln_chain()?
+            .get_raw_transaction(&funded2.outpoint.txid, None)?;
         let output2 = funding_tx
             .output
             .get(funded2.outpoint.vout as usize)
@@ -2099,9 +2091,10 @@ impl Taker {
             .map(|(id, record)| (id.clone(), record.clone()))
             .collect();
 
+        let chain = self.ln_chain()?;
         let mut outcomes = Vec::new();
         for (swap_id, record) in records {
-            outcomes.push(self.recover_ln_record(&swap_id, &record)?.0);
+            outcomes.push(self.recover_ln_record(&chain, &swap_id, &record)?.0);
         }
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
         Ok(outcomes)
