@@ -508,6 +508,36 @@ fn authorize_with_retries(
     }
 }
 
+/// Applies `change` to the recovery record stored under `swap_id` and saves
+/// the wallet. If the save fails the record is put back as it was, and the
+/// error returned.
+///
+/// Memory must never hold what the disk lacks: the next recovery pass reads
+/// the in-memory record. A first claim recorded but not saved is never
+/// sent, and a pass that found it in memory would treat it as broadcast,
+/// skipping the refund-proximity check a first claim must pass.
+fn update_pending_swap(
+    wallet: &mut crate::wallet::Wallet,
+    swap_id: &str,
+    change: impl FnOnce(&mut LnPendingSwap),
+) -> Result<(), TakerError> {
+    let record = wallet
+        .store
+        .ln_pending_swaps
+        .get_mut(swap_id)
+        .ok_or_else(|| general(format!("no recovery record for {swap_id}")))?;
+    let before = record.clone();
+    change(record);
+    if let Err(e) = wallet.save_to_disk() {
+        wallet
+            .store
+            .ln_pending_swaps
+            .insert(swap_id.to_string(), before);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// What one pass did about a record's spend.
 enum SpendStep {
     /// A swap-out whose script needs the maker's secret, which it never
@@ -923,17 +953,11 @@ impl Taker {
             .cloned())
     }
 
-    /// Records `claim` as the swap-out claim to keep alive.
+    /// Records `claim` as the swap-out claim to keep alive. On a failed save
+    /// the record is left as it was; see [`update_pending_swap`].
     fn store_claim(&self, swap_id: &str, claim: LnClaimBroadcast) -> Result<(), TakerError> {
         let mut wallet = self.write_wallet()?;
-        let record = wallet
-            .store
-            .ln_pending_swaps
-            .get_mut(swap_id)
-            .ok_or_else(|| general(format!("no recovery record for {swap_id}")))?;
-        record.claim = Some(claim);
-        wallet.save_to_disk()?;
-        Ok(())
+        update_pending_swap(&mut wallet, swap_id, |record| record.claim = Some(claim))
     }
 
     fn chain_tip(&self) -> Result<u64, TakerError> {
@@ -2151,6 +2175,60 @@ mod tests {
         let ours = Preimage([1; 32]).payment_hash();
         let other = PaymentOutcome::Settled(Preimage([2; 32]));
         assert_eq!(preimage_harmless_because(&other, &ours), None);
+    }
+
+    /// A swap-out record with funding on record and no claim yet.
+    fn sample_swap_out() -> LnPendingSwap {
+        LnPendingSwap {
+            is_swap_in: false,
+            preimage: Some([8; 32]),
+            redeemscript: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            locktime: 30,
+            privkey: bitcoin::secp256k1::SecretKey::from_slice(&[9; 32]).unwrap(),
+            outpoint: Some(OutPoint::new(Txid::from_byte_array([3; 32]), 0)),
+            value: Some(Amount::from_sat(50_000)),
+            auth_secret: None,
+            claim: None,
+        }
+    }
+
+    fn sample_claim(fee_rate: f64, broadcast_height: u64) -> LnClaimBroadcast {
+        LnClaimBroadcast {
+            tx: bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: Vec::new(),
+                output: Vec::new(),
+            },
+            fee_rate,
+            broadcast_height,
+        }
+    }
+
+    /// A claim whose save fails must not stay in memory: the next recovery
+    /// pass would take it as broadcast and skip the refund-proximity check,
+    /// though it never reached the network.
+    #[test]
+    fn a_claim_that_fails_to_save_is_not_kept_in_memory() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let path = dir.path().join("w");
+        let mut wallet = crate::wallet::test_wallet(&path);
+        wallet
+            .store
+            .ln_pending_swaps
+            .insert("s".into(), sample_swap_out());
+        update_pending_swap(&mut wallet, "s", |r| r.locktime = 31).unwrap();
+
+        // A directory where the wallet file was, so the next save fails.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("occupied")).unwrap();
+        let claimed = update_pending_swap(&mut wallet, "s", |r| {
+            r.claim = Some(sample_claim(SPEND_FEE_RATE, 100))
+        });
+        assert!(claimed.is_err());
+        let record = &wallet.store.ln_pending_swaps["s"];
+        assert!(record.claim.is_none(), "an unsaved claim stayed in memory");
+        assert_eq!(record.locktime, 31, "the saved change must stay");
     }
 
     /// Each replacement at least doubles the claim's rate, so it clears the
