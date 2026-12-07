@@ -422,6 +422,26 @@ fn replacement_fee_rate(claim: &LnClaimBroadcast, tip: u64) -> Option<f64> {
     }
 }
 
+/// Least a replacement claim must pay over the one it replaces, sat/vB.
+/// Bitcoin Core's default `incrementalrelayfee` is 1 sat/vB (0.1 since
+/// v28), and a replacement of the same size meets BIP 125 by paying that
+/// much more per vbyte.
+const MIN_CLAIM_RATE_STEP: f64 = 1.0;
+
+/// The rate a claim replacement is built at when `proposed`, costing
+/// `proposed_fee` sats, would spend more than `cap` sats: the highest rate
+/// whose fee stays under `cap` (fees scale with the rate, at a fixed size),
+/// rounded down to 0.1 sat/vB. `None` if that is not at least
+/// [`MIN_CLAIM_RATE_STEP`] above `current`, the rate the claim on record
+/// pays, so no valid replacement fits the cap.
+fn capped_claim_rate(proposed: f64, proposed_fee: u64, cap: u64, current: f64) -> Option<f64> {
+    if proposed_fee <= cap {
+        return Some(proposed);
+    }
+    let clamped = (proposed * cap as f64 / proposed_fee as f64 * 10.0).floor() / 10.0;
+    (clamped >= current + MIN_CLAIM_RATE_STEP).then_some(clamped)
+}
+
 /// The refund-proximity rule for a first swap-out claim: send it only while
 /// the maker's refund branch opens more than [`CLAIM_REFUND_HEADROOM`] blocks
 /// after the tip (`CLAIM_CONF_BUDGET` for the claim to confirm, plus
@@ -1356,15 +1376,34 @@ impl Taker {
             (lingering, replacement_fee_rate(claim, tip), destination)
         {
             let value = funding.1;
-            match build_swap_out_claim(htlc, record, preimage, funding, destination, rate) {
-                // Never more than half the HTLC in fees: past that the
-                // claim's output nears dust, and the cap still leaves the
-                // rate far above anything a lingering claim needs.
-                Ok(tx) if value - tx.output[0].value > value / 2 => log::warn!(
-                    "{swap_id}: claim {current} is unconfirmed, but a replacement at {rate} \
-                     sat/vB would spend over half the HTLC in fees; rebroadcasting it as is"
+            // Never more than half the HTLC in fees: past that the claim's
+            // output nears dust. A step that would cross that is clamped to
+            // the highest rate under it rather than dropped, so a claim one
+            // doubling short of the cap still gets every rate the cap allows.
+            let build = |rate: f64| {
+                build_swap_out_claim(htlc, record, preimage, funding, destination.clone(), rate)
+            };
+            let fee_of = |tx: &bitcoin::Transaction| (value - tx.output[0].value).to_sat();
+            let capped = build(rate).and_then(|tx| {
+                if fee_of(&tx) <= value.to_sat() / 2 {
+                    return Ok(Some((tx, rate)));
+                }
+                match capped_claim_rate(rate, fee_of(&tx), value.to_sat() / 2, claim.fee_rate) {
+                    Some(clamped) => {
+                        let tx = build(clamped)?;
+                        Ok((fee_of(&tx) <= value.to_sat() / 2).then_some((tx, clamped)))
+                    }
+                    None => Ok(None),
+                }
+            });
+            match capped {
+                Ok(None) => log::warn!(
+                    "{swap_id}: claim {current} is unconfirmed at {} sat/vB, and no replacement \
+                     a BIP 125 step above it stays under half the HTLC in fees; rebroadcasting \
+                     it as is",
+                    claim.fee_rate
                 ),
-                Ok(tx) => {
+                Ok(Some((tx, rate))) => {
                     let replacement_txid = tx.compute_txid();
                     // Recorded before it is sent: a replacement that goes out
                     // and confirms while unrecorded (a crash, a failed save)
@@ -2798,6 +2837,42 @@ mod tests {
                 confirmed_spend_state(&chain, &funding, &script, false, Some(record)).unwrap(),
                 Some(RecordState::ClaimConfirmed(bumped))
             );
+        }
+    }
+
+    /// A replacement that would spend over half the HTLC is clamped to the
+    /// highest rate under that, not dropped, as long as the clamped rate is
+    /// still a valid replacement. Codex's example: a 30,000 sat HTLC whose
+    /// 150 vB claim pays 64 sat/vB doubles to 128 (19,200 sats, over the
+    /// 15,000 cap); 100 sat/vB fits and must be offered.
+    #[test]
+    fn a_claim_step_over_the_fee_cap_is_clamped_to_it() {
+        let vsize = 150.0;
+        let fee = |rate: f64| (rate * vsize).ceil() as u64;
+        assert_eq!(
+            capped_claim_rate(128.0, fee(128.0), 15_000, 64.0),
+            Some(100.0)
+        );
+        // Under the cap, the proposed rate stands.
+        assert_eq!(capped_claim_rate(32.0, fee(32.0), 15_000, 16.0), Some(32.0));
+        // At the cap already, nothing a BIP 125 step above fits.
+        assert_eq!(capped_claim_rate(200.0, fee(200.0), 15_000, 100.0), None);
+        assert_eq!(capped_claim_rate(200.0, fee(200.0), 15_000, 99.5), None);
+        assert_eq!(
+            capped_claim_rate(200.0, fee(200.0), 15_000, 99.0),
+            Some(100.0)
+        );
+        // A clamped rate never costs more than the cap.
+        for (proposed, cap) in [(128.0, 15_000), (77.7, 9_999), (500.0, 1_234)] {
+            if let Some(rate) = capped_claim_rate(proposed, fee(proposed), cap, 1.0) {
+                assert!(
+                    fee(rate) <= cap,
+                    "{} sat/vB costs {} over {}",
+                    rate,
+                    fee(rate),
+                    cap
+                );
+            }
         }
     }
 
