@@ -2409,6 +2409,7 @@ fn send_swap_out_refund(
             feerate,
             height: tip,
             sent: false,
+            refused: false,
             budget_start,
             replaced,
         });
@@ -2445,7 +2446,24 @@ fn send_swap_out_refund(
             }
             maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutFunded, swap)?;
         }
-        Err(e) => log::debug!("swap-out {swap_id} refund not yet broadcastable: {e:?}"),
+        Err(e) => {
+            log::debug!("swap-out {swap_id} refund not yet broadcastable: {e:?}");
+            // The first refusal starts the block clock as a send would: if
+            // the next block passes with the node still refusing it, the
+            // refund is replaced at a higher feerate. Without this a first
+            // refund below the node's fee floor would be rebuilt at the
+            // same feerate, and refused, every block.
+            let Some(bump) = swap
+                .refund_bump
+                .as_mut()
+                .filter(|bump| !bump.sent && !bump.refused)
+            else {
+                return Ok(());
+            };
+            bump.refused = true;
+            bump.height = tip;
+            maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutFunded, swap)?;
+        }
     }
     Ok(())
 }
@@ -3023,6 +3041,7 @@ mod tests {
             feerate: 3.0,
             height: 100,
             sent: true,
+            refused: false,
             budget_start: 99,
             replaced: vec![first.compute_txid()],
         });
@@ -3161,6 +3180,7 @@ mod tests {
             feerate: 4.5,
             height: 812_400,
             sent: true,
+            refused: false,
             budget_start: 812_399,
             replaced: vec![bitcoin::Txid::from_byte_array([6; 32])],
         };
@@ -3173,7 +3193,7 @@ mod tests {
         );
         assert_eq!(restored.refund_bump, Some(bump.clone()));
         assert_eq!(restored.refund_txids().len(), 2);
-        // An entry without `sent` and `replaced`.
+        // An entry without `sent`, `refused` and `replaced`.
         #[derive(serde::Serialize)]
         struct Minimal {
             txid: bitcoin::Txid,
@@ -3189,30 +3209,145 @@ mod tests {
         })
         .unwrap();
         let loaded: LnRefundBroadcast = serde_cbor::from_slice(&minimal).unwrap();
-        assert!(!loaded.sent && loaded.replaced.is_empty());
-        assert!(!loaded.missed_a_block(bump.height + 1), "never sent");
+        assert!(!loaded.sent && !loaded.refused && loaded.replaced.is_empty());
+        // Such an entry was recorded, but nothing says it was ever tried, so
+        // it is sent as it is before any replacement.
+        assert!(!loaded.missed_a_block(bump.height + 1), "never tried");
+        // A refused entry round-trips as refused, and is due a replacement.
+        let refused = LnRefundBroadcast {
+            sent: false,
+            refused: true,
+            replaced: Vec::new(),
+            ..bump.clone()
+        };
+        let loaded: LnRefundBroadcast =
+            serde_cbor::from_slice(&serde_cbor::to_vec(&refused).unwrap()).unwrap();
+        assert_eq!(loaded, refused);
+        assert!(loaded.missed_a_block(bump.height + 1), "refused");
     }
 
-    /// A refund is replaced only once it was in the mempool for a block. One
-    /// recorded but never sent has missed nothing, unless it is itself a
-    /// replacement the node refused, which must not be retried forever.
+    /// A refund is replaced once it has had a block to confirm in: it was in
+    /// the mempool, or the node refused it, the first refund included. Only
+    /// one recorded but never tried (a crash before the broadcast) has missed
+    /// nothing, and is sent as it is first.
     #[test]
-    fn only_a_sent_refund_misses_a_block() {
+    fn a_sent_or_refused_refund_misses_a_block() {
         let mut bump = LnRefundBroadcast {
             txid: bitcoin::Txid::from_byte_array([7; 32]),
             feerate: 2.0,
             height: 100,
             sent: false,
+            refused: false,
             budget_start: 100,
             replaced: Vec::new(),
         };
-        assert!(!bump.missed_a_block(101), "recorded, never sent");
+        assert!(!bump.missed_a_block(101), "recorded, never tried");
         bump.sent = true;
         assert!(!bump.missed_a_block(100), "no block yet");
         assert!(bump.missed_a_block(101));
         bump.sent = false;
+        bump.refused = true;
+        assert!(!bump.missed_a_block(100), "refused, no block yet");
+        assert!(
+            bump.missed_a_block(101),
+            "a refused first refund is replaced, not retried forever"
+        );
         bump.replaced.push(bitcoin::Txid::from_byte_array([6; 32]));
         assert!(bump.missed_a_block(101), "a refused bump is bumped again");
+        bump.refused = false;
+        assert!(
+            !bump.missed_a_block(101),
+            "a bump recorded but never tried is sent first"
+        );
+    }
+
+    /// A first refund the node refuses (its fee below the mempool floor,
+    /// say) is replaced at a higher feerate once a block has passed, rather
+    /// than rebuilt at the same feerate and refused again every block. A
+    /// refund recorded but never tried is still sent as it is first.
+    #[test]
+    fn a_refused_first_refund_is_bumped_after_the_next_block() {
+        use crate::{wallet::CoreRpcConfig, watch_tower::watcher::tests::mock_core_rpc};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut maker = compat_test_maker(dir.path(), vec![]);
+        let sends = Arc::new(AtomicUsize::new(0));
+        let (url, _) = mock_core_rpc({
+            let sends = sends.clone();
+            move |method, _| match method {
+                "sendrawtransaction" => {
+                    sends.fetch_add(1, Ordering::SeqCst);
+                    Err(json!({"code": -26, "message": "mempool min fee not met"}))
+                }
+                "getblockcount" => Ok(json!(100)),
+                "getrawtransaction" => Err(json!({"code": -5, "message": "not indexed"})),
+                "estimatesmartfee" => Ok(json!({"errors": ["Insufficient data"], "blocks": 0})),
+                other => Err(json!({ "code": -32601, "message": format!("unexpected {}", other) })),
+            }
+        });
+        let config = CoreRpcConfig {
+            url,
+            ..Default::default()
+        };
+        Arc::get_mut(&mut maker)
+            .unwrap()
+            .wallet
+            .write()
+            .unwrap()
+            .blockchain =
+            crate::wallet::AnyBlockchain::CoreRPC(crate::wallet::CoreRPC::new(&config).unwrap());
+
+        let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        swap.payout_script = Some(ScriptBuf::new_p2wpkh(
+            &bitcoin::WPubkeyHash::from_byte_array([1; 20]),
+        ));
+        let (outpoint, value) = swap.funding.unwrap();
+        let id = swap.payment_hash.to_string();
+        maker.store_ln_swap(&id, swap).unwrap();
+        let stored = |maker: &Arc<MakerServer>| maker.get_ln_swap(&id).unwrap().unwrap();
+
+        // Tip 100: the first refund is recorded, tried and refused.
+        send_swap_out_refund(&maker, &id, stored(&maker), outpoint, value, 100).unwrap();
+        let first = stored(&maker).refund_bump.unwrap();
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        assert!(!first.sent && first.refused, "{:?}", first);
+        assert_eq!(first.height, 100);
+
+        // Still tip 100: no block has passed, so the same refund is retried.
+        send_swap_out_refund(&maker, &id, stored(&maker), outpoint, value, 100).unwrap();
+        assert_eq!(stored(&maker).refund_bump.unwrap(), first);
+        assert_eq!(sends.load(Ordering::SeqCst), 2);
+
+        // Tip 101: a block passed with the refund refused, so it is replaced
+        // at a higher feerate, and the refused one stays on record as ours.
+        send_swap_out_refund(&maker, &id, stored(&maker), outpoint, value, 101).unwrap();
+        let swap = stored(&maker);
+        let second = swap.refund_bump.clone().unwrap();
+        assert!(
+            second.feerate > first.feerate,
+            "a refused first refund was rebuilt at {} sat/vB after a block, not above {}",
+            second.feerate,
+            first.feerate
+        );
+        assert_ne!(second.txid, first.txid);
+        assert_eq!(swap.refund_txid, Some(second.txid));
+        assert_eq!(second.replaced, vec![first.txid]);
+        assert!(second.refused && second.height == 101, "{:?}", second);
+
+        // A refund recorded but never tried (a crash before the broadcast)
+        // is sent as it is, even blocks later, a replacement included.
+        let mut crashed = swap;
+        if let Some(bump) = crashed.refund_bump.as_mut() {
+            bump.refused = false;
+        }
+        maker.store_ln_swap(&id, crashed).unwrap();
+        send_swap_out_refund(&maker, &id, stored(&maker), outpoint, value, 105).unwrap();
+        let retried = stored(&maker).refund_bump.unwrap();
+        assert_eq!(retried.txid, second.txid, "an untried refund was replaced");
+        assert!(retried.refused && retried.height == 105, "{:?}", retried);
+        maker.watch_service.shutdown();
     }
 
     fn sample_swap(direction: LnDirection, phase: LnMakerPhase) -> LnMakerSwap {

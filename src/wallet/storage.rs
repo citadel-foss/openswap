@@ -542,14 +542,22 @@ pub struct LnRefundBroadcast {
     pub txid: bitcoin::Txid,
     /// Feerate the current refund pays, in sat/vB of the assumed spend size.
     pub feerate: f64,
-    /// Chain tip when the current refund was built, and again once it was
-    /// first accepted for broadcast. It is replaced only after a block past
-    /// this height leaves it unconfirmed.
+    /// Chain tip when the current refund was built, and again when its
+    /// broadcast was first tried (the tip read before that attempt). It is
+    /// replaced only after a block past this height leaves it unconfirmed.
     pub height: u32,
-    /// Whether the current refund has been accepted for broadcast. One that
-    /// was recorded but never sent (a crash in between) has missed no block.
+    /// Whether the current refund has been accepted for broadcast.
     #[serde(default)]
     pub sent: bool,
+    /// Whether a broadcast of the current refund has been tried and refused,
+    /// for example because its fee is below the node's mempool floor. A
+    /// refused refund has missed its block as surely as a sent one that did
+    /// not confirm, so it is replaced at a higher feerate after the next
+    /// block rather than rebuilt at the same one forever. One that was
+    /// recorded but never tried (a crash in between) has missed no block: it
+    /// is sent as it is first.
+    #[serde(default)]
+    pub refused: bool,
     /// Height the confirmation budget runs from: where the refund branch
     /// opened, or, if that was unknown, the tip when the first refund was
     /// built. The fee schedule escalates against it.
@@ -561,11 +569,13 @@ pub struct LnRefundBroadcast {
 
 impl LnRefundBroadcast {
     /// Whether the current refund has had a block to confirm in and missed
-    /// it, so it is due a replacement. A replacement that was recorded but
-    /// not accepted (the node refused its fee) counts too, so a refused bump
-    /// is followed by a higher one rather than retried forever.
+    /// it, so it is due a replacement. A refund the node refused counts too,
+    /// the first one or a replacement, so a refused refund is followed by a
+    /// higher one rather than retried at the same feerate forever. A refund
+    /// recorded but never tried (a crash before its broadcast) has missed
+    /// nothing: it is sent as it is first.
     pub fn missed_a_block(&self, tip: u32) -> bool {
-        tip > self.height && (self.sent || !self.replaced.is_empty())
+        tip > self.height && (self.sent || self.refused)
     }
 }
 
