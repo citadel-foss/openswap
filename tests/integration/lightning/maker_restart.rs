@@ -870,6 +870,18 @@ fn lightning_maker_fee_bumps_a_stalled_refund(world: &mut World, ln: Arc<MockLig
         )
         .unwrap();
     assert!(stalled);
+    // Another pass at the same tip: the refund has not had a block to miss
+    // yet, so nothing replaces it. A watchdog that bumped on every pass
+    // after the first broadcast would replace it here.
+    ln_watchdog_tick_now(&maker);
+    let swap = maker.get_ln_swap(&swap_id).unwrap().expect("swap open");
+    assert_eq!(
+        swap.refund_txid,
+        Some(first),
+        "the refund was replaced before any block passed"
+    );
+    assert_eq!(swap.refund_bump, Some(first_bump.clone()));
+    assert!(in_mempool(&first));
     generate_blocks(bitcoind, 1);
     assert!(
         in_mempool(&first),
