@@ -136,6 +136,7 @@ openswap maker::lightning_handlers::tests::recorded_refund_recovery_survives_dir
 openswap maker::lightning_handlers::tests::recorded_spend_stays_spent
 openswap maker::lightning_handlers::tests::refund_bookkeeping_round_trips_and_old_stores_load
 openswap maker::lightning_handlers::tests::refund_feerate_cap_keeps_half_the_value_and_no_dust
+openswap maker::lightning_handlers::tests::refund_feerate_cap_stays_under_the_broadcast_limit
 openswap maker::lightning_handlers::tests::refund_feerate_escalates_to_the_cap_within_the_budget
 openswap maker::lightning_handlers::tests::refund_waits_for_the_chain_to_say_unspent
 openswap maker::lightning_handlers::tests::replaced_refunds_stay_ours

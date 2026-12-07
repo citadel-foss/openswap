@@ -2419,7 +2419,10 @@ fn send_swap_out_refund(
                 .unwrap_or(MIN_RELAY_FEE_RATE);
             let market = refund_market_feerate(maker, FeePriority::Urgent);
             let next = refund_feerate(Some(bump.feerate), waited, market, increment, cap);
-            if next >= bump.feerate + increment {
+            // A refund recorded above the cap (by a build without the
+            // broadcast ceiling) is one a node at its default `maxfeerate`
+            // refuses, so it is rebuilt at the cap rather than resent.
+            if next >= bump.feerate + increment || bump.feerate > cap {
                 next
             } else {
                 // At the cap: there is no replacement left to offer, so keep
@@ -2543,22 +2546,44 @@ fn send_swap_out_refund(
 const REFUND_FEE_CAP_DIVISOR: u64 = 2;
 
 /// Factor each fee bump multiplies the feerate by, at least. With the ramp in
-/// [`refund_feerate`] the schedule reaches the cap within
+/// [`refund_feerate`] the schedule reaches the cap (see
+/// [`refund_feerate_cap`]: half the value, bounded by
+/// [`REFUND_FEERATE_CEILING`] so a node will still relay it) within
 /// [`CLAIM_CONF_BUDGET`], but a refund within one replacement increment of
 /// the cap has no valid replacement left, so the refund on the network can
-/// stop up to that increment below the cap.
+/// stop up to that increment below the cap, and is resent as it is.
 const REFUND_BUMP_FACTOR: f64 = 1.5;
 
+/// Highest real feerate (sat/vB) a node relays by default. Bitcoin Core's
+/// `sendrawtransaction` refuses a transaction paying more than its
+/// `maxfeerate`, 0.10 BTC/kvB by default, with `max-fee-exceeded`, and an
+/// Electrum server relays through its own bitcoind with the same default.
+const BROADCAST_MAX_FEERATE: f64 = 10_000.0;
+
+/// Highest feerate (sat/vB of [`SPEND_TX_VSIZE`]) a refund is ever built
+/// at, so it stays under [`BROADCAST_MAX_FEERATE`]. A refund is priced on
+/// [`SPEND_TX_VSIZE`], an upper bound on its real size, so its real feerate
+/// is higher than the one it is priced at: the smallest refund (a P2WPKH
+/// payout) is about 133 vB, and 8,500 sat/vB of 150 vB is under 9,600
+/// sat/vB of that.
+///
+/// Capped here rather than broadcast with `maxfeerate=0`: Core would allow
+/// that, but an Electrum backend offers no such override, and a refund the
+/// node refuses on every pass never confirms, leaving the claim branch open
+/// to the taker until the held payment expires.
+const REFUND_FEERATE_CEILING: f64 = BROADCAST_MAX_FEERATE - 1_500.0;
+
 /// The highest feerate (sat/vB of [`SPEND_TX_VSIZE`]) the refund of an HTLC
-/// holding `value` may pay: [`REFUND_FEE_CAP_DIVISOR`] of the value, and
-/// never so much that the output paid to `destination` is dust. Never below
-/// [`SPEND_FEE_RATE`], the rate refunds were always built at.
+/// holding `value` may pay: [`REFUND_FEE_CAP_DIVISOR`] of the value, never
+/// so much that the output paid to `destination` is dust, and never above
+/// [`REFUND_FEERATE_CEILING`], past which no node would relay it. Never
+/// below [`SPEND_FEE_RATE`], the rate refunds were always built at.
 fn refund_feerate_cap(value: Amount, destination: &bitcoin::Script) -> f64 {
     let spendable = value
         .checked_sub(destination.minimal_non_dust())
         .unwrap_or(Amount::ZERO);
     let max_fee = (value / REFUND_FEE_CAP_DIVISOR).min(spendable);
-    ((max_fee.to_sat() / SPEND_TX_VSIZE) as f64).max(SPEND_FEE_RATE)
+    ((max_fee.to_sat() / SPEND_TX_VSIZE) as f64).clamp(SPEND_FEE_RATE, REFUND_FEERATE_CEILING)
 }
 
 /// Feerate for the next refund, `waited` blocks into the confirmation budget.
@@ -3224,6 +3249,62 @@ mod tests {
         assert_eq!(cap, (1_500 / SPEND_TX_VSIZE) as f64);
         let fee = crate::utill::fee_at_rate_sats(SPEND_TX_VSIZE, cap).unwrap();
         assert!(value.to_sat() - fee >= dust);
+    }
+
+    /// A large HTLC's cap is bounded by what a node will relay, not by half
+    /// its value: Core refuses a transaction above its default `maxfeerate`,
+    /// so a refund priced past it would never broadcast. The smallest real
+    /// refund (P2WPKH payout, shortest locktime) built at the ceiling stays
+    /// under that limit, and the bump ramp reaches the ceiling but never
+    /// passes it.
+    #[test]
+    fn refund_feerate_cap_stays_under_the_broadcast_limit() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let timelock_privkey = SecretKey::from_slice(&[0x21; 32]).unwrap();
+        let timelock_pubkey = bitcoin::PublicKey::new(timelock_privkey.public_key(&secp));
+        let (hashlock_pubkey, _) = generate_keypair();
+        let preimage = Preimage([0x34; 32]);
+        let p2wpkh = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([1; 20]));
+        let value = Amount::from_btc(0.1).unwrap();
+        let cap = refund_feerate_cap(value, &p2wpkh);
+        assert_eq!(cap, REFUND_FEERATE_CEILING);
+        assert!(cap < (value.to_sat() / REFUND_FEE_CAP_DIVISOR / SPEND_TX_VSIZE) as f64);
+
+        for locktime in [1, MAX_SWAP_OUT_LOCKTIME] {
+            let htlc = SwapHtlc::new_swap_out(
+                &hashlock_pubkey,
+                &timelock_pubkey,
+                &preimage.payment_hash(),
+                &Hash160::from_byte_array([9; 20]),
+                locktime,
+            );
+            let outpoint = OutPoint::new(bitcoin::Txid::from_byte_array([5; 32]), 0);
+            let refund = htlc
+                .create_timelock_spend_at(outpoint, value, &timelock_privkey, p2wpkh.clone(), cap)
+                .unwrap();
+            let fee = (value - refund.output[0].value).to_sat() as f64;
+            let real = fee / refund.vsize() as f64;
+            assert!(
+                real < BROADCAST_MAX_FEERATE,
+                "a refund at the cap pays {real} sat/vB over {} vB",
+                refund.vsize()
+            );
+        }
+
+        // The ramp climbs to the ceiling and stops there; at it, no further
+        // replacement is offered, so the refund at the ceiling is kept.
+        let increment = MIN_RELAY_FEE_RATE;
+        let mut rate = refund_feerate(None, 0, None, increment, cap);
+        for waited in 1..=CLAIM_CONF_BUDGET + 2 {
+            let next = refund_feerate(Some(rate), waited, Some(50_000.0), increment, cap);
+            assert!(next <= cap, "{} passed the cap {}", next, cap);
+            if next < rate + increment {
+                assert_eq!(rate, cap, "the ramp stalled below the cap at {}", rate);
+                continue;
+            }
+            rate = next;
+        }
+        assert_eq!(rate, cap);
     }
 
     /// A swap-out refund signals BIP125 replaceability, so a bump can
