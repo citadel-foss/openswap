@@ -176,7 +176,11 @@ ldk_tls_cert_path = /home/you/.ldk-server/tls.crt
 As on the taker side, a misconfigured or unreachable sidecar disables Lightning
 and logs the reason instead of failing startup. Your on-chain swap business
 keeps running either way — that is deliberate, so a Lightning outage never takes
-your maker offline.
+your maker offline. The one exception is a wallet with Lightning swaps still in
+flight: their HTLCs need the node to be settled or refunded, so the maker
+refuses to start, naming what is missing (an unset `ldk_server_url` or
+`ldk_api_key_path`, an unreadable key, an unreachable sidecar), until the
+backend is back.
 
 ### What gets advertised
 
