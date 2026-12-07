@@ -114,6 +114,10 @@ openswap maker::handlers::tests::taproot_refund_deadline_is_exact_at_the_boundar
 openswap maker::legacy_verification::tests::locktime_that_overflows_the_refund_step_is_rejected
 openswap maker::legacy_verification::tests::normal_locktime_is_accepted
 openswap maker::lightning_handlers::tests::a_draining_maker_refuses_new_lightning_swaps
+openswap maker::lightning_handlers::tests::a_refund_keeps_an_authorization_recorded_meanwhile
+openswap maker::lightning_handlers::tests::a_refused_first_refund_is_bumped_after_the_next_block
+openswap maker::lightning_handlers::tests::a_sent_or_refused_refund_misses_a_block
+openswap maker::lightning_handlers::tests::a_sent_refund_counts_from_the_tip_before_the_send
 openswap maker::lightning_handlers::tests::closed_swap_out_is_not_recreated_after_the_lookup_guard
 openswap maker::lightning_handlers::tests::compat_lightning_pins_require_exact_direction_and_requirements
 openswap maker::lightning_handlers::tests::directions_are_bounded_by_opposite_channel_sides
@@ -121,7 +125,6 @@ openswap maker::lightning_handlers::tests::electrum_lookup_failure_leaves_the_re
 openswap maker::lightning_handlers::tests::offer_advertises_both_directions_on_their_capacity
 openswap maker::lightning_handlers::tests::old_core_can_refund_an_unspent_swap_out
 openswap maker::lightning_handlers::tests::only_a_rejection_leaves_the_connection_unpromoted
-openswap maker::lightning_handlers::tests::only_a_sent_refund_misses_a_block
 openswap maker::lightning_handlers::tests::only_the_recorded_refund_is_ours
 openswap maker::lightning_handlers::tests::persisted_record_survives_serialization_and_still_spends
 openswap maker::lightning_handlers::tests::recorded_refund_recovery_survives_direct_lookup_failure
@@ -133,6 +136,8 @@ openswap maker::lightning_handlers::tests::refund_waits_for_the_chain_to_say_uns
 openswap maker::lightning_handlers::tests::replaced_refunds_stay_ours
 openswap maker::lightning_handlers::tests::swap_debug_output_hides_its_secrets
 openswap maker::lightning_handlers::tests::swap_out_admission_refuses_a_locktime_that_cannot_be_authorized
+openswap maker::lightning_handlers::tests::swap_out_authorization_rereads_a_funding_moved_at_the_same_tip
+openswap maker::lightning_handlers::tests::swap_out_authorization_rereads_the_chain_under_the_wallet_lock
 openswap maker::lightning_handlers::tests::swap_out_authorization_retries_when_the_chain_moves_between_reads
 openswap maker::lightning_handlers::tests::swap_out_authorization_waits_for_the_agreed_confirmations
 openswap maker::lightning_handlers::tests::swap_out_limit_leaves_inbound_room_for_the_fee
