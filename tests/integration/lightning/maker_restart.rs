@@ -31,7 +31,8 @@ use openswap::{
             watchdog_finish_swap_in_snapshot, watchdog_resolve_swap_out_snapshot, LnDirection,
             LnMakerPhase, LnMakerSwap, ADMIT_NEW_SWAP_OUTS, HIDE_HTLC_SPENDS,
         },
-        start_server, MakerBehavior, MakerError, MakerServer,
+        start_server, AuthenticatedRpcRequest, MakerBehavior, MakerError, MakerServer, RpcMsgReq,
+        RpcMsgResp,
     },
     protocol::{
         common_messages::{Hello, MakerToTakerMessage, TakerToMakerMessage},
@@ -40,6 +41,7 @@ use openswap::{
             LnSwapOutPaid, LnSwapOutRequest,
         },
     },
+    utill::{read_message, send_message},
     wallet::AddressType,
 };
 
@@ -570,6 +572,41 @@ fn lightning_maker_with_failed_setup_stops_after_its_swap_closes(
         !server.is_finished(),
         "a recovery-only maker must stay up while a Lightning swap is on record"
     );
+
+    // ---- Its failed bond setup no longer blocks wallet spends ----
+    // A rate below the relay floor is refused after the setup check, so the
+    // reply names which check refused it and nothing is spent.
+    let cookie = std::fs::read_to_string(maker.config.data_dir.join("rpc_cookie"))
+        .expect("makerd writes an RPC cookie");
+    let mut rpc = std::net::TcpStream::connect(("127.0.0.1", maker.config.rpc_port))
+        .expect("the RPC server is up during recovery-only");
+    rpc.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    send_message(
+        &mut rpc,
+        &AuthenticatedRpcRequest {
+            token: cookie,
+            request: RpcMsgReq::SendToAddress {
+                address: bitcoind
+                    .client
+                    .get_new_address(None, None)
+                    .unwrap()
+                    .assume_checked()
+                    .to_string(),
+                amount: 1_000,
+                feerate: 0.5,
+            },
+        },
+    )
+    .unwrap();
+    let reply: RpcMsgResp = serde_cbor::from_slice(&read_message(&mut rpc).unwrap()).unwrap();
+    match reply {
+        RpcMsgResp::ServerError(e) => assert!(
+            e.contains("relay floor"),
+            "a maker whose bond setup failed must not refuse spends as still setting up: {}",
+            e
+        ),
+        other => panic!("a below-floor rate must be refused, got {}", other),
+    }
 
     // ---- The watchdog refunds the swap, then the maker stops ----
     // CSV counts from the funding's confirmation.
