@@ -1077,6 +1077,10 @@ impl MakerServer {
         // long-lived server config.
         let mut wallet =
             Wallet::load_or_init_with_lock(&wallet_path, blockchain, password.take(), wallet_lock)?;
+        refuse_unserved_ln_swaps(
+            wallet.store.ln_maker_swaps.len(),
+            cfg!(feature = "lightning"),
+        )?;
         let data_dir = config.data_dir.clone();
         log::info!("Sync at:----MakerServer init----");
         wallet.sync_and_save(&shutdown)?;
@@ -4602,6 +4606,42 @@ fn funding_spender(
             "breach query for funding {funding_outpoint} of swap {swap_id} failed: {other:?}"
         )))),
     }
+}
+
+/// Refuses to start a maker that holds Lightning swaps it cannot serve.
+///
+/// A `lightning-core` build knows the Lightning record layouts, so it opens a
+/// wallet holding them, but only the full `lightning` build restores those
+/// swaps and runs the event pump and watchdog that settle or refund them.
+/// Started without it, a maker would leave its HTLCs unwatched: a taker
+/// holding the authorization secret could claim on-chain while nothing
+/// reads the preimage or settles the held payment before it expires, and
+/// the maker would lose the swap amount. (A build with no Lightning at all
+/// already refuses such a wallet, as it does not know the record layouts.)
+fn refuse_unserved_ln_swaps(swaps: usize, has_lightning: bool) -> Result<(), MakerError> {
+    if swaps == 0 || has_lightning {
+        return Ok(());
+    }
+    Err(WalletError::General(format!(
+        "this wallet holds {swaps} Lightning swap(s) in flight, and this makerd was built \
+         without the `lightning` feature, so it could not settle or refund them; rebuild with \
+         `--features lightning` and start again (`lightning-core` is for takers only)"
+    ))
+    .into())
+}
+
+/// A maker without the full `lightning` feature must not start with
+/// Lightning swaps in flight: it would leave their HTLCs unwatched.
+#[cfg(test)]
+#[test]
+fn a_maker_without_lightning_refuses_swaps_it_cannot_serve() {
+    assert!(refuse_unserved_ln_swaps(0, false).is_ok());
+    assert!(refuse_unserved_ln_swaps(0, true).is_ok());
+    assert!(refuse_unserved_ln_swaps(2, true).is_ok());
+    let refusal = refuse_unserved_ln_swaps(2, false)
+        .expect_err("swaps in flight without the node backend must be refused");
+    let refusal = format!("{refusal:?}");
+    assert!(refusal.contains("--features lightning"), "{}", refusal);
 }
 
 #[cfg(test)]

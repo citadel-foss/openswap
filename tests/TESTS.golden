@@ -72,6 +72,7 @@ openswap lightning::swap_out::tests::taker_route_bound_accepts_only_the_hold_the
 openswap lightning::swap_out::tests::the_longest_swap_out_hold_still_fits_a_default_route
 openswap lightning::swap_out::tests::verify_htlc_checks_script_value_and_confirmations
 openswap lightning::types::tests::preimage_debug_output_is_redacted
+openswap maker::api::a_maker_without_lightning_refuses_swaps_it_cannot_serve
 openswap maker::api::admission_cap_tests::claimed_txids_stay_unfunded_and_completed_swaps_are_not_counted
 openswap maker::api::admission_cap_tests::funded_swaps_fill_the_funded_cap
 openswap maker::api::admission_cap_tests::unfunded_admissions_do_not_fill_the_funded_cap

@@ -44,7 +44,8 @@ subcommands do not exist. A `lightning-core` taker ignores `ldk_server_url`
 (it logs a warning if one is set), and `ln-swap-in` / `ln-swap-out` do not
 exist in it. `makerd` needs the full `lightning` feature to serve any
 Lightning swap: a maker built with only `lightning-core` advertises no
-Lightning offer.
+Lightning offer, and refuses to start while its wallet holds Lightning swaps
+in flight, since it could not settle or refund them.
 
 ## The Lightning backend (`ldk-server`)
 
