@@ -23,7 +23,8 @@ use openswap::{
     lightning::{
         invoice::verify_invoice,
         swap_out::{
-            hold_cltv_delta, AUTH_FUNDING_DEPTH, CLAIM_CONF_BUDGET, POST_REFUND_SETTLE_WINDOW,
+            hold_cltv_delta, AUTH_FUNDING_DEPTH, CLAIM_CONF_BUDGET, CLAIM_REFUND_HEADROOM,
+            POST_REFUND_SETTLE_WINDOW,
         },
         InvoiceParams, LightningBackend, LnEvent, MockLightningBackend, PaymentId, PaymentOutcome,
         Preimage, SwapHtlc,
@@ -2119,9 +2120,10 @@ fn lightning_maker_authorization_keeps_a_refund_recorded_meanwhile(
     framework.set_block_gen_paused(false);
 }
 
-/// Once the refund branch is within `CLAIM_CONF_BUDGET` blocks of opening, a
-/// claim released now would race the maker's refund with `P` already public,
-/// so the secret is withheld. Two swaps confirmed in the same block pin the
+/// Once the refund branch is within `CLAIM_REFUND_HEADROOM` blocks of
+/// opening (the cutoff a taker's first claim uses), a claim released now
+/// would race the maker's refund with `P` already public, so the secret is
+/// withheld. Two swaps confirmed in the same block pin the
 /// boundary: one block before it authorizes, at it refuses.
 #[world_test(
     backend = BitcoindBackend,
@@ -2152,7 +2154,7 @@ fn lightning_maker_withholds_authorization_once_its_refund_is_near(
         "both fundings must share a block for the boundary to be exact"
     );
     let refund_opens = confirmed_at + locktime as u64;
-    let boundary = refund_opens - CLAIM_CONF_BUDGET as u64;
+    let boundary = refund_opens - CLAIM_REFUND_HEADROOM as u64;
 
     let ask = |payment_hash: sha256::Hash| {
         let mut state = ConnectionState::default();
@@ -2198,7 +2200,7 @@ fn lightning_maker_withholds_authorization_once_its_refund_is_near(
         }
         other => panic!(
             "a refund {} blocks away must still be authorized, got {}",
-            CLAIM_CONF_BUDGET + 1,
+            CLAIM_REFUND_HEADROOM + 1,
             other
         ),
     }
@@ -2210,7 +2212,7 @@ fn lightning_maker_withholds_authorization_once_its_refund_is_near(
         ),
         other => panic!(
             "a refund {} blocks away must not be authorized, got {}",
-            CLAIM_CONF_BUDGET, other
+            CLAIM_REFUND_HEADROOM, other
         ),
     }
     // A repeat for the early swap gets the same answer at the boundary: its
@@ -2428,8 +2430,8 @@ fn lightning_maker_does_not_record_an_immature_refund_against_a_late_funding(
 
     // The funding is at the authorization depth and the broadcast-height
     // clock says the refund is due (broadcast + locktime has passed); the
-    // real CSV is still more than CLAIM_CONF_BUDGET blocks off, so the claim
-    // can be authorized.
+    // real CSV is still more than CLAIM_REFUND_HEADROOM blocks off, so the
+    // claim can be authorized.
     mine_to(
         bitcoind,
         (confirmed_at as u64 + AUTH_FUNDING_DEPTH as u64 - 1)
@@ -2438,7 +2440,7 @@ fn lightning_maker_does_not_record_an_immature_refund_against_a_late_funding(
     let tip = bitcoind.client.get_block_count().unwrap() as u32;
     assert!(tip >= broadcast_at + locktime as u32);
     assert!(tip + 1 >= confirmed_at + AUTH_FUNDING_DEPTH);
-    assert!(tip + CLAIM_CONF_BUDGET < confirmed_at + locktime as u32);
+    assert!(tip + CLAIM_REFUND_HEADROOM < confirmed_at + locktime as u32);
     wait_until!(
         Duration::from_secs(30),
         every Duration::from_millis(500),

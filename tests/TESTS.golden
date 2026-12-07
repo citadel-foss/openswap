@@ -142,6 +142,7 @@ openswap maker::lightning_handlers::tests::swap_out_admission_refuses_a_locktime
 openswap maker::lightning_handlers::tests::swap_out_authorization_rereads_a_funding_moved_at_the_same_tip
 openswap maker::lightning_handlers::tests::swap_out_authorization_rereads_the_chain_under_the_wallet_lock
 openswap maker::lightning_handlers::tests::swap_out_authorization_retries_when_the_chain_moves_between_reads
+openswap maker::lightning_handlers::tests::swap_out_authorization_stops_at_the_takers_claim_cutoff
 openswap maker::lightning_handlers::tests::swap_out_authorization_waits_for_the_agreed_confirmations
 openswap maker::lightning_handlers::tests::swap_out_limit_leaves_inbound_room_for_the_fee
 openswap maker::lightning_handlers::tests::swap_out_refund_is_replaceable_and_priced_on_an_upper_bound_size

@@ -683,11 +683,8 @@ fn validate_terms<M: Maker>(
     }
     // A swap-out claim is authorized only once the funding is
     // AUTH_FUNDING_DEPTH deep (or `min_confirmations`, if more), and only
-    // while the refund is more than CLAIM_CONF_BUDGET blocks from opening.
-    // The taker is stricter: it sends a first claim only while the refund is
-    // more than CLAIM_REFUND_HEADROOM blocks off, so an authorization past
-    // its cutoff buys nothing and the swap can only unwind. Size the floor
-    // against the taker's cutoff, the later of the two, and leave the taker
+    // while the refund is more than CLAIM_REFUND_HEADROOM blocks from
+    // opening: the cutoff the taker's first claim uses too. Leave the taker
     // AUTH_REQUEST_ALLOWANCE blocks under it to ask and claim once the depth
     // is reached.
     if !swap_in {
@@ -1584,9 +1581,12 @@ fn swap_out_chain_snapshot<M: Maker>(
 ///    `refund_opens = confirmed_at + locktime`. Comparing the deadline only
 ///    with the tip is not enough: a taker need not claim promptly.
 ///
-/// Also refused once the refund branch is close to opening. An honest claim
-/// broadcast then would race our refund with `P` already in the mempool, and
-/// a taker that lost the race would have revealed `P` for nothing.
+/// Also refused once the refund branch is close to opening: within
+/// `CLAIM_REFUND_HEADROOM` blocks, the cutoff a taker's first claim uses. An
+/// honest claim broadcast then would race our refund with `P` already in the
+/// mempool, and a taker that lost the race would have revealed `P` for
+/// nothing; an honest taker would not send one, so the secret would go
+/// unused.
 ///
 /// A repeat request passes the same checks as the first, because the taker
 /// may be learning the secret for the first time: the first reply may never
@@ -1655,21 +1655,26 @@ fn handle_swap_out_auth_request<M: Maker>(
             ),
         ));
     }
+    // The taker's cutoff, not ours alone: a taker sends a first claim only
+    // while the refund opens more than CLAIM_REFUND_HEADROOM blocks out, so
+    // a secret released closer than that would go unused and the swap could
+    // only unwind. CLAIM_REFUND_HEADROOM covers our CLAIM_CONF_BUDGET.
     let refund_opens = confirmed_at.saturating_add(swap.locktime as u32);
-    if refund_opens <= tip.saturating_add(CLAIM_CONF_BUDGET) {
+    if refund_opens <= tip.saturating_add(CLAIM_REFUND_HEADROOM) {
         return Ok(reject(
             swap_id,
             format!(
                 "refusing to authorize: our refund branch opens at {refund_opens} (funding \
-                 confirmed at {confirmed_at} + {} locktime), which a claim released now \
-                 could not reliably beat",
+                 confirmed at {confirmed_at} + {} locktime), not more than \
+                 {CLAIM_REFUND_HEADROOM} blocks after the tip {tip}, so a claim released now \
+                 could not reliably beat it",
                 swap.locktime
             ),
         ));
     }
     // The last moment a claim enabled by this secret can confirm is when our
     // refund becomes final; the held payment must outlive that. With
-    // `refund_opens > tip + CLAIM_CONF_BUDGET` above, this also implies a
+    // `refund_opens > tip + CLAIM_REFUND_HEADROOM` above, this also implies a
     // claim made right now can be settled.
     let settle_by = refund_opens.saturating_add(POST_REFUND_SETTLE_WINDOW);
     if deadline < settle_by {
@@ -4059,6 +4064,46 @@ mod tests {
         assert_eq!(stored, Some(TIP as u32));
     }
 
+    /// The maker releases the secret only while the refund opens more than
+    /// CLAIM_REFUND_HEADROOM blocks out, the cutoff the taker's first claim
+    /// uses: a secret released closer than that would go unused. The window
+    /// between CLAIM_CONF_BUDGET and CLAIM_REFUND_HEADROOM is refused now.
+    #[test]
+    fn swap_out_authorization_stops_at_the_takers_claim_cutoff() {
+        const TIP: u64 = 500;
+        const LOCKTIME: u64 = 144; // the scripted swap's
+                                   // Funding confirmed so that the refund opens `gap` blocks after TIP.
+        let refund_in = |gap: u32| vec![TIP + u64::from(gap) - LOCKTIME];
+
+        for gap in [CLAIM_CONF_BUDGET + 1, CLAIM_REFUND_HEADROOM] {
+            let (reply, stored) = scripted_authorization(refund_in(gap), vec![TIP], 1);
+            match reply {
+                LightningMakerMessage::Reject(reject) => {
+                    assert!(
+                        reject.reason.contains("refund branch opens"),
+                        "{}",
+                        reject.reason
+                    );
+                    assert_eq!(stored, None, "a refusal recorded an authorization");
+                }
+                other => panic!(
+                    "a refund {} blocks out is inside the taker's {}-block cutoff and must \
+                     be refused, got {}",
+                    gap, CLAIM_REFUND_HEADROOM, other
+                ),
+            }
+        }
+
+        let (reply, stored) =
+            scripted_authorization(refund_in(CLAIM_REFUND_HEADROOM + 1), vec![TIP], 1);
+        assert!(
+            matches!(reply, LightningMakerMessage::SwapOutAuthorized(_)),
+            "a refund just past the cutoff must be authorized, got {}",
+            reply
+        );
+        assert_eq!(stored, Some(TIP as u32));
+    }
+
     #[test]
     fn closed_swap_out_is_not_recreated_after_the_lookup_guard() {
         refund_after_lookup(true, false);
@@ -4510,9 +4555,8 @@ mod tests {
         }
         // The shortest admitted locktime: funding confirmed at `c` reaches
         // the depth at tip `c + depth - 1`; a request AUTH_REQUEST_ALLOWANCE
-        // blocks later is authorized by the maker (refund opens more than
-        // CLAIM_CONF_BUDGET off) and claimed by the taker (more than
-        // CLAIM_REFUND_HEADROOM off).
+        // blocks later is authorized by the maker and claimed by the taker:
+        // both need the refund more than CLAIM_REFUND_HEADROOM off.
         let shortest = floor + 1;
         validate_terms(
             &maker,
