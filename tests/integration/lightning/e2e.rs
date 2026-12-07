@@ -875,6 +875,10 @@ fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
         AuthProxyRule::BeforeAuthorized(Box::new(move || generate_blocks(&miner.bitcoind, 40))),
     );
     let taker = world.taker_mut().inner_mut();
+    // A backend can refuse a spend after it has seen the witness, so an
+    // unspent HTLC alone does not show the preimage stayed home: nothing may
+    // be handed to the backend at all.
+    let submitted_before = taker.ln_recovery_submissions();
     let err = taker
         .lightning_swap_out(LnSwapParams {
             amount: Amount::from_sat(40_000),
@@ -883,6 +887,11 @@ fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
             min_confirmations: 1,
         })
         .expect_err("a claim authorized this late must be withheld");
+    assert_eq!(
+        taker.ln_recovery_submissions(),
+        submitted_before,
+        "the live swap handed a claim to the backend"
+    );
     assert_eq!(proxy.auth_requests.load(Relaxed), 1);
     assert!(
         format!("{err:?}").contains("refusing to claim"),
@@ -914,6 +923,11 @@ fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
         outcomes.len() == 1 && outcomes[0].contains("claim withheld"),
         "{:?}",
         outcomes
+    );
+    assert_eq!(
+        taker.ln_recovery_submissions(),
+        submitted_before,
+        "recovery handed a claim to the backend"
     );
 }
 
