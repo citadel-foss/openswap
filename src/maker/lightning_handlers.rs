@@ -3212,6 +3212,24 @@ mod tests {
             assert_eq!(stored_height_and_refund(&maker, &id), unchanged);
         }
 
+        // Only the wallet record has advanced since the snapshot at 9.
+        maker
+            .wallet
+            .write()
+            .unwrap()
+            .store
+            .ln_maker_swaps
+            .get_mut(&id)
+            .unwrap()
+            .funding_height = Some(12);
+        assert!(!maker
+            .fill_ln_funding_height(&id, LnMakerPhase::OutFunded, outpoint, Some(9), 10)
+            .unwrap());
+        assert_eq!(
+            stored_height_and_refund(&maker, &id),
+            (Some(9), None, Some(12), None)
+        );
+
         // Another writer stored 12 after the watchdog read the swap at 9.
         let mut newer = swap.clone();
         newer.funding_height = Some(12);
