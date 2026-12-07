@@ -281,9 +281,14 @@ enum Commands {
     /// otherwise, and forget records with nothing on-chain behind them.
     ///
     /// `recover` does this too, alongside its full coinswap recovery. Like
-    /// every command that opens the wallet, this one first finishes any
-    /// coinswap recovery already pending at startup, which can broadcast;
-    /// beyond that it acts only on the Lightning records.
+    /// every command that opens the wallet, this one first starts (or
+    /// attempts) any coinswap recovery already pending at startup, which can
+    /// broadcast; that recovery may still be running in the background, for
+    /// example while a refund matures, when the Lightning records are
+    /// resolved. Opening the wallet also runs one Lightning recovery pass,
+    /// so a record may already be resolved before this command acts, and it
+    /// then reports only what is left. Beyond that it acts only on the
+    /// Lightning records.
     #[cfg(feature = "lightning-core")]
     LnRecover,
     /// Swap Lightning balance for on-chain BTC via a maker (reverse submarine swap).
