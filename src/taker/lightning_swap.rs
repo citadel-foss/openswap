@@ -568,6 +568,25 @@ fn update_pending_swap(
     Ok(())
 }
 
+/// The chain tip as `(height, hash of the block at that height)`: what
+/// [`on_stable_tip`] compares. A new block or a reorg changes it.
+fn chain_tip_id(chain: &AnyBlockchain) -> Result<(u64, bitcoin::BlockHash), TakerError> {
+    let height = chain.get_block_count()?;
+    Ok((height, chain.get_block_hash(height)?))
+}
+
+/// Runs `check` between two reads of the chain tip through `tip`, and
+/// returns its answer only if the tip was the same both times: `None` means
+/// the chain moved while `check` read it, so its answer may mix two chains.
+fn on_stable_tip<T, Tip: PartialEq>(
+    mut tip: impl FnMut() -> Result<Tip, TakerError>,
+    check: impl FnOnce() -> Result<T, TakerError>,
+) -> Result<Option<T>, TakerError> {
+    let before = tip()?;
+    let answer = check()?;
+    Ok((tip()? == before).then_some(answer))
+}
+
 /// What one pass did about a record's spend.
 enum SpendStep {
     /// A swap-out whose script needs the maker's secret, which it never
@@ -1246,12 +1265,28 @@ impl Taker {
         // spend. Neither a successful broadcast nor an ambiguous backend
         // error qualifies — a mempool spend can still be evicted or reorged
         // out, and deleting on one strands the HTLC for good.
+        //
+        // The check reads the chain more than once (Core: the funding is
+        // mined, then its output is gone from the UTXO set), and a reorg
+        // between those reads can pass both without a confirmed spend. So it
+        // counts only if the tip stayed put around it; if the tip moved the
+        // record stays and the next pass checks again.
         let script = htlc
             .script_pubkey()
             .map_err(|e| general(format!("htlc spk: {e}")))?;
-        let settled = chain.is_confirmed_spend(&outpoint, &script);
+        let settled = on_stable_tip(
+            || chain_tip_id(chain),
+            || Ok(chain.is_confirmed_spend(&outpoint, &script)?),
+        );
         Ok(match settled {
-            Ok(true) => {
+            Ok(None) => (
+                format!(
+                    "{swap_id}: the chain tip moved while checking for a confirmed spend; \
+                     kept, checked again on the next pass"
+                ),
+                false,
+            ),
+            Ok(Some(true)) => {
                 self.remove_pending_swap(swap_id)?;
                 let line = match step {
                     SpendStep::Sent(Ok(txid)) => format!("{swap_id}: recovered via {txid}"),
@@ -1259,7 +1294,7 @@ impl Taker {
                 };
                 (line, true)
             }
-            Ok(false) => (
+            Ok(Some(false)) => (
                 match step {
                     SpendStep::AwaitingAuthorization => format!(
                         "{swap_id}: maker never authorized the claim; waiting for its refund \
@@ -2309,6 +2344,62 @@ mod tests {
             "{:?}",
             reason
         );
+    }
+
+    /// Core answers "spent and confirmed" from two reads: the funding is
+    /// mined, then its output is gone from the UTXO set. A reorg between
+    /// them passes both with no spend at all; here the funding's block is
+    /// replaced at the same height while the check runs. The answer must
+    /// not count, so the record is kept for the next pass.
+    #[test]
+    fn a_spend_check_across_a_reorg_does_not_count() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            Arc,
+        };
+        let hash_reads = Arc::new(AtomicUsize::new(0));
+        let chain = mock_chain({
+            let hash_reads = hash_reads.clone();
+            move |method, _| match method {
+                "getblockcount" => Ok(serde_json::json!(120)),
+                // The tip block at 120 is replaced between the two reads.
+                "getblockhash" => {
+                    let byte = if hash_reads.fetch_add(1, SeqCst) == 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    Ok(serde_json::json!(bitcoin::BlockHash::from_byte_array(
+                        [byte; 32]
+                    )))
+                }
+                // The funding reads as mined, its output as gone.
+                "gettxout" => Ok(serde_json::Value::Null),
+                other => mined_at(other, 100, [7; 32])
+                    .ok_or_else(|| serde_json::json!({"code": -32601, "message": "unexpected"})),
+            }
+        });
+        let outpoint = OutPoint::new(Txid::from_byte_array([3; 32]), 0);
+        let script = bitcoin::ScriptBuf::new();
+        assert!(chain.is_confirmed_spend(&outpoint, &script).unwrap());
+        let settled = on_stable_tip(
+            || chain_tip_id(&chain),
+            || Ok(chain.is_confirmed_spend(&outpoint, &script)?),
+        )
+        .unwrap();
+        assert_eq!(settled, None, "a check across a reorg counted");
+
+        // On a tip that holds still, the answer stands.
+        let calls = std::cell::Cell::new(0);
+        let held = on_stable_tip(
+            || Ok(7),
+            || {
+                calls.set(calls.get() + 1);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!((held, calls.get()), (Some(true), 1));
     }
 
     /// A claim whose save fails must not stay in memory: the next recovery
