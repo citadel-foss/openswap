@@ -58,7 +58,7 @@ const FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC: u64 = 30;
 const FIRST_CONNECT_SLEEP_DELAY_SEC: u64 = 1000;
 
 use super::{
-    api::{open_maker_session, Transport},
+    api::{Transport, Transports},
     error::TakerError,
 };
 
@@ -571,7 +571,7 @@ impl OfferBookHandle {
     }
 
     /// Records BIP324 for `address` when `features`, from a Hello it sent over
-    /// BIP324, list it, and persists a new record at once.
+    /// BIP324, list it, and persists it at once. Fails while it is unsaved.
     pub(crate) fn learn_transport(
         &self,
         address: &str,
@@ -580,7 +580,7 @@ impl OfferBookHandle {
         let mut book = lock_debug!(self.inner.write())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
         if book.learn_transport(&MakerAddress(address.to_string()), features) {
-            book.write_to_disk(&self.path)?;
+            book.save(&self.path)?;
         }
         Ok(())
     }
@@ -985,24 +985,28 @@ impl OfferSyncService {
         socks_port: u16,
         network: Network,
         blockchain: &AnyBlockchain,
-        offerbook: &Arc<RwLock<OfferBook>>,
-        offerbook_path: &Path,
+        offerbook: &OfferBookHandle,
         now: u64,
         shutdown: &AtomicBool,
     ) -> Option<MakerOfferCandidate> {
         if shutdown.load(Ordering::Relaxed) {
             return None;
         }
-        let (expected_bonds, transport) = match lock_debug!(offerbook.read()) {
-            Ok(book) => (book.expected_bonds(&addr), book.transport(&addr)),
+        let (expected_bonds, identity) = match lock_debug!(offerbook.inner.read()) {
+            Ok(book) => (book.expected_bonds(&addr), book.identity(&addr)),
             Err(_) => {
                 log::error!("offerbook lock poisoned; skipping maker {addr}");
                 return None;
             }
         };
-        let downloaded = addr
-            .clone()
-            .download_offer_with_retries(socks_port, network, transport, shutdown);
+        let transports = Transports::from_offerbook(offerbook.clone());
+        let downloaded = addr.clone().download_offer_with_retries(
+            socks_port,
+            network,
+            &transports,
+            identity.as_ref(),
+            shutdown,
+        );
         // Verify before taking the guard. The backend calls in here can block on a
         // slow server, which would serialize every worker in the pool behind it.
         let outcome = downloaded.map(|mut oa| {
@@ -1034,7 +1038,7 @@ impl OfferSyncService {
         });
         // Poison means a worker panicked mid-update; skip this maker instead
         // of panicking the whole worker pool.
-        let mut book = match lock_debug!(offerbook.write()) {
+        let mut book = match lock_debug!(offerbook.inner.write()) {
             Ok(book) => book,
             Err(_) => {
                 log::error!("offerbook lock poisoned; skipping maker {addr}");
@@ -1052,7 +1056,7 @@ impl OfferSyncService {
         // Capture the maker's final state while we still hold the write lock so
         // a concurrent `remove` can't yank it out from under the caller.
         let captured = book.makers.iter().find(|m| m.address == addr).cloned();
-        if let Err(e) = book.write_to_disk(offerbook_path) {
+        if let Err(e) = book.save(&offerbook.path) {
             log::warn!("Failed to persist offerbook: {:?}", e);
         }
         captured
@@ -1096,8 +1100,7 @@ impl OfferSyncService {
             self.socks_port,
             self.network,
             &self.blockchain,
-            &self.offerbook.inner,
-            &self.offerbook.path,
+            &self.offerbook,
             now,
             &self.shutdown,
         )
@@ -1115,8 +1118,7 @@ impl OfferSyncService {
             .min(makers.len());
 
         let queue = Arc::new(Mutex::new(makers.into_iter()));
-        let offerbook = self.offerbook.inner.clone();
-        let offerbook_path = self.offerbook.path.clone();
+        let offerbook = self.offerbook.clone();
         let socks_port = self.socks_port;
         let network = self.network;
         let blockchain = self.blockchain.clone();
@@ -1126,8 +1128,7 @@ impl OfferSyncService {
 
         for i in 0..workers {
             let queue = Arc::clone(&queue);
-            let offerbook = Arc::clone(&offerbook);
-            let offerbook_path = offerbook_path.clone();
+            let offerbook = offerbook.clone();
             let blockchain = blockchain.clone();
             let shutdown = shutdown.clone();
 
@@ -1169,7 +1170,6 @@ impl OfferSyncService {
                             network,
                             &backend,
                             &offerbook,
-                            &offerbook_path,
                             now,
                             &shutdown,
                         );
@@ -1484,6 +1484,10 @@ pub struct OfferBook {
     /// again, and one that stops serving BIP324 stays unreachable.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     bip324_makers: BTreeSet<MakerAddress>,
+
+    /// Whether `bip324_makers` gained an address no write has saved yet.
+    #[serde(skip)]
+    bip324_unsaved: bool,
 
     /// Addresses whose live discovered bonds disagree with each other or with
     /// the cached bond. Rebuilt on every sync, never persisted.
@@ -1977,6 +1981,15 @@ impl OfferBook {
         self.makers.to_vec()
     }
 
+    /// The tweakable key of the offer last stored for `address`, if any.
+    fn identity(&self, address: &MakerAddress) -> Option<bitcoin::PublicKey> {
+        self.makers
+            .iter()
+            .find(|m| &m.address == address)
+            .and_then(|m| m.offer.as_ref())
+            .map(|offer| offer.tweakable_point)
+    }
+
     /// How to reach `address`: BIP324 once it has answered over BIP324 with a
     /// Hello listing it, else a probe.
     pub(crate) fn transport(&self, address: &MakerAddress) -> Transport {
@@ -1988,9 +2001,24 @@ impl OfferBook {
     }
 
     /// Records BIP324 for `address` when `features`, from a Hello it sent over
-    /// BIP324, list it. Returns whether that is new.
+    /// BIP324, list it. Returns whether a write is owed: the record is new, or
+    /// an earlier one has not been saved.
     fn learn_transport(&mut self, address: &MakerAddress, features: &[String]) -> bool {
-        features.iter().any(|f| f == BIP324) && self.bip324_makers.insert(address.clone())
+        if !features.iter().any(|f| f == BIP324) {
+            return false;
+        }
+        if self.bip324_makers.insert(address.clone()) {
+            self.bip324_unsaved = true;
+        }
+        self.bip324_unsaved
+    }
+
+    /// [`write_to_disk`](Self::write_to_disk), then marks every BIP324 record
+    /// saved. A failed write leaves them owed, so the next one retries.
+    fn save(&mut self, path: &Path) -> Result<(), TakerError> {
+        self.write_to_disk(path)?;
+        self.bip324_unsaved = false;
+        Ok(())
     }
 
     /// Gets the list of banned makers.
@@ -2052,7 +2080,8 @@ impl MakerAddress {
         self,
         socks_port: u16,
         network: Network,
-        transport: Transport,
+        transports: &Transports,
+        identity: Option<&bitcoin::PublicKey>,
         shutdown: &AtomicBool,
     ) -> Option<OfferAndAddress> {
         for attempt in 1..=FIRST_CONNECT_ATTEMPTS {
@@ -2061,7 +2090,7 @@ impl MakerAddress {
             }
             match self
                 .clone()
-                .download_offer_auto(socks_port, network, transport)
+                .download_offer_auto(socks_port, network, transports, identity)
             {
                 Ok(offer) => return Some(offer),
                 Err(e) if attempt < FIRST_CONNECT_ATTEMPTS => {
@@ -2095,9 +2124,11 @@ impl MakerAddress {
         self,
         socks_port: u16,
         network: Network,
-        transport: Transport,
+        transports: &Transports,
+        identity: Option<&bitcoin::PublicKey>,
     ) -> Result<OfferAndAddress, TakerError> {
-        let (offer, protocol, features) = self.fetch_offer(socks_port, network, transport)?;
+        let (offer, protocol, features) =
+            self.fetch_offer(socks_port, network, transports, identity)?;
         Ok(OfferAndAddress {
             offer,
             address: self,
@@ -2108,11 +2139,14 @@ impl MakerAddress {
     }
 
     /// Download a single offer from a maker, with the features its Hello lists.
+    /// `identity` is the key of the offer last stored for it, if any; see
+    /// [`Transports::open`].
     fn fetch_offer(
         &self,
         socks_port: u16,
         network: Network,
-        transport: Transport,
+        transports: &Transports,
+        identity: Option<&bitcoin::PublicKey>,
     ) -> Result<(Offer, MakerProtocol, Vec<String>), TakerError> {
         if !is_valid_maker_address(&self.0) {
             return Err(TakerError::General("invalid maker address".into()));
@@ -2145,10 +2179,11 @@ impl MakerAddress {
                 .set_write_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
             Ok(socket)
         };
-        let (mut socket, features) = open_maker_session(
+        let (mut socket, features) = transports.open(
             connect,
             network,
-            transport,
+            &self.0,
+            identity,
             &[],
             Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC),
         )?;
@@ -3764,6 +3799,62 @@ pub(crate) mod tests {
         legacy.as_object_mut().unwrap().remove("suppressed_makers");
         let decoded_legacy: OfferBook = serde_json::from_value(legacy).unwrap();
         assert!(decoded_legacy.suppressed_makers.is_empty());
+    }
+
+    /// A BIP324 record whose save fails stays owed: the next encrypted Hello
+    /// from that maker saves it, so a restart still finds it.
+    #[test]
+    fn a_bip324_record_that_failed_to_save_is_saved_by_the_next_hello() {
+        let dir = tempdir().unwrap();
+        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let address = addr("6203").to_string();
+        let features = [BIP324.to_string()];
+        std::fs::remove_file(&handle.path).ok();
+        std::fs::create_dir_all(handle.path.join("blocker")).unwrap();
+
+        assert!(handle.learn_transport(&address, &features).is_err());
+        assert!(handle.learn_transport(&address, &features).is_err());
+        std::fs::remove_dir_all(&handle.path).unwrap();
+        handle.learn_transport(&address, &features).unwrap();
+
+        let restarted = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        assert_eq!(restarted.transport(&address).unwrap(), Transport::Bip324);
+    }
+
+    /// Offer sync records BIP324 from the maker's encrypted Hello, before the
+    /// offer exchange that can still fail.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn offer_sync_records_bip324_before_the_offer_arrives() {
+        use crate::{
+            bip324_stream::Bip324Stream,
+            protocol::common_messages::{Hello, MakerToTakerMessage, TakerToMakerMessage},
+        };
+        let dir = tempdir().unwrap();
+        let transports =
+            Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = MakerAddress(listener.local_addr().unwrap().to_string());
+        let maker = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut server =
+                Bip324Stream::new(socket, Network::Regtest, bip324::Role::Responder, None).unwrap();
+            let _: TakerToMakerMessage = server.read_message().unwrap();
+            let reply = MakerToTakerMessage::Hello(Hello {
+                features: vec!["taproot".to_string(), BIP324.to_string()],
+                ..Default::default()
+            });
+            server.send_message(&reply).unwrap();
+        });
+
+        assert!(address
+            .fetch_offer(0, Network::Regtest, &transports, None)
+            .is_err());
+        maker.join().unwrap();
+        assert_eq!(
+            transports.of(&address.to_string()).unwrap(),
+            Transport::Bip324
+        );
     }
 
     /// A maker met over BIP324 keeps BIP324 through a later Hello without
