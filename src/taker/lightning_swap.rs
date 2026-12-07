@@ -996,20 +996,17 @@ impl Taker {
     ///
     /// [`AUTH_FUNDING_DEPTH`]: crate::lightning::swap_out::AUTH_FUNDING_DEPTH
     ///
-    /// The handshake reply must arrive by `deadline`. The TCP connect itself
-    /// is bounded by its own `CONNECT_TIMEOUT_SECS` and is not started once
-    /// `deadline` has passed. Later reads keep the ordinary reply timeout.
+    /// The connect and the whole handshake finish by `deadline`: the connect
+    /// gets what is left of it (at most `CONNECT_TIMEOUT_SECS`), and the
+    /// Hello reply what is left after that. Later reads keep the ordinary
+    /// reply timeout.
     fn reconnect_ln_maker(
         &self,
         conn: &mut LnMakerConn,
         deadline: Instant,
     ) -> Result<(), TakerError> {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(general("no time left to reconnect to the maker"));
-        }
         let (socket, _) = self
-            .net_connect_with_within(&conn.address, &["ln-swap-out".to_string()], left)
+            .net_connect_with_within(&conn.address, &["ln-swap-out".to_string()], deadline)
             .map_err(|e| general(format!("reconnecting to maker failed: {e:?}")))?;
         conn.socket = socket;
         Ok(())
