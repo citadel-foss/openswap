@@ -2538,7 +2538,10 @@ fn send_swap_out_refund(
 const REFUND_FEE_CAP_DIVISOR: u64 = 2;
 
 /// Factor each fee bump multiplies the feerate by, at least. With the ramp in
-/// [`refund_feerate`] this reaches the cap within [`CLAIM_CONF_BUDGET`].
+/// [`refund_feerate`] the schedule reaches the cap within
+/// [`CLAIM_CONF_BUDGET`], but a refund within one replacement increment of
+/// the cap has no valid replacement left, so the refund on the network can
+/// stop up to that increment below the cap.
 const REFUND_BUMP_FACTOR: f64 = 1.5;
 
 /// The highest feerate (sat/vB of [`SPEND_TX_VSIZE`]) the refund of an HTLC

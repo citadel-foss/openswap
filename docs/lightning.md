@@ -266,8 +266,11 @@ Lightning swap state lives in your wallet file. A build without Lightning refuse
   refund signals BIP125 replaceability, and each block it misses unconfirmed
   the maker replaces it at a higher feerate (at least the replacement
   increment, and the backend's urgent estimate where it has one), escalating
-  to its cap, half the HTLC value and never a dust output, by the end of
-  those 12 blocks. Every replaced refund stays on record, so whichever one
+  towards its cap, half the HTLC value and never a dust output, by the end
+  of those 12 blocks. A replacement must pay at least one increment more
+  than the refund it replaces, so when the next step would pass the cap the
+  current refund is kept: the fee can stop up to one replacement increment
+  below the cap. Every replaced refund stays on record, so whichever one
   confirms closes the swap. The remaining risk is a fee spike beyond that
   cap, or miners otherwise holding the refund out for the whole budget: the
   held payment's deadline can then pass while the taker can still claim
