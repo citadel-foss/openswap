@@ -332,6 +332,15 @@ impl LnMakerConn {
 }
 
 impl Taker {
+    /// A claim must not fail because a Core scan is still pending.
+    fn claim_address(&self) -> Result<bitcoin::Address, TakerError> {
+        Ok(Wallet::allocate_after_scan(
+            &self.wallet,
+            &crate::utill::NO_SHUTDOWN,
+            |wallet| wallet.get_next_external_address(AddressType::P2WPKH),
+        )?)
+    }
+
     fn sync_lightning_wallet(&self) -> Result<(), TakerError> {
         match Wallet::sync_and_save_shared(&self.wallet, &crate::utill::NO_SHUTDOWN) {
             Err(WalletError::SyncLockPoisoned) => {
@@ -820,10 +829,7 @@ impl Taker {
             wallet.save_to_disk()?;
         }
 
-        let destination = self
-            .write_wallet()?
-            .get_next_external_address(AddressType::P2WPKH)?
-            .script_pubkey();
+        let destination = self.claim_address()?.script_pubkey();
         let claim_tx = htlc
             .create_hashlock_spend(
                 funded.outpoint,
@@ -1077,10 +1083,7 @@ impl Taker {
         }
 
         // ---- Claim hop 2: publishes the preimage that unlocks hop 1 ----
-        let destination = self
-            .write_wallet()?
-            .get_next_external_address(AddressType::P2WPKH)?
-            .script_pubkey();
+        let destination = self.claim_address()?.script_pubkey();
         let claim_tx = htlc2
             .create_hashlock_spend(
                 funded2.outpoint,
@@ -1144,10 +1147,14 @@ impl Taker {
                 }
             };
             let htlc = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime);
-            let destination = self
-                .write_wallet()?
-                .get_next_external_address(AddressType::P2WPKH)?
-                .script_pubkey();
+            let destination = match self.claim_address() {
+                Ok(address) => address.script_pubkey(),
+                Err(TakerError::Wallet(WalletError::CoreScanPending)) => {
+                    outcomes.push(format!("{swap_id}: wallet scan pending; retry later"));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let spend = if record.is_swap_in {
                 // Our money, refund branch (CSV-gated).
                 htlc.create_timelock_spend(outpoint, value, &record.privkey, destination)

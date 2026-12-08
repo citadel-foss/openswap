@@ -1599,10 +1599,10 @@ impl MakerServer {
             let addr = match deposit {
                 Some(addr) => addr.clone(),
                 None => {
-                    let addr = lock_debug!(self.wallet.write())
-                        .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                        .get_next_external_address(AddressType::P2TR)
-                        .map_err(MakerError::Wallet)?;
+                    let addr = Wallet::allocate_after_scan(&self.wallet, &self.shutdown, |w| {
+                        w.get_next_external_address(AddressType::P2TR)
+                    })
+                    .map_err(MakerError::Wallet)?;
                     deposit.insert(addr).clone()
                 }
             };
@@ -1644,13 +1644,12 @@ impl MakerServer {
                     .map_err(|_| MakerError::General("Failed to lock wallet"))?;
                 let change_addr = match change {
                     Some(addr) => addr.clone(),
-                    None => {
-                        let addr = wallet
-                            .get_next_internal_addresses(1, AddressType::P2TR)
-                            .map_err(MakerError::Wallet)?
-                            .remove(0);
-                        change.insert(addr).clone()
-                    }
+                    None => match wallet.get_next_internal_addresses(1, AddressType::P2TR) {
+                        Ok(mut addrs) => change.insert(addrs.remove(0)).clone(),
+                        // The next pass syncs and re-plans before using a plan.
+                        Err(WalletError::CoreScanPending) => continue,
+                        Err(e) => return Err(MakerError::Wallet(e)),
+                    },
                 };
                 let fidelity_result = wallet.create_fidelity_replacing(
                     amount,
@@ -1810,10 +1809,10 @@ impl MakerServer {
     pub fn check_swap_liquidity(&self) -> Result<(), MakerError> {
         const SYNC_INTERVAL: Duration = Duration::from_secs(10);
 
-        let addr = lock_debug!(self.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-            .get_next_external_address(AddressType::P2TR)
-            .map_err(MakerError::Wallet)?;
+        let addr = Wallet::allocate_after_scan(&self.wallet, &self.shutdown, |w| {
+            w.get_next_external_address(AddressType::P2TR)
+        })
+        .map_err(MakerError::Wallet)?;
 
         // Fee settings no amount can pay would otherwise wait here forever.
         let min_required = min_swap_amount(&self.config);
@@ -4285,11 +4284,10 @@ impl MakerTrait for MakerServer {
 
     #[cfg(feature = "lightning")]
     fn get_receive_address(&self) -> Result<bitcoin::Address, MakerError> {
-        let mut wallet = lock_debug!(self.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-        wallet
-            .get_next_external_address(crate::wallet::AddressType::P2WPKH)
-            .map_err(MakerError::Wallet)
+        Wallet::allocate_after_scan(&self.wallet, &self.shutdown, |w| {
+            w.get_next_external_address(crate::wallet::AddressType::P2WPKH)
+        })
+        .map_err(MakerError::Wallet)
     }
 
     #[cfg(feature = "lightning")]
