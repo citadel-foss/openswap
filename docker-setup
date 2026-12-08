@@ -623,7 +623,7 @@ drain_makerd() {
         timeout_cmd=gtimeout
     fi
     if [ -n "$timeout_cmd" ]; then
-        docker_probe=("$timeout_cmd" -s KILL 5 docker)
+        docker_probe=("$timeout_cmd" --foreground -s KILL 5 docker)
     fi
 
     # A failed inspect can be a transient daemon error. Confirm absence with
@@ -660,16 +660,16 @@ drain_makerd() {
         rpc_port=""
     fi
     # Allow the maker CLI's 20-second write and read budgets plus Docker startup.
-    if ! "$timeout_cmd" -s KILL 45 docker exec "$name" maker-cli \
+    if ! "$timeout_cmd" --foreground -s KILL 45 docker exec "$name" maker-cli \
         -p "127.0.0.1:${rpc_port:-$DEFAULT_MAKERD_RPC_PORT}" stop; then
-        print_warning "makerd did not accept a graceful stop. Stopping it at once."
-        return 0
+        print_error "Could not confirm makerd accepted the drain. Leaving the stack running. Retry the command or use --now to stop immediately."
+        return 1
     fi
     start=$SECONDS
     while (( (remaining = limit - (SECONDS - start)) > 0 )); do
         inspect_wait=$((remaining < 5 ? remaining : 5))
         # A failed or timed-out inspect says nothing about whether makerd exited.
-        if state=$("$timeout_cmd" -s KILL "$inspect_wait" docker container inspect \
+        if state=$("$timeout_cmd" --foreground -s KILL "$inspect_wait" docker container inspect \
             -f "$format" "$name" 2>/dev/null); then
             fails=0
             # A new StartedAt means Docker already restarted makerd after it exited.
@@ -717,7 +717,7 @@ stop_stack() {
     cd "$SCRIPT_DIR"
     setup_env
 
-    [ "$drain" -eq 0 ] || drain_makerd
+    [ "$drain" -eq 0 ] || drain_makerd || return 1
     docker compose down
     
     print_success "OpenSwap stack stopped"
@@ -863,7 +863,7 @@ run_seed_command() {
         print_info "Stopping makerd so $cmd can save the wallet..."
         if [ "$drain" -eq 1 ]; then
             seed_drain_pending=1
-            drain_makerd
+            drain_makerd || return 1
             seed_drain_pending=""
         fi
         # Until now Docker owns the restart of a maker that is still draining.
