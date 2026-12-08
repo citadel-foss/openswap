@@ -2,7 +2,7 @@
 
 mod api;
 #[cfg(test)]
-pub(crate) use api::test_support::{pend_core_import, test_wallet};
+pub(crate) use api::test_support::{pend_core_import, pend_core_import_with_rpc, test_wallet};
 mod backup;
 pub(crate) mod blockchain;
 pub mod deniability;

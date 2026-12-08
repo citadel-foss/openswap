@@ -3158,7 +3158,18 @@ impl Wallet {
     pub(crate) fn allocate_after_scan<T>(
         wallet: &RwLock<Self>,
         shutdown: &AtomicBool,
+        allocate: impl FnMut(&mut Self) -> Result<T, WalletError>,
+    ) -> Result<T, WalletError> {
+        Self::retry_after_scan(wallet, allocate, || {
+            Self::sync_and_save_shared(wallet, shutdown)
+        })
+    }
+
+    /// As in [`Self::allocate_after_scan`], with a caller-supplied scan wait.
+    pub(crate) fn retry_after_scan<T>(
+        wallet: &RwLock<Self>,
         mut allocate: impl FnMut(&mut Self) -> Result<T, WalletError>,
+        mut wait_for_scan: impl FnMut() -> Result<(), WalletError>,
     ) -> Result<T, WalletError> {
         const SYNCS: usize = 2;
         let mut attempt = || {
@@ -3168,7 +3179,7 @@ impl Wallet {
         };
         for _ in 0..SYNCS {
             match attempt() {
-                Err(WalletError::CoreScanPending) => Self::sync_and_save_shared(wallet, shutdown)?,
+                Err(WalletError::CoreScanPending) => wait_for_scan()?,
                 result => return result,
             }
         }
@@ -6190,6 +6201,13 @@ pub(crate) mod test_support {
     /// and record an import as pending, as an interrupted sync leaves it.
     /// One sync replays the import and clears it.
     pub(crate) fn pend_core_import(wallet: &mut Wallet) {
+        pend_core_import_with_rpc(wallet, |_, _| None);
+    }
+
+    pub(crate) fn pend_core_import_with_rpc(
+        wallet: &mut Wallet,
+        rpc_override: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static,
+    ) {
         use crate::watch_tower::watcher::tests::mock_core_rpc;
         use bitcoin::{blockdata::constants::genesis_block, consensus::encode::serialize_hex};
         use std::convert::TryFrom;
@@ -6222,7 +6240,7 @@ pub(crate) mod test_support {
 
         let wallet_name = wallet.store.file_name.clone();
         let header = genesis_block(bitcoin::Network::Regtest).header;
-        let (url, _) = mock_core_rpc(move |method, params| match method {
+        let default_rpc = move |method: &str, params: &Value| match method {
             "getnetworkinfo" => Ok(json!({ "version": 280100 })),
             "listwallets" => Ok(json!([wallet_name])),
             "getwalletinfo" => Ok(json!({ "descriptors": true, "scanning": false })),
@@ -6257,6 +6275,9 @@ pub(crate) mod test_support {
                 .unwrap()]))
             }
             _ => panic!("unexpected Core RPC {}", method),
+        };
+        let (url, _) = mock_core_rpc(move |method, params| {
+            rpc_override(method, params).map_or_else(|| default_rpc(method, params), Ok)
         });
         wallet.blockchain = AnyBlockchain::CoreRPC(
             super::super::CoreRPC::new(&CoreRpcConfig {
