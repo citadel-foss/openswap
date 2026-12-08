@@ -74,6 +74,8 @@ openswap maker::api::tests::drain_with_no_swaps_stops_at_once
 openswap maker::api::tests::electrum_refund_depth_ignores_a_height_from_before_a_reorg
 openswap maker::api::tests::init_rejects_zero_required_confirms
 openswap maker::api::tests::is_tx_confirmed_keeps_its_v0_2_3_answers
+openswap maker::api::tests::lightning_receive_address_waits_out_a_pending_core_scan
+openswap maker::api::tests::liquidity_check_waits_out_a_pending_core_scan
 openswap maker::api::tests::maker_allocation_waits_out_a_pending_core_scan
 openswap maker::api::tests::maker_config_checks_file_values
 openswap maker::api::tests::maker_config_debug_hides_wallet_password

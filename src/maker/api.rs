@@ -4624,6 +4624,35 @@ pub(crate) mod tests {
         assert_ne!(first, next);
     }
 
+    /// The startup liquidity check gets past a pending Core scan instead of
+    /// failing on its address.
+    #[test]
+    fn liquidity_check_waits_out_a_pending_core_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut maker = compat_test_maker(dir.path(), Vec::new());
+        // Fees no swap can pay end the check right after it takes its address.
+        let config = &mut Arc::get_mut(&mut maker).unwrap().config;
+        config.amount_relative_fee_pct = 50.0;
+        config.time_relative_fee_pct = 5.0;
+        crate::wallet::pend_core_import(&mut maker.wallet.write().unwrap());
+
+        assert!(matches!(
+            maker.check_swap_liquidity(),
+            Err(MakerError::General(UNPRICEABLE_FEES))
+        ));
+    }
+
+    /// A Lightning sweep or refund address waits out a pending Core scan.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn lightning_receive_address_waits_out_a_pending_core_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        crate::wallet::pend_core_import(&mut maker.wallet.write().unwrap());
+
+        MakerTrait::get_receive_address(&*maker).unwrap();
+    }
+
     /// A stop during the liquidity wait is a clean stop, not a finished setup:
     /// `serve` must not go on to "Server setup complete".
     #[test]
