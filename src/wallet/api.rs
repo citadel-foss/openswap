@@ -5139,6 +5139,23 @@ impl Wallet {
     }
 }
 
+/// A failed sync pass. `sync_no_fail` retries only `Retry`.
+#[derive(Debug)]
+enum SyncError {
+    Retry(WalletError),
+    Final(WalletError),
+}
+
+impl From<WalletError> for SyncError {
+    fn from(e: WalletError) -> Self {
+        if Wallet::sync_error_is_final(&e) {
+            Self::Final(e)
+        } else {
+            Self::Retry(e)
+        }
+    }
+}
+
 /// Runs the same sync for an owned wallet and a live, shared wallet. Backend
 /// rescan calls run between wallet accesses so a shared guard cannot escape.
 enum WalletSync<'a> {
@@ -5203,24 +5220,26 @@ impl WalletSync<'_> {
             Wallet::check_shutdown(shutdown)?;
             match self.sync(shutdown) {
                 Ok(()) => return Ok(()),
-                Err(e) if Wallet::sync_error_is_final(&e) => return Err(e),
-                Err(e) => log::error!("Blockchain sync failed. Retrying. | {e:?}"),
+                Err(SyncError::Final(e)) => return Err(e),
+                Err(SyncError::Retry(e)) => {
+                    log::error!("Blockchain sync failed. Retrying. | {e:?}")
+                }
             }
             Wallet::wait_for_shutdown(shutdown, HEART_BEAT_INTERVAL)?;
         }
     }
 
-    fn sync(&mut self, shutdown: &AtomicBool) -> Result<(), WalletError> {
+    fn sync(&mut self, shutdown: &AtomicBool) -> Result<(), SyncError> {
         self.sync_core_scan(shutdown)?;
         // Only success reopens allocation. After a failure Core may still be
         // scanning, and a restore rescan records no import on disk.
-        self.with_wallet(|w| {
+        Ok(self.with_wallet(|w| {
             w.core_scan_active = false;
             Ok(())
-        })
+        })?)
     }
 
-    fn sync_core_scan(&mut self, shutdown: &AtomicBool) -> Result<(), WalletError> {
+    fn sync_core_scan(&mut self, shutdown: &AtomicBool) -> Result<(), SyncError> {
         let core_wallet = self.with_wallet(|w| {
             Wallet::check_shutdown(shutdown)?;
             match &w.blockchain {
@@ -5299,7 +5318,7 @@ impl WalletSync<'_> {
         // Anchor every import to the original height, including later passes
         // where wallet activity or discovered UTXOs widen the watch window.
         for _ in 0..MAX_SYNC_PASSES {
-            let (window, descriptors, requests) = self.with_wallet(|w| {
+            let checkpoint = self.with_wallet(|w| {
                 let window = w.watch_window()?;
                 let descriptors = w.descriptors_to_import(window)?;
                 let requests = w.descriptor_import_requests(
@@ -5315,11 +5334,14 @@ impl WalletSync<'_> {
                     });
                     if let Err(e) = w.save_to_disk() {
                         w.store.pending_core_import = previous;
-                        return Err(e);
+                        return Ok(Err(e));
                     }
                 }
-                Ok((window, descriptors, requests))
+                Ok(Ok((window, descriptors, requests)))
             })?;
+            // Return a failed write like the final save does. Retrying it would
+            // only stop at shutdown, with allocation blocked the whole time.
+            let (window, descriptors, requests) = checkpoint.map_err(SyncError::Final)?;
 
             Wallet::check_shutdown(shutdown)?;
             if !requests.is_empty() {
@@ -5354,7 +5376,8 @@ impl WalletSync<'_> {
         }
         Err(WalletError::General(format!(
             "Wallet sync did not settle within {MAX_SYNC_PASSES} passes"
-        )))
+        ))
+        .into())
     }
 
     fn wait_for_core_scan(core: &super::CoreRPC, shutdown: &AtomicBool) -> Result<(), WalletError> {
@@ -5447,6 +5470,52 @@ mod shared_sync_tests {
     #[test]
     fn failed_final_save_keeps_the_pending_import_and_restore() {
         check_blocked_core_import(ImportTest::FinalSaveFails);
+    }
+
+    /// An import checkpoint that cannot be written fails the sync. Retrying
+    /// would only stop at shutdown, with address allocation blocked.
+    #[test]
+    fn unsaved_import_checkpoint_fails_the_sync() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallet");
+        let mut wallet = test_wallet(&path);
+        let wallet_name = wallet.store.file_name.clone();
+        let header = genesis_block(Network::Regtest).header;
+        let (url, calls) = mock_core_rpc(move |method, _| match method {
+            "getnetworkinfo" => Ok(json!({ "version": 280100 })),
+            "listwallets" => Ok(json!([wallet_name])),
+            "getwalletinfo" => Ok(json!({ "descriptors": true, "scanning": false })),
+            "listdescriptors" => Ok(json!({ "descriptors": [] })),
+            "getblockcount" => Ok(json!(1)),
+            "getblockhash" => Ok(json!(header.block_hash())),
+            "getblockheader" => Ok(json!(serialize_hex(&header))),
+            _ => panic!("unexpected Core RPC {}", method),
+        });
+        let shutdown = super::timelock_reconcile_tests::shutdown_after(10);
+        wallet.blockchain = AnyBlockchain::CoreRPC(
+            super::super::CoreRPC::with_shutdown_flag(
+                &CoreRpcConfig {
+                    url,
+                    ..Default::default()
+                },
+                shutdown.clone(),
+            )
+            .unwrap(),
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        assert!(matches!(
+            wallet.sync_and_save(&shutdown),
+            Err(WalletError::IO(_))
+        ));
+        assert!(!shutdown.load(Ordering::Relaxed));
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|rpc| rpc == "importdescriptors"));
+        assert!(wallet.store.pending_core_import.is_none());
     }
 
     enum ImportTest {
@@ -5682,7 +5751,7 @@ mod shared_sync_tests {
             wallet.store.last_synced_height = Some(0);
             assert!(matches!(
                 WalletSync::Owned(&mut wallet).sync(&shutdown),
-                Err(WalletError::Rpc(_))
+                Err(SyncError::Retry(WalletError::Rpc(_)))
             ));
             drop(wallet);
             let (store, material) =
@@ -5740,7 +5809,7 @@ mod shared_sync_tests {
         if failed_tip {
             assert!(matches!(
                 WalletSync::Shared(&wallet).sync(&shutdown),
-                Err(WalletError::Rpc(_))
+                Err(SyncError::Retry(WalletError::Rpc(_)))
             ));
             let mut wallet = wallet.write().unwrap();
             assert_eq!(wallet.store.last_synced_height, None);

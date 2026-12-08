@@ -436,6 +436,7 @@ openswap wallet::api::shared_sync_tests::failed_final_save_keeps_the_pending_imp
 openswap wallet::api::shared_sync_tests::failed_restore_rescan_keeps_address_allocation_blocked
 openswap wallet::api::shared_sync_tests::interrupted_core_import_can_be_retried
 openswap wallet::api::shared_sync_tests::restore_rescan_blocks_address_allocation_until_applied
+openswap wallet::api::shared_sync_tests::unsaved_import_checkpoint_fails_the_sync
 openswap wallet::api::swap_reservation_tests::a_reservation_survives_a_wallet_reload
 openswap wallet::api::swap_reservation_tests::only_a_spendable_coin_no_swap_holds_can_be_claimed
 openswap wallet::api::timelock_reconcile_tests::cleanup_save_failure_preserves_coins_and_monotonic_flags
