@@ -6116,6 +6116,87 @@ pub(crate) mod test_support {
             _in_use: None,
         }
     }
+
+    /// Back `wallet` with a mock Core that already holds every descriptor,
+    /// and record an import as pending, as an interrupted sync leaves it.
+    /// One sync replays the import and clears it.
+    pub(crate) fn pend_core_import(wallet: &mut Wallet) {
+        use crate::watch_tower::watcher::tests::mock_core_rpc;
+        use bitcoin::{blockdata::constants::genesis_block, consensus::encode::serialize_hex};
+        use std::convert::TryFrom;
+
+        let window = wallet.watch_window().unwrap();
+        let max_index = window.0.max(window.1);
+        let mut descriptors = Vec::new();
+        let mut accounts = Vec::new();
+        for address_type in [AddressType::P2TR, AddressType::P2WPKH] {
+            descriptors.extend(
+                wallet
+                    .get_wallet_descriptors(address_type)
+                    .unwrap()
+                    .into_values(),
+            );
+            let account = wallet
+                .with_account_key(address_type, |key| {
+                    Ok(Xpub::from_priv(crate::utill::global_secp(), key))
+                })
+                .unwrap();
+            accounts.push((address_type, account));
+        }
+        // One index past the window leaves room for the allocation under test.
+        let imported: Vec<Value> = descriptors
+            .iter()
+            .map(|desc| json!({ "desc": desc, "range": [0, max_index + 1] }))
+            .collect();
+        let requests = wallet.descriptor_import_requests(&descriptors, Some(0), None, max_index);
+        wallet.store.pending_core_import = Some(PendingCoreImport { time: 0, requests });
+
+        let wallet_name = wallet.store.file_name.clone();
+        let header = genesis_block(bitcoin::Network::Regtest).header;
+        let (url, _) = mock_core_rpc(move |method, params| match method {
+            "getnetworkinfo" => Ok(json!({ "version": 280100 })),
+            "listwallets" => Ok(json!([wallet_name])),
+            "getwalletinfo" => Ok(json!({ "descriptors": true, "scanning": false })),
+            "listdescriptors" => Ok(json!({ "descriptors": imported })),
+            "importdescriptors" => {
+                let count = params[0].as_array().unwrap().len();
+                Ok(json!(vec![json!({ "success": true }); count]))
+            }
+            "listunspent" => Ok(json!([])),
+            "getblockcount" => Ok(json!(1)),
+            "getblockhash" => Ok(json!(header.block_hash())),
+            "getblockheader" => Ok(json!(serialize_hex(&header))),
+            "deriveaddresses" => {
+                let desc = params[0].as_str().unwrap();
+                let (address_type, account) = accounts
+                    .iter()
+                    .find(|(address_type, _)| {
+                        desc.starts_with("tr(") == (*address_type == AddressType::P2TR)
+                    })
+                    .unwrap();
+                let keychain = if desc.contains("/0/*") {
+                    KeychainKind::External
+                } else {
+                    KeychainKind::Internal
+                };
+                let index = u32::try_from(params[1][0].as_u64().unwrap()).unwrap();
+                let script = derive_child_script(account, *address_type, keychain, index).unwrap();
+                Ok(json!([Address::from_script(
+                    &script,
+                    bitcoin::Network::Regtest
+                )
+                .unwrap()]))
+            }
+            _ => panic!("unexpected Core RPC {}", method),
+        });
+        wallet.blockchain = AnyBlockchain::CoreRPC(
+            super::super::CoreRPC::new(&CoreRpcConfig {
+                url,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+    }
 }
 
 #[cfg(test)]

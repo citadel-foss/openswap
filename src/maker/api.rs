@@ -1466,6 +1466,15 @@ impl MakerServer {
         Ok(refused)
     }
 
+    /// Allocate addresses without failing on a pending Core scan.
+    fn allocate_address<T>(
+        &self,
+        allocate: impl FnMut(&mut Wallet) -> Result<T, WalletError>,
+    ) -> Result<T, MakerError> {
+        Wallet::allocate_after_scan(&self.wallet, &self.shutdown, allocate)
+            .map_err(MakerError::Wallet)
+    }
+
     /// Setup fidelity bond for this maker.
     pub fn setup_fidelity_bond(&self, maker_address: &str) -> Result<FidelityProof, MakerError> {
         // One deposit and one change address for the whole setup, across
@@ -1485,8 +1494,8 @@ impl MakerServer {
     /// One pass of [`Self::setup_fidelity_bond`]. `None` means a bond the
     /// backend refused needs another look, so setup starts over.
     /// `deposit` is the address the funds wait asks for, and `change` the one
-    /// each bond attempt pays its change to, both allocated by the first pass
-    /// that needs them.
+    /// each bond attempt pays its change to, both allocated before the first
+    /// funds wait.
     fn try_setup_fidelity_bond(
         &self,
         maker_address: &str,
@@ -1599,11 +1608,21 @@ impl MakerServer {
             let addr = match deposit {
                 Some(addr) => addr.clone(),
                 None => {
-                    let addr = Wallet::allocate_after_scan(&self.wallet, &self.shutdown, |w| {
-                        w.get_next_external_address(AddressType::P2TR)
-                    })
-                    .map_err(MakerError::Wallet)?;
+                    let addr =
+                        self.allocate_address(|w| w.get_next_external_address(AddressType::P2TR))?;
                     deposit.insert(addr).clone()
+                }
+            };
+            // Taken before any plan, so a sync for a pending scan cannot run
+            // between planning a bond and building it.
+            let change_addr = match change {
+                Some(addr) => addr.clone(),
+                None => {
+                    let addr = self.allocate_address(|w| {
+                        Ok(w.get_next_internal_addresses(1, AddressType::P2TR)?
+                            .remove(0))
+                    })?;
+                    change.insert(addr).clone()
                 }
             };
 
@@ -1642,15 +1661,6 @@ impl MakerServer {
 
                 let mut wallet = lock_debug!(self.wallet.write())
                     .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-                let change_addr = match change {
-                    Some(addr) => addr.clone(),
-                    None => match wallet.get_next_internal_addresses(1, AddressType::P2TR) {
-                        Ok(mut addrs) => change.insert(addrs.remove(0)).clone(),
-                        // The next pass syncs and re-plans before using a plan.
-                        Err(WalletError::CoreScanPending) => continue,
-                        Err(e) => return Err(MakerError::Wallet(e)),
-                    },
-                };
                 let fidelity_result = wallet.create_fidelity_replacing(
                     amount,
                     locktime,
@@ -1809,10 +1819,7 @@ impl MakerServer {
     pub fn check_swap_liquidity(&self) -> Result<(), MakerError> {
         const SYNC_INTERVAL: Duration = Duration::from_secs(10);
 
-        let addr = Wallet::allocate_after_scan(&self.wallet, &self.shutdown, |w| {
-            w.get_next_external_address(AddressType::P2TR)
-        })
-        .map_err(MakerError::Wallet)?;
+        let addr = self.allocate_address(|w| w.get_next_external_address(AddressType::P2TR))?;
 
         // Fee settings no amount can pay would otherwise wait here forever.
         let min_required = min_swap_amount(&self.config);
@@ -4284,10 +4291,7 @@ impl MakerTrait for MakerServer {
 
     #[cfg(feature = "lightning")]
     fn get_receive_address(&self) -> Result<bitcoin::Address, MakerError> {
-        Wallet::allocate_after_scan(&self.wallet, &self.shutdown, |w| {
-            w.get_next_external_address(crate::wallet::AddressType::P2WPKH)
-        })
-        .map_err(MakerError::Wallet)
+        self.allocate_address(|w| w.get_next_external_address(crate::wallet::AddressType::P2WPKH))
     }
 
     #[cfg(feature = "lightning")]
@@ -4589,6 +4593,35 @@ pub(crate) mod tests {
             maker.is_tx_confirmed(&failing).is_err(),
             "a failed backend query read as unconfirmed"
         );
+    }
+
+    /// Startup and payout addresses wait out a pending Core scan instead of
+    /// failing, which would stop the maker or strand a payout.
+    #[test]
+    fn maker_allocation_waits_out_a_pending_core_scan() {
+        use crate::wallet::{pend_core_import, AddressType};
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        {
+            let mut wallet = maker.wallet.write().unwrap();
+            pend_core_import(&mut wallet);
+            assert!(matches!(
+                wallet.get_next_external_address(AddressType::P2TR),
+                Err(WalletError::CoreScanPending)
+            ));
+        }
+
+        let first = maker
+            .allocate_address(|w| w.get_next_external_address(AddressType::P2TR))
+            .unwrap();
+        // The sync cleared the scan, and the next address is a new one.
+        let next = maker
+            .wallet
+            .write()
+            .unwrap()
+            .get_next_external_address(AddressType::P2TR)
+            .unwrap();
+        assert_ne!(first, next);
     }
 
     /// A stop during the liquidity wait is a clean stop, not a finished setup:

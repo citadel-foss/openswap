@@ -74,6 +74,7 @@ openswap maker::api::tests::drain_with_no_swaps_stops_at_once
 openswap maker::api::tests::electrum_refund_depth_ignores_a_height_from_before_a_reorg
 openswap maker::api::tests::init_rejects_zero_required_confirms
 openswap maker::api::tests::is_tx_confirmed_keeps_its_v0_2_3_answers
+openswap maker::api::tests::maker_allocation_waits_out_a_pending_core_scan
 openswap maker::api::tests::maker_config_checks_file_values
 openswap maker::api::tests::maker_config_debug_hides_wallet_password
 openswap maker::api::tests::maker_config_network_round_trips_only_once_confirmed
@@ -236,6 +237,7 @@ openswap taker::config::tests::test_missing_fields
 openswap taker::config::tests::test_missing_file
 openswap taker::config::tests::test_valid_config
 openswap taker::config::tests::unreadable_values_are_refused
+openswap taker::lightning_swap::tests::claim_address_waits_out_a_pending_core_scan
 openswap taker::lightning_swap::tests::cltv_delta_above_u16_is_rejected_not_truncated
 openswap taker::lightning_swap::tests::early_reject_silence_and_complete_rejection
 openswap taker::lightning_swap::tests::early_reject_window_is_not_stretched_by_a_slow_reply
