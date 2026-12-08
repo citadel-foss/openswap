@@ -95,6 +95,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Check Windows integration helper
+        shell: pwsh
+        run: ./tests/scripts/test-integration-windows.ps1
+
       - name: Cache
         uses: actions/cache@v4
         with:
