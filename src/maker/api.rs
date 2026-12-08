@@ -4038,6 +4038,9 @@ impl MakerTrait for MakerServer {
         if !(in_memory && on_disk) {
             return Ok(false);
         }
+        if previous == Some(height) {
+            return Ok(true);
+        }
         // Persist first, as the other stores do. Only the height changes, on
         // the records already stored, so nothing newer is overwritten.
         if let Some(record) = wallet.store.ln_maker_swaps.get_mut(swap_id) {

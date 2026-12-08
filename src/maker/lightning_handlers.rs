@@ -1711,13 +1711,13 @@ fn recover_funding_height(
         }
         return Ok(None);
     };
-    if swap.funding_height == Some(height) {
-        return Ok(Some(height));
-    }
+    // Checked even when the snapshot already holds this height: another
+    // writer may have stored a different one since.
     if !maker.fill_ln_funding_height(swap_id, phase, outpoint, swap.funding_height, height)? {
         return Ok(None);
     }
     match swap.funding_height {
+        Some(stored) if stored == height => {}
         None => log::info!("Swap {swap_id}: recovered funding height {height} from the chain"),
         Some(stored) => log::info!(
             "Swap {swap_id}: funding confirmed at height {height}, not the stored {stored}; \
@@ -3255,6 +3255,39 @@ mod tests {
         maker.watch_service.shutdown();
     }
 
+    /// A snapshot whose height matches the chain is still checked against
+    /// the stored swap. Another writer stored 12 after the watchdog read the
+    /// swap at 10, so the pass refunds nothing and keeps 12.
+    #[test]
+    fn matching_snapshot_height_keeps_a_newer_stored_height() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (swap, funding) = funded_swap_out(Some(10));
+        let id = swap.payment_hash.to_string();
+        let node = Arc::new(Mutex::new(chain_with(Some((&funding, 10)), 100)));
+        let (maker, ctx, broadcast) = csv_gate_maker(dir.path(), &swap, node, Default::default());
+        let mut newer = swap.clone();
+        newer.funding_height = Some(12);
+        maker.store_ln_swap(&id, newer).unwrap();
+
+        watchdog_resolve_swap_out(&maker, &ctx, &id, &swap).unwrap();
+        assert!(
+            !broadcast.load(std::sync::atomic::Ordering::SeqCst),
+            "refunded from a stale snapshot"
+        );
+        assert_eq!(
+            stored_height_and_refund(&maker, &id),
+            (Some(12), None, Some(12), None),
+            "a stale snapshot overwrote the stored height"
+        );
+
+        // On the stored swap the same pass refunds.
+        let current = maker.get_ln_swap(&id).unwrap().unwrap();
+        watchdog_resolve_swap_out(&maker, &ctx, &id, &current).unwrap();
+        assert!(broadcast.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(stored_height_and_refund(&maker, &id).0, Some(10));
+        maker.watch_service.shutdown();
+    }
+
     /// A height correction whose save fails puts the wallet record back to
     /// the height it had, so the record and the swap still agree, and a
     /// later correction succeeds.
@@ -3279,6 +3312,10 @@ mod tests {
             stored_height_and_refund(&maker, &id),
             (Some(9), None, Some(9), None)
         );
+        // A height the swap already has needs no save.
+        assert!(maker
+            .fill_ln_funding_height(&id, LnMakerPhase::OutFunded, outpoint, Some(9), 9)
+            .unwrap());
 
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&saved, &path).unwrap();

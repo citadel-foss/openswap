@@ -731,8 +731,9 @@ pub trait Maker: Send + Sync {
     /// Set a Lightning swap's `funding_height`, but only while the stored swap
     /// is still in `expected`, still funded at `outpoint` and still has the
     /// height `previous` the caller read. Only that field changes, so whatever
-    /// else another writer has stored is kept. Returns whether the height was
-    /// stored.
+    /// else another writer has stored is kept. Returns whether the height is
+    /// now the stored one. When `previous` already equals `height` nothing is
+    /// written.
     #[cfg(feature = "lightning")]
     fn fill_ln_funding_height(
         &self,
