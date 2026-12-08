@@ -811,6 +811,7 @@ impl Taker {
 
         // Init OfferBook Sync
         let offerbook = OfferBookHandle::load_or_create(&data_dir)?;
+        offerbook.require_bip324(unmet_by_session(&require_features, false).is_err());
         let offer_sync_handle = Self::init_offer_sync(
             &offerbook,
             registry,
@@ -3030,7 +3031,6 @@ impl Taker {
     pub(crate) fn transports(&self) -> Transports {
         Transports {
             offerbook: self.offerbook.clone(),
-            bip324_required: unmet_by_session(&self.require_features, false).is_err(),
             #[cfg(feature = "integration-test")]
             plaintext_only: self.behavior == TakerBehavior::PlaintextOnly,
         }
@@ -3072,9 +3072,6 @@ impl Taker {
 #[derive(Clone)]
 pub(crate) struct Transports {
     offerbook: OfferBookHandle,
-    /// This taker's `require_features` asks for BIP324, so no maker gets
-    /// plaintext.
-    bip324_required: bool,
     /// Test only: a taker from before BIP324.
     #[cfg(feature = "integration-test")]
     plaintext_only: bool,
@@ -3085,7 +3082,6 @@ impl Transports {
     pub(crate) fn from_offerbook(offerbook: OfferBookHandle) -> Self {
         Self {
             offerbook,
-            bip324_required: false,
             #[cfg(feature = "integration-test")]
             plaintext_only: false,
         }
@@ -3105,9 +3101,6 @@ impl Transports {
         #[cfg(feature = "integration-test")]
         if self.plaintext_only {
             return Ok(Transport::PlaintextOnly);
-        }
-        if self.bip324_required {
-            return Ok(Transport::Bip324);
         }
         self.offerbook.transport(address)
     }
@@ -4121,6 +4114,8 @@ impl Taker {
     /// would.
     #[cfg(feature = "integration-test")]
     pub fn test_set_require_features(&mut self, required: Vec<String>) {
+        self.offerbook
+            .require_bip324(unmet_by_session(&required, false).is_err());
         self.require_features = required;
     }
 
@@ -4922,10 +4917,7 @@ mod tests {
     #[test]
     fn a_taker_requiring_bip324_never_retries_in_plaintext() {
         let (_dir, transports) = temp_transports();
-        let transports = Transports {
-            bip324_required: true,
-            ..transports
-        };
+        transports.offerbook().require_bip324(true);
         let (address, accepted) = plaintext_maker(&["taproot"]);
         assert_eq!(transports.of(&address).unwrap(), Transport::Bip324);
         assert!(transports
