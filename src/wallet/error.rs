@@ -90,6 +90,9 @@ pub enum WalletError {
     /// A wallet or sync coordination lock was poisoned.
     SyncLockPoisoned,
 
+    /// Address allocation must wait for the Core wallet scan to be applied.
+    CoreScanPending,
+
     /// The address window to watch ends past the absolute cap.
     /// Fixed by the counters and gap, so retrying cannot help.
     WatchWindowCap {
@@ -336,6 +339,7 @@ impl std::fmt::Display for WalletError {
             }
             WalletError::Interrupted(reason) => write!(f, "Interrupted: {}", reason),
             WalletError::SyncLockPoisoned => write!(f, "Wallet sync lock poisoned"),
+            WalletError::CoreScanPending => write!(f, "Wallet scan pending, retry address allocation after sync"),
             WalletError::WatchWindowCap { window, cap } => write!(
                 f,
                 "watch window ends at index {window}, past the cap {cap}; if restoring, lower --address-gap"

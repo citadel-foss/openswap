@@ -239,6 +239,12 @@ struct SpendingPrevout {
     spendingtxid: Option<Txid>,
 }
 
+#[derive(Deserialize)]
+struct ListedDescriptor {
+    desc: String,
+    range: Option<[u32; 2]>,
+}
+
 impl std::fmt::Debug for CoreRPC {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CoreRPC")
@@ -302,11 +308,38 @@ impl CoreRPC {
         Self::with_shutdown_flag(&self.config, shutdown)
     }
 
-    /// Run a call Core answers only when its rescan ends. A shutdown requested
-    /// while it waits stops the wait, not the scan: Core finishes it either way,
-    /// so no imported range is left unscanned, and no RPC has to succeed for the
-    /// shutdown to return. Work started after a shutdown, such as a recovery
-    /// sweep or a final sync, runs to the end.
+    fn listed_descriptors(&self) -> Result<Vec<ListedDescriptor>, WalletError> {
+        #[derive(Deserialize)]
+        struct Descriptors {
+            descriptors: Vec<ListedDescriptor>,
+        }
+        let listed: Descriptors = self.rpc.call("listdescriptors", &[])?;
+        Ok(listed.descriptors)
+    }
+
+    pub(crate) fn replay_descriptor_import(&self, requests: &[Value]) -> Result<(), WalletError> {
+        let mut requests = requests.to_vec();
+        let listed = self.listed_descriptors()?;
+        for request in &mut requests {
+            let Some(end) = request["range"].as_u64() else {
+                continue;
+            };
+            if let Some([_, imported_end]) = listed
+                .iter()
+                .find(|entry| request["desc"].as_str() == Some(entry.desc.as_str()))
+                .and_then(|entry| entry.range)
+            {
+                // Core requires the new range to contain the existing one.
+                request["range"] = json!(end.max(u64::from(imported_end)));
+            }
+        }
+        self.import_descriptors(&requests)
+    }
+
+    /// Run a call Core answers only when its rescan ends. Shutdown can stop
+    /// waiting while Core continues the scan, so an interrupted wait provides
+    /// no evidence of completion. A call that starts during shutdown is
+    /// allowed to finish, as used by recovery sweeps and final sync.
     fn rescan_call<T: serde::de::DeserializeOwned + Send + 'static>(
         &self,
         method: &'static str,
@@ -895,19 +928,9 @@ impl Blockchain for CoreRPC {
             }
             return Ok(true);
         }
-        #[derive(Deserialize)]
-        struct Listed {
-            desc: String,
-            range: Option<[u32; 2]>,
-        }
-        #[derive(Deserialize)]
-        struct Descriptors {
-            descriptors: Vec<Listed>,
-        }
-        let listed: Descriptors = self.rpc.call("listdescriptors", &[])?;
         // Core lists the range end inclusive, so `end == last_index` covers it.
-        Ok(listed
-            .descriptors
+        Ok(self
+            .listed_descriptors()?
             .into_iter()
             .find(|listed| listed.desc == descriptor)
             .and_then(|listed| listed.range)
@@ -918,6 +941,11 @@ impl Blockchain for CoreRPC {
     fn import_descriptors(&self, requests: &[Value]) -> Result<(), WalletError> {
         let results: Vec<Value> =
             self.rescan_call("importdescriptors", vec![Value::Array(requests.to_vec())])?;
+        if results.len() != requests.len() {
+            return Err(WalletError::General(
+                "Core returned an incomplete descriptor import result".to_string(),
+            ));
+        }
         // Core rejects a descriptor in its own result, not as an RPC error.
         let failures: Vec<String> = requests
             .iter()
@@ -1443,6 +1471,18 @@ pub(crate) mod tests {
         ] {
             assert_eq!(CoreRpcConfig::resolve_zmq_addr(given, rpc), expected);
         }
+    }
+
+    #[test]
+    fn incomplete_import_response_does_not_prove_a_scan_succeeded() {
+        let (core, server) = mock_core(vec![("importdescriptors", json!([{ "success": true }]))]);
+        assert!(core
+            .import_descriptors(&[
+                json!({ "desc": "raw(51)", "timestamp": 0 }),
+                json!({ "desc": "raw(52)", "timestamp": 0 }),
+            ])
+            .is_err());
+        assert_eq!(server.join().unwrap(), ["importdescriptors"]);
     }
 
     #[test]

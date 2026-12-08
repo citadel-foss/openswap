@@ -421,9 +421,14 @@ openswap wallet::api::restore_history_probe_tests::seed_is_readable_after_taker_
 openswap wallet::api::restore_history_probe_tests::sync_does_not_enter_the_backend_after_shutdown
 openswap wallet::api::restore_history_probe_tests::v023_and_pre_port_backups_restore_to_marked_v2
 openswap wallet::api::restore_history_probe_tests::window_cap_and_old_core_are_not_retried
+openswap wallet::api::shared_sync_tests::core_import_blocks_address_allocation_before_the_first_scan_finishes
 openswap wallet::api::shared_sync_tests::core_import_does_not_reissue_discovered_addresses_between_passes
 openswap wallet::api::shared_sync_tests::core_import_releases_wallet_and_rechecks_the_watch_window
+openswap wallet::api::shared_sync_tests::core_import_uses_the_window_selected_before_history_changes
+openswap wallet::api::shared_sync_tests::core_sync_imports_a_new_non_hd_descriptor_before_finishing
 openswap wallet::api::shared_sync_tests::core_sync_keeps_discovered_addresses_used_after_a_tip_lookup_fails
+openswap wallet::api::shared_sync_tests::core_sync_reimports_a_descriptor_whose_range_falls_short
+openswap wallet::api::shared_sync_tests::core_sync_replays_an_aborted_import_after_reopening_the_wallet
 openswap wallet::api::shared_sync_tests::interrupted_core_import_can_be_retried
 openswap wallet::api::swap_reservation_tests::a_reservation_survives_a_wallet_reload
 openswap wallet::api::swap_reservation_tests::only_a_spendable_coin_no_swap_holds_can_be_claimed
@@ -464,6 +469,7 @@ openswap wallet::blockchain::corerpc::tests::core_32_listtransactions_entries_pa
 openswap wallet::blockchain::corerpc::tests::estimate_feerate_forwards_target_and_converts
 openswap wallet::blockchain::corerpc::tests::imported_range_covers_legacy_wallet_without_listdescriptors
 openswap wallet::blockchain::corerpc::tests::imported_range_covers_needs_the_range_to_start_at_zero
+openswap wallet::blockchain::corerpc::tests::incomplete_import_response_does_not_prove_a_scan_succeeded
 openswap wallet::blockchain::corerpc::tests::init_interactive_refuses_core_before_v22_without_a_wallet_file
 openswap wallet::blockchain::corerpc::tests::legacy_mempool_spend_lookup_preserves_errors_and_finds_claims
 openswap wallet::blockchain::corerpc::tests::legacy_spend_lookup_skips_the_mempool_for_an_unknown_funding_tx

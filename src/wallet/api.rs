@@ -62,7 +62,7 @@ use super::{
     report::{RecoveryReport, SwapRole},
     seed::{seal_mnemonic, SEED_NOT_BACKED_UP},
     seed_cli::{WalletInUse, IN_USE_MESSAGE},
-    storage::{AddressType, SecretXpriv, SwapReservation, WalletStore},
+    storage::{AddressType, PendingCoreImport, SecretXpriv, SwapReservation, WalletStore},
     swapcoin::{contract_timelock, WatchOnlySwapCoin},
 };
 
@@ -2422,15 +2422,19 @@ impl Wallet {
 
     /// Returns the wallet descriptors whose imported range stops short of the
     /// rolling gap-limit window ([`Wallet::max_watch_index`]).
-    pub(super) fn get_unimported_wallet_desc(
+    fn get_unimported_wallet_desc(
         &self,
         address_type: AddressType,
+        window: (u32, u32),
     ) -> Result<Vec<String>, WalletError> {
         let mut unimported = Vec::new();
         for (keychain, descriptor) in self.get_wallet_descriptors(address_type)? {
             // Core may have grown the range past ours, and a re-import must
             // cover it, so only import when the window has outgrown it.
-            let last_index = self.max_watch_index(keychain)?;
+            let last_index = match keychain {
+                KeychainKind::External => window.0,
+                KeychainKind::Internal => window.1,
+            };
             if !self
                 .blockchain
                 .imported_range_covers(&descriptor, last_index)?
@@ -3080,6 +3084,7 @@ impl Wallet {
         &mut self,
         address_type: AddressType,
     ) -> Result<Address, WalletError> {
+        self.check_core_scan_before_allocation()?;
         let descriptors = self.get_wallet_descriptors(address_type)?;
         let receive_branch_descriptor = descriptors
             .get(&KeychainKind::External)
@@ -3104,6 +3109,7 @@ impl Wallet {
         if count == 0 {
             return Ok(Vec::new());
         }
+        self.check_core_scan_before_allocation()?;
         let start = self.store.internal_index;
         let descriptors = self.get_wallet_descriptors(address_type)?;
         let change_branch_descriptor = descriptors
@@ -3123,6 +3129,21 @@ impl Wallet {
             .into_iter()
             .map(|addrs| addrs.assume_checked())
             .collect())
+    }
+
+    fn check_core_scan_before_allocation(&self) -> Result<(), WalletError> {
+        if self.blockchain.is_electrum() {
+            return Ok(());
+        }
+        if self.store.pending_core_import.is_some() {
+            return Err(WalletError::CoreScanPending);
+        }
+        // The caller already owns the wallet guard. Never wait in that order.
+        match self.sync_lock.try_lock() {
+            Ok(_) => Ok(()),
+            Err(TryLockError::WouldBlock) => Err(WalletError::CoreScanPending),
+            Err(TryLockError::Poisoned(_)) => Err(WalletError::SyncLockPoisoned),
+        }
     }
 
     /// Refreshes the offer maximum size cache based on the current wallet's unspent transaction outputs (UTXOs).
@@ -3909,12 +3930,12 @@ impl Wallet {
         Ok((address, my_privkey))
     }
 
-    pub(crate) fn descriptors_to_import(&self) -> Result<Vec<String>, WalletError> {
+    fn descriptors_to_import(&self, window: (u32, u32)) -> Result<Vec<String>, WalletError> {
         let mut descriptors_to_import = Vec::new();
 
         // Import both P2WPKH and P2TR descriptors to support both address types
-        descriptors_to_import.extend(self.get_unimported_wallet_desc(AddressType::P2WPKH)?);
-        descriptors_to_import.extend(self.get_unimported_wallet_desc(AddressType::P2TR)?);
+        descriptors_to_import.extend(self.get_unimported_wallet_desc(AddressType::P2WPKH, window)?);
+        descriptors_to_import.extend(self.get_unimported_wallet_desc(AddressType::P2TR, window)?);
 
         // Import swapcoin descriptors (Legacy only — multisig + contract redeemscripts)
         for sc in self.store.incoming_swapcoins.values() {
@@ -5046,8 +5067,13 @@ impl Wallet {
         time: Option<u32>,
         address_label: Option<String>,
     ) -> Result<(), WalletError> {
-        let requests =
-            self.descriptor_import_requests(descriptors_to_import, time, address_label)?;
+        let window = self.watch_window()?;
+        let requests = self.descriptor_import_requests(
+            descriptors_to_import,
+            time,
+            address_label,
+            window.0.max(window.1),
+        );
         self.blockchain.import_descriptors(&requests)
     }
 
@@ -5056,19 +5082,14 @@ impl Wallet {
         descriptors_to_import: &[String],
         time: Option<u32>,
         address_label: Option<String>,
-    ) -> Result<Vec<Value>, WalletError> {
+        max_index: u32,
+    ) -> Vec<Value> {
         let address_label = address_label.unwrap_or(self.get_core_wallet_label());
 
         // Offset by +2h because importdescriptors applies a default -2h to the timestamp.
         let time_stamp = time.map(|t| json!(t + 7200)).unwrap_or(json!("now"));
 
-        // Ranged (HD) descriptors are imported up to the rolling gap-limit
-        // window; a single range covering both keychains keeps the import flat.
-        let max_index = self
-            .max_watch_index(KeychainKind::External)?
-            .max(self.max_watch_index(KeychainKind::Internal)?);
-
-        Ok(descriptors_to_import
+        descriptors_to_import
             .iter()
             .map(|desc| {
                 if desc.contains("/*") {
@@ -5085,7 +5106,7 @@ impl Wallet {
                     })
                 }
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -5130,8 +5151,19 @@ impl WalletSync<'_> {
         }
         self.with_wallet(|w| {
             Wallet::check_shutdown(shutdown)?;
-            w.store.pending_restore = None;
-            w.save_to_disk()?;
+            let restore = w.store.pending_restore.take();
+            let pending = if w.blockchain.is_electrum() {
+                None
+            } else {
+                w.store.pending_core_import.take()
+            };
+            if let Err(e) = w.save_to_disk() {
+                w.store.pending_restore = restore;
+                if pending.is_some() {
+                    w.store.pending_core_import = pending;
+                }
+                return Err(e);
+            }
             log::info!("Synced & Saved {:?}", w.store.file_name);
             Ok(())
         })
@@ -5170,12 +5202,22 @@ impl WalletSync<'_> {
         // An interrupted import can finish on Core after the waiting caller
         // returns. Wait for it before using descriptor coverage or UTXOs.
         Self::wait_for_core_scan(&core, shutdown)?;
+        let pending = self.with_wallet(|w| Ok(w.store.pending_core_import.clone()))?;
+        if let Some(import) = &pending {
+            // Registration precedes scanning in Core. Coverage alone cannot
+            // tell whether a failed or interrupted import finished scanning.
+            Wallet::check_shutdown(shutdown)?;
+            core.replay_descriptor_import(&import.requests)?;
+            Self::wait_for_core_scan(&core, shutdown)?;
+        }
         let scan_start = self.with_wallet(|w| {
-            let descriptors = w.descriptors_to_import()?;
+            let window = w.watch_window()?;
+            let descriptors = w.descriptors_to_import(window)?;
             let restoring = w.store.pending_restore.is_some();
             if descriptors.is_empty() && !restoring {
-                let window = w.watch_window()?;
-                if w.apply_core_scan(shutdown, window)? || w.descriptors_to_import()?.is_empty() {
+                let stable = w.apply_core_scan(shutdown, window)?;
+                let window = if stable { window } else { w.watch_window()? };
+                if w.descriptors_to_import(window)?.is_empty() {
                     w.post_sync_updates(shutdown)?;
                     return Ok(None);
                 }
@@ -5183,7 +5225,7 @@ impl WalletSync<'_> {
                 // the previous scan height for the expanded range.
             }
             if restoring {
-                Wallet::check_watch_window(w.watch_window()?)?;
+                Wallet::check_watch_window(window)?;
             }
             let start = w
                 .store
@@ -5212,14 +5254,30 @@ impl WalletSync<'_> {
             Self::wait_for_core_scan(&core, shutdown)?;
         }
         let Header { time, .. } = core.header_at_height(start)?;
+        let time = pending.map_or(time, |import| time.min(import.time));
 
         // Anchor every import to the original height, including later passes
         // where wallet activity or discovered UTXOs widen the watch window.
         for _ in 0..MAX_SYNC_PASSES {
             let (window, descriptors, requests) = self.with_wallet(|w| {
                 let window = w.watch_window()?;
-                let descriptors = w.descriptors_to_import()?;
-                let requests = w.descriptor_import_requests(&descriptors, Some(time), None)?;
+                let descriptors = w.descriptors_to_import(window)?;
+                let requests = w.descriptor_import_requests(
+                    &descriptors,
+                    Some(time),
+                    None,
+                    window.0.max(window.1),
+                );
+                if !requests.is_empty() {
+                    let previous = w.store.pending_core_import.replace(PendingCoreImport {
+                        time,
+                        requests: requests.clone(),
+                    });
+                    if let Err(e) = w.save_to_disk() {
+                        w.store.pending_core_import = previous;
+                        return Err(e);
+                    }
+                }
                 Ok((window, descriptors, requests))
             })?;
 
@@ -5237,10 +5295,10 @@ impl WalletSync<'_> {
                     Wallet::check_watch_window(current_window)?;
                     return Ok(false);
                 }
-                let current_descriptors = w.descriptors_to_import()?;
+                let current_descriptors = w.descriptors_to_import(current_window)?;
                 if current_descriptors
                     .iter()
-                    .any(|desc| !descriptors.contains(desc))
+                    .any(|desc| desc.contains("/*") || !descriptors.contains(desc))
                 {
                     return Ok(false);
                 }
@@ -5302,22 +5360,63 @@ mod shared_sync_tests {
     }
 
     #[test]
+    fn core_import_blocks_address_allocation_before_the_first_scan_finishes() {
+        check_blocked_core_import(ImportTest::FirstScan);
+    }
+
+    #[test]
     fn core_sync_keeps_discovered_addresses_used_after_a_tip_lookup_fails() {
         check_blocked_core_import(ImportTest::FailedTipLookup);
+    }
+
+    #[test]
+    fn core_sync_replays_an_aborted_import_after_reopening_the_wallet() {
+        check_blocked_core_import(ImportTest::Aborted);
+    }
+
+    #[test]
+    fn core_sync_imports_a_new_non_hd_descriptor_before_finishing() {
+        check_blocked_core_import(ImportTest::NonHd);
+    }
+
+    #[test]
+    fn core_sync_reimports_a_descriptor_whose_range_falls_short() {
+        check_blocked_core_import(ImportTest::ShortRange);
+    }
+
+    #[test]
+    fn core_import_uses_the_window_selected_before_history_changes() {
+        check_blocked_core_import(ImportTest::HistoryChanges);
     }
 
     enum ImportTest {
         RangeGrowth,
         Interrupt,
         DiscoveredAddresses,
+        FirstScan,
         FailedTipLookup,
+        Aborted,
+        NonHd,
+        ShortRange,
+        HistoryChanges,
     }
 
     fn check_blocked_core_import(test: ImportTest) {
         let failed_tip = matches!(test, ImportTest::FailedTipLookup);
-        let discovery = failed_tip || matches!(test, ImportTest::DiscoveredAddresses);
+        let abort = matches!(test, ImportTest::Aborted);
+        let non_hd = matches!(test, ImportTest::NonHd);
+        let short_range = matches!(test, ImportTest::ShortRange);
+        let history_changes = matches!(test, ImportTest::HistoryChanges);
+        let interrupt = matches!(test, ImportTest::Interrupt);
+        let discovery = failed_tip
+            || matches!(
+                test,
+                ImportTest::DiscoveredAddresses | ImportTest::FirstScan
+            );
+        let pause_first = !matches!(test, ImportTest::DiscoveredAddresses);
         let dir = bitcoind::tempfile::tempdir().unwrap();
-        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        let path = dir.path().join("wallet");
+        let mut wallet = test_wallet(&path);
         let wallet_name = wallet.store.file_name.clone();
         let initial_index = wallet.store.external_index;
         let initial_window = wallet.watch_window().unwrap().0;
@@ -5333,6 +5432,14 @@ mod shared_sync_tests {
         };
         let keychains = [KeychainKind::External, KeychainKind::Internal];
         let funded = keychains.map(|keychain| address_at(keychain, 0));
+        let historical_address = funded[0].to_string();
+        let history_at_next_probe = AtomicBool::new(false);
+        if history_changes {
+            wallet.store.pending_restore = Some(RestoreOptions {
+                address_gap: 1,
+                ..Default::default()
+            });
+        }
         let value = Amount::from_sat(40_000);
         let funding = Transaction {
             version: Version::TWO,
@@ -5378,21 +5485,36 @@ mod shared_sync_tests {
             }
         }
         let descriptors = Arc::new(Mutex::new(imported));
+        let requests_seen = Arc::new(Mutex::new(Vec::new()));
         let (entered, importing) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
-        let (completed, completed_import) = mpsc::channel();
+        let (scan_seen, observed_scan) = mpsc::channel();
+        let scanning = AtomicBool::new(false);
         let paused = Mutex::new(Some(paused));
         let (url, calls) = mock_core_rpc({
             let descriptors = descriptors.clone();
+            let requests_seen = requests_seen.clone();
             move |method, params| match method {
                 "getnetworkinfo" => Ok(json!({ "version": 280100 })),
                 "listwallets" => Ok(json!([wallet_name])),
+                "getwalletinfo" if scanning.load(Ordering::SeqCst) => {
+                    let _ = scan_seen.send(());
+                    Ok(json!({ "descriptors": true, "scanning": {"duration": 1, "progress": 0.1} }))
+                }
                 "getwalletinfo" => Ok(json!({ "descriptors": true, "scanning": false })),
                 "listdescriptors" => Ok(json!({ "descriptors": *descriptors.lock().unwrap() })),
                 "getblockcount" if failed_tip => Err(json!({"code": -28, "message": "warming up"})),
                 "getblockcount" => Ok(json!(1)),
                 "getblockhash" => Ok(json!(header.block_hash())),
-                "getblockheader" => Ok(json!(serialize_hex(&header))),
+                "getblockheader" => {
+                    history_at_next_probe.store(history_changes, Ordering::Relaxed);
+                    Ok(json!(serialize_hex(&header)))
+                }
+                "getreceivedbyaddress" if history_changes => {
+                    let has_history = params[0].as_str() == Some(historical_address.as_str())
+                        && history_at_next_probe.swap(false, Ordering::Relaxed);
+                    Ok(json!(if has_history { value.to_btc() } else { 0.0 }))
+                }
                 "listunspent" if discovery => Ok(json!(unspent)),
                 "listunspent" => Ok(json!([])),
                 "getrawtransaction" if discovery => Ok(json!(serialize_hex(&funding))),
@@ -5408,36 +5530,112 @@ mod shared_sync_tests {
                 }
                 "importdescriptors" => {
                     let requests = params[0].as_array().unwrap();
-                    let first = descriptors.lock().unwrap().is_empty();
-                    if first != discovery {
-                        if let Some(paused) = paused.lock().unwrap().take() {
-                            entered.send(()).unwrap();
-                            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+                    let first = {
+                        let mut seen = requests_seen.lock().unwrap();
+                        let first = seen.is_empty();
+                        seen.push(requests.clone());
+                        first
+                    };
+                    {
+                        let mut imported = descriptors.lock().unwrap();
+                        for request in requests {
+                            let desc = &request["desc"];
+                            let mut entry = json!({ "desc": desc });
+                            if let Some(end) = request["range"].as_u64() {
+                                let end = if short_range && first { end - 1 } else { end };
+                                entry["range"] = json!([0, end]);
+                            }
+                            imported.retain(|entry| entry["desc"] != *desc);
+                            imported.push(entry);
                         }
                     }
-                    let mut imported = descriptors.lock().unwrap();
-                    for request in requests {
-                        let desc = &request["desc"];
-                        imported.retain(|entry| entry["desc"] != *desc);
-                        imported.push(json!({ "desc": desc, "range": [0, request["range"]] }));
+                    if abort && first {
+                        return Err(json!({"code": -1, "message": "Rescan aborted"}));
                     }
-                    completed.send(()).unwrap();
+                    if !abort && !short_range && !history_changes && first == pause_first {
+                        if let Some(paused) = paused.lock().unwrap().take() {
+                            scanning.store(true, Ordering::SeqCst);
+                            entered.send(()).unwrap();
+                            paused.recv_timeout(Duration::from_secs(15)).unwrap();
+                            scanning.store(false, Ordering::SeqCst);
+                        }
+                    }
                     Ok(json!(vec![json!({ "success": true }); requests.len()]))
                 }
                 _ => panic!("unexpected Core RPC {}", method),
             }
         });
         let shutdown = Arc::new(AtomicBool::new(false));
-        wallet.blockchain = AnyBlockchain::CoreRPC(
-            super::super::CoreRPC::with_shutdown_flag(
-                &CoreRpcConfig {
-                    url,
-                    ..Default::default()
-                },
-                shutdown.clone(),
+        let config = CoreRpcConfig {
+            url,
+            ..Default::default()
+        };
+        let backend = || {
+            AnyBlockchain::CoreRPC(
+                super::super::CoreRPC::with_shutdown_flag(&config, shutdown.clone()).unwrap(),
             )
-            .unwrap(),
-        );
+        };
+        wallet.blockchain = backend();
+        if history_changes {
+            WalletSync::Owned(&mut wallet).sync(&shutdown).unwrap();
+            let seen = requests_seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].iter().all(|request| request["range"] == json!(1)));
+            return;
+        }
+        if abort {
+            wallet.store.last_synced_height = Some(0);
+            assert!(matches!(
+                WalletSync::Owned(&mut wallet).sync(&shutdown),
+                Err(WalletError::Rpc(_))
+            ));
+            drop(wallet);
+            let (store, material) =
+                WalletStore::read_from_disk(&path, Some("test-password".into())).unwrap();
+            assert_eq!(store.last_synced_height, Some(0));
+            assert!(store.pending_core_import.is_some());
+            let envelope: crate::security::EncryptedDataV2 =
+                serde_cbor::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let older_features = crate::protocol::features::supported();
+            assert_eq!(
+                crate::protocol::features::check_requires(&envelope.requires, &older_features),
+                Err(vec!["core-import-recovery".to_string()])
+            );
+            // Core may already have expanded one range before we retry.
+            let widened = {
+                let mut entries = descriptors.lock().unwrap();
+                let entry = &mut entries[0];
+                let end = entry["range"][1].as_u64().unwrap() + 1;
+                entry["range"][1] = json!(end);
+                (entry["desc"].clone(), end)
+            };
+            let mut reopened = test_wallet(&dir.path().join("reopened"));
+            reopened.wallet_file_path = path.clone();
+            reopened.store = store;
+            reopened.store_enc_material = material;
+            reopened.blockchain = backend();
+            assert!(matches!(
+                reopened.get_next_external_address(AddressType::P2TR),
+                Err(WalletError::CoreScanPending)
+            ));
+            reopened.sync_and_save(&shutdown).unwrap();
+            let (store, _) =
+                WalletStore::read_from_disk(&path, Some("test-password".into())).unwrap();
+            assert_eq!(store.last_synced_height, Some(1));
+            assert!(store.pending_core_import.is_none());
+            let envelope: crate::security::EncryptedDataV2 =
+                serde_cbor::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            crate::protocol::features::check_requires(&envelope.requires, &older_features).unwrap();
+            let seen = requests_seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            let mut expected = seen[0].clone();
+            expected
+                .iter_mut()
+                .find(|request| request["desc"] == widened.0)
+                .unwrap()["range"] = json!(widened.1);
+            assert_eq!(seen[1], expected);
+            return;
+        }
         let wallet = Arc::new(RwLock::new(wallet));
         if failed_tip {
             assert!(matches!(
@@ -5459,6 +5657,20 @@ mod shared_sync_tests {
             );
             return;
         }
+        if short_range {
+            Wallet::sync_and_save_shared(&wallet, &shutdown).unwrap();
+            let seen = requests_seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            let descriptor_names = |requests: &[Value]| {
+                requests
+                    .iter()
+                    .map(|request| request["desc"].as_str().unwrap().to_owned())
+                    .collect::<HashSet<_>>()
+            };
+            assert_eq!(descriptor_names(&seen[0]), descriptor_names(&seen[1]));
+            assert_eq!(wallet.read().unwrap().store.last_synced_height, Some(1));
+            return;
+        }
         let sync = {
             let wallet = wallet.clone();
             let shutdown = shutdown.clone();
@@ -5466,15 +5678,42 @@ mod shared_sync_tests {
         };
         importing.recv_timeout(Duration::from_secs(10)).unwrap();
         let read_while_scanning = wallet.try_read().is_ok();
-        let mut issued = None;
+        let mut added_descriptor = None;
         let wrote_while_scanning = if let Ok(mut wallet) = wallet.try_write() {
             assert_eq!(wallet.store.last_synced_height, None);
             if discovery {
-                let receive = wallet.get_next_external_address(AddressType::P2TR).unwrap();
-                let change = wallet
-                    .get_next_internal_addresses(1, AddressType::P2TR)
-                    .unwrap();
-                issued = Some([receive, change.into_iter().next().unwrap()]);
+                let before = (wallet.store.external_index, wallet.store.internal_index);
+                assert!(matches!(
+                    wallet.get_next_external_address(AddressType::P2TR),
+                    Err(WalletError::CoreScanPending)
+                ));
+                assert!(matches!(
+                    wallet.get_next_internal_addresses(1, AddressType::P2TR),
+                    Err(WalletError::CoreScanPending)
+                ));
+                assert_eq!(
+                    before,
+                    (wallet.store.external_index, wallet.store.internal_index)
+                );
+            } else if non_hd {
+                let bond = super::super::FidelityBond {
+                    outpoint: OutPoint::null(),
+                    amount: value,
+                    lock_time: LockTime::from_height(900).unwrap(),
+                    pubkey: PublicKey::new(
+                        wallet
+                            .with_fidelity_keypair(0, |key| Ok(key.public_key()))
+                            .unwrap(),
+                    ),
+                    conf_height: Some(1),
+                    is_spent: false,
+                    bond_index: 0,
+                    tx: None,
+                    extra: Default::default(),
+                };
+                let desc = format!("raw({:x})", bond.script_pub_key());
+                added_descriptor = Some(format!("{desc}#{}", compute_checksum(&desc).unwrap()));
+                wallet.store.fidelity_bond.push(bond);
             } else {
                 wallet.store.external_index += 1;
             }
@@ -5492,19 +5731,37 @@ mod shared_sync_tests {
                 }
             })
         };
-        if matches!(test, ImportTest::Interrupt) {
+        if interrupt {
             shutdown.store(true, Ordering::Relaxed);
             assert!(matches!(
                 sync.join().unwrap(),
                 Err(WalletError::Interrupted(_))
             ));
             assert_eq!(wallet.read().unwrap().store.last_synced_height, None);
-            resume.send(()).unwrap();
-            completed_import
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap();
+            let coverage_reads = calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|rpc| *rpc == "listdescriptors" || *rpc == "listunspent")
+                .count();
             shutdown.store(false, Ordering::Relaxed);
-            Wallet::sync_and_save_shared(&wallet, &shutdown).unwrap();
+            let retry = {
+                let wallet = wallet.clone();
+                let shutdown = shutdown.clone();
+                thread::spawn(move || Wallet::sync_and_save_shared(&wallet, &shutdown))
+            };
+            observed_scan.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|rpc| *rpc == "listdescriptors" || *rpc == "listunspent")
+                    .count(),
+                coverage_reads
+            );
+            resume.send(()).unwrap();
+            retry.join().unwrap().unwrap();
         } else {
             resume.send(()).unwrap();
             sync.join().unwrap().unwrap();
@@ -5512,31 +5769,40 @@ mod shared_sync_tests {
         let _ = finish.send(());
         watchdog.join().unwrap();
         assert!(read_while_scanning && wrote_while_scanning);
+        let growth = u32::from(!non_hd);
+        {
+            let wallet = wallet.read().unwrap();
+            assert!(wallet.store.pending_core_import.is_none());
+            assert_eq!(wallet.store.external_index, initial_index + growth);
+            assert_eq!(wallet.store.last_synced_height, Some(1));
+        }
         if discovery {
+            let mut wallet = wallet.write().unwrap();
             assert_eq!(
-                issued.unwrap(),
-                keychains.map(|keychain| address_at(keychain, 1)),
-                "address allocation reused a funded address during the second import",
+                wallet.get_next_external_address(AddressType::P2TR).unwrap(),
+                address_at(KeychainKind::External, 1)
+            );
+            assert_eq!(
+                wallet
+                    .get_next_internal_addresses(1, AddressType::P2TR)
+                    .unwrap(),
+                vec![address_at(KeychainKind::Internal, 1)]
             );
         }
-        let growth = if discovery { 2 } else { 1 };
-        assert_eq!(
-            calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|rpc| *rpc == "importdescriptors")
-                .count(),
-            1 + growth as usize,
-        );
+        let seen = requests_seen.lock().unwrap();
+        assert_eq!(seen.len(), if interrupt { 3 } else { 2 });
+        if interrupt {
+            assert_eq!(seen[0], seen[1]);
+        }
+        if let Some(desc) = added_descriptor {
+            assert_eq!(seen[1].len(), 1);
+            assert_eq!(seen[1][0]["desc"], json!(desc));
+        }
         assert!(descriptors
             .lock()
             .unwrap()
             .iter()
             .any(|entry| entry["range"][1] == json!(initial_window + growth)));
-        let wallet = wallet.read().unwrap();
-        assert_eq!(wallet.store.external_index, initial_index + growth);
-        assert_eq!(wallet.store.last_synced_height, Some(1));
     }
 }
 
