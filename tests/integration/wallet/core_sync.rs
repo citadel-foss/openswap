@@ -1,8 +1,8 @@
 //! Bitcoin Core watch-only wallet synchronization.
 
-use std::fs;
+use std::{fs, str::FromStr};
 
-use bitcoin::{Amount, OutPoint};
+use bitcoin::{Address, Amount, OutPoint};
 use bitcoind::bitcoincore_rpc::{Client, RpcApi};
 use openswap::{
     security::{encrypt_struct_v2, load_sensitive_struct, SerdeCbor},
@@ -91,6 +91,35 @@ fn check_core_wallet_rebuild(node: &mut Node, resume_after_import: bool) {
     )
     .unwrap();
     let descriptors: Value = watch.call("listdescriptors", &[]).unwrap();
+
+    // An address at the edge of the current range reveals the next range.
+    // Both payments are old enough to require a historical rescan.
+    let mut boundary_deposits = Vec::new();
+    if !resume_after_import {
+        let descriptor = descriptors["descriptors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| {
+                entry["desc"]
+                    .as_str()
+                    .is_some_and(|desc| desc.starts_with("tr(") && desc.contains("/0/*)"))
+            })
+            .unwrap();
+        let end = descriptor["range"][1].as_u64().unwrap();
+        for index in [end, end + 20] {
+            let addresses: Vec<String> = core
+                .call(
+                    "deriveaddresses",
+                    &[descriptor["desc"].clone(), json!([index, index])],
+                )
+                .unwrap();
+            let address = Address::from_str(&addresses[0]).unwrap().assume_checked();
+            boundary_deposits.push(send_to_address(node.bitcoind(), &address, amount));
+        }
+        node.mine(1);
+    }
+
     core.unload_wallet(Some(name)).unwrap();
     fs::rename(
         node.bitcoind().workdir().join("regtest/wallets").join(name),
@@ -155,9 +184,17 @@ fn check_core_wallet_rebuild(node: &mut Node, resume_after_import: bool) {
     if !resume_after_import {
         wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
     }
-    assert_eq!(wallet.get_balances().unwrap().regular, amount);
-    let (coin, _) = wallet.list_descriptor_utxo_spend_info().pop().unwrap();
-    assert_eq!(OutPoint::new(coin.txid, coin.vout), outpoint);
+    assert_eq!(
+        wallet.get_balances().unwrap().regular,
+        Amount::from_sat(amount.to_sat() * (1 + boundary_deposits.len() as u64))
+    );
+    let coins = wallet.list_descriptor_utxo_spend_info();
+    assert!(coins
+        .iter()
+        .any(|(coin, _)| OutPoint::new(coin.txid, coin.vout) == outpoint));
+    for deposit in boundary_deposits {
+        assert!(coins.iter().any(|(coin, _)| coin.txid == deposit));
+    }
     assert!(!watch
         .list_unspent(None, None, None, None, None)
         .unwrap()
