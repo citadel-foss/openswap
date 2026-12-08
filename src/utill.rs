@@ -440,7 +440,6 @@ pub(crate) const MESSAGE_ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 enum FrameLimit {
     AfterFirstByte(Duration),
-    #[cfg(feature = "lightning")]
     Until(Instant),
 }
 
@@ -455,7 +454,6 @@ pub(crate) fn read_message_assembled_within(
 }
 
 /// Reads a whole frame, including its first byte, by the given deadline.
-#[cfg(feature = "lightning")]
 pub(crate) fn read_message_until(
     stream: &mut TcpStream,
     deadline: Instant,
@@ -483,7 +481,6 @@ fn read_assembled(
             read_exact_by(stream, &mut length[..1], None, timeout)?;
             (Instant::now() + assembly, 1, timeout)
         }
-        #[cfg(feature = "lightning")]
         FrameLimit::Until(deadline) => (deadline, 0, None),
     };
     read_exact_by(stream, &mut length[prefix_read..], Some(deadline), timeout)?;
@@ -493,7 +490,6 @@ fn read_assembled(
     }
     let mut message = vec![0; length];
     read_exact_by(stream, &mut message, Some(deadline), timeout)?;
-    #[cfg(feature = "lightning")]
     if matches!(limit, FrameLimit::Until(_)) && Instant::now() >= deadline {
         return Err(io::Error::from(ErrorKind::TimedOut).into());
     }
@@ -1126,9 +1122,58 @@ pub fn check_tor_status(control_port: u16, password: &str) -> Result<(), TorErro
     Ok(())
 }
 
+/// Limits the next read or write on `socket` to what is left of `deadline`.
+#[cfg(not(feature = "integration-test"))]
+fn limit_to_deadline(socket: &TcpStream, deadline: Instant) -> io::Result<()> {
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| io::Error::new(ErrorKind::TimedOut, "socks5 handshake timed out"))?;
+    socket.set_read_timeout(Some(left))?;
+    socket.set_write_timeout(Some(left))
+}
+
+/// `read_exact` that works out the time left before every read. `read_exact`
+/// alone would give each partial read the whole remaining time again, so a
+/// proxy that sends a reply a byte at a time could outlast the deadline.
+#[cfg(not(feature = "integration-test"))]
+fn read_socks_bytes_by(
+    socket: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        limit_to_deadline(socket, deadline)?;
+        match socket.read(buf) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// `write_all` with the same per-write deadline as [`read_socks_bytes_by`].
+#[cfg(not(feature = "integration-test"))]
+fn write_all_by(socket: &mut TcpStream, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        limit_to_deadline(socket, deadline)?;
+        match socket.write(buf) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Connect to `target_host:target_port` through the local Tor SOCKS5 proxy,
-/// with connect and handshake bounded by `timeout`. The `socks` crate does an
-/// un-timed connect, so a wedged proxy would hang shutdown joins forever.
+/// with connect and handshake bounded by `timeout` in total: every step gets
+/// only what is left of it, so a proxy that stalls a little at each step
+/// cannot add up to more. The `socks` crate does an un-timed connect, so a
+/// wedged proxy would hang shutdown joins forever.
 #[cfg(not(feature = "integration-test"))]
 pub(crate) fn socks5_connect(
     socks_port: u16,
@@ -1137,10 +1182,10 @@ pub(crate) fn socks5_connect(
     auth: Option<(&str, &str)>,
     timeout: Duration,
 ) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+
     let proxy = std::net::SocketAddr::from(([127, 0, 0, 1], socks_port));
     let mut socket = TcpStream::connect_timeout(&proxy, timeout)?;
-    socket.set_read_timeout(Some(timeout))?;
-    socket.set_write_timeout(Some(timeout))?;
 
     // Greeting: always offer no-auth, plus password when credentials exist.
     let mut greeting = vec![5u8];
@@ -1148,10 +1193,10 @@ pub(crate) fn socks5_connect(
         Some(_) => greeting.extend_from_slice(&[2, 0, 2]),
         None => greeting.extend_from_slice(&[1, 0]),
     }
-    socket.write_all(&greeting)?;
+    write_all_by(&mut socket, &greeting, deadline)?;
 
     let mut choice = [0u8; 2];
-    socket.read_exact(&mut choice)?;
+    read_socks_bytes_by(&mut socket, &mut choice, deadline)?;
     if choice[0] != 5 {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -1174,9 +1219,9 @@ pub(crate) fn socks5_connect(
             req.extend_from_slice(username.as_bytes());
             req.push(password.len() as u8);
             req.extend_from_slice(password.as_bytes());
-            socket.write_all(&req)?;
+            write_all_by(&mut socket, &req, deadline)?;
             let mut status = [0u8; 2];
-            socket.read_exact(&mut status)?;
+            read_socks_bytes_by(&mut socket, &mut status, deadline)?;
             if status[1] != 0 {
                 return Err(io::Error::new(
                     ErrorKind::PermissionDenied,
@@ -1202,10 +1247,10 @@ pub(crate) fn socks5_connect(
     let mut req = vec![5u8, 1, 0, 3, host.len() as u8];
     req.extend_from_slice(host);
     req.extend_from_slice(&target_port.to_be_bytes());
-    socket.write_all(&req)?;
+    write_all_by(&mut socket, &req, deadline)?;
 
     let mut head = [0u8; 4];
-    socket.read_exact(&mut head)?;
+    read_socks_bytes_by(&mut socket, &mut head, deadline)?;
     if head[0] != 5 || head[1] != 0 {
         return Err(io::Error::other(format!(
             "socks connect failed, reply code {}",
@@ -1214,15 +1259,19 @@ pub(crate) fn socks5_connect(
     }
     // Drain the bound address; its length depends on the address type.
     match head[3] {
-        1 => socket.read_exact(&mut [0u8; 6])?,
+        1 => read_socks_bytes_by(&mut socket, &mut [0u8; 6], deadline)?,
         3 => {
             let mut len = [0u8; 1];
-            socket.read_exact(&mut len)?;
-            socket.read_exact(&mut vec![0u8; len[0] as usize + 2])?;
+            read_socks_bytes_by(&mut socket, &mut len, deadline)?;
+            read_socks_bytes_by(&mut socket, &mut vec![0u8; len[0] as usize + 2], deadline)?;
         }
-        4 => socket.read_exact(&mut [0u8; 18])?,
+        4 => read_socks_bytes_by(&mut socket, &mut [0u8; 18], deadline)?,
         t => return Err(io::Error::other(format!("unknown socks address type: {t}"))),
     }
+    // The deadline only bounded the handshake. Callers get the socket with the
+    // timeouts they asked for, as before.
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
     Ok(socket)
 }
 
@@ -1757,6 +1806,105 @@ pub fn interactive_select(
 
 #[cfg(test)]
 mod tests {
+    /// A SOCKS5 proxy on a free local port that answers each step of the
+    /// handshake after `step`. Returns the port and the proxy thread.
+    #[cfg(not(feature = "integration-test"))]
+    fn slow_socks_proxy(step: Duration) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Greeting, then CONNECT for the 4 byte host "abcd".
+            let mut greeting = [0u8; 3];
+            let mut request = [0u8; 5 + 4 + 2];
+            let _ = stream.read_exact(&mut greeting);
+            std::thread::sleep(step);
+            let _ = stream.write_all(&[5, 0]);
+            let _ = stream.read_exact(&mut request);
+            std::thread::sleep(step);
+            let _ = stream.write_all(&[5, 0, 0, 1]);
+            std::thread::sleep(step);
+            let _ = stream.write_all(&[0u8; 6]);
+        });
+        (port, proxy)
+    }
+
+    /// Each step of the handshake fits the timeout, but together they do not.
+    /// The timeout is for the whole connect, so it must fail.
+    #[test]
+    #[cfg(not(feature = "integration-test"))]
+    fn socks5_connect_bounds_the_whole_handshake() {
+        let (port, proxy) = slow_socks_proxy(Duration::from_millis(300));
+        let started = Instant::now();
+        let error = socks5_connect(port, "abcd", 6102, None, Duration::from_millis(500))
+            .expect_err("three 300 ms steps do not fit in 500 ms");
+        assert!(
+            matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock),
+            "unexpected error: {}",
+            error
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "took {:?}",
+            started.elapsed()
+        );
+        proxy.join().unwrap();
+    }
+
+    /// A proxy that answers a multi-byte reply one byte at a time, each byte
+    /// well inside the timeout, still has to finish inside it in total.
+    #[test]
+    #[cfg(not(feature = "integration-test"))]
+    fn socks5_connect_bounds_a_reply_that_trickles_in() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            let mut request = [0u8; 5 + 4 + 2];
+            let _ = stream.read_exact(&mut greeting);
+            let _ = stream.write_all(&[5, 0]);
+            let _ = stream.read_exact(&mut request);
+            // The 4 byte reply head: 200 ms apart, 800 ms in all.
+            for byte in [5u8, 0, 0, 1] {
+                std::thread::sleep(Duration::from_millis(200));
+                if stream.write_all(&[byte]).is_err() {
+                    return;
+                }
+            }
+            let _ = stream.write_all(&[0u8; 6]);
+        });
+        let started = Instant::now();
+        let error = socks5_connect(port, "abcd", 6102, None, Duration::from_millis(500))
+            .expect_err("an 800 ms reply does not fit in 500 ms");
+        assert!(
+            matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock),
+            "unexpected error: {}",
+            error
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "the timeout was not applied to the whole reply: {:?}",
+            started.elapsed()
+        );
+        proxy.join().unwrap();
+    }
+
+    /// A proxy that is quick enough is not affected by the deadline, and the
+    /// caller gets the socket with its own `timeout`.
+    #[test]
+    #[cfg(not(feature = "integration-test"))]
+    fn socks5_connect_keeps_the_callers_timeout_after_the_handshake() {
+        let (port, proxy) = slow_socks_proxy(Duration::from_millis(10));
+        let timeout = Duration::from_secs(5);
+        let socket = socks5_connect(port, "abcd", 6102, None, timeout).expect("fast proxy");
+        assert_eq!(socket.read_timeout().unwrap(), Some(timeout));
+        assert_eq!(socket.write_timeout().unwrap(), Some(timeout));
+        proxy.join().unwrap();
+    }
+
     use std::{
         net::TcpListener,
         os::unix::fs::{symlink, PermissionsExt},

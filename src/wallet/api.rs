@@ -600,7 +600,7 @@ impl Wallet {
         WalletInUse::shared(path)
     }
 
-    fn load_with_lock(
+    pub(super) fn load_with_lock(
         path: &Path,
         blockchain: AnyBlockchain,
         mut password: Option<Zeroizing<String>>,

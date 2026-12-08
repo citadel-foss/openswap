@@ -13,6 +13,7 @@ use log4rs::{
     append::{console::ConsoleAppender, file::FileAppender},
     config::{Appender, Config, Logger, Root},
     encode::pattern::PatternEncoder,
+    filter::threshold::ThresholdFilter,
     Handle,
 };
 
@@ -23,7 +24,8 @@ use super::wait::POLL;
 /// test, e.g. `2026-10-02T17:39:47Z [swap::electrum::taproot_swap_completes]
 /// INFO ...`, so output from interleaved tests can be told apart in CI.
 ///
-/// The level is debug unless `OPENSWAP_TEST_LOG` sets one (e.g. `warn`, `off`).
+/// The level is debug. `OPENSWAP_TEST_LOG` (e.g. `warn`, `off`) lowers stdout
+/// only: the log assertions read `debug.log`, so it stays at debug.
 /// The `lock` target's WAIT/GOT traces stay at info at most, since they would
 /// otherwise be most of the output; `OPENSWAP_TEST_LOG_LOCKS=debug` brings them
 /// back.
@@ -39,7 +41,9 @@ pub(crate) fn setup_test_logger(temp_dir: &Path) {
     if in_github_actions() {
         println!("::group::{name}");
     }
-    let mut config = Some(test_log_config(&name, temp_dir));
+    let stdout_level = level_from("OPENSWAP_TEST_LOG").unwrap_or(LevelFilter::Debug);
+    let lock_level = level_from("OPENSWAP_TEST_LOG_LOCKS");
+    let mut config = Some(test_log_config(&name, temp_dir, stdout_level, lock_level));
     let handle = LOGGER.get_or_init(|| {
         log4rs::init_config(config.take().expect("the config is unused"))
             .expect("no other logger is installed")
@@ -50,12 +54,21 @@ pub(crate) fn setup_test_logger(temp_dir: &Path) {
     }
 }
 
-/// The logger configuration for the fixture of test `name` under `temp_dir`.
-fn test_log_config(name: &str, temp_dir: &Path) -> Config {
-    let level_from = |var: &str| env::var(var).ok().and_then(|level| level.parse().ok());
-    let level = level_from("OPENSWAP_TEST_LOG").unwrap_or(LevelFilter::Debug);
-    let lock_level =
-        level_from("OPENSWAP_TEST_LOG_LOCKS").unwrap_or_else(|| level.min(LevelFilter::Info));
+/// The level `var` names, if it is set to one.
+fn level_from(var: &str) -> Option<LevelFilter> {
+    env::var(var).ok().and_then(|level| level.parse().ok())
+}
+
+/// The logger configuration for the fixture of test `name` under `temp_dir`,
+/// with stdout at `stdout_level` and the `lock` target at `lock_level` (info
+/// if unset).
+fn test_log_config(
+    name: &str,
+    temp_dir: &Path,
+    stdout_level: LevelFilter,
+    lock_level: Option<LevelFilter>,
+) -> Config {
+    let lock_level = lock_level.unwrap_or(LevelFilter::Info);
     let test = name.replace('{', "{{").replace('}', "}}");
     let stdout = ConsoleAppender::builder()
         .encoder(Box::new(PatternEncoder::new(&format!(
@@ -66,7 +79,11 @@ fn test_log_config(name: &str, temp_dir: &Path) -> Config {
         .build(temp_dir.join("taker").join("debug.log"))
         .expect("the test's debug.log opens");
     Config::builder()
-        .appender(Appender::builder().build("stdout", Box::new(stdout)))
+        .appender(
+            Appender::builder()
+                .filter(Box::new(ThresholdFilter::new(stdout_level)))
+                .build("stdout", Box::new(stdout)),
+        )
         .appender(Appender::builder().build("file", Box::new(file)))
         .logger(Logger::builder().build("bitcoincore_rpc", LevelFilter::Off))
         .logger(Logger::builder().build("lock", lock_level))
@@ -74,7 +91,7 @@ fn test_log_config(name: &str, temp_dir: &Path) -> Config {
             Root::builder()
                 .appender("stdout")
                 .appender("file")
-                .build(level),
+                .build(stdout_level.max(LevelFilter::Debug)),
         )
         .expect("the test logger config is valid")
 }
@@ -170,9 +187,69 @@ pub(crate) fn wait_for_new_log(log_path: &str, expected: &str, timeout: Duration
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{env, fs};
 
+    use bip39::rand;
+    use log::{Level, LevelFilter, Log, Record};
+    use log4rs::filter::Response;
+
+    use super::test_log_config;
     use crate::test_framework::{BitcoindBackend, Node};
+
+    /// `OPENSWAP_TEST_LOG=off` silences stdout but not `debug.log`, which the
+    /// log assertions read.
+    #[test]
+    fn stdout_level_leaves_debug_log_at_debug() {
+        let dir = env::temp_dir().join(format!("openswap-logs-{}", rand::random::<u64>()));
+        let config = test_log_config("probe", &dir, LevelFilter::Off, None);
+        let stdout = config.appenders().iter().find(|a| a.name() == "stdout");
+        let warn = Record::builder().level(Level::Warn).build();
+        assert_eq!(stdout.unwrap().filters()[0].filter(&warn), Response::Reject);
+
+        let logger = log4rs::Logger::new(config);
+        let debug = format_args!("debug probe");
+        logger.log(&Record::builder().level(Level::Debug).args(debug).build());
+        logger.flush();
+        let log = fs::read_to_string(dir.join("taker").join("debug.log"));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(log.unwrap().contains("debug probe"));
+    }
+
+    /// The `lock` target keeps its own level in `debug.log` whatever stdout is
+    /// at: `OPENSWAP_TEST_LOG_LOCKS=debug` writes the traces there even with
+    /// `OPENSWAP_TEST_LOG=warn`, which keeps them off stdout, and by default
+    /// its INFO records reach `debug.log` while its DEBUG traces don't.
+    #[test]
+    fn lock_level_does_not_follow_the_stdout_level() {
+        let trace = Record::builder().target("lock").level(Level::Debug).build();
+        let logged = |stdout_level, lock_level| {
+            let dir = env::temp_dir().join(format!("openswap-logs-{}", rand::random::<u64>()));
+            let config = test_log_config("probe", &dir, stdout_level, lock_level);
+            let stdout = config.appenders().iter().find(|a| a.name() == "stdout");
+            let on_stdout = stdout.unwrap().filters()[0].filter(&trace) == Response::Neutral;
+            let logger = log4rs::Logger::new(config);
+            for level in [Level::Debug, Level::Info] {
+                let msg = format_args!("lock {level}");
+                let record = Record::builder()
+                    .target("lock")
+                    .level(level)
+                    .args(msg)
+                    .build();
+                logger.log(&record);
+            }
+            logger.flush();
+            let log = fs::read_to_string(dir.join("taker").join("debug.log"));
+            let _ = fs::remove_dir_all(&dir);
+            (on_stdout, log.unwrap())
+        };
+
+        let (on_stdout, log) = logged(LevelFilter::Warn, Some(LevelFilter::Debug));
+        assert!(!on_stdout);
+        assert!(log.contains("lock DEBUG") && log.contains("lock INFO"));
+
+        let (_, log) = logged(LevelFilter::Off, None);
+        assert!(!log.contains("lock DEBUG") && log.contains("lock INFO"));
+    }
 
     /// Two fixtures in one process, one after the other: the second still logs
     /// to its own `debug.log` after the first one's directory is gone.

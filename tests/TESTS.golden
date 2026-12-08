@@ -86,6 +86,9 @@ openswap maker::api::tests::replay_grace_does_not_outlast_the_drain_deadline
 openswap maker::api::tests::serving_a_replay_restarts_the_grace_window
 openswap maker::api::tests::shutdown_join_releases_pool_lock_and_drains_late_child
 openswap maker::api::tests::shutdown_signal_latches_request_and_rearms_backend_after_joins
+openswap maker::api::tests::stop_after_setup_only_starts_the_drain
+openswap maker::api::tests::stop_during_setup_stops_at_once
+openswap maker::api::tests::stopped_liquidity_wait_is_a_clean_stop
 openswap maker::api::tests::unpriceable_fees_are_refused_before_the_bond
 openswap maker::handlers::tests::compat_maker_rejects_invalid_pins_before_admission
 openswap maker::handlers::tests::funding_guard_admits_one_handler_per_swap
@@ -136,6 +139,7 @@ openswap maker::server::tests::compat_v023_taker_gets_readable_refusal_and_conne
 openswap maker::server::tests::established_connections_are_bounded
 openswap maker::server::tests::heartbeat_admission_rejects_throttles_and_promotes
 openswap maker::server::tests::heartbeat_socket_cannot_switch_swap_id
+openswap maker::server::tests::maker_hello_checks_features_while_wallet_is_write_locked
 openswap maker::server::tests::pending_connections_are_bounded
 openswap maker::server::tests::pending_deadline_stops_slow_reads
 openswap maker::server::tests::preimage_check_stops_on_an_unknown_answer
@@ -193,6 +197,8 @@ openswap security::tests::sealed_secret_needs_the_password_on_every_open
 openswap security::tests::v2_container_is_refused_by_old_readers
 openswap security::tests::v2_container_refuses_unknown_versions_and_edited_headers
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
+openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_given_timeout
+openswap taker::api::tests::clearnet_connect_enforces_the_supplied_timeout
 openswap taker::api::tests::compat_hello_accepts_many_future_names_and_fields
 openswap taker::api::tests::compat_hello_keeps_recognized_names_bounded_by_registry
 openswap taker::api::tests::compat_hello_requires_exact_reconnect_pins_and_readable_reply
@@ -202,9 +208,11 @@ openswap taker::api::tests::compat_taker_cli_merge_refuses_bad_requirements_befo
 openswap taker::api::tests::compat_taker_cli_merge_skips_unchanged_values
 openswap taker::api::tests::compat_taker_requirements_survive_cli_merge_and_bind_pins
 openswap taker::api::tests::compat_v023_maker_hello_cannot_repin_a_new_taker
+openswap taker::api::tests::handover_hello_deadline_includes_a_partial_reply
 openswap taker::api::tests::hello_sent_slowly_fails_within_the_assembly_limit
 openswap taker::api::tests::init_taker_config_persists_lightning_settings
 openswap taker::api::tests::taker_config_debug_hides_wallet_password
+openswap taker::api::tests::the_read_timeout_applies_after_the_hello
 openswap taker::background_services::tests::abort_flag_clears_once_the_watcher_answers
 openswap taker::background_services::tests::compat_handover_save_failure_keeps_the_live_slot
 openswap taker::background_services::tests::compat_recovery_scope_excludes_live_coins_until_durable_handover
@@ -444,11 +452,13 @@ openswap wallet::backup::tests::restore_options_survive_the_wallet_file_format
 openswap wallet::backup::tests::restore_refuses_unserved_requires_before_touching_anything
 openswap wallet::backup::tests::restore_rejects_bad_options_before_touching_the_backend
 openswap wallet::backup::tests::restore_rejects_traversal_in_backup_file_name
+openswap wallet::blockchain::corerpc::tests::a_core_32_mempool_entry_counts_as_known
 openswap wallet::blockchain::corerpc::tests::a_rescan_started_after_shutdown_runs_to_the_end
 openswap wallet::blockchain::corerpc::tests::a_spend_is_proven_buried_only_on_one_tip
 openswap wallet::blockchain::corerpc::tests::any_blockchain_gives_core_its_shutdown_flag
 openswap wallet::blockchain::corerpc::tests::backup_refuses_core_before_v22_without_a_backup_file
 openswap wallet::blockchain::corerpc::tests::chain_name_maps_every_network
+openswap wallet::blockchain::corerpc::tests::core_32_listtransactions_entries_parse
 openswap wallet::blockchain::corerpc::tests::estimate_feerate_forwards_target_and_converts
 openswap wallet::blockchain::corerpc::tests::imported_range_covers_legacy_wallet_without_listdescriptors
 openswap wallet::blockchain::corerpc::tests::imported_range_covers_needs_the_range_to_start_at_zero
@@ -764,8 +774,12 @@ openswap::bin/taker tests::restore_needs_exactly_one_source
 openswap::bin/taker tests::restore_reads_options_and_keeps_wallet_name_unset
 openswap::bin/taker tests::send_to_address_takes_an_amount_or_max_not_both
 openswap::integration cli::maker::rpc_server
+openswap::integration cli::makerd::maker_cli_works_while_waiting_for_bond_funds
 openswap::integration cli::makerd::makerd_stops_cleanly_on_sigterm_and_sigint
+openswap::integration cli::taker::backup_prompts_and_restores_an_existing_wallet
+openswap::integration cli::taker::backup_refuses_a_missing_wallet
 openswap::integration cli::taker::send_to_address_max_reports_the_coins_it_leaves
+openswap::integration cli::taker::send_to_address_max_reports_the_weight_limit
 openswap::integration cli::taker::send_to_address_max_sends_the_whole_balance
 openswap::integration cli::taker::show_seed_refuses_pipes_and_argv_passwords
 openswap::integration cli::taker::taker_cli_shows_maker_states
@@ -975,6 +989,7 @@ openswap::integration rejection::replay::maker_rejects_replayed_taproot_contract
 openswap::integration rejection::replay::maker_rejects_replayed_taproot_contract_data_electrum
 openswap::integration rejection::replay::maker_rejects_replayed_taproot_contract_data_in_flight
 openswap::integration rejection::replay::maker_rejects_replayed_taproot_contract_data_in_flight_electrum
+openswap::integration restart::drain_on_stop::drain_answers_a_taker_whose_handover_read_stalled
 openswap::integration restart::drain_on_stop::drain_does_not_wait_for_a_swap_that_went_into_recovery
 openswap::integration restart::drain_on_stop::drain_during_admission_rejects_the_swap_and_leaves_no_state
 openswap::integration restart::drain_on_stop::drain_gives_up_on_a_swap_held_open_without_funding
@@ -1031,6 +1046,7 @@ openswap::integration swap::payswap::quotes_on_per_hop_counts
 openswap::integration swap::payswap::taproot_exact_payment
 openswap::integration swap::spare_maker::legacy_first_maker_drops_before_sender_sigs
 openswap::integration swap::spare_maker::legacy_middle_maker_drops_before_sender_sigs
+openswap::integration swap::spare_maker::legacy_spare_survives_slow_funding_confirm
 openswap::integration swap::spare_maker::rebuild_after_replan_uses_the_claimed_coins
 openswap::integration swap::spare_maker::taproot_middle_maker_drops_after_ack
 openswap::integration swap::spare_pricing::heterogeneous_substitution_aborts_without_cascade
@@ -1055,6 +1071,8 @@ openswap::integration test_framework::expect::tests::loss_without_a_snapshot_is_
 openswap::integration test_framework::logs::check_tests::every_failing_check_is_reported
 openswap::integration test_framework::logs::check_tests::passing_checks_report_nothing
 openswap::integration test_framework::logs::tests::each_fixture_gets_its_own_log
+openswap::integration test_framework::logs::tests::lock_level_does_not_follow_the_stdout_level
+openswap::integration test_framework::logs::tests::stdout_level_leaves_debug_log_at_debug
 openswap::integration test_framework::wait::tests::a_long_interval_does_not_sleep_past_the_timeout
 openswap::integration test_framework::wait::tests::fails_after_the_timeout_naming_what_it_waited_for
 openswap::integration test_framework::wait::tests::returns_the_first_value_the_check_yields
