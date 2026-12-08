@@ -220,10 +220,12 @@ openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_give
 openswap taker::api::tests::a_maker_known_for_bip324_is_never_reached_in_plaintext
 openswap taker::api::tests::a_maker_met_over_bip324_is_never_downgraded_by_a_stripped_hello
 openswap taker::api::tests::a_maker_recorded_during_a_probe_gets_no_plaintext_retry
+openswap taker::api::tests::a_maker_recorded_during_the_plaintext_retry_is_refused
 openswap taker::api::tests::a_plaintext_hello_that_lists_bip324_is_refused
 openswap taker::api::tests::a_plaintext_retry_shares_the_hello_budget
 openswap taker::api::tests::a_probe_reaches_a_maker_from_before_bip324_in_plaintext
 openswap taker::api::tests::a_probe_stays_on_bip324_with_a_maker_that_serves_it
+openswap taker::api::tests::a_taker_requiring_bip324_never_retries_in_plaintext
 openswap taker::api::tests::clearnet_connect_enforces_the_supplied_timeout
 openswap taker::api::tests::compat_hello_accepts_many_future_names_and_fields
 openswap taker::api::tests::compat_hello_keeps_recognized_names_bounded_by_registry
@@ -817,6 +819,8 @@ openswap::integration lightning::e2e::lightning_submarine_swaps_e2e
 openswap::integration lightning::e2e::lightning_swap_in_refuses_a_maker_that_signs_its_session_with_another_key
 openswap::integration lightning::e2e::lightning_swap_in_refuses_announced_value_mismatch
 openswap::integration lightning::e2e::lightning_swap_in_refuses_blocklisted_funding
+openswap::integration lightning::e2e::lightning_swap_in_requiring_bip324_completes_over_bip324
+openswap::integration lightning::e2e::lightning_swap_in_requiring_bip324_refuses_a_plaintext_maker
 openswap::integration lightning::e2e::lightning_swap_out_refuses_blocklisted_funding
 openswap::integration lightning::maker_restart::conditional_paid_store_refuses_stale_copy
 openswap::integration lightning::maker_restart::forged_swap_in_funding_keeps_accepted_swap

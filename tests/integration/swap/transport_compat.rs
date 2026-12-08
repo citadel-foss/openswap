@@ -197,7 +197,8 @@ fn a_taker_requiring_bip324_swaps_with_current_makers(world: &mut World) {
 }
 
 /// A taker that requires BIP324 does not swap with a maker it can reach only
-/// in plaintext, and loses nothing.
+/// in plaintext, and loses nothing: it never retries in plaintext, so the
+/// maker's refused handshake is where the route ends.
 #[world_test(
     backend = BitcoindBackend,
     maker_behaviors = [Normal, PlaintextOnly],
@@ -222,9 +223,9 @@ fn a_taker_requiring_bip324_refuses_a_plaintext_maker(world: &mut World) {
         .swap(params)
         .expect_err("a route needs the plaintext maker, which the taker refuses");
     assert!(
-        format!("{:?}", err).contains("cannot meet required features")
-            && format!("{:?}", err).contains(BIP324),
-        "the taker did not refuse the plaintext maker for BIP324: {:?}",
+        format!("{:?}", err).contains("Maker 1 failed")
+            && format!("{:?}", err).contains("ConnectionClosed"),
+        "the taker did not refuse the plaintext maker at its handshake: {:?}",
         err
     );
 

@@ -35,7 +35,7 @@ use crate::{
             SwapDetails, SwapPrivkey, TakerToMakerMessage,
         },
         contract::calculate_pubkey_from_nonce,
-        features::{choose_pins, recognized, supported, unmet_for_swap, BIP324},
+        features::{choose_pins, recognized, supported, unmet_by_session, unmet_for_swap, BIP324},
     },
     utill::{
         funding_fee_policy_sats, generate_maker_keys, get_taker_dir, set_config_key,
@@ -2957,6 +2957,7 @@ impl Taker {
     pub(crate) fn transports(&self) -> Transports {
         Transports {
             offerbook: self.offerbook.clone(),
+            bip324_required: unmet_by_session(&self.require_features, false).is_err(),
             #[cfg(feature = "integration-test")]
             plaintext_only: self.behavior == TakerBehavior::PlaintextOnly,
         }
@@ -2998,6 +2999,9 @@ impl Taker {
 #[derive(Clone)]
 pub(crate) struct Transports {
     offerbook: OfferBookHandle,
+    /// This taker's `require_features` asks for BIP324, so no maker gets
+    /// plaintext.
+    bip324_required: bool,
     /// Test only: a taker from before BIP324.
     #[cfg(feature = "integration-test")]
     plaintext_only: bool,
@@ -3008,6 +3012,7 @@ impl Transports {
     pub(crate) fn from_offerbook(offerbook: OfferBookHandle) -> Self {
         Self {
             offerbook,
+            bip324_required: false,
             #[cfg(feature = "integration-test")]
             plaintext_only: false,
         }
@@ -3019,13 +3024,17 @@ impl Transports {
         &self.offerbook
     }
 
-    /// How to reach `address`: BIP324 once it has answered over BIP324 with a
-    /// Hello listing it, else a probe. First contact is authenticated by the
-    /// maker's onion address, which nobody on the path can impersonate.
+    /// How to reach `address`: BIP324 when this taker requires it or the
+    /// maker has answered over BIP324 with a Hello listing it, else a probe.
+    /// First contact is authenticated by the maker's onion address, which
+    /// nobody on the path can impersonate.
     pub(crate) fn of(&self, address: &str) -> Result<Transport, TakerError> {
         #[cfg(feature = "integration-test")]
         if self.plaintext_only {
             return Ok(Transport::PlaintextOnly);
+        }
+        if self.bip324_required {
+            return Ok(Transport::Bip324);
         }
         self.offerbook.transport(address)
     }
@@ -3207,6 +3216,12 @@ pub(crate) fn open_maker_session(
     if !stream.is_encrypted() && features.iter().any(|f| f == BIP324) {
         return Err(TakerError::General(
             "Maker lists BIP324 but answered in plaintext; refusing the downgrade".to_string(),
+        ));
+    }
+    if !stream.is_encrypted() && transport()? != Transport::Probe {
+        return Err(TakerError::General(
+            "Maker became known for BIP324 during the plaintext retry; refusing the downgrade"
+                .to_string(),
         ));
     }
     Ok((stream, features))
@@ -4754,6 +4769,81 @@ mod tests {
                 }
             }
         });
+        assert!(transports
+            .greet(
+                test_dial(),
+                &address,
+                None,
+                &[],
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .is_err());
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A maker recorded for BIP324 while the plaintext retry is in flight,
+    /// after the check before it, still gets no plaintext session.
+    #[test]
+    fn a_maker_recorded_during_the_plaintext_retry_is_refused() {
+        let (_dir, transports) = temp_transports();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let offerbook = transports.offerbook().clone();
+        let pinned = address.clone();
+        let stripped = serde_cbor::to_vec(&MakerToTakerMessage::Hello(Hello {
+            features: vec!["taproot".to_string()],
+            ..Default::default()
+        }))
+        .unwrap();
+        thread::spawn(move || {
+            let mut incoming = listener.incoming();
+            let Some(Ok(mut first)) = incoming.next() else {
+                return;
+            };
+            let mut preamble = [0u8; 64];
+            std::io::Read::read_exact(&mut first, &mut preamble).unwrap();
+            drop(first);
+            let Some(Ok(second)) = incoming.next() else {
+                return;
+            };
+            offerbook
+                .learn_transport(&pinned, &[BIP324.to_string()])
+                .unwrap();
+            let mut peer = PlaintextStream::new(second).unwrap();
+            if peer.read_frame(None).is_ok() {
+                let _ = peer.send_frame(&stripped);
+            }
+        });
+        let error = transports
+            .greet(
+                test_dial(),
+                &address,
+                None,
+                &[],
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, TakerError::General(msg) if msg.contains("downgrade")),
+            "{:?}",
+            error
+        );
+    }
+
+    /// A taker whose `require_features` asks for BIP324 never falls back to
+    /// plaintext, on first contact or any reconnect, even to a maker it has
+    /// not recorded for BIP324.
+    #[test]
+    fn a_taker_requiring_bip324_never_retries_in_plaintext() {
+        let (_dir, transports) = temp_transports();
+        let transports = Transports {
+            bip324_required: true,
+            ..transports
+        };
+        let (address, accepted) = plaintext_maker(&["taproot"]);
+        assert_eq!(transports.of(&address).unwrap(), Transport::Bip324);
         assert!(transports
             .greet(
                 test_dial(),
