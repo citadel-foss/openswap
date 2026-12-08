@@ -8,7 +8,7 @@ use bitcoin::{
 };
 use bitcoind::bitcoincore_rpc::RpcApi;
 use openswap::{
-    maker::{start_server, MakerServer},
+    maker::{start_server, MakerBehavior, MakerServer},
     protocol::common_messages::ProtocolVersion,
     taker::SwapParams,
     utill::MIN_RELAY_FEE_RATE,
@@ -572,6 +572,98 @@ fn run_failed_first_send_frees_inputs(world: &mut World, params: SwapParams) {
         has format!("Swap {swap_id} is settled: its unsent funding can never confirm"),
     });
     world.framework().set_block_gen_paused(false);
+}
+
+/// A maker whose bond setup fails on restart still settles a swap whose
+/// funding it never sent, then stops with the setup error.
+///
+/// The maker's first funding send fails, and while it is stopped the
+/// funding's inputs are spent elsewhere. The restarted maker's reboot
+/// recovery then finds that funding can never confirm and drops the swap:
+/// its recovery ends on the unsent-funding path, and only then may the maker
+/// stop on the setup error.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [FailFirstBroadcast],
+    takers = [CrashBeforeRecovery],
+    setup = [fund_taker_default(3), fund_makers_default(), spawn_ready_makers_and_mine()],
+    swap(protocol = Taproot, sats = 500_000, makers = 1, tx_count = 1),
+)]
+fn setup_failed_maker_stops_after_settling_unsent_funding(world: &mut World, params: SwapParams) {
+    let (swap_id, funding) = fail_first_send(world, params);
+    let inputs = funding_inputs(&funding);
+
+    let mut victim_config = world.makers()[0].inner().config.clone();
+    victim_config.password = Some("integration-test".to_string());
+    world.shutdown_makers();
+
+    // Spend the funding's inputs elsewhere while the maker is down.
+    let maker = world.makers()[0].inner().clone();
+    let coins: Vec<_> = maker
+        .wallet
+        .read()
+        .unwrap()
+        .list_all_utxo_spend_info()
+        .into_iter()
+        .filter(|(utxo, _)| {
+            inputs.contains(&OutPoint {
+                txid: utxo.txid,
+                vout: utxo.vout,
+            })
+        })
+        .collect();
+    assert_eq!(
+        coins.len(),
+        inputs.len(),
+        "the wallet must hold every input"
+    );
+    let secp = Secp256k1::new();
+    let keypair = bitcoin::key::Keypair::from_secret_key(&secp, &SecretKey::new(&mut OsRng));
+    let sink = Address::p2tr(&secp, keypair.x_only_public_key().0, None, Network::Regtest);
+    let spend = maker
+        .wallet
+        .write()
+        .unwrap()
+        .spend_from_wallet(MIN_RELAY_FEE_RATE, Destination::Sweep(sink), &coins)
+        .unwrap();
+    world
+        .bitcoind()
+        .client
+        .send_raw_transaction(&spend)
+        .unwrap();
+    world.mine(1);
+    drop(maker);
+    world.drop_makers();
+
+    let mut restarted = MakerServer::init(victim_config).expect("maker restart");
+    restarted.behavior = MakerBehavior::FailFidelitySetup;
+    let port = restarted.config.network_port;
+    let restarted = Arc::new(restarted);
+    let server = {
+        let maker = Arc::clone(&restarted);
+        thread::spawn(move || start_server(maker))
+    };
+    wait_for_log(
+        &world.taker_log_path(),
+        "recovery-only mode: not ready for new swaps",
+        Duration::from_secs(120),
+    );
+    // The settle pass runs once per block.
+    world.mine(1);
+    crate::restart::reboot::join_stopped_on_setup_error(
+        &world.taker_log_path(),
+        port,
+        server,
+        "fidelity bond setup failed",
+    );
+    assert_log!(world; {
+        has format!("Swap {swap_id} is settled: its unsent funding can never confirm"),
+    });
+    let wallet = restarted.wallet.read().unwrap();
+    assert_eq!(
+        wallet.get_outgoing_swapcoins_count() + wallet.get_incoming_swapcoins_count(),
+        0
+    );
 }
 
 /// Recovery's refunds of `swap_id`, once its outgoing coins are gone.

@@ -954,6 +954,7 @@ openswap::integration rejection::partial_broadcast::released_funding_that_confir
 openswap::integration rejection::partial_broadcast::released_funding_that_confirms_is_refunded_taproot
 openswap::integration rejection::partial_broadcast::seen_failed_send_is_refunded_never_released
 openswap::integration rejection::partial_broadcast::seen_failed_send_is_refunded_never_released_taproot
+openswap::integration rejection::partial_broadcast::setup_failed_maker_stops_after_settling_unsent_funding
 openswap::integration rejection::partial_broadcast::taker_recovers_partial_broadcast_with_spare_maker
 openswap::integration rejection::partial_broadcast::taker_recovers_partial_broadcast_with_spare_maker_electrum
 openswap::integration rejection::replay::maker_refuses_a_concurrent_funding_step
@@ -982,6 +983,7 @@ openswap::integration restart::reboot::maker_restart_with_unpriceable_fees_still
 openswap::integration restart::reboot::orphan_reservation_is_released_on_restart
 openswap::integration restart::reboot::reservations_survive_a_maker_restart
 openswap::integration restart::reboot::reservations_survive_a_maker_restart_electrum
+openswap::integration restart::reboot::setup_failed_maker_stops_after_its_timelock_recovery
 openswap::integration restart::reboot::taproot_crash_after_contract_exchange
 openswap::integration restart::reboot::taproot_maker_finishes_when_its_incoming_was_refunded
 openswap::integration restart::reboot::taproot_maker_reboot_preserves_funded_swapcoins

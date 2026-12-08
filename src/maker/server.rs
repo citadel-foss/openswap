@@ -241,19 +241,18 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
     }
     // Fees no swap can pay leave nothing to serve, but contracts from a
     // previous run still need recovering, so start recovery-only instead of
-    // failing: an error here would shut down the recovery started below.
-    let fees_priceable = match super::api::check_fees_can_price_a_swap(&maker.config) {
-        Ok(()) => true,
-        Err(e) => {
-            log::error!(
-                "[{}] {:?}; recovery-only mode: no fidelity bond and no new swaps until the fee settings are fixed",
-                maker.config.network_port,
-                e
-            );
-            false
-        }
-    };
-    let listener = if !fees_priceable {
+    // failing: an error here would shut down the recovery started below. The
+    // error is kept and reported once recovery is done, as a failed bond or
+    // liquidity setup is.
+    let fee_error = super::api::check_fees_can_price_a_swap(&maker.config).err();
+    if let Some(e) = &fee_error {
+        log::error!(
+            "[{}] {:?}; recovery-only mode: no fidelity bond and no new swaps until the fee settings are fixed",
+            maker.config.network_port,
+            e
+        );
+    }
+    let listener = if fee_error.is_some() {
         None
     } else if maker.watch_service.is_alive() {
         // Tests reserve the port at allocation and hand the socket over, so a
@@ -408,7 +407,7 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
             Err(e) if e.is_shutdown() => return Err(e),
             Err(e) => (None, Some(e)),
         },
-        None => (None, None),
+        None => (None, fee_error),
     };
     // Close the port before saying so: once this line is out, the maker must
     // already refuse connections.
@@ -547,7 +546,7 @@ fn stays_up_after_recovery(maker: &MakerServer) -> bool {
         maker.behavior,
         super::handlers::MakerBehavior::FailFidelitySetup
             | super::handlers::MakerBehavior::FailSwapLiquidityCheck
-    )
+    ) || super::api::check_fees_can_price_a_swap(&maker.config).is_err()
 }
 
 /// Whether a recovery-only maker has nothing left to recover: no reboot
