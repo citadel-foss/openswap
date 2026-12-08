@@ -307,6 +307,7 @@ openswap taker::offers::tests::manual_poll_preserves_suppression_evidence
 openswap taker::offers::tests::mark_failure_keeps_one_unbroken_run
 openswap taker::offers::tests::mark_success_clears_an_unavailable_state
 openswap taker::offers::tests::offer_sync_records_bip324_before_the_offer_arrives
+openswap taker::offers::tests::offer_sync_requiring_bip324_never_retries_in_plaintext
 openswap taker::offers::tests::offerbook_load_removes_invalid_persisted_addresses
 openswap taker::offers::tests::offered_fidelity_outpoint_must_match_discovery
 openswap taker::offers::tests::only_a_manual_delete_lifts_a_ban

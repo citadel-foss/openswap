@@ -457,6 +457,7 @@ pub struct OfferBookHandle {
     path: PathBuf,
     is_syncing: Arc<AtomicBool>,
     last_sync_ts: Arc<AtomicU64>,
+    bip324_required: Arc<AtomicBool>,
 }
 
 impl OfferBookHandle {
@@ -563,8 +564,18 @@ impl OfferBookHandle {
             .write_to_disk(&self.path)
     }
 
-    /// How to reach `address`, see [`OfferBook::transport`].
+    /// Makes every connection through this offerbook use BIP324, as the
+    /// taker's `require_features` asks, offer sync included.
+    pub(crate) fn require_bip324(&self, required: bool) {
+        self.bip324_required.store(required, Ordering::Relaxed);
+    }
+
+    /// How to reach `address`: BIP324 when it is required, else see
+    /// [`OfferBook::transport`].
     pub(crate) fn transport(&self, address: &str) -> Result<Transport, TakerError> {
+        if self.bip324_required.load(Ordering::Relaxed) {
+            return Ok(Transport::Bip324);
+        }
         Ok(lock_debug!(self.inner.read())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
             .transport(&MakerAddress(address.to_string())))
@@ -663,6 +674,7 @@ impl OfferBookHandle {
             path,
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
+            bip324_required: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -3047,6 +3059,7 @@ pub(crate) mod tests {
             path: path.clone(),
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
+            bip324_required: Arc::new(AtomicBool::new(false)),
         };
         let config = CoreRpcConfig {
             url: "127.0.0.1:0".to_string(),
@@ -3855,6 +3868,35 @@ pub(crate) mod tests {
             transports.of(&address.to_string()).unwrap(),
             Transport::Bip324
         );
+    }
+
+    /// A taker whose `require_features` asks for BIP324 syncs offers over
+    /// BIP324 only: a maker that serves only plaintext closes the handshake
+    /// and gets no plaintext retry, so it is never sent a `GetOffer`.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn offer_sync_requiring_bip324_never_retries_in_plaintext() {
+        use std::{io::Read, sync::atomic::AtomicUsize};
+        let dir = tempdir().unwrap();
+        let offerbook = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        offerbook.require_bip324(true);
+        let transports = Transports::from_offerbook(offerbook);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = MakerAddress(listener.local_addr().unwrap().to_string());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.read(&mut [0; 64]);
+            }
+        });
+
+        assert!(address
+            .fetch_offer(0, Network::Regtest, &transports, None)
+            .is_err());
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
     }
 
     /// A maker met over BIP324 keeps BIP324 through a later Hello without
