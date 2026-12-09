@@ -1875,7 +1875,7 @@ impl OfferBook {
     fn good_makers(&self) -> Vec<OfferAndAddress> {
         self.makers
             .iter()
-            .filter(|m| !matches!(m.state, MakerState::Banned(_)))
+            .filter(|m| m.state == MakerState::Good)
             .filter_map(|m| m.as_offer_and_address())
             .collect()
     }
@@ -2649,6 +2649,28 @@ pub(crate) mod tests {
             backend_retry_pending: false,
             next_offer_check_ts: None,
         }
+    }
+
+    #[test]
+    fn good_makers_skips_unavailable_makers_that_keep_their_offer() {
+        let now = 170_000;
+        let outpoint = |n: u8| OutPoint::new(Txid::from_slice(&[n; 32]).unwrap(), 0);
+        let good = addr("6120");
+        let unavailable = addr("6121");
+        let mut book = OfferBook {
+            makers: vec![
+                good_maker(unavailable.clone(), outpoint(30), now),
+                good_maker(good.clone(), outpoint(31), now),
+            ],
+            ..Default::default()
+        };
+
+        book.mark_failure(&unavailable, UnavailableReason::BondExpired, now);
+
+        // The unavailable maker still holds its last offer, but is not selectable.
+        assert!(book.makers[0].as_offer_and_address().is_some());
+        let selectable: Vec<_> = book.good_makers().into_iter().map(|m| m.address).collect();
+        assert_eq!(selectable, vec![good]);
     }
 
     #[test]
