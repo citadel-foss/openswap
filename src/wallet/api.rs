@@ -3198,12 +3198,14 @@ impl Wallet {
     }
 
     /// Cache a locally derived HD output after its sweep was broadcast.
+    /// Persist the swap tag so backend refreshes can recover its provenance.
     pub(super) fn cache_sweep_output(
         &mut self,
         txid: Txid,
         address: Address,
         amount: Amount,
         (address_type, keychain, index): (AddressType, KeychainKind, u32),
+        from_swap_pool: bool,
     ) {
         let next = match keychain {
             KeychainKind::External => &mut self.store.external_index,
@@ -3211,6 +3213,11 @@ impl Wallet {
         };
         *next = (*next).max(index + 1);
         let script_pub_key = address.script_pubkey();
+        if from_swap_pool {
+            self.store
+                .swept_incoming_swapcoins
+                .insert(script_pub_key.clone());
+        }
         let path = format!("m/{}/{index}", keychain.index_num());
         let spend_info = if self
             .store
@@ -5596,6 +5603,86 @@ mod spendable_pool_tests {
         let (regular, swap) = wallet.spendable_pools(&HashSet::new());
         assert_eq!(outpoints(&regular), HashSet::from([outpoint(1)]));
         assert_eq!(outpoints(&swap), HashSet::from([outpoint(2)]));
+    }
+
+    #[test]
+    fn a_swap_self_sweep_stays_in_the_swap_pool() {
+        use crate::{
+            wallet::blockchain::{BackendConfig, CoreRpcConfig},
+            watch_tower::watcher::tests::mock_core_rpc,
+        };
+        use bitcoin::consensus::encode::deserialize_hex;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.cbor");
+        let mut wallet = test_wallet(&path);
+        let (url, _) = mock_core_rpc(|method, params| match method {
+            "getblockcount" => Ok(serde_json::json!(101)),
+            "sendrawtransaction" => {
+                let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                Ok(serde_json::json!(tx.compute_txid()))
+            }
+            _ => panic!("unexpected Core RPC method: {}", method),
+        });
+        wallet.blockchain = AnyBlockchain::from_config(&BackendConfig::CoreRpc(CoreRpcConfig {
+            url,
+            ..Default::default()
+        }))
+        .unwrap();
+
+        let secp = crate::utill::global_secp();
+        let account = wallet
+            .with_account_key(AddressType::P2TR, |key| Ok(Xpub::from_priv(secp, key)))
+            .unwrap();
+        let address_at = |index| {
+            let script =
+                derive_child_script(&account, AddressType::P2TR, KeychainKind::External, index)
+                    .unwrap();
+            Address::from_script(&script, bitcoin::Network::Regtest).unwrap()
+        };
+
+        let regular = outpoint(1);
+        let swap = outpoint(2);
+        let swap_address = address_at(1);
+        wallet
+            .store
+            .swept_incoming_swapcoins
+            .insert(swap_address.script_pubkey());
+        for (coin, address, amount, index) in [
+            (regular, address_at(0), 1_440, 0),
+            (swap, swap_address, 100_000, 1),
+        ] {
+            wallet.cache_sweep_output(
+                coin.txid,
+                address,
+                Amount::from_sat(amount),
+                (AddressType::P2TR, KeychainKind::External, index),
+                false,
+            );
+        }
+
+        // At 20 sat/vB the regular coin cannot fund a non-dust output alone.
+        let destination = address_at(2);
+        let sweep = wallet
+            .sweep_to_address(destination.to_string(), Some(20.0))
+            .unwrap();
+        let output = OutPoint::new(sweep.txid, 0);
+        let (regular_pool, swap_pool) = wallet.spendable_pools(&HashSet::new());
+        assert_eq!(outpoints(&regular_pool), HashSet::from([regular]));
+        assert_eq!(outpoints(&swap_pool), HashSet::from([output]));
+
+        let (saved, _) =
+            WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
+        assert!(saved
+            .swept_incoming_swapcoins
+            .contains(&destination.script_pubkey()));
+
+        let next = wallet
+            .sweep_to_address(address_at(3).to_string(), Some(20.0))
+            .unwrap();
+        assert_eq!(next.inputs, 1);
+        assert!(wallet.store.utxo_cache.contains_key(&regular));
+        assert!(!wallet.store.utxo_cache.contains_key(&output));
     }
 
     #[test]

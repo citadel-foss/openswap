@@ -269,12 +269,19 @@ fn send_to_address_max_sends_the_whole_balance(node: &mut Node) {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let txid = Txid::from_str(stdout.lines().last().unwrap().trim()).unwrap();
+    let txid = Txid::from_str(stdout.trim()).expect("stdout consists of the txid");
     generate_blocks(bitcoind, 1);
 
     let tx = bitcoind.client.get_raw_transaction(&txid, None).unwrap();
     assert_eq!(tx.input.len(), 3, "every coin is spent");
     assert_eq!(tx.output.len(), 1, "no change output");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let summary = format!(
+        "Sent {} sats from {} coin(s), fee taken from the total.",
+        tx.output[0].value.to_sat(),
+        tx.input.len()
+    );
+    assert!(stderr.lines().any(|line| line == summary), "{}", stderr);
     assert_eq!(tx.output[0].script_pubkey, destination.script_pubkey());
     let fee = total - tx.output[0].value;
     let rate = fee.to_sat() as f64 / tx.vsize() as f64;

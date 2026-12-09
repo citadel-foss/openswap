@@ -337,7 +337,7 @@ impl Wallet {
             self.store.utxo_cache.remove(&input.previous_output);
         }
         if let Some(path) = own_output {
-            self.cache_sweep_output(txid, addr, amount, path);
+            self.cache_sweep_output(txid, addr, amount, path, pick.from_swap_pool);
         }
         if let Err(e) = self.save_to_disk() {
             log::error!("Wallet save failed after broadcasting {txid}: {e:?}");

@@ -421,6 +421,7 @@ openswap wallet::api::restore_history_probe_tests::seed_is_readable_after_taker_
 openswap wallet::api::restore_history_probe_tests::sync_does_not_enter_the_backend_after_shutdown
 openswap wallet::api::restore_history_probe_tests::v023_and_pre_port_backups_restore_to_marked_v2
 openswap wallet::api::restore_history_probe_tests::window_cap_and_old_core_are_not_retried
+openswap wallet::api::spendable_pool_tests::a_swap_self_sweep_stays_in_the_swap_pool
 openswap wallet::api::spendable_pool_tests::pools_keep_seed_and_swept_coins_apart
 openswap wallet::api::spendable_pool_tests::pools_leave_out_locked_reserved_and_excluded_coins
 openswap wallet::api::swap_reservation_tests::a_reservation_survives_a_wallet_reload

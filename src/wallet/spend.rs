@@ -102,6 +102,8 @@ fn sweep_weight(inputs: usize, witness: usize, spk_len: usize) -> usize {
 pub(crate) struct SweepPick {
     /// The coins to spend: one pool only.
     pub coins: CoinPool,
+    /// Whether these coins came from the swap pool.
+    pub from_swap_pool: bool,
     /// Swap coins eligible for a later sweep once no payable regular coins remain.
     pub left_behind: usize,
     /// Coins left in either pool because they cost more to spend than they
@@ -273,6 +275,7 @@ pub(crate) fn pick_sweep_pool(
     if !regular.is_empty() {
         Ok(SweepPick {
             coins: regular,
+            from_swap_pool: false,
             left_behind: swap.len(),
             uneconomic: skipped,
             weight_limited,
@@ -280,6 +283,7 @@ pub(crate) fn pick_sweep_pool(
     } else if !swap.is_empty() {
         Ok(SweepPick {
             coins: swap,
+            from_swap_pool: true,
             left_behind: 0,
             uneconomic: skipped,
             weight_limited,
