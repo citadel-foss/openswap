@@ -45,7 +45,7 @@ use crate::{
         generate_keypair, read_message_assembled_within, read_message_until, send_message,
         MESSAGE_ASSEMBLY_TIMEOUT, MIN_RELAY_FEE_RATE,
     },
-    wallet::{AddressType, LnPendingSwap, Wallet, WalletError},
+    wallet::{funding::CreateFundingTxesResult, AddressType, LnPendingSwap, Wallet, WalletError},
 };
 
 use super::{
@@ -340,6 +340,80 @@ fn claim_address(wallet: &RwLock<Wallet>) -> Result<bitcoin::Address, TakerError
     )?)
 }
 
+/// Fund `address` with `value`, record the outpoint on `swap_id`'s pending
+/// swap, then broadcast, under one wallet guard. The transaction fixes its
+/// own outpoint before it reaches the network, and a crash between a
+/// broadcast and its record would strand the HTLC: recovery treats a record
+/// without an outpoint as "nothing was committed" and discards the only copy
+/// of our branch key. Its change address cannot be issued while a Core scan
+/// is pending: let a sync apply the scan, then plan again from what is left.
+fn fund_htlc(
+    wallet: &RwLock<Wallet>,
+    value: Amount,
+    address: &bitcoin::Address,
+    swap_id: &str,
+) -> Result<(OutPoint, Amount), TakerError> {
+    Wallet::allocate_after_scan(wallet, &crate::utill::NO_SHUTDOWN, |wallet| {
+        // One split, one destination: an HTLC output is a single exact
+        // payment, with no hop to reimburse and nothing to randomize.
+        // A Lightning HTLC is a script-path P2WSH contract, priced like
+        // the Legacy protocol's rather than Taproot's.
+        let plan = wallet.plan_funding(
+            value,
+            1,
+            MIN_RELAY_FEE_RATE,
+            u32::MAX,
+            None,
+            None,
+            None,
+            crate::protocol::ProtocolVersion::Legacy,
+        )?;
+        let result = wallet.execute_funding_plan(
+            &plan,
+            std::slice::from_ref(address),
+            MIN_RELAY_FEE_RATE,
+        )?;
+        // Nothing past this point waits on a scan, so it runs once.
+        Ok(record_and_send_htlc_funding(
+            wallet, result, address, swap_id,
+        ))
+    })?
+}
+
+fn record_and_send_htlc_funding(
+    wallet: &mut Wallet,
+    result: CreateFundingTxesResult,
+    address: &bitcoin::Address,
+    swap_id: &str,
+) -> Result<(OutPoint, Amount), TakerError> {
+    let tx = result
+        .funding_txes
+        .into_iter()
+        .next()
+        .ok_or_else(|| general("no funding tx created"))?;
+    // Locate the HTLC by its script: a positional fallback could point
+    // at the change output, whose value we cannot spend with the
+    // HTLC's keys.
+    let spk = address.script_pubkey();
+    let vout = tx
+        .output
+        .iter()
+        .position(|output| output.script_pubkey == spk)
+        .ok_or_else(|| general("funding tx has no HTLC output"))? as u32;
+    let outpoint = OutPoint {
+        txid: tx.compute_txid(),
+        vout,
+    };
+    let actual_value = tx.output[vout as usize].value;
+    if let Some(record) = wallet.store.ln_pending_swaps.get_mut(swap_id) {
+        record.outpoint = Some(outpoint);
+        record.value = Some(actual_value);
+    }
+    wallet.save_to_disk()?;
+    wallet.send_tx(&tx)?;
+    Ok((outpoint, actual_value))
+}
+
 impl Taker {
     fn sync_lightning_wallet(&self) -> Result<(), TakerError> {
         match Wallet::sync_and_save_shared(&self.wallet, &crate::utill::NO_SHUTDOWN) {
@@ -506,55 +580,7 @@ impl Taker {
             .map_err(|e| general(format!("htlc address: {e}")))?;
         let spk = address.script_pubkey();
 
-        // Build and record the funding, then broadcast. The transaction fixes
-        // its own outpoint before it reaches the network, and a crash between
-        // a broadcast and its record would strand the HTLC: recovery treats a
-        // record without an outpoint as "nothing was committed" and discards
-        // the only copy of our branch key.
-        let (outpoint, actual_value) = {
-            let mut wallet = self.write_wallet()?;
-            // One split, one destination: an HTLC output is a single exact
-            // payment, with no hop to reimburse and nothing to randomize.
-            // A Lightning HTLC is a script-path P2WSH contract, priced like
-            // the Legacy protocol's rather than Taproot's.
-            let plan = wallet.plan_funding(
-                value,
-                1,
-                MIN_RELAY_FEE_RATE,
-                u32::MAX,
-                None,
-                None,
-                None,
-                crate::protocol::ProtocolVersion::Legacy,
-            )?;
-            let result = wallet.execute_funding_plan(&plan, &[address], MIN_RELAY_FEE_RATE)?;
-            let tx = result
-                .funding_txes
-                .into_iter()
-                .next()
-                .ok_or_else(|| general("no funding tx created"))?;
-            // Locate the HTLC by its script: a positional fallback could point
-            // at the change output, whose value we cannot spend with the
-            // HTLC's keys.
-            let vout = tx
-                .output
-                .iter()
-                .position(|output| output.script_pubkey == spk)
-                .ok_or_else(|| general("funding tx has no HTLC output"))?
-                as u32;
-            let outpoint = OutPoint {
-                txid: tx.compute_txid(),
-                vout,
-            };
-            let actual_value = tx.output[vout as usize].value;
-            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(swap_id) {
-                record.outpoint = Some(outpoint);
-                record.value = Some(actual_value);
-            }
-            wallet.save_to_disk()?;
-            wallet.send_tx(&tx)?;
-            (outpoint, actual_value)
-        };
+        let (outpoint, actual_value) = fund_htlc(&self.wallet, value, &address, swap_id)?;
         let _ = self.watch_service.register_watch_request(outpoint, spk);
 
         log::info!("HTLC funding broadcast: {outpoint}, waiting for {min_confirmations} conf");
@@ -1214,6 +1240,47 @@ impl Taker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HTLC funding needs a change address. A pending Core scan must delay
+    /// the funding, and the funding is still broadcast exactly once.
+    #[test]
+    fn htlc_funding_waits_out_a_pending_core_scan() {
+        use crate::wallet::{core_seed_utxo, pend_core_import_with_rpc, test_wallet};
+        use bitcoin::{consensus::encode::deserialize_hex, Network, Transaction};
+        use serde_json::json;
+        use std::sync::Mutex;
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        let (_, unspent) = core_seed_utxo(&wallet, 0);
+        let (other, _) = core_seed_utxo(&wallet, 1);
+        wallet
+            .update_utxo_cache(serde_json::from_value(json!([unspent.clone()])).unwrap())
+            .unwrap();
+        let sent = Arc::new(Mutex::new(Vec::<Transaction>::new()));
+        let broadcasts = sent.clone();
+        pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
+            "listunspent" => Some(json!([unspent])),
+            "sendrawtransaction" => {
+                let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                let txid = tx.compute_txid();
+                broadcasts.lock().unwrap().push(tx);
+                Some(json!(txid))
+            }
+            _ => None,
+        });
+        let address =
+            bitcoin::Address::from_script(&other.output[0].script_pubkey, Network::Regtest)
+                .unwrap();
+        let wallet = RwLock::new(wallet);
+
+        let (outpoint, value) =
+            fund_htlc(&wallet, Amount::from_sat(50_000), &address, "swap").unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(outpoint.txid, sent[0].compute_txid());
+        assert_eq!(value, Amount::from_sat(50_000));
+    }
 
     /// A claim after funding waits out a pending Core scan instead of
     /// leaving the funded HTLC unclaimed.

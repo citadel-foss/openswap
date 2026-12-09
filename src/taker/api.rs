@@ -47,7 +47,7 @@ use crate::{
         swapcoin::{IncomingSwapCoin, OutgoingSwapCoin, WatchOnlySwapCoin},
         AnyBlockchain, BackendConfig, Blockchain, CoreRpcConfig,
         MakerFeeInfo as ReportMakerFeeInfo, RecoveryOutcome, ReportUtxo, RestoreOptions,
-        SwapStatus, TakerReport, Wallet,
+        SwapStatus, TakerReport, Wallet, WalletError,
     },
     watch_tower::{
         registry_storage::FileRegistry,
@@ -2746,75 +2746,52 @@ impl Taker {
             }
         }
 
-        let mut wallet = self.write_wallet()?;
-
-        // Claim the planned coins before signing them: unclaimed, a payment
-        // made through the public wallet handle could spend them before the
-        // broadcast. The executor ignores claims, so ours does not block it.
+        // The executor ignores claims, so ours does not block it.
         let planned_inputs: Vec<OutPoint> = hop0_plan
             .splits
             .iter()
             .flat_map(|split| split.utxos.iter().copied())
             .collect();
-        if !wallet.claim_or_hold_swap_inputs(&swap_id, &planned_inputs) {
-            return Err(TakerError::General(
-                "A planned funding input is no longer free; prepare the swap again".to_string(),
-            ));
-        }
 
-        let network = wallet.store.network;
-
-        let built = match protocol {
-            ProtocolVersion::Legacy => Self::funding_create_legacy(
-                &mut wallet,
-                &multisig_pubkeys,
-                &hashlock_pubkeys,
-                hashvalue,
-                refund_locktime_offset,
-                &hop0_plan,
-                &swap_id,
-                network,
-                swap_feerate,
-            ),
-            ProtocolVersion::Taproot => taproot_hashlock_pubkey
-                .ok_or_else(|| TakerError::General("taproot hashlock pubkey not set".into()))
-                .and_then(|hashlock_pubkey| {
-                    Self::funding_create_taproot(
-                        &mut wallet,
-                        &vec![tweakable_point; hop0_tx_count],
-                        &vec![hashlock_pubkey; hop0_tx_count],
-                        preimage,
-                        refund_locktime_offset,
-                        &hop0_plan,
-                        &swap_id,
-                        network,
-                        reference_height,
-                        swap_feerate,
-                    )
-                }),
-        };
-        // Nothing was signed for the network, so the claim must not outlive
-        // the failed build.
-        let swapcoins = match built {
-            Ok(swapcoins) => swapcoins,
-            Err(e) => {
-                // A failed save leaves the claim on disk for the startup sweep;
-                // the build error is the one the caller needs.
-                if wallet.release_swap_locks(&swap_id, None) {
-                    if let Err(err) = wallet.save_to_disk() {
-                        log::error!("Failed to persist the funding claim release: {:?}", err);
-                    }
-                }
-                return Err(e);
+        let build = |wallet: &mut Wallet| {
+            let network = wallet.store.network;
+            match protocol {
+                ProtocolVersion::Legacy => Self::funding_create_legacy(
+                    wallet,
+                    &multisig_pubkeys,
+                    &hashlock_pubkeys,
+                    hashvalue,
+                    refund_locktime_offset,
+                    &hop0_plan,
+                    &swap_id,
+                    network,
+                    swap_feerate,
+                ),
+                ProtocolVersion::Taproot => taproot_hashlock_pubkey
+                    .ok_or_else(|| TakerError::General("taproot hashlock pubkey not set".into()))
+                    .and_then(|hashlock_pubkey| {
+                        Self::funding_create_taproot(
+                            wallet,
+                            &vec![tweakable_point; hop0_tx_count],
+                            &vec![hashlock_pubkey; hop0_tx_count],
+                            preimage,
+                            refund_locktime_offset,
+                            &hop0_plan,
+                            &swap_id,
+                            network,
+                            reference_height,
+                            swap_feerate,
+                        )
+                    }),
             }
         };
-
-        for swapcoin in &swapcoins {
-            wallet.add_outgoing_swapcoin(swapcoin);
-        }
-
-        wallet.save_to_disk()?;
-        drop(wallet);
+        let record = |wallet: &mut Wallet, swapcoins: &Vec<OutgoingSwapCoin>| {
+            for swapcoin in swapcoins {
+                wallet.add_outgoing_swapcoin(swapcoin);
+            }
+            Ok(wallet.save_to_disk()?)
+        };
+        let swapcoins = fund_after_scan(&self.wallet, &swap_id, &planned_inputs, build, record)?;
 
         let swap = self.swap_state_mut()?;
         let num_swapcoins = swapcoins.len();
@@ -3948,6 +3925,57 @@ pub(crate) fn fund_all_or_nothing(
     })
 }
 
+/// Claim the planned coins, `build` the hop-0 funding from them and
+/// `record` it, under one wallet guard. Its change address cannot be issued
+/// while a Core scan is pending, as after the recovery loop's sync: keep the
+/// claim, let a sync apply the scan and build again. A failed build drops
+/// the claim, since nothing was signed for the network.
+pub(crate) fn fund_after_scan<T>(
+    wallet: &RwLock<Wallet>,
+    swap_id: &str,
+    planned_inputs: &[OutPoint],
+    mut build: impl FnMut(&mut Wallet) -> Result<T, TakerError>,
+    mut record: impl FnMut(&mut Wallet, &T) -> Result<(), TakerError>,
+) -> Result<T, TakerError> {
+    let funded = Wallet::allocate_after_scan(wallet, &crate::utill::NO_SHUTDOWN, |wallet| {
+        // Claim before signing: unclaimed, a payment made through the public
+        // wallet handle could spend the coins before the broadcast.
+        if !wallet.claim_or_hold_swap_inputs(swap_id, planned_inputs) {
+            return Ok(Err(TakerError::General(
+                "A planned funding input is no longer free; prepare the swap again".to_string(),
+            )));
+        }
+        let built = match build(wallet) {
+            Ok(built) => built,
+            Err(TakerError::Wallet(WalletError::CoreScanPending)) => {
+                return Err(WalletError::CoreScanPending)
+            }
+            Err(e) => {
+                release_funding_claim(wallet, swap_id);
+                return Ok(Err(e));
+            }
+        };
+        Ok(record(wallet, &built).map(|()| built))
+    });
+    funded.unwrap_or_else(|e| {
+        // The scan outlasted its syncs, or a sync failed, with the claim held.
+        if let Ok(mut wallet) = lock_debug!(wallet.write()) {
+            release_funding_claim(&mut wallet, swap_id);
+        }
+        Err(e.into())
+    })
+}
+
+fn release_funding_claim(wallet: &mut Wallet, swap_id: &str) {
+    // A failed save leaves the claim on disk for the startup sweep; the
+    // build error is the one the caller needs.
+    if wallet.release_swap_locks(swap_id, None) {
+        if let Err(err) = wallet.save_to_disk() {
+            log::error!("Failed to persist the funding claim release: {:?}", err);
+        }
+    }
+}
+
 /// Last value stashed for `maker_address`, if any.
 #[cfg(feature = "integration-test")]
 fn replay_cache_get<T: Clone>(
@@ -4131,6 +4159,95 @@ pub enum TakerBehavior {
 
 #[cfg(test)]
 mod tests {
+    /// A wallet holding one mock Core coin, with an import pending as the
+    /// recovery loop's sync leaves it mid-scan. One sync clears it.
+    fn wallet_with_pending_scan(
+        dir: &std::path::Path,
+    ) -> (RwLock<Wallet>, OutPoint, bitcoin::Address) {
+        use crate::wallet::{core_seed_utxo, pend_core_import_with_rpc, test_wallet};
+        use serde_json::json;
+
+        let mut wallet = test_wallet(&dir.join("wallet"));
+        let (seed, unspent) = core_seed_utxo(&wallet, 0);
+        let (other, _) = core_seed_utxo(&wallet, 1);
+        wallet
+            .update_utxo_cache(serde_json::from_value(json!([unspent.clone()])).unwrap())
+            .unwrap();
+        pend_core_import_with_rpc(&mut wallet, move |method, _| match method {
+            "listunspent" => Some(json!([unspent])),
+            _ => None,
+        });
+        let destination = bitcoin::Address::from_script(
+            &other.output[0].script_pubkey,
+            bitcoin::Network::Regtest,
+        )
+        .unwrap();
+        (
+            RwLock::new(wallet),
+            OutPoint::new(seed.compute_txid(), 0),
+            destination,
+        )
+    }
+
+    /// Hop-0 funding needs a change address. A scan the recovery loop
+    /// started must delay the funding, not fail the swap.
+    #[test]
+    fn hop0_funding_waits_out_a_pending_core_scan() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (wallet, input, destination) = wallet_with_pending_scan(dir.path());
+        let plan = Hop0Plan {
+            splits: vec![SplitPlan {
+                utxos: vec![input],
+                value: Amount::from_sat(50_000),
+            }],
+            spends: None,
+        };
+        let mut recorded = 0;
+        let funded = fund_after_scan(
+            &wallet,
+            "swap",
+            &[input],
+            |wallet| fund_all_or_nothing(wallet, &plan, std::slice::from_ref(&destination), 1.0),
+            |_, _| {
+                recorded += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(funded.funding_txes[0].input[0].previous_output, input);
+        assert_eq!(recorded, 1);
+        // The claim held across the wait still guards the coin until broadcast.
+        assert!(wallet.read().unwrap().store.swap_locks["swap"]
+            .outpoints
+            .contains(&input));
+    }
+
+    /// A scan that outlasts every sync fails the funding, and the claim with it.
+    #[test]
+    fn hop0_funding_drops_its_claim_when_the_scan_outlasts_its_syncs() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (wallet, input, _) = wallet_with_pending_scan(dir.path());
+        let mut builds = 0;
+        let funded = fund_after_scan(
+            &wallet,
+            "swap",
+            &[input],
+            |_| -> Result<(), TakerError> {
+                builds += 1;
+                Err(crate::wallet::WalletError::CoreScanPending.into())
+            },
+            |_, _| unreachable!("nothing was built"),
+        );
+        assert!(matches!(
+            funded,
+            Err(TakerError::Wallet(
+                crate::wallet::WalletError::CoreScanPending
+            ))
+        ));
+        assert_eq!(builds, 3);
+        assert!(!wallet.read().unwrap().store.swap_locks.contains_key("swap"));
+    }
+
     #[test]
     fn clearnet_connect_enforces_the_supplied_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

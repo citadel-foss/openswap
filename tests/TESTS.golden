@@ -220,6 +220,8 @@ openswap taker::api::tests::compat_taker_requirements_survive_cli_merge_and_bind
 openswap taker::api::tests::compat_v023_maker_hello_cannot_repin_a_new_taker
 openswap taker::api::tests::handover_hello_deadline_includes_a_partial_reply
 openswap taker::api::tests::hello_sent_slowly_fails_within_the_assembly_limit
+openswap taker::api::tests::hop0_funding_drops_its_claim_when_the_scan_outlasts_its_syncs
+openswap taker::api::tests::hop0_funding_waits_out_a_pending_core_scan
 openswap taker::api::tests::init_taker_config_persists_lightning_settings
 openswap taker::api::tests::taker_config_debug_hides_wallet_password
 openswap taker::api::tests::the_read_timeout_applies_after_the_hello
@@ -250,6 +252,7 @@ openswap taker::lightning_swap::tests::claim_address_waits_out_a_pending_core_sc
 openswap taker::lightning_swap::tests::cltv_delta_above_u16_is_rejected_not_truncated
 openswap taker::lightning_swap::tests::early_reject_silence_and_complete_rejection
 openswap taker::lightning_swap::tests::early_reject_window_is_not_stretched_by_a_slow_reply
+openswap taker::lightning_swap::tests::htlc_funding_waits_out_a_pending_core_scan
 openswap taker::lightning_swap::tests::ln_reply_sent_slowly_fails_within_the_assembly_limit
 openswap taker::lightning_swap::tests::offer_sent_slowly_fails_within_the_assembly_limit
 openswap taker::lightning_swap::tests::oversized_amounts_are_rejected_not_wrapped
