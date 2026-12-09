@@ -1,9 +1,31 @@
 //! Assertions over the swap reports a wallet holds.
 
-use std::sync::RwLock;
+use std::{sync::RwLock, time::Duration};
 
 use log::info;
-use openswap::wallet::Wallet;
+use openswap::{
+    maker::MakerServer,
+    wallet::{MakerReport, Wallet},
+};
+
+/// The maker writes its success report after its own sweep, which can finish
+/// after the taker returns.
+pub fn wait_for_maker_report(maker: &MakerServer, swap_id: &str) -> MakerReport {
+    wait_for!(
+        Duration::from_secs(120),
+        every Duration::from_secs(1),
+        format!("maker report for {} in its wallet", swap_id),
+        maker
+            .wallet
+            .read()
+            .unwrap()
+            .swap_reports()
+            .maker
+            .into_values()
+            .flatten()
+            .find(|report| report.swap_id == swap_id)
+    )
+}
 
 /// Verifies that a wallet holds the expected number of deniability proofs,
 /// and that each proof passes on-chain verification.

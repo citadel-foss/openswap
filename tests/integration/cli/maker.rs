@@ -184,6 +184,8 @@ fn rpc_server(world: &mut World) {
     world.taker().sync();
     world.mine(1);
     world.sync_makers();
+    let target = world.makers()[0].inner();
+    let maker_report = wait_for_maker_report(target, &swap_id);
 
     assert_balances!(world, since before; {
         taker: { regular: 14_500_000, swap: 496_294, contract: 0, fidelity: 0, loss: 3_706 },
@@ -196,7 +198,6 @@ fn rpc_server(world: &mut World) {
         },
     });
 
-    let target = world.makers()[0].inner();
     let data_dir = target.config.data_dir.clone();
     let rpc = Rpc {
         port: target.config.rpc_port,
@@ -241,17 +242,7 @@ fn rpc_server(world: &mut World) {
     );
 
     // The fee the maker's own stored report says it earned.
-    let fee_earned = target
-        .wallet
-        .read()
-        .unwrap()
-        .swap_reports()
-        .maker
-        .values()
-        .flatten()
-        .find(|report| report.swap_id == swap_id)
-        .expect("the maker must hold a report for the swap")
-        .fee_earned;
+    let fee_earned = maker_report.fee_earned;
     assert!(fee_earned > 0, "the maker must have earned a fee");
 
     // ---- Queries ----
@@ -403,8 +394,7 @@ fn rpc_server(world: &mut World) {
         stdout
     );
 
-    let history: Value = serde_json::from_str(&stdout).unwrap();
-    let end_timestamp = history["swaps"][0]["end_timestamp"].as_u64().unwrap();
+    let end_timestamp = maker_report.end_timestamp;
     let output = Command::new(env!("CARGO_BIN_EXE_maker-cli"))
         .args([
             "-p",
