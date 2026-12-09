@@ -71,6 +71,7 @@ openswap maker::api::tests::drain_keeps_a_replay_window_after_the_last_swap_sett
 openswap maker::api::tests::drain_refuses_new_swaps_and_lets_known_ones_resume
 openswap maker::api::tests::drain_waits_through_settling_and_a_failed_sweep
 openswap maker::api::tests::drain_with_no_swaps_stops_at_once
+openswap maker::api::tests::electrum_funding_depth_ignores_a_height_from_before_a_reorg
 openswap maker::api::tests::electrum_refund_depth_ignores_a_height_from_before_a_reorg
 openswap maker::api::tests::funding_change_waits_for_a_core_scan_and_rechecks_the_swap
 openswap maker::api::tests::funding_handlers_share_the_same_pending_scan_worker

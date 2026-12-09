@@ -458,7 +458,7 @@ fn maker_refuses_a_concurrent_funding_step(world: &mut World) {
 
 #[world_test(
     backend = BitcoindBackend,
-    maker_behaviors = [PauseInFundingStep],
+    maker_behaviors = [HoldSignaturesInFundingStep],
     takers = [Normal],
     setup = [fund_taker_default(4), fund_makers_default()],
 )]
@@ -483,7 +483,11 @@ fn legacy_maker_refuses_unspent_funding_that_lost_depth(world: &mut World) {
                 .with_required_confirms(2),
         )
         .unwrap();
-    let swap = thread::spawn(move || taker.start(&summary.swap_id));
+    let swap_id = summary.swap_id;
+    let swap = thread::spawn({
+        let swap_id = swap_id.clone();
+        move || taker.start(&swap_id)
+    });
 
     let funding = wait_for!(Duration::from_secs(60), every Duration::from_millis(50), "taker funding", {
         core.get_raw_mempool().unwrap().into_iter().find(|txid| !before.contains(txid))
@@ -508,7 +512,7 @@ fn legacy_maker_refuses_unspent_funding_that_lost_depth(world: &mut World) {
     wait_for!(Duration::from_secs(60), every Duration::from_millis(20), "accepted proof and signature handler at the funding gate", {
         let log = log_tail();
         (log.contains("Proof of funding verified successfully") &&
-            log.matches("Test behavior: holding the funding step open").count() == 2).then_some(())
+            log.contains("Test behavior: holding the funding step until released")).then_some(())
     });
     // Move funding to the replacement tip at the original height. Leaving
     // the chain shorter would make the maker's already-built transaction
@@ -532,6 +536,7 @@ fn legacy_maker_refuses_unspent_funding_that_lost_depth(world: &mut World) {
             .confirmations,
         1
     );
+    openswap::maker::handlers::release_funding_step(&swap_id);
     let rejected = wait_for!(Duration::from_secs(30), every Duration::from_millis(20), "maker funding decision", {
         let log = log_tail();
         if log.contains("Incoming Legacy funding is below the required confirmation depth") {

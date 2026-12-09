@@ -621,7 +621,10 @@ fn process_resp_contract_sigs_for_recvr_and_sender<M: Maker>(
     // The broadcast below must not race a resent ProofOfFunding rebuilding the batch.
     let _funding = maker.begin_funding(&resp.id)?;
     #[cfg(feature = "integration-test")]
-    super::handlers::pause_in_funding_step(maker.as_ref(), &resp.id);
+    {
+        super::handlers::pause_in_funding_step(maker.as_ref(), &resp.id);
+        super::handlers::hold_funding_step(maker.as_ref(), &resp.id);
+    }
 
     // The sync, persistence and broadcast loop below can outlive the idle
     // timeout; refresh the stored activity so the idle checker does not drain

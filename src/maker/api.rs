@@ -3096,6 +3096,12 @@ impl MakerTrait for MakerServer {
     ) -> Result<Option<u32>, MakerError> {
         let wallet = lock_debug!(self.wallet.read())
             .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        // Read the tip first: on Electrum a new tip drops the cached script
+        // answers, so a reorg cannot pair the funding's old height with it.
+        wallet
+            .blockchain
+            .get_block_count()
+            .map_err(MakerError::Wallet)?;
         Ok(wallet
             .blockchain
             .get_tx_out(&outpoint.txid, outpoint.vout, None)
@@ -4653,6 +4659,65 @@ pub(crate) mod tests {
             None,
             "a refund height read before the reorg was counted against the new tip"
         );
+    }
+
+    /// Electrum answers are cached for a few seconds. A same-height reorg that
+    /// remines the funding one block later must not leave the broadcast gate
+    /// counting its old depth.
+    #[test]
+    fn electrum_funding_depth_ignores_a_height_from_before_a_reorg() {
+        use crate::wallet::{blockchain::mock_electrum, AnyBlockchain, Electrum, ElectrumConfig};
+        use bitcoin::{consensus::encode::serialize_hex, TxIn, TxOut};
+        use serde_json::{json, Value};
+
+        let funding = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(40_000),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let txid = funding.compute_txid();
+        let reorged = Arc::new(AtomicBool::new(false));
+        let server = mock_electrum({
+            let reorged = reorged.clone();
+            let funding_hex = serialize_hex(&funding);
+            move |method, _| match method {
+                "blockchain.transaction.get" => Ok(json!(funding_hex)),
+                "blockchain.scripthash.listunspent" => {
+                    let height = 100 + u32::from(reorged.load(Ordering::SeqCst));
+                    Ok(json!([
+                        { "tx_hash": txid, "tx_pos": 0, "value": 40_000, "height": height }
+                    ]))
+                }
+                _ => Ok(Value::Null),
+            }
+        });
+        let header = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header;
+        server.set_tip(101, &header);
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        maker.wallet.write().unwrap().blockchain = AnyBlockchain::Electrum(
+            Electrum::new(&ElectrumConfig {
+                url: server.url.clone(),
+                ..Default::default()
+            })
+            .expect("connect to mock electrum"),
+        );
+        let depth = || {
+            maker
+                .contract_output_confirmations(&OutPoint::new(txid, 0))
+                .unwrap()
+        };
+        assert_eq!(depth(), Some(2));
+
+        let mut replacement = header;
+        replacement.nonce += 1;
+        server.set_tip(101, &replacement);
+        reorged.store(true, Ordering::SeqCst);
+        assert_eq!(depth(), Some(1));
     }
 
     /// `is_tx_confirmed` shipped in v0.2.3 and is kept as a wrapper over

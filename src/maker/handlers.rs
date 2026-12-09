@@ -86,6 +86,9 @@ pub enum MakerBehavior {
     /// Hold each funding step open long enough for a test to race a
     /// duplicate of its message in on a second connection.
     PauseInFundingStep,
+    /// Hold the Legacy signature handler at its funding step until the test
+    /// calls [`release_funding_step`], or for a minute if it never does.
+    HoldSignaturesInFundingStep,
     /// Close connection when receiving RespContractSigsForRecvrAndSender (abort3 scenario).
     CloseAtContractSigsForRecvrAndSender,
     /// Close connection when receiving ReqContractSigsForRecvr (abort3 scenario).
@@ -404,6 +407,37 @@ pub(crate) fn pause_in_funding_step<M: Maker>(maker: &M, swap_id: &str) {
             .or_default() += 1;
         std::thread::sleep(std::time::Duration::from_secs(3));
     }
+}
+
+/// Swap ids whose held funding step may go on.
+#[cfg(feature = "integration-test")]
+static RELEASED_FUNDING_STEPS: (Mutex<Vec<String>>, std::sync::Condvar) =
+    (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+/// Holds `swap_id`'s funding step under
+/// [`MakerBehavior::HoldSignaturesInFundingStep`].
+#[cfg(feature = "integration-test")]
+pub(crate) fn hold_funding_step<M: Maker>(maker: &M, swap_id: &str) {
+    if maker.behavior() == MakerBehavior::HoldSignaturesInFundingStep {
+        log::warn!("Test behavior: holding the funding step until released");
+        let (released, changed) = &RELEASED_FUNDING_STEPS;
+        let released = released.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = std::time::Duration::from_secs(60);
+        let _ = changed.wait_timeout_while(released, limit, |released| {
+            !released.iter().any(|id| id == swap_id)
+        });
+    }
+}
+
+/// Lets `swap_id`'s held funding step go on.
+#[cfg(feature = "integration-test")]
+pub fn release_funding_step(swap_id: &str) {
+    let (released, changed) = &RELEASED_FUNDING_STEPS;
+    released
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(swap_id.to_string());
+    changed.notify_all();
 }
 
 /// Marks one swap's funding step as running, from claiming the coins through
