@@ -93,7 +93,7 @@ pub enum WalletError {
     /// Address allocation must wait for the Core wallet scan to be applied.
     CoreScanPending,
 
-    /// The maker's funding handler reached its wallet scan wait limit.
+    /// A funding step reached its wallet scan wait limit.
     CoreScanTimeout,
 
     /// The address window to watch ends past the absolute cap.
