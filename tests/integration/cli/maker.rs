@@ -394,33 +394,44 @@ fn rpc_server(world: &mut World) {
         stdout
     );
 
+    let list_swaps_with_bounds = |bounds: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_maker-cli"))
+            .args([
+                "-p",
+                &format!("127.0.0.1:{}", rpc.port),
+                "-d",
+                data_dir.to_str().unwrap(),
+                "list-swaps",
+            ])
+            .args(bounds)
+            .args(["--limit", "0"])
+            .output()
+            .expect("failed to run maker-cli");
+        assert!(
+            output.status.success(),
+            "maker-cli list-swaps {bounds:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+
     let end_timestamp = maker_report.end_timestamp;
-    let output = Command::new(env!("CARGO_BIN_EXE_maker-cli"))
-        .args([
-            "-p",
-            &format!("127.0.0.1:{}", rpc.port),
-            "-d",
-            data_dir.to_str().unwrap(),
-            "list-swaps",
-            "--since",
-            &end_timestamp.to_string(),
-            "--until",
-            &(end_timestamp + 1).to_string(),
-            "--limit",
-            "0",
-        ])
-        .output()
-        .expect("failed to run maker-cli");
-    assert!(
-        output.status.success(),
-        "maker-cli date filter failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let history: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let end = end_timestamp.to_string();
+    let after_end = (end_timestamp + 1).to_string();
+    let history = list_swaps_with_bounds(&["--since", &end, "--until", &after_end]);
     assert_eq!(history["totals"]["fees_earned"], fee_earned);
     assert_eq!(history["totals"]["succeeded"], 1);
     assert_eq!(history["swaps"], serde_json::json!([]));
     assert_eq!(history["omitted"], 1);
+
+    // Each flag on its own must filter the report before totals are computed.
+    for bounds in [["--until", end.as_str()], ["--since", after_end.as_str()]] {
+        let history = list_swaps_with_bounds(&bounds);
+        assert_eq!(history["totals"]["fees_earned"], 0, "{bounds:?}");
+        assert_eq!(history["totals"]["succeeded"], 0, "{bounds:?}");
+        assert_eq!(history["swaps"], serde_json::json!([]), "{bounds:?}");
+        assert_eq!(history["omitted"], 0, "{bounds:?}");
+    }
 
     assert_rpc!(rpc, {
         Req::ListSwapsInRange { since: Some(2), until: Some(1), limit: None }
