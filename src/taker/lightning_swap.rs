@@ -346,26 +346,28 @@ impl Taker {
 
     /// Picks a maker for a Lightning swap: the explicit address, or the
     /// first good offerbook maker advertising suitable Lightning terms.
+    /// `avoid` names a maker the auto-pick must skip, used by a routed swap so
+    /// that its two hops never land on the same maker.
     fn select_lightning_maker(
         &self,
         explicit: Option<String>,
         swap_in: bool,
         amount: Amount,
+        avoid: Option<&str>,
     ) -> Result<String, TakerError> {
         if let Some(address) = explicit {
             return Ok(address);
         }
         let makers = self.offerbook.good_makers()?;
-        makers
-            .iter()
-            .find(|m| {
-                m.offer.lightning.is_some_and(|ln| {
-                    let (served, max_size) = ln.direction_limits(swap_in);
-                    served && amount.to_sat() >= ln.min_size && amount.to_sat() <= max_size
-                })
-            })
-            .map(|m| m.address.to_string())
-            .ok_or_else(|| general("no maker in the offerbook advertises suitable Lightning terms"))
+        pick_lightning_maker(
+            makers
+                .iter()
+                .map(|m| (m.address.to_string(), m.offer.lightning)),
+            swap_in,
+            amount,
+            avoid,
+        )
+        .ok_or_else(|| general("no maker in the offerbook advertises suitable Lightning terms"))
     }
 
     /// Connects, runs the hello/offer handshake and checks the maker's live
@@ -553,7 +555,7 @@ impl Taker {
     pub fn lightning_swap_in(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
         let ln = self.ln_backend()?;
         let address =
-            self.select_lightning_maker(params.maker_address.clone(), true, params.amount)?;
+            self.select_lightning_maker(params.maker_address.clone(), true, params.amount, None)?;
         let mut conn = self.connect_ln_maker(&address, true, params.amount)?;
         let expected_fee = advertised_fee(&conn.ln_offer, params.amount);
 
@@ -695,7 +697,7 @@ impl Taker {
     pub fn lightning_swap_out(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
         let ln = self.ln_backend()?;
         let address =
-            self.select_lightning_maker(params.maker_address.clone(), false, params.amount)?;
+            self.select_lightning_maker(params.maker_address.clone(), false, params.amount, None)?;
         let mut conn = self.connect_ln_maker(&address, false, params.amount)?;
         let expected_fee = advertised_fee(&conn.ln_offer, params.amount);
 
@@ -888,8 +890,12 @@ impl Taker {
         let out_locktime = params.locktime.unwrap_or(DEFAULT_SWAP_OUT_LOCKTIME);
 
         // ---- Hop 2 first: maker 1 cannot pay an invoice that does not exist ----
-        let address2 =
-            self.select_lightning_maker(params.second_maker.clone(), false, params.amount)?;
+        let address2 = self.select_lightning_maker(
+            params.second_maker.clone(),
+            false,
+            params.amount,
+            params.first_maker.as_deref(),
+        )?;
         let mut conn2 = self.connect_ln_maker(&address2, false, params.amount)?;
         let expected_fee2 = advertised_fee(&conn2.ln_offer, params.amount);
 
@@ -934,8 +940,12 @@ impl Taker {
         }
 
         // ---- Hop 1: hand maker 2's invoice to maker 1 ----
-        let address1 =
-            self.select_lightning_maker(params.first_maker.clone(), true, middle_amount)?;
+        let address1 = self.select_lightning_maker(
+            params.first_maker.clone(),
+            true,
+            middle_amount,
+            Some(&address2),
+        )?;
         if address1 == address2 {
             return Err(general(
                 "routed swap needs two distinct makers; one maker would see both ends",
@@ -1202,9 +1212,87 @@ impl Taker {
     }
 }
 
+/// The first maker whose Lightning terms serve `swap_in` for `amount`, leaving
+/// out `avoid`.
+fn pick_lightning_maker(
+    makers: impl IntoIterator<Item = (String, Option<LightningOffer>)>,
+    swap_in: bool,
+    amount: Amount,
+    avoid: Option<&str>,
+) -> Option<String> {
+    makers
+        .into_iter()
+        .filter(|(address, _)| avoid != Some(address.as_str()))
+        .find(|(_, lightning)| {
+            lightning.is_some_and(|ln| {
+                let (served, max_size) = ln.direction_limits(swap_in);
+                served && amount.to_sat() >= ln.min_size && amount.to_sat() <= max_size
+            })
+        })
+        .map(|(address, _)| address)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ln_terms(swap_in: bool, swap_out: bool) -> Option<LightningOffer> {
+        Some(LightningOffer {
+            swap_in,
+            swap_out,
+            base_fee: 0,
+            amount_relative_fee_pct: 0.0,
+            min_size: 1_000,
+            max_swap_in: 100_000,
+            max_swap_out: 100_000,
+        })
+    }
+
+    /// Both makers serve both directions, the normal case. Without `avoid`
+    /// the routed swap resolved both hops to the first one and aborted.
+    #[test]
+    fn routed_hops_pick_different_makers_when_both_serve_both_directions() {
+        let book = || {
+            vec![
+                ("a.onion:6102".to_string(), ln_terms(true, true)),
+                ("b.onion:6102".to_string(), ln_terms(true, true)),
+            ]
+        };
+        let amount = Amount::from_sat(50_000);
+
+        let hop2 = pick_lightning_maker(book(), false, amount, None).unwrap();
+        assert_eq!(hop2, "a.onion:6102");
+        let hop1 = pick_lightning_maker(book(), true, amount, Some(&hop2)).unwrap();
+        assert_eq!(hop1, "b.onion:6102");
+    }
+
+    #[test]
+    fn avoided_maker_is_skipped_even_when_it_is_the_only_match() {
+        let book = vec![("a.onion:6102".to_string(), ln_terms(true, true))];
+        let amount = Amount::from_sat(50_000);
+
+        assert_eq!(
+            pick_lightning_maker(book.clone(), true, amount, None).as_deref(),
+            Some("a.onion:6102")
+        );
+        assert!(pick_lightning_maker(book, true, amount, Some("a.onion:6102")).is_none());
+    }
+
+    #[test]
+    fn pick_lightning_maker_respects_direction_and_size() {
+        let book = vec![
+            ("in-only.onion:6102".to_string(), ln_terms(true, false)),
+            ("no-ln.onion:6102".to_string(), None),
+            ("out.onion:6102".to_string(), ln_terms(false, true)),
+        ];
+
+        assert_eq!(
+            pick_lightning_maker(book.clone(), false, Amount::from_sat(50_000), None).as_deref(),
+            Some("out.onion:6102")
+        );
+        assert!(pick_lightning_maker(book.clone(), true, Amount::from_sat(500), None).is_none());
+        assert!(pick_lightning_maker(book, true, Amount::from_sat(200_000), None).is_none());
+    }
 
     /// The delta is a `u64` on the invoice but the wire locktime is a
     /// `u16`. A truncating cast maps 65,536 to 0, which then satisfies
