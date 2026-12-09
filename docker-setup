@@ -627,7 +627,7 @@ drain_makerd() {
     fi
 
     # A failed inspect can be a transient daemon error. Confirm absence with
-    # a successful listing, or retry the snapshot before stopping immediately.
+    # a successful listing, or leave the stack running if retries fail.
     for ((attempt = 1; attempt <= 5; attempt++)); do
         if state=$("${docker_probe[@]}" container inspect -f "$format" "$name" 2>/dev/null); then
             [ "${state%%|*}" = "true" ] || return 0
@@ -639,8 +639,8 @@ drain_makerd() {
             return 0
         fi
         if [ "$attempt" -eq 5 ]; then
-            print_warning "Cannot read makerd's state from Docker. Stopping it at once."
-            return 0
+            print_error "Cannot confirm makerd's state. Leaving the stack running. Retry the command or use --now to stop immediately."
+            return 1
         fi
         sleep 1
     done
