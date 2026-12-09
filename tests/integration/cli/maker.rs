@@ -403,6 +403,40 @@ fn rpc_server(world: &mut World) {
         stdout
     );
 
+    let history: Value = serde_json::from_str(&stdout).unwrap();
+    let end_timestamp = history["swaps"][0]["end_timestamp"].as_u64().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_maker-cli"))
+        .args([
+            "-p",
+            &format!("127.0.0.1:{}", rpc.port),
+            "-d",
+            data_dir.to_str().unwrap(),
+            "list-swaps",
+            "--since",
+            &end_timestamp.to_string(),
+            "--until",
+            &(end_timestamp + 1).to_string(),
+            "--limit",
+            "0",
+        ])
+        .output()
+        .expect("failed to run maker-cli");
+    assert!(
+        output.status.success(),
+        "maker-cli date filter failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let history: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(history["totals"]["fees_earned"], fee_earned);
+    assert_eq!(history["totals"]["succeeded"], 1);
+    assert_eq!(history["swaps"], serde_json::json!([]));
+    assert_eq!(history["omitted"], 1);
+
+    assert_rpc!(rpc, {
+        Req::ListSwapsInRange { since: Some(2), until: Some(1), limit: None }
+            => Resp::ServerError(error) if error.contains("--since must be earlier than --until"),
+    });
+
     // An id that does not exist is an error: stderr, and a failing exit code.
     let output = Command::new(env!("CARGO_BIN_EXE_maker-cli"))
         .args([

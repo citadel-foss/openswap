@@ -347,6 +347,20 @@ fn handle_request<M: MakerRpc>(
                 Err(e) => RpcMsgResp::ServerError(e.to_string()),
             }
         }
+        RpcMsgReq::ListSwapsInRange {
+            since,
+            until,
+            limit,
+        } => {
+            match lock_debug!(maker.wallet().read())?.swap_list_json_in_range(
+                since,
+                until,
+                limit.map(|n| n as usize),
+            ) {
+                Ok(json) => RpcMsgResp::SwapList(json),
+                Err(e) => RpcMsgResp::ServerError(e.to_string()),
+            }
+        }
         RpcMsgReq::BlocklistAdd { entries } => {
             match AddressBlocklist::load(maker.data_dir(), maker.config().network)
                 .and_then(|mut blocklist| blocklist.add(entries))

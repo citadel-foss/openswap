@@ -590,6 +590,7 @@ openswap wallet::report::tests::compat_future_reports_and_nested_fields_survive_
 openswap wallet::report::tests::compat_report_writers_save_proofs_and_changes_in_the_wallet
 openswap wallet::report::tests::history_counts_reports_it_cannot_read
 openswap wallet::report::tests::history_lists_newest_first_and_sums_fees_of_finished_swaps
+openswap wallet::report::tests::history_range_filters_rows_and_totals_before_limiting
 openswap wallet::report::tests::listing_from_a_file_changes_nothing
 openswap wallet::report::tests::listing_refuses_an_older_wallet_without_upgrading_it
 openswap wallet::report::tests::one_swap_shows_all_its_reports_without_the_proof
@@ -748,6 +749,7 @@ openswap watch_tower::watcher::tests::watch_asks_the_server_until_a_reconnect_is
 openswap watch_tower::watcher::tests::watch_requests_do_not_recycle_a_refusing_connection
 openswap watch_tower::watcher::tests::watch_stays_queued_while_core_cannot_find_the_funding_tx
 openswap watch_tower::watcher::tests::watches_recover_after_an_outage
+openswap::bin/maker-cli tests::list_swaps_rejects_a_date_filter_with_a_swap_id
 openswap::bin/maker-cli tests::stop_drains_unless_now_is_given
 openswap::bin/makerd tests::password_file_excludes_the_argv_password
 openswap::bin/makerd tests::plain_makerd_has_no_subcommand
