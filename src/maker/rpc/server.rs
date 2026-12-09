@@ -276,6 +276,8 @@ fn handle_request<M: MakerRpc>(
                 };
 
                 let tx = Wallet::allocate_after_scan(maker.wallet(), maker.shutdown(), |wallet| {
+                    // Before selecting: the scan may hold the only eligible coin.
+                    wallet.check_core_scan_before_allocation()?;
                     let coins_to_send =
                         wallet.coin_select(amount, feerate, address_type, None, None)?;
                     wallet.spend_from_wallet(feerate, destination.clone(), &coins_to_send)
@@ -509,15 +511,22 @@ mod tests {
 
     #[test]
     fn new_address_waits_for_a_core_scan() {
-        rpc_waits_for_a_core_scan(false);
+        rpc_waits_for_a_core_scan(false, false);
     }
 
     #[test]
     fn send_to_address_reselects_inputs_after_a_core_scan() {
-        rpc_waits_for_a_core_scan(true);
+        rpc_waits_for_a_core_scan(true, true);
     }
 
-    fn rpc_waits_for_a_core_scan(send_payment: bool) {
+    /// With no cached coin large enough, selection alone would fail before
+    /// the spend reached the scan check.
+    #[test]
+    fn send_to_address_waits_for_a_scan_before_selecting_without_an_eligible_coin() {
+        rpc_waits_for_a_core_scan(true, false);
+    }
+
+    fn rpc_waits_for_a_core_scan(send_payment: bool, stale_cache: bool) {
         use crate::{
             maker::api::tests::compat_test_maker,
             wallet::{core_seed_utxo, pend_core_import_with_rpc},
@@ -541,8 +550,13 @@ mod tests {
             let (fresh, refreshed) = core_seed_utxo(&wallet, 1);
             let fresh_input = OutPoint::new(fresh.compute_txid(), 0);
             if send_payment {
+                let mut cached = stale;
+                if !stale_cache {
+                    // Too small to pay, so selection alone finds no coin.
+                    cached["amount"] = json!(0.0001);
+                }
                 wallet
-                    .update_utxo_cache(vec![serde_json::from_value(stale).unwrap()])
+                    .update_utxo_cache(vec![serde_json::from_value(cached).unwrap()])
                     .unwrap();
             }
             let address =

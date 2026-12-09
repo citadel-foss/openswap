@@ -3104,6 +3104,17 @@ impl Wallet {
         Ok(receive_address.assume_checked())
     }
 
+    /// [`Self::get_next_external_address`] for a live wallet: waits out a
+    /// pending Core scan without holding the wallet's write lock.
+    pub fn get_next_external_address_shared(
+        wallet: &RwLock<Self>,
+        address_type: AddressType,
+    ) -> Result<Address, WalletError> {
+        Self::allocate_after_scan(wallet, &crate::utill::NO_SHUTDOWN, |wallet| {
+            wallet.get_next_external_address(address_type)
+        })
+    }
+
     /// Gets the next internal addresses from the HD keychain. Index saved to disk
     pub fn get_next_internal_addresses(
         &mut self,
@@ -3136,7 +3147,7 @@ impl Wallet {
             .collect())
     }
 
-    fn check_core_scan_before_allocation(&self) -> Result<(), WalletError> {
+    pub(crate) fn check_core_scan_before_allocation(&self) -> Result<(), WalletError> {
         if self.blockchain.is_electrum() {
             return Ok(());
         }
@@ -4366,10 +4377,9 @@ impl Wallet {
                         (None, spend)
                     }
                     (None, None) => {
-                        let address = {
-                            let mut w = lock_debug!(wallet.write()).map_err(|_| {
-                                WalletError::General("wallet lock poisoned".to_string())
-                            })?;
+                        // A scan another sync started after this pass's own
+                        // sync must delay the sweep, not skip it.
+                        let address = Self::allocate_after_scan(wallet, shutdown, |w| {
                             let addr =
                                 w.get_next_internal_addresses(1, AddressType::P2TR)?[0].clone();
                             // Mark the sweep target before broadcast, not after confirmation: a
@@ -4377,8 +4387,8 @@ impl Wallet {
                             w.store
                                 .swept_incoming_swapcoins
                                 .insert(addr.script_pubkey());
-                            addr
-                        };
+                            Ok(addr)
+                        })?;
                         log::info!(
                             "Sweeping incoming swap coin {} (utxo: {}:{}) to internal address {}",
                             swap_id,
@@ -8742,6 +8752,85 @@ mod mempool_deferral_tests {
         );
         assert_eq!(outcome.resolved, vec![(contract_txid, sweep)]);
         assert!(wallet.read().unwrap().store.incoming_swapcoins.is_empty());
+    }
+
+    #[test]
+    fn shared_external_address_waits_out_a_pending_core_scan() {
+        use crate::wallet::{pend_core_import, test_wallet};
+
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&temp_dir.path().join("wallet"));
+        pend_core_import(&mut wallet);
+        let wallet = RwLock::new(wallet);
+
+        let first = Wallet::get_next_external_address_shared(&wallet, AddressType::P2TR).unwrap();
+        // The sync cleared the scan, and the next address is a new one.
+        let next = wallet
+            .write()
+            .unwrap()
+            .get_next_external_address(AddressType::P2TR)
+            .unwrap();
+        assert_ne!(first, next);
+    }
+
+    /// A Core scan another sync started after this pass's own sync must
+    /// delay the sweep target, not skip the coin.
+    #[test]
+    fn sweep_waits_out_a_core_scan_started_after_its_sync() {
+        use crate::wallet::{pend_core_import_with_rpc, test_wallet};
+        use serde_json::json;
+
+        let incoming = incoming_coin();
+        let contract_txid = incoming.contract_tx.compute_txid();
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&temp_dir.path().join("wallet"));
+        let sent = Arc::new(Mutex::new(Vec::<Transaction>::new()));
+        let broadcasts = sent.clone();
+        pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
+            "gettxout" => {
+                assert_eq!(params[0], json!(contract_txid));
+                Some(json!({
+                    "bestblock": bitcoin::constants::genesis_block(bitcoin::Network::Regtest)
+                        .block_hash(),
+                    "confirmations": 1, "value": 0.0005,
+                    "scriptPubKey": {"asm": "", "hex": "51"}, "coinbase": false,
+                }))
+            }
+            "sendrawtransaction" => {
+                let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                let txid = tx.compute_txid();
+                broadcasts.lock().unwrap().push(tx);
+                Some(json!(txid))
+            }
+            _ => None,
+        });
+        wallet.add_incoming_swapcoin(&incoming);
+        wallet.save_to_disk().unwrap();
+        let AnyBlockchain::CoreRPC(rpc) = &wallet.blockchain else {
+            unreachable!("pend_core_import_with_rpc backs the wallet with Core")
+        };
+        let chain = AnyBlockchain::CoreRPC(rpc.reconnect().unwrap());
+        let wallet = RwLock::new(wallet);
+        let shutdown = shutdown_after(60);
+
+        // The pass has synced, and the other sync's import is still pending.
+        let (sweeps, _) =
+            Wallet::broadcast_incoming_sweeps(&wallet, &chain, &shutdown, None, &mut true).unwrap();
+        let sent = sent.lock().unwrap();
+        let [sweep] = &sent[..] else {
+            panic!("expected one sweep, got {:?}", sent);
+        };
+        assert_eq!(
+            sweep.input[0].previous_output,
+            OutPoint::new(contract_txid, 0)
+        );
+        let [(_, swept_contract, swept)] = &sweeps[..] else {
+            panic!("expected one recorded sweep, got {:?}", sweeps);
+        };
+        assert_eq!(
+            (*swept_contract, *swept),
+            (contract_txid, sweep.compute_txid())
+        );
     }
 
     /// Txs one recovery pass broadcasts for a swap whose outgoing timelock has

@@ -732,8 +732,8 @@ fn run() -> Result<(), TakerError> {
             );
         }
         Commands::GetNewAddress => {
-            let mut wallet = lock_debug!(taker.get_wallet().write()).unwrap();
-            let address = wallet.get_next_external_address(AddressType::P2TR)?;
+            let address =
+                Wallet::get_next_external_address_shared(taker.get_wallet(), AddressType::P2TR)?;
             println!("{address:?}");
         }
         Commands::SendToAddress {
@@ -756,8 +756,8 @@ fn run() -> Result<(), TakerError> {
             #[cfg(feature = "integration-test")]
             let manually_selected_outpoints = None;
 
-            let mut wallet = lock_debug!(taker.get_wallet().write()).unwrap();
-            let txid = wallet.send_to_address(
+            let txid = Wallet::send_to_address_shared(
+                taker.get_wallet(),
                 amount.to_sat(),
                 address.clone(),
                 *feerate,

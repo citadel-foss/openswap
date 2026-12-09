@@ -139,6 +139,7 @@ openswap maker::rpc::server::tests::rpc_cookie_is_random_and_authenticated
 openswap maker::rpc::server::tests::send_to_address_clears_the_relay_floor_over_rpc
 openswap maker::rpc::server::tests::send_to_address_rejects_unusable_rates_over_rpc
 openswap maker::rpc::server::tests::send_to_address_reselects_inputs_after_a_core_scan
+openswap maker::rpc::server::tests::send_to_address_waits_for_a_scan_before_selecting_without_an_eligible_coin
 openswap maker::rpc::server::tests::stop_after_swaps_starts_a_drain_and_stop_does_not
 openswap maker::server::tests::bind_port_retry_tries_a_given_port_above_the_search_bound
 openswap maker::server::tests::bind_port_retry_tries_the_given_port_first
@@ -147,6 +148,7 @@ openswap maker::server::tests::compat_maker_gate_requires_hello_before_heartbeat
 openswap maker::server::tests::compat_maker_requirements_refuse_and_close_or_accept_higher_versions
 openswap maker::server::tests::compat_v023_taker_gets_readable_refusal_and_connection_close
 openswap maker::server::tests::established_connections_are_bounded
+openswap maker::server::tests::expired_bond_redemption_waits_out_a_pending_core_scan
 openswap maker::server::tests::heartbeat_admission_rejects_throttles_and_promotes
 openswap maker::server::tests::heartbeat_socket_cannot_switch_swap_id
 openswap maker::server::tests::maker_hello_checks_features_while_wallet_is_write_locked
@@ -403,9 +405,11 @@ openswap wallet::api::mempool_deferral_tests::mempool_incoming_holds_the_matured
 openswap wallet::api::mempool_deferral_tests::outbids_needs_the_full_increment
 openswap wallet::api::mempool_deferral_tests::pending_tx_is_not_replaced_without_a_stored_address
 openswap wallet::api::mempool_deferral_tests::seen_funding_is_saved_even_when_another_lookup_fails
+openswap wallet::api::mempool_deferral_tests::shared_external_address_waits_out_a_pending_core_scan
 openswap wallet::api::mempool_deferral_tests::stuck_recovery_is_replaced_when_fees_rise
 openswap wallet::api::mempool_deferral_tests::stuck_recovery_stays_when_a_replacement_is_not_due
 openswap wallet::api::mempool_deferral_tests::stuck_refund_of_a_claimed_swap_is_replaced
+openswap wallet::api::mempool_deferral_tests::sweep_waits_out_a_core_scan_started_after_its_sync
 openswap wallet::api::mempool_deferral_tests::uncommitted_legacy_is_dropped_unless_its_funding_is_seen
 openswap wallet::api::mempool_deferral_tests::uncommitted_split_is_kept_until_its_funding_is_dead
 openswap wallet::api::mempool_deferral_tests::unsent_funding_is_dropped_only_once_its_input_spend_confirms
@@ -567,6 +571,8 @@ openswap wallet::blockchain::tests::watcher_config_keeps_an_explicit_timeout
 openswap wallet::error::tests::prompt_failed_keeps_only_a_cancelled_prompt
 openswap wallet::ffi::tests::an_unset_rate_pays_exactly_the_relay_floor
 openswap wallet::ffi::tests::gui_seed_calls_need_the_password_every_time
+openswap wallet::ffi::tests::send_to_address_waits_out_a_pending_core_scan
+openswap wallet::ffi::tests::shared_send_to_address_frees_the_wallet_during_a_pending_core_scan
 openswap wallet::ffi::tests::the_floor_and_the_default_clear_the_rate_check
 openswap wallet::ffi::tests::unusable_fee_rates_are_refused
 openswap wallet::fidelity::test::a_forged_proof_is_named_as_forgery
