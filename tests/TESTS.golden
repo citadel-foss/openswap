@@ -71,6 +71,7 @@ openswap maker::api::admission_cap_tests::unfunded_admissions_have_their_own_cap
 openswap maker::api::lightning_config_tests::lightning_settings_absent_by_default
 openswap maker::api::lightning_config_tests::lightning_settings_round_trip_through_the_config_file
 openswap maker::api::tests::advertised_min_swap_is_the_smallest_passing_round_amount
+openswap maker::api::tests::an_orphan_replacement_hold_retires_what_it_held
 openswap maker::api::tests::breach_query_without_an_answer_is_an_error
 openswap maker::api::tests::compat_maker_reservations_and_readmission_use_saved_coins
 openswap maker::api::tests::drain_gives_up_at_the_deadline_and_asking_again_does_not_extend_it
@@ -105,9 +106,12 @@ openswap maker::handlers::tests::swap_id_must_be_16_hex_characters
 openswap maker::handlers::tests::taproot_refund_deadline_is_exact_at_the_boundary
 openswap maker::legacy_verification::tests::locktime_that_overflows_the_refund_step_is_rejected
 openswap maker::legacy_verification::tests::normal_locktime_is_accepted
+openswap maker::lightning_handlers::tests::a_bid_on_an_unread_family_is_recorded_before_it_is_sent
 openswap maker::lightning_handlers::tests::a_claim_of_another_output_settles_nothing
 openswap maker::lightning_handlers::tests::a_draining_maker_refuses_new_lightning_swaps
 openswap maker::lightning_handlers::tests::a_fallback_spend_records_the_floor_it_pays
+openswap maker::lightning_handlers::tests::a_held_sweep_that_replaces_the_refund_is_kept
+openswap maker::lightning_handlers::tests::a_mined_claim_settles_while_the_mempool_read_fails
 openswap maker::lightning_handlers::tests::a_pending_spend_is_bumped_past_the_step_while_its_output_is_unspent
 openswap maker::lightning_handlers::tests::a_pending_spend_is_read_by_its_fee_not_by_the_record
 openswap maker::lightning_handlers::tests::a_pending_spends_rate_is_found_from_its_fee
@@ -454,6 +458,7 @@ openswap wallet::api::timelock_reconcile_tests::electrum_records_our_confirmed_r
 openswap wallet::api::timelock_reconcile_tests::electrum_skips_an_unconfirmed_spend_listed_first
 openswap wallet::api::timelock_reconcile_tests::replacement_increment_comes_from_the_backend
 openswap wallet::api::utxo_corroboration_tests::a_displaced_output_leaves_while_another_swap_keeps_its_hold
+openswap wallet::api::utxo_corroboration_tests::a_retired_output_is_saved_with_the_wallet
 openswap wallet::api::utxo_corroboration_tests::a_retired_output_stays_out_while_listed_unconfirmed
 openswap wallet::api::utxo_corroboration_tests::cached_utxo_refresh_preserves_transaction_value_and_script
 openswap wallet::api::utxo_corroboration_tests::fabricated_utxo_fails_corroboration

@@ -365,6 +365,12 @@ fn run_routed_keeps_both_records(
         .expect("hop 2 is open");
     let (funding2, _) = hop2.funding.expect("hop 2 is funded");
     let claim = mempool_spend_of(bitcoind, funding2).expect("the taker's claim is pending");
+    // Saved by the routed send itself, before recovery could repair it.
+    assert_eq!(
+        taker.set_ln_claims_sent_for_test(true).unwrap(),
+        vec![true],
+        "hop 2's claim must be recorded as sent"
+    );
 
     // Both records are there: the pending claim is left alone, and hop 1
     // cannot be refunded yet.

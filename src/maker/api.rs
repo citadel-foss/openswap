@@ -1960,6 +1960,14 @@ impl MakerServer {
                 self.config.network_port,
                 id
             );
+            // A replacement stopped midway: what it held leaves the wallet, as
+            // a replaced output does, so no swap builds on it until mined.
+            #[cfg(feature = "lightning")]
+            if id.starts_with("ln-replace:") {
+                for outpoint in wallet.store.swap_locks[id].outpoints.clone() {
+                    wallet.retire_output(outpoint);
+                }
+            }
             wallet.release_swap_locks(id, None);
         }
         if !orphans.is_empty() {
@@ -4208,6 +4216,12 @@ impl MakerTrait for MakerServer {
                 }
             }
             wallet.release_swap_locks(key, None);
+            // Saved, so a restart keeps the replaced outputs out too.
+            if !replaced.is_empty() {
+                if let Err(e) = wallet.save_to_disk() {
+                    log::warn!("Cannot save the outputs of replaced spends: {e:?}");
+                }
+            }
         }
     }
 
@@ -4260,10 +4274,14 @@ impl MakerTrait for MakerServer {
             &crate::maker::lightning_handlers::BETWEEN_SETTLEMENT_READS,
         );
         // On Core this can read every block since funding, so it runs on a
-        // connection of its own, outside the wallet lock.
+        // connection of its own, outside the wallet lock. It reads blocks
+        // only, so a failing mempool lookup cannot hide a mined claim.
         self.backend
             .connect()
-            .and_then(|chain| chain.confirmed_spending_transaction(outpoint, script))
+            .and_then(|chain| match &chain {
+                AnyBlockchain::CoreRPC(core) => core.mined_spending_transaction(outpoint),
+                _ => chain.confirmed_spending_transaction(outpoint, script),
+            })
             .map_err(MakerError::Wallet)
     }
 
@@ -4758,6 +4776,27 @@ pub(crate) mod tests {
             #[cfg(feature = "integration-test")]
             reserved_rpc_listener: Mutex::new(None),
         })
+    }
+
+    /// A replacement stopped midway leaves its hold saved, and on restart
+    /// nothing owns it. What it held leaves the wallet as a replaced output
+    /// does, so no swap builds on it while it is unconfirmed.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn an_orphan_replacement_hold_retires_what_it_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let held = OutPoint::new(Txid::all_zeros(), 2);
+        maker
+            .wallet
+            .write()
+            .unwrap()
+            .reserve_swap_locks("ln-replace:stopped", &[held]);
+        maker.release_orphan_reservations().unwrap();
+        let wallet = maker.wallet.read().unwrap();
+        assert!(!wallet.store.swap_locks.contains_key("ln-replace:stopped"));
+        assert!(wallet.retired_outputs.contains(&held));
+        assert!(wallet.store.retired_outputs.contains(&held));
     }
 
     #[test]

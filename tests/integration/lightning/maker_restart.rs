@@ -38,8 +38,8 @@ use openswap::{
             watchdog_finish_swap_in_snapshot, watchdog_resolve_swap_out_snapshot, LnDirection,
             LnMakerPhase, LnMakerSwap, ADMIT_NEW_SWAP_OUTS, BETWEEN_SETTLEMENT_READS,
             FAIL_PENDING_SPEND_LOOKUP, FAIL_REFUND_FAMILY_LOOKUP, HIDE_HTLC_SPENDS,
-            IN_SETTLEMENT_TURN, REFUND_BEFORE_SETTLE, SETTLE_BEFORE_REFUND_SEND,
-            WATCHER_KEEPS_SPEND,
+            IN_SETTLEMENT_TURN, REFUND_BEFORE_SETTLE, REFUND_WAITS_FOR_TURN,
+            SETTLE_BEFORE_REFUND_SEND, WATCHER_KEEPS_SPEND,
         },
         MakerBehavior, MakerError, MakerServer,
     },
@@ -936,10 +936,8 @@ fn swap_in_sweep_keeps_its_rate_across_a_restart(world: &mut World, ln: Arc<Mock
 }
 
 /// When what spends from the taker's refund cannot be read, the sweep still
-/// contests it, bidding against the refund alone. The rate is recorded only
-/// once the node takes the sweep, so a rebuild gives the same transaction.
-/// A rejected bid records nothing, and the next pass bids on what it reads
-/// then.
+/// contests it, bidding against the refund alone. The rate is recorded before
+/// the sweep is sent, so a rebuild gives the same transaction.
 #[world_test(
     backend = BitcoindBackend,
     bind = [pair = MockLightningBackend::new_pair(), ln = pair.0.clone()],
@@ -2156,7 +2154,12 @@ fn turn_serializes_settlement_and_refund(world: &mut World, ln: Arc<MockLightnin
         .recv_timeout(Duration::from_secs(60))
         .expect("settlement never reached its turn");
 
-    // The second pass reads the HTLC unspent and records its refund.
+    // The second pass reads the HTLC unspent and records its refund, then
+    // reaches the send gate and waits for the turn settlement holds.
+    let (waiting, refund_waiting) = mpsc::channel();
+    *REFUND_WAITS_FOR_TURN.lock().unwrap() = Some(Box::new(move || {
+        let _ = waiting.send(());
+    }));
     let refunding = pass(&maker);
     let refund_txid = wait_for!(
         Duration::from_secs(60),
@@ -2167,8 +2170,9 @@ fn turn_serializes_settlement_and_refund(world: &mut World, ln: Arc<MockLightnin
             .unwrap()
             .and_then(|swap| swap.refund_txid)
     );
-    // Long past the time the send takes, had it not waited for the turn.
-    thread::sleep(Duration::from_secs(2));
+    refund_waiting
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the refund never waited for the turn at the send gate");
     let htlc_unspent = || {
         bitcoind
             .client
@@ -2230,9 +2234,9 @@ fn in_wallet(maker: &MakerServer, outpoint: OutPoint) -> bool {
 
 /// The watchdog bumps a pending swap-in sweep
 /// and the node refuses the bump, so the older sweep stays pending. Its
-/// output leaves the wallet with the hold and stays out across a sync while
-/// it is unconfirmed, since an error can hide a bump the node took; once
-/// the older sweep is mined, the output is back.
+/// output leaves the wallet with the hold and stays out across a restart and
+/// a sync while it is unconfirmed, since an error can hide a bump the node
+/// took; once the older sweep is mined, the output is back.
 #[world_test(
     backend = BitcoindBackend,
     bind = [pair = MockLightningBackend::new_pair(), ln = pair.0.clone(), payee_ln = pair.1.clone()],
@@ -2313,10 +2317,11 @@ fn failed_bump_keeps_old_output_out(
         !in_wallet(&maker, output),
         "the replaced sweep's output must leave the wallet with the hold"
     );
+    let maker = restart_maker(world, maker, &ln);
     maker.sync_and_save_wallet().unwrap();
     assert!(
         !in_wallet(&maker, output),
-        "a sync read the replaced sweep's output back while it was unconfirmed"
+        "a restart read the replaced sweep's output back while it was unconfirmed"
     );
 
     // Mined after all, the older sweep's output is live.
@@ -2336,8 +2341,8 @@ fn failed_bump_keeps_old_output_out(
 
 /// The watchdog bumps its pending swap-out refund
 /// and the node refuses the bump. The older refund's output stays out of the
-/// wallet across a sync while it is unconfirmed, and is back once it is
-/// mined; the swap then closes on it, the held payment failed back.
+/// wallet across a restart and a sync while it is unconfirmed, and is back
+/// once it is mined; the swap then closes on it, the held payment failed back.
 #[world_test(
     backend = BitcoindBackend,
     bind = [ln = maker_node()],
@@ -2397,10 +2402,11 @@ fn failed_refund_bump_keeps_old_output_out(world: &mut World, ln: Arc<MockLightn
         !in_wallet(&maker, output),
         "the replaced refund's output must leave the wallet with the hold"
     );
+    let maker = restart_maker(world, maker, &ln);
     maker.sync_and_save_wallet().unwrap();
     assert!(
         !in_wallet(&maker, output),
-        "a sync read the replaced refund's output back while it was unconfirmed"
+        "a restart read the replaced refund's output back while it was unconfirmed"
     );
 
     // Mined after all, the older refund's output is live.
@@ -2783,6 +2789,16 @@ fn lightning_maker_refunds_at_a_risen_rate_after_an_interrupted_refund(
         .unwrap()
         .and_then(|swap| swap.refund_txid)
         .expect("the refund was recorded before the crash");
+    // Nothing was sent, so the restarted maker rebuilds the refund rather
+    // than bumping a pending one.
+    assert!(
+        bitcoind
+            .client
+            .get_tx_out(&funded.outpoint.txid, funded.outpoint.vout, Some(true))
+            .expect("the node answers gettxout")
+            .is_some(),
+        "the interrupted refund was sent"
+    );
 
     let maker = restart_maker(world, maker, &ln);
 

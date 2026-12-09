@@ -314,6 +314,10 @@ pub(crate) struct WalletStore {
     /// swap, so one swap's release must never free another's inputs.
     #[serde(default)]
     pub(crate) swap_locks: HashMap<String, SwapReservation>,
+    /// Outputs of replaced spends, saved so a restart still keeps them out
+    /// while listed unconfirmed. See `Wallet::retired_outputs`.
+    #[serde(default)]
+    pub(crate) retired_outputs: HashSet<OutPoint>,
 
     /// Pending Lightning submarine swaps by swap_id (hex payment hash).
     /// Everything needed to claim or refund the on-chain HTLC after a crash.
@@ -367,6 +371,8 @@ impl Requires for WalletStore {
             // An entry this build can't read is dropped on load, never refused.
             utxo_cache: _,
             swap_locks,
+            // An older build that drops it can read a replaced output back in.
+            retired_outputs: _,
             ln_pending_swaps,
             ln_maker_swaps,
             // The V2 container guards these; no separate seed feature name.
@@ -703,6 +709,7 @@ impl WalletStore {
             pending_restore,
             utxo_cache: HashMap::new(),
             swap_locks: HashMap::new(),
+            retired_outputs: HashSet::new(),
             ln_pending_swaps: HashMap::new(),
             ln_maker_swaps: HashMap::new(),
             sealed_mnemonic: None,

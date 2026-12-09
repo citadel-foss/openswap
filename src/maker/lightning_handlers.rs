@@ -1196,7 +1196,7 @@ fn watchdog_finish_sweep<M: Maker>(
                     maker.read_refund_input(txid)
                 })
             });
-            let Some((refund_paid, to_beat, family_known)) = refund_bid(family, own) else {
+            let Some((refund_paid, to_beat, _)) = refund_bid(family, own) else {
                 log::warn!(
                     "Swap-in {swap_id}: cannot read what the taker's refund {} pays, \
                      contesting it next pass",
@@ -1223,13 +1223,22 @@ fn watchdog_finish_sweep<M: Maker>(
             // still replaces the refund; when it cannot, the HTLC comes first,
             // and the output leaves the wallet while the swap keeps its hold.
             let mut hold = ReplacementHold::new(maker, swap_id);
-            let recorded = build(built_at)?.compute_txid();
+            let recorded_sweep = build(built_at)?;
+            let recorded = recorded_sweep.compute_txid();
             if let Some((sweep, _)) = &outbid {
                 let output = OutPoint::new(recorded, 0);
                 if sweep.compute_txid() != recorded && !hold.take(&output) {
-                    match bid(built_at)?.filter(|(tx, _)| tx.compute_txid() == recorded) {
-                        Some(kept) => outbid = Some(kept),
-                        None => hold.displace(&output),
+                    if replaces_refund(
+                        &recorded_sweep,
+                        value,
+                        increment,
+                        &refund,
+                        refund_paid,
+                        to_beat,
+                    ) {
+                        outbid = Some((recorded_sweep, built_at));
+                    } else {
+                        hold.displace(&output);
                     }
                 }
             }
@@ -1241,12 +1250,13 @@ fn watchdog_finish_sweep<M: Maker>(
                 );
                 return Ok(());
             };
-            // A sweep other than the recorded one has its rate recorded, a
-            // lower one too, as when the market rate would leave dust, so a
-            // rebuild after an eviction gives the sweep whose output the
-            // wallet reads in.
+            // A sweep other than the recorded one has its rate recorded
+            // before it is sent, a lower one too, as when the market rate
+            // would leave dust, so a rebuild after an eviction gives the
+            // sweep whose output the wallet reads in. So is a bid on a family
+            // it could not read: an error can hide a send the node took.
             let new_sweep = sweep.compute_txid() != recorded;
-            if family_known && new_sweep {
+            if new_sweep {
                 let mut next = swap.clone();
                 next.sweep_feerate = Some(rate);
                 if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)? {
@@ -1261,32 +1271,13 @@ fn watchdog_finish_sweep<M: Maker>(
             if let Err(e) = &sent {
                 log::warn!("Swap-in {swap_id}: sweep did not replace the taker's refund: {e:?}")
             }
-            // A bid on a family it could not read is recorded once the node
-            // took it: it is then the pending sweep, and a rebuild after an
-            // eviction must give the same transaction. Recorded before its
-            // output is read in, so no swap builds on an output the record
-            // does not name.
-            let stored = if sent.is_ok() && !family_known && new_sweep {
-                let mut next = swap.clone();
-                next.sweep_feerate = Some(rate);
-                maker
-                    .store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)
-                    .map(|_| ())
-            } else {
-                Ok(())
-            };
-            // The replaced sweep's output leaves the wallet either way; the
-            // new one is read in only once its rate is on record.
+            // The replaced sweep's output leaves the wallet either way.
             if new_sweep {
-                if stored.is_ok() {
-                    settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
-                } else {
-                    hold.release_replaced();
-                }
-            } else if sent.is_ok() && stored.is_ok() {
+                settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
+            } else if sent.is_ok() {
                 read_new_output_in(maker.as_ref(), swap_id);
             }
-            return stored;
+            return Ok(());
         }
         Err(e) => {
             // The record can be ahead of what is pending, so resending it
@@ -1756,6 +1747,10 @@ fn send_refund_while_open<M: Maker>(
     refund: &bitcoin::Transaction,
 ) -> Option<Result<bitcoin::Txid, MakerError>> {
     let turn = swap_out_turn(swap_id);
+    #[cfg(feature = "integration-test")]
+    if turn.try_lock().is_err() {
+        run_test_hook(&REFUND_WAITS_FOR_TURN);
+    }
     let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "integration-test")]
     if SETTLE_BEFORE_REFUND_SEND.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -1865,6 +1860,8 @@ fn settle_swap_out_from_spend<M: Maker>(
             }
         }
         match maker.htlc_confirmed_spend(&outpoint, &spk)? {
+            // One confirmation is the boundary: once mined, the preimage is
+            // public, and a reorg leaves the taker's claim valid to rebroadcast.
             Some(mined) if swap.htlc.extract_preimage(&mined).is_some() => {}
             Some(mined) => return Ok(Settlement::Refunded(mined)),
             None => match maker.htlc_pending_spend(&outpoint, &spk)? {
@@ -2632,6 +2629,11 @@ pub static BETWEEN_SETTLEMENT_READS: TestHook = std::sync::Mutex::new(None);
 #[cfg(feature = "integration-test")]
 pub static IN_SETTLEMENT_TURN: TestHook = std::sync::Mutex::new(None);
 
+/// Runs when a swap-out refund finds settlement holding the swap's turn,
+/// before it waits for it. Set by tests, cleared once used.
+#[cfg(feature = "integration-test")]
+pub static REFUND_WAITS_FOR_TURN: TestHook = std::sync::Mutex::new(None);
+
 /// Drops the next `SwapOutClaimed`, unsettled and unanswered, as a maker
 /// that stops right then would. Set by tests, cleared once used.
 #[cfg(feature = "integration-test")]
@@ -2678,8 +2680,7 @@ fn outputs_total(tx: &bitcoin::Transaction) -> Option<Amount> {
 /// With the family read and the own fee not, the family's fee stands in for
 /// the refund's: it is at least as much, so the feerate step is met however
 /// much of it is the refund's. With only the own fee, the sweep bids against
-/// the refund alone. That can only replace a refund nothing spends from, and
-/// the rate is not recorded, so the next pass bids on what it reads then.
+/// the refund alone. That can only replace a refund nothing spends from.
 /// `None` when neither was read.
 pub(crate) fn refund_bid(
     family: Option<Amount>,
@@ -2762,6 +2763,24 @@ pub(crate) fn outbid_refund<E>(
         }
     }
     Ok(None)
+}
+
+/// Whether `sweep` replaces the taker's `refund`, which pays `refund_paid`
+/// and, with what spends from it, `to_beat`, as the node decides: it pays
+/// `to_beat` plus `increment` for its own size, and more per vbyte than the
+/// refund.
+fn replaces_refund(
+    sweep: &bitcoin::Transaction,
+    value: Amount,
+    increment: f64,
+    refund: &bitcoin::Transaction,
+    refund_paid: Amount,
+    to_beat: Amount,
+) -> bool {
+    let fee = fee_paid(sweep, value).to_sat() as f64;
+    let vsize = sweep.vsize() as f64;
+    fee >= to_beat.to_sat() as f64 + increment * vsize
+        && fee / vsize > refund_paid.to_sat() as f64 / refund.vsize() as f64
 }
 
 /// Whether `recorded`, our spend of an HTLC, goes out to replace `pending`,
@@ -3457,14 +3476,16 @@ mod tests {
             swap.refund_txid = Some(refund_at(&swap, value, 2.0).compute_txid());
             let reads = Arc::new(AtomicUsize::new(0));
             let own_failed = Arc::new(AtomicBool::new(false));
+            let mined_read = Arc::new(AtomicBool::new(false));
             let working = Arc::new(AtomicBool::new(false));
             let mined_now = Arc::new(AtomicBool::new(false));
             let (url, _) = mock_core_rpc({
-                let (reads, working, claim, own_failed, mined_now) = (
+                let (reads, working, claim, own_failed, mined_read, mined_now) = (
                     reads.clone(),
                     working.clone(),
                     claim.clone(),
                     own_failed.clone(),
+                    mined_read.clone(),
                     mined_now.clone(),
                 );
                 let claim_id = json!(claim.compute_txid().to_string());
@@ -3486,11 +3507,8 @@ mod tests {
                             "spendingtxid": claim.compute_txid()}]))
                     }
                     "gettxspendingprevout" => {
-                        let read = match reads.fetch_add(1, Ordering::SeqCst) {
-                            0 => mined,
-                            _ => pending,
-                        };
-                        match read {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        match pending {
                             Read::Fails => Err(json!({"code": -1, "message": "backend failed"})),
                             Read::FindsNothing => Ok(json!([])),
                         }
@@ -3509,6 +3527,13 @@ mod tests {
                         }
                     }
                     "getrawtransaction" => Ok(json!(serialize_hex(&claim))),
+                    // The mined read asks first whether the HTLC is unspent.
+                    "gettxout"
+                        if matches!(mined, Read::Fails)
+                            && !mined_read.swap(true, Ordering::SeqCst) =>
+                    {
+                        Err(json!({"code": -1, "message": "backend failed"}))
+                    }
                     // Unspent, so nothing is mined on it.
                     "gettxout" => Ok(json!({"bestblock": "00".repeat(32), "confirmations": 100,
                         "value": 0.0004, "scriptPubKey": {"asm": "", "hex": "",
@@ -3550,11 +3575,11 @@ mod tests {
                 pending,
                 result
             );
-            let expected = if matches!(mined, Read::Fails) { 1 } else { 2 };
+            let expected = if matches!(mined, Read::Fails) { 0 } else { 1 };
             assert_eq!(
                 reads.load(Ordering::SeqCst),
                 expected,
-                "{:?} then {:?}: the reads made",
+                "{:?} then {:?}: the pending reads made",
                 mined,
                 pending
             );
@@ -3591,6 +3616,96 @@ mod tests {
             assert!(maker.get_ln_swap(&id).unwrap().is_none());
             maker.watch_service.shutdown();
         }
+    }
+
+    /// With a refund of ours on record, the watcher can still hold a claim
+    /// that left the mempool while another claim was mined. Core finds the
+    /// mined one from its blocks, so it settles while the mempool read fails.
+    #[test]
+    fn a_mined_claim_settles_while_the_mempool_read_fails() {
+        use crate::{
+            lightning::{InvoiceParams, MockLightningBackend},
+            wallet::{blockchain::BackendConnector, BackendConfig, CoreRpcConfig},
+            watch_tower::watcher::tests::{mock_core_rpc, Node},
+        };
+        use bitcoin::{TxIn, TxOut, Txid};
+        use serde_json::json;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut maker = compat_test_maker(dir.path(), vec![]);
+        let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        let preimage = swap.preimage.take().unwrap();
+        let value = swap.funding.unwrap().1;
+        let funding = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([56; 32]), 1),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value,
+                script_pubkey: swap.htlc.script_pubkey().unwrap(),
+            }],
+        };
+        let outpoint = OutPoint::new(funding.compute_txid(), 0);
+        swap.funding = Some((outpoint, value));
+        let claim_at = |rate| {
+            swap.htlc
+                .create_hashlock_spend(
+                    outpoint,
+                    value,
+                    &swap.privkey,
+                    &preimage,
+                    ScriptBuf::new(),
+                    rate,
+                )
+                .unwrap()
+        };
+        let (held, mined) = (claim_at(SPEND_FEE_RATE_FLOOR), claim_at(10.0));
+        swap.refund_txid = Some(refund_at(&swap, value, 2.0).compute_txid());
+        let mut node = Node::default();
+        node.mine(vec![]);
+        node.mine(vec![funding]);
+        node.mine(vec![mined]);
+        let (url, _) = mock_core_rpc(move |method, params| match method {
+            "gettxspendingprevout" => Err(json!({"code": -1, "message": "backend failed"})),
+            _ => node.answer(method, params),
+        });
+        let inner = Arc::get_mut(&mut maker).unwrap();
+        let config = CoreRpcConfig {
+            url,
+            ..Default::default()
+        };
+        inner.wallet.write().unwrap().blockchain =
+            crate::wallet::AnyBlockchain::CoreRPC(crate::wallet::CoreRPC::new(&config).unwrap());
+        inner.backend = BackendConnector::new(
+            BackendConfig::CoreRpc(config),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let ln = Arc::new(MockLightningBackend::new());
+        ln.create_hold_invoice(swap.payment_hash, InvoiceParams::default())
+            .unwrap();
+        ln.simulate_htlc_arrival(swap.payment_hash, 40_000_000);
+        while ln.poll_event().unwrap().is_some() {}
+        let ctx = LnContext {
+            ln: ln.clone(),
+            router: LnEventRouter::new(ln.clone()),
+        };
+        let id = swap.payment_hash.to_string();
+        maker.store_ln_swap(&id, swap.clone()).unwrap();
+
+        assert_eq!(
+            settle_swap_out_from_spend(&maker, &ctx, &id, &swap, &held).unwrap(),
+            Settlement::Settled
+        );
+        assert!(maker.get_ln_swap(&id).unwrap().is_none());
+        assert!(
+            matches!(ln.poll_event().unwrap(), Some(LnEvent::PaymentSuccessful {
+            preimage: Some(p), .. }) if p == preimage)
+        );
+        maker.watch_service.shutdown();
     }
 
     #[test]
@@ -4254,6 +4369,194 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    /// A swept swap-in on a 144-block HTLC paying out to P2TR, recorded at
+    /// `sweep_feerate`, and the taker's refund of it paying 300 sat, pending
+    /// on a mock Core. The family read gives `family`, or fails, and a send
+    /// is taken when `accept`. Gives the maker, the swap, the refund and
+    /// what was sent.
+    #[allow(clippy::type_complexity)]
+    fn contested_sweep(
+        path: &std::path::Path,
+        sweep_feerate: Option<f64>,
+        family: Option<Amount>,
+        accept: bool,
+    ) -> (
+        Arc<MakerServer>,
+        LnMakerSwap,
+        bitcoin::Transaction,
+        Arc<std::sync::Mutex<Vec<bitcoin::Transaction>>>,
+    ) {
+        use crate::{
+            wallet::{blockchain::BackendConnector, BackendConfig, CoreRpcConfig},
+            watch_tower::watcher::tests::mock_core_rpc,
+        };
+        use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+        use serde_json::json;
+
+        let mut maker = compat_test_maker(path, vec![]);
+        let mut swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let (branch_pubkey, branch_privkey) = generate_keypair();
+        let (other_pubkey, _) = generate_keypair();
+        swap.locktime = 144;
+        swap.htlc = SwapHtlc::new(&branch_pubkey, &other_pubkey, &swap.payment_hash, 144);
+        swap.privkey = branch_privkey;
+        swap.payout_script = Some(ScriptBuf::from_bytes(
+            [&[0x51, 0x20][..], &[0x07; 32]].concat(),
+        ));
+        swap.sweep_feerate = sweep_feerate;
+        let (outpoint, value) = swap.funding.unwrap();
+        let refund = swap
+            .htlc
+            .create_timelock_spend(
+                outpoint,
+                value,
+                &swap.privkey,
+                swap.payout_script.clone().unwrap(),
+                SPEND_FEE_RATE_FLOOR,
+            )
+            .unwrap();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (url, _) = mock_core_rpc({
+            let (refund, sent) = (refund.clone(), sent.clone());
+            let refund_id = json!(refund.compute_txid());
+            move |method, params| match method {
+                "gettxspendingprevout" => Ok(json!([{"txid": outpoint.txid,
+                    "vout": outpoint.vout, "spendingtxid": refund.compute_txid()}])),
+                "getrawtransaction"
+                    if params.get(0) == Some(&refund_id) && params.get(1) != Some(&json!(true)) =>
+                {
+                    Ok(json!(serialize_hex(&refund)))
+                }
+                "getmempoolentry" => match family {
+                    Some(fee) => Ok(json!({"fees": {"descendant": fee.to_btc()}})),
+                    None => Err(json!({"code": -1, "message": "backend failed"})),
+                },
+                "sendrawtransaction" => {
+                    let tx: bitcoin::Transaction =
+                        deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                    let txid = tx.compute_txid();
+                    sent.lock().unwrap().push(tx);
+                    if accept {
+                        Ok(json!(txid))
+                    } else {
+                        Err(json!({"code": -1, "message": "the reply was lost"}))
+                    }
+                }
+                _ => {
+                    Err(json!({"code": -5, "message": "No such mempool or blockchain transaction"}))
+                }
+            }
+        });
+        let inner = Arc::get_mut(&mut maker).unwrap();
+        let config = CoreRpcConfig {
+            url,
+            ..Default::default()
+        };
+        inner.wallet.write().unwrap().blockchain =
+            crate::wallet::AnyBlockchain::CoreRPC(crate::wallet::CoreRPC::new(&config).unwrap());
+        inner.backend = BackendConnector::new(
+            BackendConfig::CoreRpc(config),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let id = swap.payment_hash.to_string();
+        maker.store_ln_swap(&id, swap.clone()).unwrap();
+        (maker, swap, refund, sent)
+    }
+
+    /// The sweep a swap holds the output of is kept when it replaces the
+    /// taker's refund by the node's rules, though a bid would pay more: a
+    /// 450 sat sweep of 149 vB replaces a 300 sat refund of 141 vB at a
+    /// 1 sat/vB step, where the bid asks 470 sat.
+    #[test]
+    fn a_held_sweep_that_replaces_the_refund_is_kept() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (maker, swap, refund, sent) =
+            contested_sweep(dir.path(), Some(3.0), Some(Amount::from_sat(300)), true);
+        let (outpoint, value) = swap.funding.unwrap();
+        let recorded = swap
+            .htlc
+            .create_hashlock_spend(
+                outpoint,
+                value,
+                &swap.privkey,
+                &swap.preimage.unwrap(),
+                swap.payout_script.clone().unwrap(),
+                3.0,
+            )
+            .unwrap();
+        assert_eq!(
+            (fee_paid(&refund, value).to_sat(), refund.vsize()),
+            (300, 141)
+        );
+        assert_eq!(
+            (fee_paid(&recorded, value).to_sat(), recorded.vsize()),
+            (450, 149)
+        );
+        let output = OutPoint::new(recorded.compute_txid(), 0);
+        maker
+            .wallet
+            .write()
+            .unwrap()
+            .reserve_swap_locks("a-coinswap", &[output]);
+        let ln = Arc::new(crate::lightning::MockLightningBackend::new());
+        let ctx = LnContext {
+            ln: ln.clone(),
+            router: LnEventRouter::new(ln),
+        };
+        let id = swap.payment_hash.to_string();
+
+        watchdog_finish_sweep(&maker, &ctx, &id, &swap).unwrap();
+        assert_eq!(*sent.lock().unwrap(), vec![recorded]);
+        assert_eq!(
+            maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+            Some(3.0)
+        );
+        let wallet = maker.wallet.read().unwrap();
+        assert!(!wallet.retired_outputs.contains(&output));
+        assert!(wallet.is_swap_reserved(&output));
+        drop(wallet);
+        maker.watch_service.shutdown();
+    }
+
+    /// A bid on a family it could not read is recorded before it is sent: a
+    /// send that errors can still be one the node took, and a rebuild after
+    /// an eviction must give that bid.
+    #[test]
+    fn a_bid_on_an_unread_family_is_recorded_before_it_is_sent() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (maker, swap, _, sent) = contested_sweep(dir.path(), None, None, false);
+        let ln = Arc::new(crate::lightning::MockLightningBackend::new());
+        let ctx = LnContext {
+            ln: ln.clone(),
+            router: LnEventRouter::new(ln),
+        };
+        let id = swap.payment_hash.to_string();
+
+        watchdog_finish_sweep(&maker, &ctx, &id, &swap).unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one bid was sent");
+        let rate = maker
+            .get_ln_swap(&id)
+            .unwrap()
+            .unwrap()
+            .sweep_feerate
+            .expect("the bid's rate is on record");
+        let (outpoint, value) = swap.funding.unwrap();
+        let rebuilt = swap
+            .htlc
+            .create_hashlock_spend(
+                outpoint,
+                value,
+                &swap.privkey,
+                &swap.preimage.unwrap(),
+                swap.payout_script.clone().unwrap(),
+                rate,
+            )
+            .unwrap();
+        assert_eq!(rebuilt, sent[0]);
+        maker.watch_service.shutdown();
     }
 
     #[test]

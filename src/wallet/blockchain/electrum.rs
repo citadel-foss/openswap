@@ -4324,8 +4324,26 @@ pub(crate) mod tests {
         );
 
         // Still held: a read from another server looks its own name up and
-        // reads the family.
+        // reads the family, with one read slot already taken by a read held
+        // before it connects, so the lookup must hold neither slot.
         let (refund, server) = family_on_server(43);
+        let held = Txid::from_byte_array([24; 32]);
+        struct HeldRead(Txid);
+        impl Drop for HeldRead {
+            fn drop(&mut self) {
+                side::HELD
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|txid| *txid != self.0);
+            }
+        }
+        side::HELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(held);
+        let held_read = HeldRead(held);
+        let fee = side_read(&server.url, held, Duration::from_millis(200));
+        assert!(fee.is_err() && !refused(&fee), "{:?}", fee);
         let other_before = lookups_of(&address_of(&server.url));
         let started = Instant::now();
         let fee = side_read(&server.url, refund, Duration::from_secs(20));
@@ -4341,6 +4359,9 @@ pub(crate) mod tests {
             "the other server's name gets a lookup of its own"
         );
         assert_eq!(lookups_of(&name) - before, 1);
+        drop(held_read);
+        // Released past its deadline, the held read ends at once.
+        thread::sleep(Duration::from_millis(300));
     }
 
     /// The side connection's errors name the step that failed, never the

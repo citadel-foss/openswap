@@ -649,13 +649,14 @@ impl Wallet {
                 .pending_restore
                 .get_or_insert_with(RestoreOptions::default);
         }
+        let retired_outputs = store.retired_outputs.clone();
         let wallet = Self {
             blockchain,
             wallet_file_path: path.to_path_buf(),
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
-            retired_outputs: HashSet::new(),
+            retired_outputs,
             _in_use: Some(in_use),
         };
         wallet.warn_if_seed_not_backed_up();
@@ -2613,6 +2614,7 @@ impl Wallet {
     pub(crate) fn retire_output(&mut self, outpoint: OutPoint) {
         self.store.utxo_cache.remove(&outpoint);
         self.retired_outputs.insert(outpoint);
+        self.store.retired_outputs.insert(outpoint);
     }
 
     /// Test-only: drop `swap_key`'s reservation and persist it, as the end
@@ -3238,6 +3240,7 @@ impl Wallet {
             .collect();
         self.retired_outputs
             .retain(|outpoint| unconfirmed.contains(outpoint));
+        self.store.retired_outputs.clone_from(&self.retired_outputs);
 
         // Identify UTXOs to be removed (present in store but missing in utxos parameter passed)
         let mut to_remove = Vec::new();
@@ -5348,6 +5351,29 @@ mod utxo_corroboration_tests {
         wallet.retire_output(output);
         wallet.update_utxo_cache(Vec::new()).unwrap();
         assert!(wallet.retired_outputs.is_empty());
+    }
+
+    /// A retired output is saved with the wallet, so a restarted wallet
+    /// keeps it out too, and the saved copy forgets it with the live one.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn a_retired_output_is_saved_with_the_wallet() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("retire-save-test-wallet");
+        let mut wallet = super::test_support::test_wallet(&path);
+        let output = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        let saved = || {
+            Wallet::read_store(&path, Some("test-password".to_string()))
+                .unwrap()
+                .0
+                .retired_outputs
+        };
+        wallet.retire_output(output);
+        wallet.save_to_disk().unwrap();
+        assert_eq!(saved(), HashSet::from([output]));
+        wallet.update_utxo_cache(Vec::new()).unwrap();
+        wallet.save_to_disk().unwrap();
+        assert!(saved().is_empty());
     }
 
     /// The output of a replaced spend leaves the wallet even while another
