@@ -105,6 +105,16 @@ try {
         Assert-Equal $env:CXXFLAGS "/DNATIVE" "cargo failure restored compiler flags"
         Assert-Equal $env:ELECTRS_EXEC "..\electrs.exe" "cargo failure restored electrs path"
 
+        $global:OpenSwapHelperCalls = @()
+        & $helper
+        Assert-Equal $LASTEXITCODE 17 "focused cargo failure exit code"
+        Assert-Equal $global:OpenSwapHelperCalls.Count 1 "focused cargo failure stops after one test"
+        Assert-Equal (Get-Location).Path (Join-Path $repoRoot "runner") "focused cargo failure restored directory"
+        Assert-Equal $env:BITCOIND_TARBALL_FILE "original archive" "focused cargo failure restored Bitcoin archive"
+        Assert-Equal $env:CARGO_NET_OFFLINE "false" "focused cargo failure restored offline setting"
+        Assert-Equal $env:CXXFLAGS "/DNATIVE" "focused cargo failure restored compiler flags"
+        Assert-Equal $env:ELECTRS_EXEC "..\electrs.exe" "focused cargo failure restored electrs path"
+
         $env:ELECTRS_EXEC = "..\missing-electrs.exe"
         $global:OpenSwapHelperCalls = @()
         $threw = $false
@@ -122,6 +132,27 @@ try {
         Assert-Equal $env:CARGO_NET_OFFLINE "false" "validation failure restored offline setting"
         Assert-Equal $env:CXXFLAGS "/DNATIVE" "validation failure restored compiler flags"
         Assert-Equal $env:ELECTRS_EXEC "..\missing-electrs.exe" "validation failure restored electrs path"
+
+        $env:ELECTRS_EXEC = "..\electrs.exe"
+        $global:OpenSwapHelperCalls = @()
+        Remove-Item -LiteralPath $archive
+        $errorMessage = $null
+        try {
+            & $helper -Filter "electrum"
+        }
+        catch {
+            $errorMessage = $_.Exception.Message
+        }
+        if ($errorMessage -notlike "Missing local Bitcoin Core 28.1 binary and archive*") {
+            throw "Missing Bitcoin inputs should be rejected before invoking cargo"
+        }
+        Assert-Equal $global:OpenSwapHelperCalls.Count 0 "missing Bitcoin inputs cargo invocation count"
+        Assert-Equal (Get-Location).Path (Join-Path $repoRoot "runner") "missing Bitcoin inputs restored directory"
+        Assert-Equal $env:BITCOIND_TARBALL_FILE "original archive" "missing Bitcoin inputs restored archive"
+        Assert-Equal $env:CARGO_NET_OFFLINE "false" "missing Bitcoin inputs restored offline setting"
+        Assert-Equal $env:CXXFLAGS "/DNATIVE" "missing Bitcoin inputs restored compiler flags"
+        Assert-Equal $env:ELECTRS_EXEC "..\electrs.exe" "missing Bitcoin inputs restored electrs path"
+        New-Item -ItemType File -Path $archive | Out-Null
 
         Remove-Item Env:BITCOIND_TARBALL_FILE -ErrorAction SilentlyContinue
         Remove-Item Env:CARGO_NET_OFFLINE -ErrorAction SilentlyContinue
