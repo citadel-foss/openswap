@@ -238,8 +238,10 @@ fn handle_request<M: MakerRpc>(
             RpcMsgResp::TotalBalanceResp(balances)
         }
         RpcMsgReq::NewAddress => {
-            let new_address = lock_debug!(maker.wallet().write())?
-                .get_next_external_address(AddressType::P2TR)?;
+            let new_address =
+                Wallet::allocate_after_scan(maker.wallet(), maker.shutdown(), |wallet| {
+                    wallet.get_next_external_address(AddressType::P2TR)
+                })?;
             RpcMsgResp::NewAddressResp(new_address.to_string())
         }
         RpcMsgReq::SendToAddress {
@@ -273,18 +275,11 @@ fn handle_request<M: MakerRpc>(
                     change_address_type: AddressType::P2TR,
                 };
 
-                let coins_to_send = lock_debug!(maker.wallet().read())?.coin_select(
-                    amount,
-                    feerate,
-                    address_type,
-                    None,
-                    None,
-                )?;
-                let tx = lock_debug!(maker.wallet().write())?.spend_from_wallet(
-                    feerate,
-                    destination,
-                    &coins_to_send,
-                )?;
+                let tx = Wallet::allocate_after_scan(maker.wallet(), maker.shutdown(), |wallet| {
+                    let coins_to_send =
+                        wallet.coin_select(amount, feerate, address_type, None, None)?;
+                    wallet.spend_from_wallet(feerate, destination.clone(), &coins_to_send)
+                })?;
 
                 let txid = lock_debug!(maker.wallet().read())?.send_tx(&tx)?;
 
@@ -510,6 +505,133 @@ mod tests {
                 feerate,
             },
         })
+    }
+
+    #[test]
+    fn new_address_waits_for_a_core_scan() {
+        rpc_waits_for_a_core_scan(false);
+    }
+
+    #[test]
+    fn send_to_address_reselects_inputs_after_a_core_scan() {
+        rpc_waits_for_a_core_scan(true);
+    }
+
+    fn rpc_waits_for_a_core_scan(send_payment: bool) {
+        use crate::{
+            maker::api::tests::compat_test_maker,
+            wallet::{core_seed_utxo, pend_core_import_with_rpc},
+        };
+        use bitcoin::{
+            consensus::encode::{deserialize_hex, serialize_hex},
+            Address, Network, OutPoint, Transaction,
+        };
+        use serde_json::json;
+        use std::{sync::mpsc, thread};
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut maker = compat_test_maker(dir.path(), Vec::new());
+        Arc::get_mut(&mut maker).unwrap().config.network = Network::Regtest;
+        let (entered, scanning) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let broadcasts = Arc::new(Mutex::new(Vec::<Transaction>::new()));
+        let (request, fresh_input) = {
+            let mut wallet = maker.wallet.write().unwrap();
+            let (old, stale) = core_seed_utxo(&wallet, 0);
+            let (fresh, refreshed) = core_seed_utxo(&wallet, 1);
+            let fresh_input = OutPoint::new(fresh.compute_txid(), 0);
+            if send_payment {
+                wallet
+                    .update_utxo_cache(vec![serde_json::from_value(stale).unwrap()])
+                    .unwrap();
+            }
+            let address =
+                Address::from_script(&old.output[0].script_pubkey, Network::Regtest).unwrap();
+            let paused = Mutex::new(Some(paused));
+            let sent = broadcasts.clone();
+            pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
+                "importdescriptors" => {
+                    if let Some(paused) = paused.lock().unwrap().take() {
+                        entered.send(()).unwrap();
+                        paused.recv_timeout(Duration::from_secs(15)).unwrap();
+                    }
+                    let count = params[0].as_array().unwrap().len();
+                    Some(json!(vec![json!({ "success": true }); count]))
+                }
+                "listunspent" if send_payment && sent.lock().unwrap().is_empty() => {
+                    Some(json!([refreshed]))
+                }
+                "getrawtransaction" => {
+                    assert_eq!(params[0], json!(fresh_input.txid));
+                    Some(json!(serialize_hex(&fresh)))
+                }
+                "sendrawtransaction" => {
+                    let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                    let txid = tx.compute_txid();
+                    sent.lock().unwrap().push(tx);
+                    Some(json!(txid))
+                }
+                _ => None,
+            });
+            let request = if send_payment {
+                RpcMsgReq::SendToAddress {
+                    address: address.to_string(),
+                    amount: 50_000,
+                    feerate: 1.0,
+                }
+            } else {
+                RpcMsgReq::NewAddress
+            };
+            (request, fresh_input)
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let cookie = write_rpc_cookie(dir.path()).unwrap();
+        send_message(
+            &mut client,
+            &AuthenticatedRpcRequest {
+                token: cookie.clone(),
+                request,
+            },
+        )
+        .unwrap();
+        let handler = thread::spawn({
+            let maker = maker.clone();
+            move || handle_request(&maker, &mut server, &cookie)
+        });
+
+        scanning
+            .recv_timeout(Duration::from_secs(5))
+            .expect("RPC must wait for the scan");
+        assert!(
+            maker.wallet.try_write().is_ok(),
+            "wallet must be available during the scan"
+        );
+        assert!(broadcasts.lock().unwrap().is_empty());
+        resume.send(()).unwrap();
+        handler.join().unwrap().unwrap();
+        let reply: RpcMsgResp =
+            serde_cbor::from_slice(&read_message(&mut client).unwrap()).unwrap();
+        let broadcasts = broadcasts.lock().unwrap();
+        if send_payment {
+            assert_eq!(broadcasts.len(), 1);
+            let tx = &broadcasts[0];
+            assert_eq!(tx.input[0].previous_output, fresh_input);
+            assert_eq!(tx.output[0].value, Amount::from_sat(50_000));
+            assert!(
+                matches!(reply, RpcMsgResp::SendToAddressResp(txid) if txid == tx.compute_txid().to_string())
+            );
+        } else {
+            assert!(
+                matches!(reply, RpcMsgResp::NewAddressResp(address) if parse_checked_address(&address, Network::Regtest).is_ok())
+            );
+            assert!(broadcasts.is_empty());
+        }
     }
 
     #[test]

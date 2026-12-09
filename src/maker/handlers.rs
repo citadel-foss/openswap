@@ -518,7 +518,13 @@ pub trait Maker: Send + Sync {
     /// Whether the backend still reports this contract outpoint unspent
     /// (mempool spends count). A lock or backend failure is an error, never
     /// `false` — a spent contract output must not fund another hop.
-    fn contract_output_unspent(&self, outpoint: &OutPoint) -> Result<bool, MakerError>;
+    fn contract_output_unspent(&self, outpoint: &OutPoint) -> Result<bool, MakerError> {
+        Ok(self.contract_output_confirmations(outpoint)?.is_some())
+    }
+
+    /// Confirmation depth of an unspent contract or funding output.
+    fn contract_output_confirmations(&self, outpoint: &OutPoint)
+        -> Result<Option<u32>, MakerError>;
 
     /// True if any other live swap or any wallet swapcoin already references
     /// this contract txid. Replayed contract data must not fund a second swap.

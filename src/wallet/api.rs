@@ -6197,6 +6197,43 @@ pub(crate) mod test_support {
         }
     }
 
+    /// A mock Core UTXO and the transaction that pays its wallet script.
+    pub(crate) fn core_seed_utxo(wallet: &Wallet, index: u32) -> (Transaction, Value) {
+        let account = wallet
+            .with_account_key(AddressType::P2TR, |key| {
+                Ok(Xpub::from_priv(crate::utill::global_secp(), key))
+            })
+            .unwrap();
+        let script_pubkey =
+            derive_child_script(&account, AddressType::P2TR, KeychainKind::External, index)
+                .unwrap();
+        let value = Amount::from_sat(80_000);
+        let funding = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![TxOut {
+                value,
+                script_pubkey: script_pubkey.clone(),
+            }],
+        };
+        let fingerprint = account.fingerprint();
+        let unspent = json!({
+            "txid": funding.compute_txid(), "vout": 0,
+            "scriptPubKey": script_pubkey.to_hex_string(), "amount": value.to_btc(),
+            "confirmations": 1, "spendable": false, "solvable": true, "safe": true,
+            "desc": format!("tr([{fingerprint}/0/{index}]{account}/0/{index})"),
+        });
+        (funding, unspent)
+    }
+
+    /// Records the wallet's pending import again after a sync has cleared it,
+    /// as a sync that leaves another import pending would.
+    pub(crate) fn core_import_restorer(wallet: &Wallet) -> impl Fn(&mut Wallet) {
+        let pending = wallet.store.pending_core_import.clone();
+        move |wallet| wallet.store.pending_core_import = pending.clone()
+    }
+
     /// Back `wallet` with a mock Core that already holds every descriptor,
     /// and record an import as pending, as an interrupted sync leaves it.
     /// One sync replays the import and clears it.
