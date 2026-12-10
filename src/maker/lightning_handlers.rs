@@ -1222,6 +1222,8 @@ fn watchdog_finish_sweep<M: Maker>(
             // funding a swap committed to. That sweep is sent instead when it
             // still replaces the refund; when it cannot, the HTLC comes first,
             // and the output leaves the wallet while the swap keeps its hold.
+            // With no new bid that fits, the recorded sweep goes out when it
+            // still replaces the refund.
             let mut hold = ReplacementHold::new(maker, swap_id);
             let recorded_sweep = build(built_at)?;
             let recorded = recorded_sweep.compute_txid();
@@ -1241,6 +1243,15 @@ fn watchdog_finish_sweep<M: Maker>(
                         hold.displace(&output);
                     }
                 }
+            } else if replaces_refund(
+                &recorded_sweep,
+                value,
+                increment,
+                &refund,
+                refund_paid,
+                to_beat,
+            ) {
+                outbid = Some((recorded_sweep, built_at));
             }
             let Some((sweep, rate)) = outbid else {
                 log::warn!(
@@ -4371,15 +4382,17 @@ mod tests {
         );
     }
 
-    /// A swept swap-in on a 144-block HTLC paying out to P2TR, recorded at
-    /// `sweep_feerate`, and the taker's refund of it paying 300 sat, pending
-    /// on a mock Core. The family read gives `family`, or fails, and a send
-    /// is taken when `accept`. Gives the maker, the swap, the refund and
-    /// what was sent.
+    /// A swept swap-in on a 144-block HTLC paying out to `payout`, recorded
+    /// at `sweep_feerate`, and the taker's refund of it at `refund_rate`,
+    /// pending on a mock Core. The family read gives `family`, or fails, and
+    /// a send is taken when `accept`. Gives the maker, the swap, the refund
+    /// and what was sent.
     #[allow(clippy::type_complexity)]
     fn contested_sweep(
         path: &std::path::Path,
+        payout: ScriptBuf,
         sweep_feerate: Option<f64>,
+        refund_rate: f64,
         family: Option<Amount>,
         accept: bool,
     ) -> (
@@ -4402,9 +4415,7 @@ mod tests {
         swap.locktime = 144;
         swap.htlc = SwapHtlc::new(&branch_pubkey, &other_pubkey, &swap.payment_hash, 144);
         swap.privkey = branch_privkey;
-        swap.payout_script = Some(ScriptBuf::from_bytes(
-            [&[0x51, 0x20][..], &[0x07; 32]].concat(),
-        ));
+        swap.payout_script = Some(payout);
         swap.sweep_feerate = sweep_feerate;
         let (outpoint, value) = swap.funding.unwrap();
         let refund = swap
@@ -4414,7 +4425,7 @@ mod tests {
                 value,
                 &swap.privkey,
                 swap.payout_script.clone().unwrap(),
-                SPEND_FEE_RATE_FLOOR,
+                refund_rate,
             )
             .unwrap();
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4467,13 +4478,19 @@ mod tests {
 
     /// The sweep a swap holds the output of is kept when it replaces the
     /// taker's refund by the node's rules, though a bid would pay more: a
-    /// 450 sat sweep of 149 vB replaces a 300 sat refund of 141 vB at a
-    /// 1 sat/vB step, where the bid asks 470 sat.
+    /// 450 sat sweep of about 149 vB replaces a 300 sat refund of about
+    /// 141 vB at a 1 sat/vB step, where the bid asks about 470 sat.
     #[test]
     fn a_held_sweep_that_replaces_the_refund_is_kept() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
-        let (maker, swap, refund, sent) =
-            contested_sweep(dir.path(), Some(3.0), Some(Amount::from_sat(300)), true);
+        let (maker, swap, refund, sent) = contested_sweep(
+            dir.path(),
+            ScriptBuf::from_bytes([&[0x51, 0x20][..], &[0x07; 32]].concat()),
+            Some(3.0),
+            SPEND_FEE_RATE_FLOOR,
+            Some(Amount::from_sat(300)),
+            true,
+        );
         let (outpoint, value) = swap.funding.unwrap();
         let recorded = swap
             .htlc
@@ -4486,14 +4503,9 @@ mod tests {
                 3.0,
             )
             .unwrap();
-        assert_eq!(
-            (fee_paid(&refund, value).to_sat(), refund.vsize()),
-            (300, 141)
-        );
-        assert_eq!(
-            (fee_paid(&recorded, value).to_sat(), recorded.vsize()),
-            (450, 149)
-        );
+        assert_eq!(fee_paid(&refund, value), Amount::from_sat(300));
+        assert_eq!(fee_paid(&recorded, value), Amount::from_sat(450));
+        assert!(replaces(&recorded, &refund, value, Amount::from_sat(300)));
         let output = OutPoint::new(recorded.compute_txid(), 0);
         maker
             .wallet
@@ -4520,13 +4532,83 @@ mod tests {
         maker.watch_service.shutdown();
     }
 
+    /// The recorded sweep goes out when no new bid fits but it still
+    /// replaces the refund: a 37,500 sat sweep of about 137 vB replaces a
+    /// 34,200 sat refund of about 129 vB at a 1 sat/vB step, where the bid
+    /// asks about 39,918 sat of the 40,000 and would leave dust.
+    #[test]
+    fn a_recorded_sweep_that_replaces_the_refund_goes_out_when_no_bid_fits() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
+        let (maker, swap, refund, sent) = contested_sweep(
+            dir.path(),
+            p2wpkh.clone(),
+            Some(250.0),
+            228.0,
+            Some(Amount::from_sat(34_200)),
+            true,
+        );
+        let (outpoint, value) = swap.funding.unwrap();
+        let recorded = swap
+            .htlc
+            .create_hashlock_spend(
+                outpoint,
+                value,
+                &swap.privkey,
+                &swap.preimage.unwrap(),
+                p2wpkh,
+                250.0,
+            )
+            .unwrap();
+        let to_beat = Amount::from_sat(34_200);
+        assert_eq!(value, Amount::from_sat(40_000));
+        assert_eq!(fee_paid(&refund, value), to_beat);
+        assert_eq!(fee_paid(&recorded, value), Amount::from_sat(37_500));
+        assert!(replaces(&recorded, &refund, value, to_beat));
+        let build = |rate| {
+            swap.htlc.create_hashlock_spend(
+                outpoint,
+                value,
+                &swap.privkey,
+                &swap.preimage.unwrap(),
+                swap.payout_script.clone().unwrap(),
+                rate,
+            )
+        };
+        assert_eq!(
+            outbid_refund(build, value, 250.0, 1.0, &refund, to_beat, to_beat).unwrap(),
+            None
+        );
+        let ln = Arc::new(crate::lightning::MockLightningBackend::new());
+        let ctx = LnContext {
+            ln: ln.clone(),
+            router: LnEventRouter::new(ln),
+        };
+        let id = swap.payment_hash.to_string();
+
+        watchdog_finish_sweep(&maker, &ctx, &id, &swap).unwrap();
+        assert_eq!(*sent.lock().unwrap(), vec![recorded]);
+        assert_eq!(
+            maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+            Some(250.0)
+        );
+        maker.watch_service.shutdown();
+    }
+
     /// A bid on a family it could not read is recorded before it is sent: a
     /// send that errors can still be one the node took, and a rebuild after
     /// an eviction must give that bid.
     #[test]
     fn a_bid_on_an_unread_family_is_recorded_before_it_is_sent() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
-        let (maker, swap, _, sent) = contested_sweep(dir.path(), None, None, false);
+        let (maker, swap, _, sent) = contested_sweep(
+            dir.path(),
+            ScriptBuf::from_bytes([&[0x51, 0x20][..], &[0x07; 32]].concat()),
+            None,
+            SPEND_FEE_RATE_FLOOR,
+            None,
+            false,
+        );
         let ln = Arc::new(crate::lightning::MockLightningBackend::new());
         let ctx = LnContext {
             ln: ln.clone(),
