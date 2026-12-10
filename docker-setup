@@ -616,6 +616,8 @@ start_stack() {
 drain_makerd() {
     local name="openswap-makerd" limit=3900 timeout_cmd="" format='{{.State.Running}}|{{.State.StartedAt}}'
     local started rpc_port state containers attempt fails=0 start elapsed remaining inspect_wait next_report=60
+    local stop_output stop_status
+    local unknown_state="Cannot confirm makerd's state. Leaving the stack running. Retry the command or use --now to stop immediately."
     local -a docker_probe=(docker)
     if command -v timeout >/dev/null; then
         timeout_cmd=timeout
@@ -639,7 +641,7 @@ drain_makerd() {
             return 0
         fi
         if [ "$attempt" -eq 5 ]; then
-            print_error "Cannot confirm makerd's state. Leaving the stack running. Retry the command or use --now to stop immediately."
+            print_error "$unknown_state"
             return 1
         fi
         sleep 1
@@ -660,8 +662,19 @@ drain_makerd() {
         rpc_port=""
     fi
     # Allow the maker CLI's 20-second write and read budgets plus Docker startup.
-    if ! "$timeout_cmd" --foreground -s KILL 45 docker exec "$name" maker-cli \
-        -p "127.0.0.1:${rpc_port:-$DEFAULT_MAKERD_RPC_PORT}" stop; then
+    if stop_output=$("$timeout_cmd" --foreground -s KILL 45 docker exec "$name" maker-cli \
+        -p "127.0.0.1:${rpc_port:-$DEFAULT_MAKERD_RPC_PORT}" stop 2>&1); then
+        [ -z "$stop_output" ] || printf '%s\n' "$stop_output"
+    else
+        stop_status=$?
+        [ -z "$stop_output" ] || printf '%s\n' "$stop_output" >&2
+        # maker-cli ends a decoded RPC rejection with this exact error.
+        # A timeout or transport error leaves acceptance uncertain.
+        if [ "$stop_status" -eq 1 ] &&
+            [ "${stop_output##*$'\n'}" = 'Error: General("makerd rejected the request")' ]; then
+            print_warning "makerd rejected the drain request. Stopping it at once."
+            return 0
+        fi
         print_error "Could not confirm makerd accepted the drain. Leaving the stack running. Retry the command or use --now to stop immediately."
         return 1
     fi
@@ -680,8 +693,8 @@ drain_makerd() {
         else
             fails=$((fails + 1))
             if [ "$fails" -ge 5 ]; then
-                print_warning "Cannot read makerd's state from Docker. Stopping it at once."
-                return 0
+                print_error "$unknown_state"
+                return 1
             fi
         fi
         elapsed=$((SECONDS - start))
@@ -832,7 +845,7 @@ start_makerd() {
     else
         print_error "Failed to start makerd service"
         print_info "Closing all services..."
-        stop_stack
+        stop_stack --now
         exit 1
     fi
 }
@@ -958,6 +971,8 @@ show_help() {
     echo "                     -d, --default   Use default configuration without prompting"
     echo "  stop [--now]     Stop the OpenSwap stack. makerd first finishes the swaps"
     echo "                   in progress (up to 65 minutes including shutdown). --now stops it at once"
+    echo "                   A rejected drain stops immediately. If the drain reply or maker state"
+    echo "                   cannot be confirmed, the stack stays running."
     echo "  restart [--now]  Restart the OpenSwap stack, the same way"
     echo "  logs [service]   Show logs (optionally for specific service)"
     echo "                   Services: bitcoind, tor, makerd-internal (bundled Tor), makerd (your own Tor)"
