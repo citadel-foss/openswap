@@ -468,8 +468,6 @@ fn legacy_maker_refuses_unspent_funding_that_lost_depth(world: &mut World) {
     world.mine(1);
     let framework = world.framework().clone();
     framework.set_block_gen_paused(true);
-    // Let any in-flight miner tick finish before the taker funds.
-    thread::sleep(Duration::from_secs(4));
     let core = &framework.bitcoind.client;
     let before = core.get_raw_mempool().unwrap();
     let mining_address = core.get_new_address(None, None).unwrap().assume_checked();
