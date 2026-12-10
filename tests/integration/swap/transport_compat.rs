@@ -14,7 +14,7 @@ use openswap::{
 use crate::test_framework::*;
 
 fn lists_bip324(record: &MakerOfferCandidate) -> bool {
-    record.features.iter().any(|name| name == BIP324)
+    record.features().iter().any(|name| name == BIP324)
 }
 
 /// Old taker, new makers: a taker from before BIP324 runs a whole swap with

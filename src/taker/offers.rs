@@ -38,7 +38,8 @@ use crate::{
         features::BIP324,
     },
     wallet::{
-        verify_fidelity_checks, AnyBlockchain, Blockchain, FidelityBond, FidelityError, WalletError,
+        blockchain::network_for_chain_name, verify_fidelity_checks, AnyBlockchain, Blockchain,
+        FidelityBond, FidelityError, WalletError,
     },
     watch_tower::{registry_storage::FileRegistry, utils::is_valid_maker_address},
 };
@@ -122,7 +123,14 @@ pub struct OfferAndAddress {
     pub protocol: MakerProtocol,
     /// Feature names from the maker's Hello that this build recognizes.
     #[serde(default)]
-    pub features: Vec<String>,
+    pub(crate) features: Vec<String>,
+}
+
+impl OfferAndAddress {
+    /// Feature names from the maker's Hello that this build recognizes.
+    pub fn features(&self) -> &[String] {
+        &self.features
+    }
 }
 
 /// Rank eligible makers by their estimated fee at a common amount and locktime.
@@ -174,7 +182,7 @@ pub struct MakerOfferCandidate {
     /// Feature names from the maker's last Hello that this build recognizes,
     /// so the list stays bounded by the registry.
     #[serde(default)]
-    pub features: Vec<String>,
+    pub(crate) features: Vec<String>,
 
     /// Timestamp(secs) of last successful offer download, used to avoid re-downloading offers too frequently.
     pub last_offer_update_ts: Option<u64>,
@@ -193,6 +201,11 @@ pub struct MakerOfferCandidate {
 }
 
 impl MakerOfferCandidate {
+    /// Feature names from the maker's last Hello that this build recognizes.
+    pub fn features(&self) -> &[String] {
+        &self.features
+    }
+
     fn mark_success(
         &mut self,
         offer: Offer,
@@ -697,8 +710,6 @@ pub struct OfferSyncService {
     offerbook: OfferBookHandle,
     registry: FileRegistry,
     socks_port: u16,
-    /// Network, for the BIP324 magic.
-    network: Network,
     /// Shared so per-maker offer-fetch workers can each hold a handle.
     blockchain: Arc<AnyBlockchain>,
     /// Set to `true` by Nostr discovery after the first EOSE is received.
@@ -871,7 +882,6 @@ impl OfferSyncService {
         offerbook: OfferBookHandle,
         registry: FileRegistry,
         socks_port: u16,
-        network: Network,
         blockchain: Arc<AnyBlockchain>,
         initial_sync_complete: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
@@ -880,10 +890,27 @@ impl OfferSyncService {
             offerbook,
             registry,
             socks_port,
-            network,
             blockchain,
             initial_sync_complete,
             shutdown,
+        }
+    }
+
+    /// The network of the backend, for the BIP324 magic, or `None` (logged)
+    /// when the backend cannot say, which skips this cycle's offer fetches.
+    fn network(&self) -> Option<Network> {
+        match self.blockchain.chain_name() {
+            Ok(chain) => {
+                let network = network_for_chain_name(&chain);
+                if network.is_none() {
+                    log::warn!("unsupported chain {chain:?}; skipping offer fetches this cycle");
+                }
+                network
+            }
+            Err(e) => {
+                log::warn!("chain_name failed; skipping offer fetches this cycle: {e:?}");
+                None
+            }
         }
     }
 
@@ -892,6 +919,8 @@ impl OfferSyncService {
         let _guard = SyncGuard {
             flag: &self.offerbook.is_syncing,
         };
+
+        let network = self.network();
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -970,8 +999,8 @@ impl OfferSyncService {
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
             .makers_to_poll(now, &live_candidates);
 
-        if !to_poll.is_empty() {
-            let handles = self.spawn_offer_workers(to_poll)?;
+        if let (false, Some(network)) = (to_poll.is_empty(), network) {
+            let handles = self.spawn_offer_workers(to_poll, network)?;
             Self::join_offer_workers(handles);
         }
 
@@ -1076,8 +1105,9 @@ impl OfferSyncService {
 
     /// Performs a single offer fetch + fidelity verification cycle for one maker,
     /// updating the offerbook with the result. The maker is inserted if absent.
-    /// Returns the maker's final state after the poll, or `None` if a concurrent
-    /// `remove` evicted the entry before the recorded state could be captured.
+    /// Returns the maker's final state after the poll, or `None` if the backend
+    /// cannot name its network or a concurrent `remove` evicted the entry
+    /// before the recorded state could be captured.
     fn poll_one(&self, address: MakerAddress) -> Option<MakerOfferCandidate> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1107,10 +1137,11 @@ impl OfferSyncService {
             return Some(banned);
         }
 
+        let network = self.network()?;
         Self::fetch_and_record_one(
             address,
             self.socks_port,
-            self.network,
+            network,
             &self.blockchain,
             &self.offerbook,
             now,
@@ -1123,6 +1154,7 @@ impl OfferSyncService {
     fn spawn_offer_workers(
         &self,
         makers: Vec<MakerAddress>,
+        network: Network,
     ) -> Result<Vec<JoinHandle<()>>, TakerError> {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1132,7 +1164,6 @@ impl OfferSyncService {
         let queue = Arc::new(Mutex::new(makers.into_iter()));
         let offerbook = self.offerbook.clone();
         let socks_port = self.socks_port;
-        let network = self.network;
         let blockchain = self.blockchain.clone();
         let shutdown = self.shutdown.clone();
 
@@ -3071,7 +3102,6 @@ pub(crate) mod tests {
             handle.clone(),
             registry.clone(),
             0,
-            Network::Regtest,
             Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
             initial_sync_complete.clone(),
             Arc::new(AtomicBool::new(false)),
@@ -4204,7 +4234,6 @@ pub(crate) mod tests {
             offerbook.clone(),
             FileRegistry::new(),
             0,
-            Network::Regtest,
             Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
@@ -4258,7 +4287,6 @@ pub(crate) mod tests {
             offerbook,
             FileRegistry::new(),
             0,
-            Network::Regtest,
             Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
