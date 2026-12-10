@@ -14,7 +14,7 @@ use bitcoind::bitcoincore_rpc::{
 use log::info;
 use openswap::{
     utill::{MIN_RELAY_FEE_RATE, NO_SHUTDOWN},
-    wallet::{AddressType, AnyBlockchain, Blockchain, Electrum, Wallet},
+    wallet::{AddressType, AnyBlockchain, Blockchain, Destination, Electrum, Wallet},
 };
 use zeroize::Zeroizing;
 
@@ -167,55 +167,105 @@ fn lists_self_transfer_without_change(node: &mut Node) {
     node.mine(1);
     wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
 
-    let recipient = wallet.get_next_external_address(AddressType::P2TR).unwrap();
-    let txid = wallet
-        .send_to_address(
-            SEND_AMOUNT.to_sat(),
-            recipient.to_string(),
-            Some(MIN_RELAY_FEE_RATE),
-            None,
-        )
-        .unwrap();
-    let core = &node.bitcoind().client;
-    let fee = core.get_mempool_entry(&txid).unwrap().fees.base;
-    let tx = core.get_raw_transaction(&txid, None).unwrap();
-    assert_eq!(tx.output.len(), 2, "expected a payment and change");
-    let payment_script = recipient.script_pubkey();
-    let payment_vout = tx
-        .output
-        .iter()
-        .position(|output| output.script_pubkey == payment_script)
-        .unwrap() as u32;
-
     let electrum = Electrum::new(&config).unwrap();
-    wait_until!(Duration::from_secs(10), every Duration::from_millis(200), "electrs to index the self-transfer", {
-        let _ = node.electrsd().trigger();
-        matches!(electrum.get_tx_out(&txid, payment_vout, None), Ok(Some(_)))
-    });
-
-    let assert_history = |wallet: &Wallet, confirmations| {
-        let rows = wallet.get_transactions(Some(1), None).unwrap();
-        let [sent, received] = rows.as_slice() else {
-            panic!(
-                "expected send and receive rows for {}, got {:#?}",
-                txid, rows
-            );
-        };
-        for row in &rows {
-            assert_eq!(row.info.txid, txid);
-            assert_eq!(row.info.confirmations, confirmations);
-            assert_eq!(row.detail.address.as_ref(), Some(recipient.as_unchecked()));
-            assert_eq!(row.detail.vout, payment_vout);
+    for mixed in [false, true] {
+        let mut payments = [SEND_AMOUNT, SEND_AMOUNT / 2]
+            .iter()
+            .copied()
+            .map(|amount| {
+                (
+                    wallet.get_next_external_address(AddressType::P2TR).unwrap(),
+                    amount,
+                )
+            })
+            .collect::<Vec<_>>();
+        let self_recipients = payments.len();
+        if mixed {
+            let external = node
+                .bitcoind()
+                .client
+                .get_new_address(None, None)
+                .unwrap()
+                .assume_checked();
+            payments.push((external, SEND_AMOUNT / 4));
         }
-        assert_eq!(sent.detail.category, Category::Send);
-        assert_eq!(received.detail.category, Category::Receive);
-        assert_eq!(sent.detail.amount, -SEND_AMOUNT.to_signed().unwrap());
-        assert_eq!(received.detail.amount, SEND_AMOUNT.to_signed().unwrap());
-        assert_eq!(sent.detail.fee, Some(-fee.to_signed().unwrap()));
-        assert_eq!(received.detail.fee, None);
-    };
-    assert_history(&wallet, 0);
-    node.mine(1);
-    wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
-    assert_history(&wallet, 1);
+        let coins = wallet.list_descriptor_utxo_spend_info();
+        let tx = wallet
+            .spend_from_wallet(
+                MIN_RELAY_FEE_RATE,
+                Destination::Multi {
+                    outputs: payments.clone(),
+                    op_return_data: None,
+                    change_address_type: AddressType::P2TR,
+                },
+                &coins,
+            )
+            .unwrap();
+        let txid = wallet.send_tx(&tx).unwrap();
+        let fee = node
+            .bitcoind()
+            .client
+            .get_mempool_entry(&txid)
+            .unwrap()
+            .fees
+            .base;
+        assert_eq!(tx.output.len(), payments.len() + 1, "expected change");
+        let payment_vouts = payments
+            .iter()
+            .map(|(address, _)| {
+                tx.output
+                    .iter()
+                    .position(|output| output.script_pubkey == address.script_pubkey())
+                    .unwrap() as u32
+            })
+            .collect::<Vec<_>>();
+
+        wait_until!(Duration::from_secs(10), every Duration::from_millis(200), "electrs to index the self-transfer", {
+            let _ = node.electrsd().trigger();
+            matches!(electrum.get_tx_out(&txid, payment_vouts[0], None), Ok(Some(_)))
+        });
+
+        let assert_history = |wallet: &Wallet, confirmations| {
+            let rows = wallet.get_transactions(Some(1), None).unwrap();
+            assert_eq!(rows.len(), payments.len() + self_recipients, "{rows:#?}");
+            for row in &rows {
+                assert_eq!(row.info.txid, txid);
+                assert_eq!(row.info.confirmations, confirmations);
+            }
+            let fees = rows
+                .iter()
+                .filter_map(|row| {
+                    row.detail.fee.map(|fee| {
+                        assert_eq!(row.detail.category, Category::Send);
+                        fee
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(fees, vec![-fee.to_signed().unwrap()]);
+
+            for (index, ((address, amount), vout)) in
+                payments.iter().zip(&payment_vouts).enumerate()
+            {
+                let mut payment_rows = rows.iter().filter(|row| row.detail.vout == *vout);
+                let sent = payment_rows.next().expect("payment has a send row");
+                assert_eq!(sent.detail.address.as_ref(), Some(address.as_unchecked()));
+                assert_eq!(sent.detail.category, Category::Send);
+                assert_eq!(sent.detail.amount, -amount.to_signed().unwrap());
+                if index < self_recipients {
+                    let received = payment_rows.next().expect("self-payment has a receive row");
+                    assert_eq!(
+                        received.detail.address.as_ref(),
+                        Some(address.as_unchecked())
+                    );
+                    assert_eq!(received.detail.category, Category::Receive);
+                    assert_eq!(received.detail.amount, amount.to_signed().unwrap());
+                }
+                assert!(payment_rows.next().is_none());
+            }
+        };
+        assert_history(&wallet, 0);
+        node.mine(1);
+        wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+        assert_history(&wallet, 1);
+    }
 }

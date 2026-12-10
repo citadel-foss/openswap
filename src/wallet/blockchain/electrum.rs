@@ -1937,7 +1937,12 @@ impl Blockchain for Electrum {
                 }
             }
             let is_send = spent_by_us > bitcoin::Amount::ZERO;
-            let output_total: bitcoin::Amount = tx.output.iter().map(|o| o.value).sum();
+            let output_total = tx
+                .output
+                .iter()
+                .try_fold(bitcoin::Amount::ZERO, |total, output| {
+                    checked_add_amount(total, output.value, "output total")
+                })?;
             let mut fee = (is_send && !is_coinbase).then(|| {
                 SignedAmount::from_sat(output_total.to_sat() as i64 - input_total.to_sat() as i64)
             });
@@ -1973,18 +1978,13 @@ impl Blockchain for Electrum {
                 (None, None, None)
             };
 
-            // A self-transfer pays a receive address while any change goes to
-            // the internal keychain. Require known HD outputs to distinguish it
-            // from transactions that also pay scripts we merely watch.
-            let is_self_transfer = is_send
-                && spent_by_us == input_total
-                && tx.output.iter().all(|output| {
-                    watched_set.contains(&output.script_pubkey)
-                        && self.hd_origin_for_script(&output.script_pubkey).is_some()
-                });
+            // A wallet-funded payment to a local receive address is both a
+            // send and a receive. Internal change stays hidden.
+            let wallet_funded = is_send && spent_by_us == input_total;
             for (vout, txout) in tx.output.iter().enumerate() {
                 let ours = watched_set.contains(&txout.script_pubkey);
-                let self_recipient = is_self_transfer
+                let self_recipient = wallet_funded
+                    && ours
                     && self
                         .hd_origin_for_script(&txout.script_pubkey)
                         .is_some_and(|origin| origin.keychain_idx == 0);
@@ -2021,7 +2021,7 @@ impl Blockchain for Electrum {
                         amount,
                         label: None,
                         vout: vout as u32,
-                        fee: if ours { None } else { fee },
+                        fee: if ours { None } else { fee.take() },
                         abandoned: None,
                     },
                     trusted: None,
