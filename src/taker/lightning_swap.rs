@@ -375,6 +375,8 @@ fn fund_htlc(
         if Instant::now() >= fund_by {
             return Err(WalletError::CoreScanTimeout);
         }
+        // Before planning: the scan may hold the only eligible coin.
+        wallet.check_core_scan_before_allocation()?;
         // One split, one destination: an HTLC output is a single exact
         // payment, with no hop to reimburse and nothing to randomize.
         // A Lightning HTLC is a script-path P2WSH contract, priced like
@@ -1274,8 +1276,8 @@ impl Taker {
 mod tests {
     use super::*;
 
-    /// HTLC funding needs a change address. A pending Core scan must delay
-    /// the funding, and the funding is still broadcast exactly once.
+    /// No cached coin can fund the HTLC, so a pending Core scan must delay
+    /// coin selection too. The funding is still broadcast exactly once.
     #[test]
     fn htlc_funding_waits_out_a_pending_core_scan() {
         let (funded, sent, recorded) =
@@ -1333,16 +1335,21 @@ mod tests {
         window: Duration,
     ) -> (Funded, Vec<bitcoin::Transaction>, Option<OutPoint>) {
         use crate::wallet::{core_seed_utxo, pend_core_import_with_rpc, test_wallet};
-        use bitcoin::{consensus::encode::deserialize_hex, Network, Transaction};
+        use bitcoin::{
+            consensus::encode::{deserialize_hex, serialize_hex},
+            Network, Transaction,
+        };
         use serde_json::json;
         use std::sync::Mutex;
 
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let mut wallet = test_wallet(&dir.path().join("wallet"));
-        let (_, unspent) = core_seed_utxo(&wallet, 0);
-        let (other, _) = core_seed_utxo(&wallet, 1);
+        let (_, mut small) = core_seed_utxo(&wallet, 0);
+        small["amount"] = json!(0.0001);
+        let (found, unspent) = core_seed_utxo(&wallet, 1);
+        let (other, _) = core_seed_utxo(&wallet, 2);
         wallet
-            .update_utxo_cache(serde_json::from_value(json!([unspent.clone()])).unwrap())
+            .update_utxo_cache(serde_json::from_value(json!([small])).unwrap())
             .unwrap();
         let (_, privkey) = generate_keypair();
         wallet.store.ln_pending_swaps.insert(
@@ -1371,6 +1378,7 @@ mod tests {
                 None
             }
             "listunspent" => Some(json!([unspent])),
+            "getrawtransaction" => Some(json!(serialize_hex(&found))),
             "sendrawtransaction" => {
                 let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
                 let txid = tx.compute_txid();
