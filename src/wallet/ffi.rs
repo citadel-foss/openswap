@@ -4,7 +4,6 @@
 //! for exposing swap functionality and reporting to other languages.
 
 use crate::{
-    lock_debug,
     security::{is_encrypted_cbor, load_sensitive_struct, KeyMaterial, SerdeJson},
     utill::{
         get_taker_dir, is_unusable_fee_rate, parse_checked_address, MIN_RELAY_FEE_RATE, NO_SHUTDOWN,
@@ -281,18 +280,24 @@ impl Wallet {
         fee_rate: Option<f64>,
         manually_selected_outpoints: Option<Vec<OutPoint>>,
     ) -> Result<Txid, WalletError> {
-        let tx = Self::allocate_after_scan(wallet, &NO_SHUTDOWN, |wallet| {
-            wallet.build_payment(
+        let txid = Self::allocate_after_scan(wallet, &NO_SHUTDOWN, |wallet| {
+            let tx = wallet.build_payment(
                 amount,
                 &address,
                 fee_rate,
                 manually_selected_outpoints.clone(),
-            )
-        })?;
-        // Outside the retry, so a payment is never broadcast twice.
-        let txid = lock_debug!(wallet.read())
-            .map_err(|_| WalletError::SyncLockPoisoned)?
-            .send_tx(&tx)?;
+            )?;
+            // Under the guard that selected the coins, so nothing else spends
+            // them first. No broadcast result is retried: it runs once.
+            let sent = wallet.send_tx(&tx);
+            if sent.is_ok() {
+                // Spent, though the cache lists them until the next sync.
+                for input in &tx.input {
+                    wallet.store.utxo_cache.remove(&input.previous_output);
+                }
+            }
+            Ok(sent)
+        })??;
         Self::sync_and_save_shared(wallet, &NO_SHUTDOWN)?;
 
         Ok(txid)
@@ -469,6 +474,65 @@ mod tests {
             free.iter().all(|&is_free| is_free == shared),
             "wallet free while scanning: {:?}",
             free
+        );
+    }
+
+    /// Nothing else may select a shared payment's coins, neither before its
+    /// broadcast nor before the sync that follows it.
+    #[test]
+    fn shared_send_to_address_keeps_its_coins_from_other_payments() {
+        use crate::wallet::{core_seed_utxo, pend_core_import_with_rpc};
+        use bitcoin::consensus::encode::deserialize_hex;
+        use serde_json::json;
+        use std::{
+            sync::{mpsc, Arc, OnceLock},
+            thread,
+            time::Duration,
+        };
+
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        let (_, only_coin) = core_seed_utxo(&wallet, 0);
+        wallet
+            .update_utxo_cache(vec![serde_json::from_value(only_coin).unwrap()])
+            .unwrap();
+
+        let live = Arc::new(OnceLock::<Arc<RwLock<Wallet>>>::new());
+        let broadcasting = live.clone();
+        let (reached, broadcast) = mpsc::channel();
+        pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
+            "sendrawtransaction" => {
+                let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                let wallet_free = broadcasting.get().unwrap().try_read().is_ok();
+                reached.send(wallet_free).unwrap();
+                Some(json!(tx.compute_txid()))
+            }
+            _ => None,
+        });
+        wallet.store.pending_core_import = None;
+        let sync_lock = wallet.sync_lock.clone();
+        let wallet = Arc::new(RwLock::new(wallet));
+        live.set(wallet.clone()).unwrap();
+
+        // Keep the payment's own sync from dropping the spent coin.
+        let no_sync = sync_lock.lock().unwrap();
+        let payment = thread::spawn({
+            let wallet = wallet.clone();
+            move || Wallet::send_to_address_shared(&wallet, 50_000, destination(), None, None)
+        });
+        let wallet_free = broadcast.recv_timeout(Duration::from_secs(30)).unwrap();
+        let second = wallet
+            .write()
+            .unwrap()
+            .build_payment(50_000, &destination(), None, None);
+        drop(no_sync);
+        payment.join().unwrap().unwrap();
+
+        assert!(!wallet_free, "the wallet was free during the broadcast");
+        assert!(
+            matches!(second, Err(WalletError::InsufficientFund { .. })),
+            "{:?}",
+            second
         );
     }
 
