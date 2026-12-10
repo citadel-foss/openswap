@@ -275,15 +275,28 @@ fn handle_request<M: MakerRpc>(
                     change_address_type: AddressType::P2TR,
                 };
 
-                let tx = Wallet::allocate_after_scan(maker.wallet(), maker.shutdown(), |wallet| {
-                    // Before selecting: the scan may hold the only eligible coin.
-                    wallet.check_core_scan_before_allocation()?;
-                    let coins_to_send =
-                        wallet.coin_select(amount, feerate, address_type, None, None)?;
-                    wallet.spend_from_wallet(feerate, destination.clone(), &coins_to_send)
-                })?;
-
-                let txid = lock_debug!(maker.wallet().read())?.send_tx(&tx)?;
+                let txid =
+                    Wallet::allocate_after_scan(maker.wallet(), maker.shutdown(), |wallet| {
+                        // Before selecting: the scan may hold the only eligible coin.
+                        wallet.check_core_scan_before_allocation()?;
+                        let coins_to_send =
+                            wallet.coin_select(amount, feerate, address_type, None, None)?;
+                        let tx = wallet.spend_from_wallet(
+                            feerate,
+                            destination.clone(),
+                            &coins_to_send,
+                        )?;
+                        // Under the guard that selected the coins, so no swap claims
+                        // them first. No broadcast result is retried: it runs once.
+                        let sent = wallet.send_tx(&tx);
+                        if sent.is_ok() {
+                            // Spent, though the cache lists them until the next sync.
+                            for input in &tx.input {
+                                wallet.store.utxo_cache.remove(&input.previous_output);
+                            }
+                        }
+                        Ok(sent)
+                    })??;
 
                 log::info!("Sync at:----handle_request----");
                 Wallet::sync_and_save_shared(maker.wallet(), maker.shutdown())?;
@@ -646,6 +659,167 @@ mod tests {
             );
             assert!(broadcasts.is_empty());
         }
+    }
+
+    /// A coin that a payment spends must not fund a swap, neither before the
+    /// broadcast nor while Core scans in the sync that follows it.
+    #[test]
+    fn send_to_address_keeps_its_coins_from_swaps() {
+        use bitcoin::{consensus::encode::deserialize_hex, Transaction};
+        use serde_json::json;
+        use std::sync::mpsc;
+
+        let (reached, broadcast) = mpsc::channel();
+        let (entered, scanning) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let sent = AtomicBool::new(false);
+        let paused = Mutex::new(Some(paused));
+        let (maker, coin, payment) = pay_from_only_coin(move |wallet, method, params| {
+            if method == "sendrawtransaction" {
+                let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                let txid = tx.compute_txid();
+                reached.send((tx, wallet.try_read().is_ok())).unwrap();
+                sent.store(true, Relaxed);
+                return Some(json!(txid));
+            }
+            if !sent.load(Relaxed) {
+                return None;
+            }
+            match method {
+                // Core holds no descriptor, so the payment's sync must scan.
+                "listdescriptors" if paused.lock().unwrap().is_some() => {
+                    Some(json!({ "descriptors": [] }))
+                }
+                "importdescriptors" => {
+                    if let Some(paused) = paused.lock().unwrap().take() {
+                        entered.send(()).unwrap();
+                        paused.recv_timeout(Duration::from_secs(15)).unwrap();
+                    }
+                    None
+                }
+                "listunspent" => Some(json!([])),
+                _ => None,
+            }
+        });
+
+        let timeout = Duration::from_secs(10);
+        let (tx, wallet_free) = broadcast.recv_timeout(timeout).unwrap();
+        scanning
+            .recv_timeout(timeout)
+            .expect("the payment's sync must scan");
+        let claimed = {
+            let mut wallet = maker
+                .wallet
+                .try_write()
+                .expect("wallet must be available during the scan");
+            assert!(wallet.core_scan_active);
+            wallet.claim_swap_inputs("swap", &[coin])
+        };
+        resume.send(()).unwrap();
+        let reply = payment.join().unwrap().unwrap();
+
+        assert_eq!(tx.input.len(), 1);
+        assert_eq!(tx.input[0].previous_output, coin);
+        assert!(
+            matches!(reply, RpcMsgResp::SendToAddressResp(txid) if txid == tx.compute_txid().to_string())
+        );
+        let wallet = maker.wallet.read().unwrap();
+        assert!(!wallet.core_scan_active);
+        assert!(wallet.list_all_utxo().is_empty());
+        assert!(
+            !wallet_free && !claimed,
+            "wallet free during the broadcast: {}, spent coin claimed by a swap: {}",
+            wallet_free,
+            claimed
+        );
+    }
+
+    /// An unreadable reply stands for any failed broadcast: the transaction
+    /// may still land, so nothing may pay again or write the coin off.
+    #[test]
+    fn send_to_address_reports_a_failed_broadcast_without_retrying() {
+        use serde_json::json;
+        use std::sync::atomic::AtomicUsize;
+
+        let broadcasts = Arc::new(AtomicUsize::new(0));
+        let count = broadcasts.clone();
+        let (maker, coin, payment) = pay_from_only_coin(move |_, method, _| {
+            (method == "sendrawtransaction").then(|| {
+                count.fetch_add(1, Relaxed);
+                json!("not a txid")
+            })
+        });
+
+        let reply = payment.join().unwrap();
+        assert!(matches!(reply, Err(MakerError::Wallet(_))), "{:?}", reply);
+        assert_eq!(broadcasts.load(Relaxed), 1);
+        let mut wallet = maker.wallet.write().unwrap();
+        assert!(wallet.claim_swap_inputs("swap", &[coin]));
+    }
+
+    /// Starts an RPC payment from a maker that owns one coin. `rpc` answers
+    /// for Core first, and may look at the wallet's lock.
+    fn pay_from_only_coin(
+        rpc: impl Fn(&RwLock<Wallet>, &str, &serde_json::Value) -> Option<serde_json::Value>
+            + Send
+            + Sync
+            + 'static,
+    ) -> (
+        Arc<crate::maker::api::MakerServer>,
+        bitcoin::OutPoint,
+        std::thread::JoinHandle<Result<RpcMsgResp, MakerError>>,
+    ) {
+        use crate::{
+            maker::api::tests::compat_test_maker,
+            wallet::{core_seed_utxo, pend_core_import_with_rpc},
+        };
+        use bitcoin::{Address, Network, OutPoint};
+        use serde_json::json;
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut maker = compat_test_maker(dir.path(), Vec::new());
+        Arc::get_mut(&mut maker).unwrap().config.network = Network::Regtest;
+        let funding = {
+            let mut wallet = maker.wallet.write().unwrap();
+            let (funding, unspent) = core_seed_utxo(&wallet, 0);
+            wallet
+                .update_utxo_cache(vec![serde_json::from_value(unspent.clone()).unwrap()])
+                .unwrap();
+            let live = maker.wallet.clone();
+            pend_core_import_with_rpc(&mut wallet, move |method, params| {
+                rpc(&live, method, params)
+                    .or_else(|| (method == "listunspent").then(|| json!([unspent])))
+            });
+            funding
+        };
+        let address =
+            Address::from_script(&funding.output[0].script_pubkey, Network::Regtest).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let cookie = write_rpc_cookie(dir.path()).unwrap();
+        send_message(
+            &mut client,
+            &AuthenticatedRpcRequest {
+                token: cookie.clone(),
+                request: RpcMsgReq::SendToAddress {
+                    address: address.to_string(),
+                    amount: 50_000,
+                    feerate: 1.0,
+                },
+            },
+        )
+        .unwrap();
+        let payment = std::thread::spawn({
+            let maker = maker.clone();
+            move || {
+                let _dir = dir;
+                handle_request(&maker, &mut server, &cookie)?;
+                Ok(serde_cbor::from_slice(&read_message(&mut client).unwrap()).unwrap())
+            }
+        });
+        (maker, OutPoint::new(funding.compute_txid(), 0), payment)
     }
 
     #[test]

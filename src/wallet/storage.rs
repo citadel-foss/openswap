@@ -320,7 +320,7 @@ pub(crate) struct WalletStore {
 
     /// Maps transaction outpoints to their associated UTXO and spend information.
     #[serde(default, deserialize_with = "decodable_cache_entries")]
-    pub(super) utxo_cache: HashMap<OutPoint, (ListUnspentResultEntry, UTXOSpendInfo)>,
+    pub(crate) utxo_cache: HashMap<OutPoint, (ListUnspentResultEntry, UTXOSpendInfo)>,
     /// Outpoints promised to one in-flight swap, keyed by swap id. Unlike
     /// `locked_utxos` (a property of the coin), these live and die with the
     /// swap, so one swap's release must never free another's inputs.
