@@ -5,12 +5,18 @@
 //! backend rebuilds the same view from the history of the scripts it watches —
 //! these are the invariants the GUI history view relies on.
 
+use std::time::Duration;
+
 use bitcoin::Amount;
 use bitcoind::bitcoincore_rpc::{
     json::GetTransactionResultDetailCategory as Category, RpcApi as _,
 };
 use log::info;
-use openswap::{utill::MIN_RELAY_FEE_RATE, wallet::AddressType};
+use openswap::{
+    utill::{MIN_RELAY_FEE_RATE, NO_SHUTDOWN},
+    wallet::{AddressType, AnyBlockchain, Blockchain, Electrum, Wallet},
+};
+use zeroize::Zeroizing;
 
 use crate::test_framework::*;
 
@@ -143,4 +149,73 @@ fn lists_funding_transactions(world: &mut World) {
     assert_ne!(skipped[0].info.txid, spend_txid, "{skipped:#?}");
 
     info!("Electrum transaction history test completed successfully!");
+}
+
+#[world_test(backend = ElectrumBackend)]
+fn lists_self_transfer_without_change(node: &mut Node) {
+    let config = node.electrum_config();
+    let mut wallet = Wallet::init(
+        &node.temp_dir().join("wallet"),
+        AnyBlockchain::Electrum(Electrum::new(&config).unwrap()),
+        Zeroizing::new("integration-test".to_string()),
+    )
+    .unwrap();
+    let funding_address = wallet
+        .get_next_external_address(AddressType::P2WPKH)
+        .unwrap();
+    send_to_address(node.bitcoind(), &funding_address, UTXO_VALUE);
+    node.mine(1);
+    wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+
+    let recipient = wallet.get_next_external_address(AddressType::P2TR).unwrap();
+    let txid = wallet
+        .send_to_address(
+            SEND_AMOUNT.to_sat(),
+            recipient.to_string(),
+            Some(MIN_RELAY_FEE_RATE),
+            None,
+        )
+        .unwrap();
+    let core = &node.bitcoind().client;
+    let fee = core.get_mempool_entry(&txid).unwrap().fees.base;
+    let tx = core.get_raw_transaction(&txid, None).unwrap();
+    assert_eq!(tx.output.len(), 2, "expected a payment and change");
+    let payment_script = recipient.script_pubkey();
+    let payment_vout = tx
+        .output
+        .iter()
+        .position(|output| output.script_pubkey == payment_script)
+        .unwrap() as u32;
+
+    let electrum = Electrum::new(&config).unwrap();
+    wait_until!(Duration::from_secs(10), every Duration::from_millis(200), "electrs to index the self-transfer", {
+        let _ = node.electrsd().trigger();
+        matches!(electrum.get_tx_out(&txid, payment_vout, None), Ok(Some(_)))
+    });
+
+    let assert_history = |wallet: &Wallet, confirmations| {
+        let rows = wallet.get_transactions(Some(1), None).unwrap();
+        let [sent, received] = rows.as_slice() else {
+            panic!(
+                "expected send and receive rows for {}, got {:#?}",
+                txid, rows
+            );
+        };
+        for row in &rows {
+            assert_eq!(row.info.txid, txid);
+            assert_eq!(row.info.confirmations, confirmations);
+            assert_eq!(row.detail.address.as_ref(), Some(recipient.as_unchecked()));
+            assert_eq!(row.detail.vout, payment_vout);
+        }
+        assert_eq!(sent.detail.category, Category::Send);
+        assert_eq!(received.detail.category, Category::Receive);
+        assert_eq!(sent.detail.amount, -SEND_AMOUNT.to_signed().unwrap());
+        assert_eq!(received.detail.amount, SEND_AMOUNT.to_signed().unwrap());
+        assert_eq!(sent.detail.fee, Some(-fee.to_signed().unwrap()));
+        assert_eq!(received.detail.fee, None);
+    };
+    assert_history(&wallet, 0);
+    node.mine(1);
+    wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+    assert_history(&wallet, 1);
 }
