@@ -4884,8 +4884,9 @@ pub(crate) mod tests {
     #[test]
     fn funding_replan_waits_for_a_core_scan() {
         use crate::wallet::{core_seed_utxo, pend_core_import_with_rpc};
-        use bitcoin::{consensus::encode::serialize_hex, constants::genesis_block};
-        use bitcoin::{Address, Network};
+        use bitcoin::{
+            consensus::encode::serialize_hex, constants::genesis_block, Address, Network,
+        };
         use serde_json::json;
 
         for (protocol, deadline_passes) in [
