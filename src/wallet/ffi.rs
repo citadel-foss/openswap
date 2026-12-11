@@ -14,7 +14,10 @@ use crate::{
 use bitcoin::{Amount, OutPoint, Txid};
 use bitcoind::bitcoincore_rpc::json::ListTransactionResult;
 
-use super::blockchain::{AnyBlockchain, BackendConfig, Blockchain};
+use super::{
+    blockchain::{AnyBlockchain, BackendConfig, Blockchain},
+    fidelity::is_nonduplicate_broadcast_refusal,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -328,16 +331,43 @@ impl Wallet {
         let amount = tx.output[0].value;
         let inputs = tx.input.len();
 
-        self.send_tx(&tx)?;
+        // Persist provenance before the transaction can land. A lost reply or
+        // a crash after broadcast must not turn this output into a seed coin.
+        let new_swap_tag = own_output.is_some()
+            && pick.from_swap_pool
+            && self.store.swept_incoming_swapcoins.insert(script.clone());
+        if new_swap_tag {
+            if let Err(error) = self.save_to_disk() {
+                self.store.swept_incoming_swapcoins.remove(&script);
+                return Err(error);
+            }
+        }
+
         // Named by the transaction we built: the backend's reply is not used.
         let txid = tx.compute_txid();
+        if let Err(error) = self.send_tx(&tx) {
+            if new_swap_tag
+                && is_nonduplicate_broadcast_refusal(&error)
+                && matches!(self.blockchain.is_tx_unknown(&txid), Ok(true))
+            {
+                self.store.swept_incoming_swapcoins.remove(&script);
+                if let Err(save_error) = self.save_to_disk() {
+                    self.store.swept_incoming_swapcoins.insert(script);
+                    log::error!(
+                        "Could not save removal of the refused sweep {txid} tag: {save_error:?}"
+                    );
+                }
+            }
+            return Err(error);
+        }
+
         // Update the cache locally so backend calls cannot delay reporting an
         // accepted broadcast. The next sync refreshes confirmation metadata.
         for input in &tx.input {
             self.store.utxo_cache.remove(&input.previous_output);
         }
         if let Some(path) = own_output {
-            self.cache_sweep_output(txid, addr, amount, path, pick.from_swap_pool);
+            self.cache_sweep_output(txid, addr, amount, path);
         }
         if let Err(e) = self.save_to_disk() {
             log::error!("Wallet save failed after broadcasting {txid}: {e:?}");

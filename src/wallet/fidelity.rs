@@ -596,6 +596,11 @@ pub(crate) fn is_broadcast_refusal(error: &WalletError) -> bool {
     broadcast_refusal(error).is_some()
 }
 
+/// Whether the backend refused the transaction without reporting it already known.
+pub(super) fn is_nonduplicate_broadcast_refusal(error: &WalletError) -> bool {
+    broadcast_refusal(error).is_some_and(|refusal| !refusal.is_already_known())
+}
+
 fn broadcast_refusal(error: &WalletError) -> Option<BroadcastRefusal> {
     let refusal = match error {
         WalletError::Rpc(BitcoinRpcError::JsonRpc(JsonRpcError::Rpc(e))) => {
