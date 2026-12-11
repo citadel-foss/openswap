@@ -75,6 +75,7 @@ openswap maker::api::tests::electrum_funding_depth_ignores_a_height_from_before_
 openswap maker::api::tests::electrum_refund_depth_ignores_a_height_from_before_a_reorg
 openswap maker::api::tests::funding_change_waits_for_a_core_scan_and_rechecks_the_swap
 openswap maker::api::tests::funding_handlers_share_the_same_pending_scan_worker
+openswap maker::api::tests::funding_replan_waits_for_a_core_scan
 openswap maker::api::tests::funding_scan_wait_caps_a_live_swap
 openswap maker::api::tests::funding_scan_wait_keeps_its_budget_across_retries
 openswap maker::api::tests::funding_scan_wait_uses_accepted_heartbeat
