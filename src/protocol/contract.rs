@@ -280,6 +280,126 @@ pub(crate) fn create_contract_redeemscript(
         .into_script()
 }
 
+/// Create the on-chain HTLC redeem script for a Lightning **swap-out**.
+///
+/// Unlike [`create_contract_redeemscript`], the claim branch needs two
+/// secrets: the swap preimage `P` *and* a maker authorization secret `S`.
+///
+/// # Why the second secret exists
+///
+/// In a swap-out the maker's only compensation is the held Lightning payment,
+/// which it can settle solely by reading `P` off the taker's on-chain claim.
+/// A Lightning hold expires; a script branch cannot. Bitcoin script can delay
+/// a branch (`OP_CHECKSEQUENCEVERIFY`) but has no way to *expire* one, so a
+/// claim branch gated on `P` alone stays spendable forever. If the maker's
+/// funding confirms after the hold has failed back, the taker keeps the
+/// Lightning refund and can still take the on-chain output: the maker loses
+/// the swap amount.
+///
+/// Requiring `S` moves that decision to the maker. It publishes `S` only once
+/// funding has confirmed and the hold outlasts the refund window, so late
+/// funding can no longer produce a claimable output. `S` does not bound the
+/// claim in time either: once published, the claim stays open until the
+/// maker's refund is final, which is why the hold is sized past that point
+/// (see `crate::lightning::swap_out::hold_cltv_delta`). A maker that
+/// never publishes `S` costs itself the funding fees and nothing else: the
+/// taker's Lightning payment simply fails back, and the maker refunds through
+/// the timelock branch.
+///
+/// # Script
+///
+/// ```text
+/// opcodes                  | stack after execution
+///                          |
+///                          | <sig> <preimage> <auth>
+/// OP_HASH160               | <sig> <preimage> <hash>
+/// H(S)                     | <sig> <preimage> <hash> H(S)
+/// OP_EQUAL                 | <sig> <preimage> 1|0
+/// OP_IF                    |
+///     OP_SIZE              | <sig> <preimage> <size>
+///     32                   | <sig> <preimage> <size> 32
+///     OP_EQUALVERIFY       | <sig> <preimage>
+///     OP_HASH160           | <sig> <hash>
+///     H(P)                 | <sig> <hash> H(P)
+///     OP_EQUALVERIFY       | <sig>
+///     pub_hashlock         | <sig> <pub>
+/// OP_ELSE                  |
+///     locktime             | <sig> <locktime>
+///     OP_CSV               | <sig> <locktime>
+///     OP_DROP              | <sig>
+///     pub_timelock         | <sig> <pub>
+/// OP_ENDIF                 |
+/// OP_CHECKSIG              | true|false
+/// ```
+///
+/// Spent with witnesses:
+/// - claim:  `<hashlock_sig> <preimage (32)> <auth secret>`
+/// - refund: `<timelock_sig> <empty vector>`
+///
+/// The refund witness is unchanged from [`create_contract_redeemscript`]: an
+/// empty vector hashes to something other than `H(S)`, so it selects the
+/// timelock branch without needing a separate selector item.
+///
+/// `OP_SIZE 32 OP_EQUALVERIFY` guards the oversize-preimage attack on the
+/// claim branch only, so the refund branch still wastes no witness bytes. The
+/// branch is chosen by hashing, never by `OP_IF` on caller-supplied data, so
+/// the malleability-from-`OP_IF` attack does not apply.
+#[cfg(feature = "lightning-core")]
+#[rustfmt::skip]
+pub(crate) fn create_ln_swapout_redeemscript(
+    pub_hashlock: &PublicKey,
+    pub_timelock: &PublicKey,
+    hashvalue: &Hash160,
+    auth_hashvalue: &Hash160,
+    locktime: &u16,
+) -> ScriptBuf {
+    Builder::new()
+        .push_opcode(opcodes::all::OP_HASH160)
+        .push_slice(auth_hashvalue.to_byte_array())
+        .push_opcode(opcodes::all::OP_EQUAL)
+        .push_opcode(opcodes::all::OP_IF)
+            .push_opcode(opcodes::all::OP_SIZE)
+            .push_int(32)
+            .push_opcode(opcodes::all::OP_EQUALVERIFY)
+            .push_opcode(opcodes::all::OP_HASH160)
+            .push_slice(hashvalue.to_byte_array())
+            .push_opcode(opcodes::all::OP_EQUALVERIFY)
+            .push_key(pub_hashlock)
+        .push_opcode(opcodes::all::OP_ELSE)
+            .push_int(*locktime as i64)
+            .push_opcode(opcodes::all::OP_CSV)
+            .push_opcode(opcodes::all::OP_DROP)
+            .push_key(pub_timelock)
+        .push_opcode(opcodes::all::OP_ENDIF)
+        .push_opcode(opcodes::all::OP_CHECKSIG)
+        .into_script()
+}
+
+/// Whether `redeemscript` has the shape `create_ln_swapout_redeemscript`
+/// builds: a claim branch that needs the maker's authorization secret as
+/// well as the preimage. It opens `OP_HASH160 <20 bytes> OP_EQUAL`; the
+/// older preimage-only contract opens `OP_SIZE OP_SWAP`.
+///
+/// Records do not say which construction their swap used, and a claim
+/// built for the wrong one is rejected by consensus after the preimage has
+/// already been handed to the backend, so callers check the script itself.
+///
+/// Not gated on `lightning`: the wallet store derives its requirements from
+/// it in every build.
+pub(crate) fn ln_swapout_claim_needs_auth(redeemscript: &Script) -> bool {
+    let mut instructions = redeemscript.instructions();
+    matches!(
+        (instructions.next(), instructions.next(), instructions.next()),
+        (
+            Some(Ok(Instruction::Op(first))),
+            Some(Ok(Instruction::PushBytes(hash))),
+            Some(Ok(Instruction::Op(third))),
+        ) if first == opcodes::all::OP_HASH160
+            && hash.len() == 20
+            && third == opcodes::all::OP_EQUAL
+    )
+}
+
 /// Read the hash value from a contract redeem script.
 pub(crate) fn read_hashvalue_from_contract(
     redeemscript: &Script,
@@ -1582,5 +1702,134 @@ mod test {
             read_pubkeys_from_multisig_redeemscript(&multisig).unwrap(),
             (pub1, pub2)
         );
+    }
+
+    /// One step of a parsed script, so a whole opcode sequence can be
+    /// compared in one assertion.
+    #[cfg(feature = "lightning-core")]
+    #[derive(Debug, PartialEq, Eq)]
+    enum Step {
+        Op(bitcoin::opcodes::Opcode),
+        Push(Vec<u8>),
+    }
+
+    #[cfg(feature = "lightning-core")]
+    fn steps_of(script: &Script) -> Vec<Step> {
+        script
+            .instructions()
+            .map(|instruction| match instruction.unwrap() {
+                bitcoin::script::Instruction::Op(op) => Step::Op(op),
+                bitcoin::script::Instruction::PushBytes(bytes) => {
+                    Step::Push(bytes.as_bytes().to_vec())
+                }
+            })
+            .collect()
+    }
+
+    /// Recovery picks the claim witness from the script itself, so the two
+    /// constructions must never be confused: a preimage-only claim on an
+    /// authorized script would hand `P` to the backend for nothing.
+    #[cfg(feature = "lightning-core")]
+    #[test]
+    fn ln_swapout_auth_scripts_are_told_apart_from_preimage_only_ones() {
+        let secp = Secp256k1::new();
+        let pubkey = |byte: u8| {
+            PrivateKey::from_slice(&[byte; 32], bitcoin::NetworkKind::Test)
+                .unwrap()
+                .public_key(&secp)
+        };
+        let hash_p = Hash160::hash(&[7u8; 32]);
+        let hash_s = Hash160::hash(&[9u8; 32]);
+        let authorized =
+            create_ln_swapout_redeemscript(&pubkey(1), &pubkey(2), &hash_p, &hash_s, &50);
+        let preimage_only = create_contract_redeemscript(&pubkey(1), &pubkey(2), &hash_p, &50);
+        assert!(ln_swapout_claim_needs_auth(&authorized));
+        assert!(!ln_swapout_claim_needs_auth(&preimage_only));
+        assert!(!ln_swapout_claim_needs_auth(&ScriptBuf::new()));
+        assert!(!ln_swapout_claim_needs_auth(&ScriptBuf::from_bytes(vec![
+            0xa9
+        ])));
+    }
+
+    /// The claim branch must demand both secrets and the refund branch must
+    /// still be selected by an empty witness item. A script change here is a
+    /// fund-safety change, and with no script interpreter in unit tests the
+    /// opcode sequence is what can be checked: a transposed or missing opcode
+    /// is the realistic failure, and it would either lock the funds or let
+    /// them go with only one secret.
+    #[cfg(feature = "lightning-core")]
+    #[test]
+    fn ln_swapout_redeemscript_requires_preimage_and_maker_auth() {
+        let secp = Secp256k1::new();
+        let pubkey = |byte: u8| {
+            PrivateKey::from_slice(&[byte; 32], bitcoin::NetworkKind::Test)
+                .unwrap()
+                .public_key(&secp)
+        };
+        let hash_p = Hash160::hash(&[7u8; 32]);
+        let hash_s = Hash160::hash(&[9u8; 32]);
+        let locktime = 50u16;
+        let script =
+            create_ln_swapout_redeemscript(&pubkey(1), &pubkey(2), &hash_p, &hash_s, &locktime);
+
+        use opcodes::all::*;
+        assert_eq!(
+            steps_of(&script),
+            vec![
+                // The auth secret is hashed first and selects the branch.
+                // Hashing before OP_IF keeps the branch off caller-supplied
+                // data, so malleability-from-OP_IF cannot apply.
+                Step::Op(OP_HASH160),
+                Step::Push(hash_s.as_byte_array().to_vec()),
+                Step::Op(OP_EQUAL),
+                Step::Op(OP_IF),
+                // Claim: exactly 32 bytes matching H(P), then the taker key.
+                // Without the size check the oversize-preimage attack
+                // reopens.
+                Step::Op(OP_SIZE),
+                Step::Push(vec![32]),
+                Step::Op(OP_EQUALVERIFY),
+                Step::Op(OP_HASH160),
+                Step::Push(hash_p.as_byte_array().to_vec()),
+                Step::Op(OP_EQUALVERIFY),
+                Step::Push(pubkey(1).to_bytes()),
+                // Refund: CSV-gated, and it mentions neither secret.
+                Step::Op(OP_ELSE),
+                Step::Push(vec![locktime as u8]),
+                Step::Op(OP_CSV),
+                Step::Op(OP_DROP),
+                Step::Push(pubkey(2).to_bytes()),
+                Step::Op(OP_ENDIF),
+                Step::Op(OP_CHECKSIG),
+            ]
+        );
+
+        // A refund witness carries an empty vector where a claim carries the
+        // auth secret. That selects the timelock branch only because an empty
+        // item cannot hash to H(S): the design has no separate branch
+        // selector, so this is the property holding it up.
+        assert_ne!(Hash160::hash(&[]), hash_s);
+    }
+
+    /// The old reader must not silently accept the new layout: the scripts
+    /// put their hash in different places, so a mixed-up script would
+    /// otherwise yield a plausible-looking wrong hash.
+    #[cfg(feature = "lightning-core")]
+    #[test]
+    fn hashvalue_reader_rejects_the_swapout_script() {
+        let secp = Secp256k1::new();
+        let pubkey = |byte: u8| {
+            PrivateKey::from_slice(&[byte; 32], bitcoin::NetworkKind::Test)
+                .unwrap()
+                .public_key(&secp)
+        };
+        let script = create_ln_swapout_redeemscript(
+            &pubkey(1),
+            &pubkey(2),
+            &Hash160::hash(&[7u8; 32]),
+            &Hash160::hash(&[9u8; 32]),
+            &50,
+        );
+        assert!(read_hashvalue_from_contract(&script).is_err());
     }
 }
