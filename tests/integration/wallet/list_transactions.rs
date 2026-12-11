@@ -169,7 +169,7 @@ fn lists_self_transfer_without_change(node: &mut Node) {
 
     let electrum = Electrum::new(&config).unwrap();
     for mixed in [false, true] {
-        let mut payments = [SEND_AMOUNT, SEND_AMOUNT / 2]
+        let self_payments = [SEND_AMOUNT, SEND_AMOUNT / 2]
             .iter()
             .copied()
             .map(|amount| {
@@ -179,7 +179,7 @@ fn lists_self_transfer_without_change(node: &mut Node) {
                 )
             })
             .collect::<Vec<_>>();
-        let self_recipients = payments.len();
+        let mut payments = Vec::new();
         if mixed {
             let external = node
                 .bitcoind()
@@ -189,6 +189,7 @@ fn lists_self_transfer_without_change(node: &mut Node) {
                 .assume_checked();
             payments.push((external, SEND_AMOUNT / 4));
         }
+        payments.extend(self_payments.iter().cloned());
         let coins = wallet.list_descriptor_utxo_spend_info();
         let tx = wallet
             .spend_from_wallet(
@@ -210,6 +211,9 @@ fn lists_self_transfer_without_change(node: &mut Node) {
             .fees
             .base;
         assert_eq!(tx.output.len(), payments.len() + 1, "expected change");
+        if mixed {
+            assert_eq!(tx.output[0].script_pubkey, payments[0].0.script_pubkey());
+        }
         let payment_vouts = payments
             .iter()
             .map(|(address, _)| {
@@ -222,12 +226,16 @@ fn lists_self_transfer_without_change(node: &mut Node) {
 
         wait_until!(Duration::from_secs(10), every Duration::from_millis(200), "electrs to index the self-transfer", {
             let _ = node.electrsd().trigger();
-            matches!(electrum.get_tx_out(&txid, payment_vouts[0], None), Ok(Some(_)))
+            matches!(electrum.get_tx_out(&txid, *payment_vouts.last().unwrap(), None), Ok(Some(_)))
         });
 
         let assert_history = |wallet: &Wallet, confirmations| {
             let rows = wallet.get_transactions(Some(1), None).unwrap();
-            assert_eq!(rows.len(), payments.len() + self_recipients, "{rows:#?}");
+            assert_eq!(
+                rows.len(),
+                payments.len() + self_payments.len(),
+                "{rows:#?}"
+            );
             for row in &rows {
                 assert_eq!(row.info.txid, txid);
                 assert_eq!(row.info.confirmations, confirmations);
@@ -243,15 +251,16 @@ fn lists_self_transfer_without_change(node: &mut Node) {
                 .collect::<Vec<_>>();
             assert_eq!(fees, vec![-fee.to_signed().unwrap()]);
 
-            for (index, ((address, amount), vout)) in
-                payments.iter().zip(&payment_vouts).enumerate()
-            {
+            for ((address, amount), vout) in payments.iter().zip(&payment_vouts) {
                 let mut payment_rows = rows.iter().filter(|row| row.detail.vout == *vout);
                 let sent = payment_rows.next().expect("payment has a send row");
                 assert_eq!(sent.detail.address.as_ref(), Some(address.as_unchecked()));
                 assert_eq!(sent.detail.category, Category::Send);
                 assert_eq!(sent.detail.amount, -amount.to_signed().unwrap());
-                if index < self_recipients {
+                if self_payments
+                    .iter()
+                    .any(|(recipient, _)| recipient == address)
+                {
                     let received = payment_rows.next().expect("self-payment has a receive row");
                     assert_eq!(
                         received.detail.address.as_ref(),

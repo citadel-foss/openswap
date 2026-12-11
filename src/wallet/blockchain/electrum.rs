@@ -1386,6 +1386,18 @@ fn checked_add_amount(
         .ok_or_else(|| electrum_err(format!("electrum: {what} exceeds max money")))
 }
 
+/// Validate history output totals before computing signed amounts and fees.
+fn history_output_total(
+    values: impl IntoIterator<Item = bitcoin::Amount>,
+) -> Result<SignedAmount, WalletError> {
+    let total = values
+        .into_iter()
+        .try_fold(bitcoin::Amount::ZERO, |total, value| {
+            checked_add_amount(total, value, "output total")
+        })?;
+    Ok(SignedAmount::from_sat(total.to_sat() as i64))
+}
+
 /// Confirmations for a mined height against a tip from the same server. A height
 /// above that tip is the server contradicting itself, not 0 confirmations.
 fn checked_confirmations(tip: u64, height: u64) -> Result<u32, WalletError> {
@@ -1937,15 +1949,9 @@ impl Blockchain for Electrum {
                 }
             }
             let is_send = spent_by_us > bitcoin::Amount::ZERO;
-            let output_total = tx
-                .output
-                .iter()
-                .try_fold(bitcoin::Amount::ZERO, |total, output| {
-                    checked_add_amount(total, output.value, "output total")
-                })?;
-            let mut fee = (is_send && !is_coinbase).then(|| {
-                SignedAmount::from_sat(output_total.to_sat() as i64 - input_total.to_sat() as i64)
-            });
+            let output_total = history_output_total(tx.output.iter().map(|output| output.value))?;
+            let mut fee = (is_send && !is_coinbase)
+                .then(|| output_total - SignedAmount::from_sat(input_total.to_sat() as i64));
 
             // Drop just this entry, and before the header fetch below, so a
             // garbage height costs no further server query.
@@ -4429,6 +4435,16 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(msg.contains("exceeds max money"), "got: {}", msg);
+    }
+
+    #[test]
+    fn history_output_total_enforces_max_money() {
+        let half = Amount::MAX_MONEY / 2;
+        let total = history_output_total([half, half]).unwrap();
+        assert_eq!(total.to_sat(), Amount::MAX_MONEY.to_sat() as i64);
+
+        let error = history_output_total([half, half, Amount::ONE_SAT]).unwrap_err();
+        assert!(error.to_string().contains("output total exceeds max money"));
     }
 
     #[test]
