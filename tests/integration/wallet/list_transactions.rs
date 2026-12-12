@@ -243,10 +243,9 @@ fn lists_self_transfer_without_change(node: &mut Node) {
             let fees = rows
                 .iter()
                 .filter_map(|row| {
-                    row.detail.fee.map(|fee| {
-                        assert_eq!(row.detail.category, Category::Send);
-                        fee
-                    })
+                    row.detail
+                        .fee
+                        .inspect(|_| assert_eq!(row.detail.category, Category::Send))
                 })
                 .collect::<Vec<_>>();
             assert_eq!(fees, vec![-fee.to_signed().unwrap()]);
