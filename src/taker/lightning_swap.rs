@@ -918,6 +918,24 @@ fn claim_address(wallet: &RwLock<Wallet>) -> Result<bitcoin::Address, TakerError
     )?)
 }
 
+/// The tip a first claim is decided at and the script it pays, or why it must
+/// wait. Taking the address can wait out a Core scan, which can use up the time
+/// left before the maker's refund opens, so `check` has the last word.
+fn first_claim_destination(
+    wallet: &RwLock<Wallet>,
+    mut check: impl FnMut() -> Result<(u64, Option<String>), TakerError>,
+) -> Result<Result<(u64, bitcoin::ScriptBuf), String>, TakerError> {
+    // Checked first too, so a claim that must wait uses up no address.
+    if let (_, Some(reason)) = check()? {
+        return Ok(Err(reason));
+    }
+    let destination = claim_address(wallet)?.script_pubkey();
+    Ok(match check()? {
+        (_, Some(reason)) => Err(reason),
+        (tip, None) => Ok((tip, destination)),
+    })
+}
+
 /// Wait out a pending Core scan before a maker accepts a swap-in, so the scan
 /// does not use up [`SWAP_IN_FUNDING_WINDOW`].
 fn settle_core_scan(wallet: &RwLock<Wallet>) -> Result<(), TakerError> {
@@ -1433,12 +1451,14 @@ impl Taker {
         {
             return Ok(SpendStep::AwaitingAuthorization);
         }
-        let (tip, withheld) = self.claim_withheld_reason(chain, record, &funding.0)?;
-        if let Some(reason) = withheld {
-            log::warn!("{swap_id}: claim withheld: {reason}");
-            return Ok(SpendStep::Withheld(reason));
-        }
-        let destination = claim_address(&self.wallet)?.script_pubkey();
+        let check = || self.claim_withheld_reason(chain, record, &funding.0);
+        let (tip, destination) = match first_claim_destination(&self.wallet, check)? {
+            Ok(decided) => decided,
+            Err(reason) => {
+                log::warn!("{swap_id}: claim withheld: {reason}");
+                return Ok(SpendStep::Withheld(reason));
+            }
+        };
         let tx = build_swap_out_claim(
             htlc,
             record,
@@ -2735,6 +2755,61 @@ mod tests {
             .get_next_external_address(AddressType::P2WPKH)
             .unwrap();
         assert_ne!(claim, next);
+    }
+
+    /// A first claim reveals the preimage, so a scan that uses up the time left
+    /// before the maker's refund withholds it.
+    #[test]
+    fn a_first_claim_is_withheld_once_a_core_scan_outlasts_its_window() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for scan_outlasts_window in [false, true] {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let mut wallet = crate::wallet::test_wallet(&dir.path().join("wallet"));
+            let scanned = std::sync::Arc::new(AtomicBool::new(false));
+            let seen = scanned.clone();
+            crate::wallet::pend_core_import_with_rpc(&mut wallet, move |method, _| {
+                if method == "importdescriptors" {
+                    seen.store(true, Ordering::SeqCst);
+                }
+                None
+            });
+            let wallet = RwLock::new(wallet);
+
+            let decided = first_claim_destination(&wallet, || {
+                let scanned = scanned.load(Ordering::SeqCst);
+                let reason = scanned && scan_outlasts_window;
+                let tip = if scanned { 112 } else { 100 };
+                Ok((tip, reason.then(|| "too late".to_string())))
+            })
+            .unwrap();
+
+            assert!(
+                scanned.load(Ordering::SeqCst),
+                "the scan must be waited out"
+            );
+            if scan_outlasts_window {
+                assert_eq!(decided, Err("too late".to_string()));
+            } else {
+                assert_eq!(decided.unwrap().0, 112);
+            }
+        }
+    }
+
+    /// A claim that must wait takes no address, and waits for no scan.
+    #[test]
+    fn a_withheld_first_claim_takes_no_address() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = crate::wallet::test_wallet(&dir.path().join("wallet"));
+        crate::wallet::pend_core_import(&mut wallet);
+        let wallet = RwLock::new(wallet);
+
+        let decided =
+            first_claim_destination(&wallet, || Ok((100, Some("too late".to_string())))).unwrap();
+
+        assert_eq!(decided, Err("too late".to_string()));
+        let wallet = wallet.read().unwrap();
+        assert!(wallet.check_core_scan_before_allocation().is_err());
     }
 
     #[cfg(feature = "lightning")]

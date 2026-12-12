@@ -296,11 +296,13 @@ openswap taker::config::tests::unreadable_values_are_refused
 openswap taker::lightning_swap::tests::a_claim_step_over_the_fee_cap_is_clamped_to_it
 openswap taker::lightning_swap::tests::a_claim_that_fails_to_save_is_not_kept_in_memory
 openswap taker::lightning_swap::tests::a_confirmed_spend_is_ours_only_if_one_of_our_claims_is_mined
+openswap taker::lightning_swap::tests::a_first_claim_is_withheld_once_a_core_scan_outlasts_its_window
 openswap taker::lightning_swap::tests::a_pending_core_scan_is_settled_before_a_swap_in_is_requested
 openswap taker::lightning_swap::tests::a_refused_claim_replacement_is_followed_by_a_higher_one
 openswap taker::lightning_swap::tests::a_replacement_claim_is_ours_whether_or_not_its_send_was_seen
 openswap taker::lightning_swap::tests::a_settlement_with_the_wrong_preimage_does_not_lift_the_rule
 openswap taker::lightning_swap::tests::a_spend_check_across_a_reorg_does_not_count
+openswap taker::lightning_swap::tests::a_withheld_first_claim_takes_no_address
 openswap taker::lightning_swap::tests::an_unmatched_spend_is_called_a_refund_only_a_block_later
 openswap taker::lightning_swap::tests::authorization_exchanges_run_within_the_window
 openswap taker::lightning_swap::tests::authorization_reply_read_stops_at_its_deadline
