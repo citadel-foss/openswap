@@ -2660,7 +2660,7 @@ mod tests {
             Network, Transaction,
         };
         use serde_json::json;
-        use std::sync::Mutex;
+        use std::sync::{Arc, Mutex};
 
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let mut wallet = test_wallet(&dir.path().join("wallet"));
