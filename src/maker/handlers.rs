@@ -556,9 +556,16 @@ pub trait Maker: Send + Sync {
         Ok(self.contract_output_confirmations(outpoint)?.is_some())
     }
 
-    /// Confirmation depth of an unspent contract or funding output.
-    fn contract_output_confirmations(&self, outpoint: &OutPoint)
-        -> Result<Option<u32>, MakerError>;
+    /// Confirmation depth of an unspent contract or funding output. The
+    /// default is an error, so an implementor without it fails closed.
+    fn contract_output_confirmations(
+        &self,
+        _outpoint: &OutPoint,
+    ) -> Result<Option<u32>, MakerError> {
+        Err(MakerError::General(
+            "contract_output_confirmations is not implemented",
+        ))
+    }
 
     /// True if any other live swap or any wallet swapcoin already references
     /// this contract txid. Replayed contract data must not fund a second swap.
