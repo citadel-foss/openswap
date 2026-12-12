@@ -639,6 +639,7 @@ openswap wallet::ffi::tests::an_unset_rate_pays_exactly_the_relay_floor
 openswap wallet::ffi::tests::gui_seed_calls_need_the_password_every_time
 openswap wallet::ffi::tests::send_to_address_waits_out_a_pending_core_scan
 openswap wallet::ffi::tests::shared_send_to_address_frees_the_wallet_during_a_pending_core_scan
+openswap wallet::ffi::tests::shared_send_to_address_keeps_its_coins_after_a_failed_broadcast
 openswap wallet::ffi::tests::shared_send_to_address_keeps_its_coins_from_other_payments
 openswap wallet::ffi::tests::the_floor_and_the_default_clear_the_rate_check
 openswap wallet::ffi::tests::unusable_fee_rates_are_refused

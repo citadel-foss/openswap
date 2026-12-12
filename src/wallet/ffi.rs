@@ -536,6 +536,43 @@ mod tests {
         );
     }
 
+    /// An unreadable reply stands for any failed broadcast: the payment may
+    /// still land, so it is not sent again and its coin is not written off.
+    #[test]
+    fn shared_send_to_address_keeps_its_coins_after_a_failed_broadcast() {
+        use crate::wallet::{core_seed_utxo, pend_core_import_with_rpc};
+        use serde_json::json;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        let (funding, only_coin) = core_seed_utxo(&wallet, 0);
+        let coin = OutPoint::new(funding.compute_txid(), 0);
+        wallet
+            .update_utxo_cache(vec![serde_json::from_value(only_coin).unwrap()])
+            .unwrap();
+        let broadcasts = Arc::new(AtomicUsize::new(0));
+        let count = broadcasts.clone();
+        pend_core_import_with_rpc(&mut wallet, move |method, _| {
+            (method == "sendrawtransaction").then(|| {
+                count.fetch_add(1, Ordering::SeqCst);
+                json!("not a txid")
+            })
+        });
+        wallet.store.pending_core_import = None;
+        let wallet = RwLock::new(wallet);
+
+        let sent = Wallet::send_to_address_shared(&wallet, 50_000, destination(), None, None);
+
+        assert!(matches!(sent, Err(WalletError::Rpc(_))), "{:?}", sent);
+        assert_eq!(broadcasts.load(Ordering::SeqCst), 1);
+        let wallet = wallet.read().unwrap();
+        assert!(wallet.store.utxo_cache.contains_key(&coin));
+    }
+
     /// Every GUI seed call needs the wallet password; a missing one is wrong.
     #[test]
     fn gui_seed_calls_need_the_password_every_time() {
