@@ -94,6 +94,7 @@ openswap maker::api::tests::funding_handlers_share_the_same_pending_scan_worker
 openswap maker::api::tests::funding_replan_waits_for_a_core_scan
 openswap maker::api::tests::funding_scan_wait_caps_a_live_swap
 openswap maker::api::tests::funding_scan_wait_keeps_its_budget_across_retries
+openswap maker::api::tests::funding_scan_wait_takes_a_result_published_in_time
 openswap maker::api::tests::funding_scan_wait_uses_accepted_heartbeat
 openswap maker::api::tests::init_rejects_zero_required_confirms
 openswap maker::api::tests::is_tx_confirmed_keeps_its_v0_2_3_answers

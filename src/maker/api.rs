@@ -2642,14 +2642,16 @@ impl MakerServer {
                     "Funding input reservation expired".into(),
                 ));
             }
-            if now >= scan_deadline {
-                return Err(WalletError::CoreScanTimeout);
-            }
+            // A result first: one published while this slept may be seen
+            // only after the deadline, but the scan still finished in time.
             if let Some(result) = sync.get() {
                 return result
                     .as_ref()
                     .map(|_| ())
                     .map_err(|error| WalletError::General(error.clone()));
+            }
+            if now >= scan_deadline {
+                return Err(WalletError::CoreScanTimeout);
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -5269,6 +5271,49 @@ pub(crate) mod tests {
     #[test]
     fn funding_handlers_share_the_same_pending_scan_worker() {
         check_funding_during_scan(DuringScan::SharedWorker);
+    }
+
+    /// A scan that finished in time is not a timeout, even when the waiter
+    /// first looks after the deadline.
+    #[test]
+    fn funding_scan_wait_takes_a_result_published_in_time() {
+        use super::FUNDING_SCAN_WAIT_TIMEOUT;
+
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let start = Instant::now();
+        let deadline = start + FUNDING_SCAN_WAIT_TIMEOUT;
+        *maker.funding_scan_clock.lock().unwrap() = Some(start);
+        maker.ongoing_swaps.lock().unwrap().insert(
+            "swap".into(),
+            SwapState {
+                swap_start_time: start,
+                // Still live at the deadline.
+                last_activity: start + Duration::from_secs(1),
+                ..Default::default()
+            },
+        );
+        // A scan already under way, which the waiter joins.
+        let sync = Arc::new(OnceLock::new());
+        *maker.funding_scan.lock().unwrap() = Arc::downgrade(&sync);
+        let waiter = {
+            let maker = maker.clone();
+            thread::spawn(move || maker.wait_for_funding_scan("swap", start, deadline))
+        };
+        let joined_by = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&sync) < 2 {
+            assert!(Instant::now() < joined_by, "the waiter must join the scan");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // The result lands, and the next look comes at the deadline.
+        let mut clock = maker.funding_scan_clock.lock().unwrap();
+        sync.set(Ok(())).unwrap();
+        *clock = Some(deadline);
+        drop(clock);
+
+        let waited = waiter.join().unwrap();
+        assert!(matches!(waited, Ok(())), "{:?}", waited);
     }
 
     enum DuringScan {
