@@ -773,8 +773,13 @@ impl Taker {
         // Take the passphrase out of the config: the wallet keeps the derived
         // key material, so the cleartext passphrase must not linger in the
         // long-lived server config.
-        let wallet =
-            Wallet::load_or_init_with_lock(&wallet_path, blockchain, password.take(), wallet_lock)?;
+        let wallet = Wallet::load_or_init_with_lock(
+            &wallet_path,
+            blockchain,
+            password.take(),
+            wallet_lock,
+            &shutdown,
+        )?;
         // Validate the blocklist on startup when screening is enabled.
         if config.check_blocklist.unwrap_or(false) {
             AddressBlocklist::load(&data_dir, wallet.store.network)?;

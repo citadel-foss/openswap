@@ -41,6 +41,12 @@ cp ./docs/bitcoin.conf ~/.bitcoin/bitcoin.conf
 
 This reference configuration contains the settings required to run `bitcoind` for OpenSwap on either the OpenSwap signet or Regtest.
 
+When OpenSwap rebuilds its watch-only wallet on Bitcoin Core, it scans from the
+OpenSwap wallet's creation height. The first sync can take longer than usual.
+If an earlier build already rebuilt the wallet and missed deposits, run
+`bitcoin-cli -rpcwallet=<wallet-name> rescanblockchain` with the flags for your
+node and network, then sync the OpenSwap wallet again.
+
 ---
 
 ### 3. Basic Operations

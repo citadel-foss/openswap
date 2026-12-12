@@ -484,6 +484,7 @@ openswap wallet::api::timelock_reconcile_tests::compat_coin_flags_default_to_saf
 openswap wallet::api::timelock_reconcile_tests::compat_coin_flags_stay_monotonic_after_stale_reinsert_and_reload
 openswap wallet::api::timelock_reconcile_tests::core_classifies_our_confirmed_recovery_as_recovered
 openswap wallet::api::timelock_reconcile_tests::core_classifies_our_unconfirmed_recovery_as_pending
+openswap wallet::api::timelock_reconcile_tests::core_rebuild_checkpoint_survives_import_and_save_failures
 openswap wallet::api::timelock_reconcile_tests::core_waits_on_an_unconfirmed_claim_by_the_other_side
 openswap wallet::api::timelock_reconcile_tests::electrum_classifies_our_confirmed_taproot_recovery_as_recovered
 openswap wallet::api::timelock_reconcile_tests::electrum_keeps_a_contract_the_other_side_claimed
@@ -1158,6 +1159,8 @@ openswap::integration wallet::broadcast_idempotency::rebroadcast_mined_bitcoind
 openswap::integration wallet::broadcast_idempotency::rebroadcast_mined_electrum
 openswap::integration wallet::broadcast_idempotency::rebroadcast_unmined_bitcoind
 openswap::integration wallet::broadcast_idempotency::rebroadcast_unmined_electrum
+openswap::integration wallet::core_sync::interrupted_core_wallet_rebuild_resumes_after_descriptor_import
+openswap::integration wallet::core_sync::rebuilt_core_wallet_finds_old_deposits
 openswap::integration wallet::electrum_transport::a_refused_subscribe_still_answers_the_sync
 openswap::integration wallet::electrum_transport::a_shared_script_stays_subscribed_until_the_last_watcher_goes
 openswap::integration wallet::electrum_transport::a_stalled_connect_leaves_the_wallet_writable

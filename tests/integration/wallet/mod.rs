@@ -4,6 +4,7 @@
 
 mod backup;
 mod broadcast_idempotency;
+mod core_sync;
 mod electrum_transport;
 mod list_transactions;
 mod utxo_behavior;
