@@ -70,6 +70,7 @@ fn default_data_dir() -> Option<PathBuf> {
     }
 }
 
+#[cfg(feature = "lightning")]
 /// Builds a backend from an operator's three config values, or `None` when
 /// Lightning is not configured or cannot be reached.
 ///

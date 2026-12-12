@@ -20,6 +20,80 @@ pub struct AuthenticatedRpcRequest {
     pub request: RpcMsgReq,
 }
 
+/// What `ln-node` reports about the maker's Lightning node.
+///
+/// A flat summary rather than the backend's own types: this crosses the RPC
+/// boundary, so it stays serializable and stable even in a build without the
+/// `lightning` feature compiled in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LnNodeStatus {
+    /// The node's public key.
+    pub node_id: String,
+    /// Height the node's wallets are synced to. Well behind the chain tip
+    /// means the node, not the maker, is why a swap is stalling.
+    pub block_height: u32,
+    /// Total on-chain balance of the node's own wallet, in satoshis. This is
+    /// the node's wallet, not the maker's: the two are separate.
+    pub onchain_total_sat: u64,
+    /// Currently spendable part of that balance, in satoshis.
+    pub onchain_spendable_sat: u64,
+    /// Part held back as the anchor-channel reserve, in satoshis.
+    pub anchor_reserve_sat: u64,
+    /// Total claimable balance across all channels, in satoshis.
+    pub lightning_total_sat: u64,
+}
+
+/// One channel of the maker's Lightning node, as `ln-channels` lists it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LnChannelSummary {
+    /// Stable identifier, and what `ln-close-channel` takes.
+    pub user_channel_id: String,
+    /// Protocol-level channel id.
+    pub channel_id: String,
+    /// The counterparty's node id.
+    pub counterparty: String,
+    /// Channel value as it appears in the funding output, in satoshis.
+    pub capacity_sat: u64,
+    /// Outbound capacity in millisatoshis: what bounds this maker's
+    /// swap-ins, since it pays those over Lightning.
+    pub outbound_msat: u64,
+    /// Inbound capacity in millisatoshis: what bounds its swap-outs, since
+    /// it receives those over Lightning.
+    pub inbound_msat: u64,
+    /// Confirmations on the funding transaction, when known.
+    pub confirmations: Option<u32>,
+    /// Coarse channel state.
+    pub state: String,
+    /// Whether the channel is ready and the peer is connected. Only a usable
+    /// channel counts towards the advertised offer.
+    pub is_usable: bool,
+    /// Whether this node opened and funded the channel.
+    pub is_outbound: bool,
+}
+
+/// One Lightning swap the maker is serving, as `ln-swaps` lists it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LnSwapSummary {
+    /// The swap id, which is the Lightning payment hash in hex.
+    pub swap_id: String,
+    /// `SwapIn` or `SwapOut`, from the maker's side.
+    pub direction: String,
+    /// How far the swap has progressed.
+    pub phase: String,
+    /// Swap amount in satoshis: what the taker receives.
+    pub amount_sat: u64,
+    /// The maker's fee on top, in satoshis.
+    pub fee_sat: u64,
+    /// On-chain refund locktime in blocks (CSV).
+    pub locktime: u16,
+    /// The HTLC funding output, once known.
+    pub funding_outpoint: Option<String>,
+    /// Height the refund window is counted from, once known.
+    pub funding_height: Option<u32>,
+    /// Txid of the maker's refund, once it has built one.
+    pub refund_txid: Option<String>,
+}
+
 /// Enum representing RPC message requests.
 ///
 /// These messages are used for various operations in the Maker-rpc communication.
@@ -86,6 +160,42 @@ pub enum RpcMsgReq {
     /// are done, or after an hour. Acknowledged at once; [`RpcMsgReq::Stop`]
     /// stops immediately.
     StopAfterSwaps,
+    /// Report the maker's Lightning node: identity, sync height and balances.
+    LnNode,
+    /// List the channels of the maker's Lightning node.
+    LnChannels,
+    /// List the Lightning swaps the maker is currently serving.
+    LnSwaps,
+    /// Open a channel from the maker's Lightning node to a peer.
+    LnOpenChannel {
+        /// The peer's node id.
+        node_id: String,
+        /// The peer's network address as `host:port`.
+        address: String,
+        /// Channel capacity in satoshis, funded from the node's own wallet.
+        amount: u64,
+        /// Millisatoshis to push to the peer, which is how the peer is given
+        /// inbound capacity at open time.
+        push_msat: Option<u64>,
+        /// Whether to announce the channel to the network.
+        announce: bool,
+    },
+    /// Close a channel of the maker's Lightning node.
+    LnCloseChannel {
+        /// Stable channel identifier, as `ln-channels` reports it.
+        user_channel_id: String,
+        /// The channel's counterparty node id.
+        counterparty: String,
+        /// Force-close instead of attempting a cooperative close. Force
+        /// closing locks the funds up for the channel's timelock.
+        force: bool,
+    },
+    /// A fresh on-chain address of the maker's Lightning node, for funding
+    /// the node's own wallet.
+    LnNewAddress,
+    /// Run one Lightning recovery pass now, over every swap on record rather
+    /// than only those the background watchdog considers idle.
+    LnRecover,
     /// List swap history for a time range.
     ListSwapsInRange {
         /// Inclusive start in Unix seconds.
@@ -151,6 +261,20 @@ pub enum RpcMsgResp {
     BlocklistRemoveResp(usize),
     /// Response with the swap history, or the reports of one swap, as JSON.
     SwapList(String),
+    /// Response describing the maker's Lightning node.
+    LnNodeResp(LnNodeStatus),
+    /// Response listing the channels of the maker's Lightning node.
+    LnChannelsResp(Vec<LnChannelSummary>),
+    /// Response listing the Lightning swaps the maker is serving.
+    LnSwapsResp(Vec<LnSwapSummary>),
+    /// Response with the stable identifier of the channel just opened.
+    LnOpenChannelResp(String),
+    /// Response acknowledging a channel close.
+    LnCloseChannelResp,
+    /// Response with a fresh on-chain address of the Lightning node.
+    LnNewAddressResp(String),
+    /// Response with the number of swaps a recovery pass examined.
+    LnRecoverResp(usize),
 }
 
 /// How `maker-cli` prints each reply.
@@ -202,6 +326,32 @@ impl Display for RpcMsgResp {
             }
             Self::BlocklistRemoveResp(removed) => write!(f, "Removed: {removed}"),
             Self::SwapList(json) => write!(f, "{json}"),
+            // JSON for the Lightning reports: they are lists of records a
+            // caller is likely to pipe into something, and the other
+            // structured responses here already print that way.
+            Self::LnNodeResp(status) => write!(
+                f,
+                "{}",
+                to_string_pretty(status).unwrap_or_else(|e| e.to_string())
+            ),
+            Self::LnChannelsResp(channels) => write!(
+                f,
+                "{}",
+                to_string_pretty(channels).unwrap_or_else(|e| e.to_string())
+            ),
+            Self::LnSwapsResp(swaps) => write!(
+                f,
+                "{}",
+                to_string_pretty(swaps).unwrap_or_else(|e| e.to_string())
+            ),
+            Self::LnOpenChannelResp(id) => write!(f, "{id}"),
+            Self::LnCloseChannelResp => write!(f, "Channel close requested"),
+            Self::LnNewAddressResp(address) => write!(f, "{address}"),
+            Self::LnRecoverResp(examined) => write!(
+                f,
+                "Recovery pass examined {examined} swap{}",
+                if *examined == 1 { "" } else { "s" }
+            ),
         }
     }
 }

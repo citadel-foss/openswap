@@ -8,12 +8,16 @@
 
 use std::sync::Arc;
 
-use bitcoin::{Amount, OutPoint, ScriptBuf, Witness};
+use bitcoin::{
+    hashes::{hash160, Hash as _},
+    secp256k1::{Secp256k1, SecretKey},
+    Amount, OutPoint, PublicKey, ScriptBuf, Witness,
+};
 use bitcoind::bitcoincore_rpc::RpcApi;
 
 use openswap::lightning::{
-    HtlcFunded, LightningBackend, LnEvent, MockLightningBackend, PaymentOutcome, SwapError,
-    SwapOutMaker, SwapOutParams, SwapOutTaker,
+    swap::SwapHtlc, HtlcFunded, LightningBackend, LnEvent, MockLightningBackend, PaymentOutcome,
+    Preimage, SwapError, SwapOutMaker, SwapOutParams, SwapOutTaker,
 };
 
 use crate::test_framework::*;
@@ -73,8 +77,16 @@ fn swap_out_happy_path(node: &mut Node) {
             confirmations(bitcoind, &funding_txid),
         )
         .unwrap();
+    // 5b. The maker authorizes: the claim branch cannot be satisfied without
+    // its secret, so this is the step that makes the output spendable.
+    let auth_secret = maker.authorize().unwrap();
     let claim_tx = taker
-        .claim_tx(outpoint, funding_output.value, miner_spk(bitcoind))
+        .claim_tx(
+            outpoint,
+            funding_output.value,
+            &auth_secret,
+            miner_spk(bitcoind),
+        )
         .unwrap();
     let claim_txid = bitcoind.client.send_raw_transaction(&claim_tx).unwrap();
     generate_blocks(bitcoind, 1);
@@ -104,6 +116,99 @@ fn swap_out_happy_path(node: &mut Node) {
         }
     }
     assert!(settled, "settlement must emit PaymentSuccessful");
+}
+
+/// The authorization secret must be enforced by *consensus*, not merely by
+/// our own code refusing to build the spend.
+///
+/// This is the whole safety property of the swap-out construction: until the
+/// maker publishes its secret, the funding output is unclaimable even by
+/// someone holding both the preimage and the hashlock key. Unit tests cannot
+/// show it — there is no script interpreter in them — so it is asserted here,
+/// where bitcoind decides. The HTLC is built directly rather than through the
+/// role types so the claim is exercised against the script itself.
+#[world_test(backend = BitcoindBackend)]
+fn swap_out_claim_without_authorization_is_rejected(node: &mut Node) {
+    let bitcoind = node.bitcoind();
+
+    let preimage = Preimage([0x5A; 32]);
+    let auth_secret = [0xC3u8; 32];
+    let secp = Secp256k1::new();
+    let hashlock_privkey = SecretKey::from_slice(&[0x11; 32]).unwrap();
+    let hashlock_pubkey = PublicKey::new(hashlock_privkey.public_key(&secp));
+    let timelock_pubkey = PublicKey::new(
+        SecretKey::from_slice(&[0x22; 32])
+            .unwrap()
+            .public_key(&secp),
+    );
+    let htlc = SwapHtlc::new_swap_out(
+        &hashlock_pubkey,
+        &timelock_pubkey,
+        &preimage.payment_hash(),
+        &hash160::Hash::hash(&auth_secret),
+        20,
+    );
+
+    let value = Amount::from_sat(50_000);
+    let (_txid, outpoint, funding_output) =
+        fund_script(bitcoind, &htlc.script_pubkey().unwrap(), value);
+
+    // The pre-authorization claim: preimage and hashlock key only, which is
+    // exactly what the old construction accepted.
+    let unauthorized = htlc
+        .create_hashlock_spend(
+            outpoint,
+            funding_output.value,
+            &hashlock_privkey,
+            &preimage,
+            miner_spk(bitcoind),
+        )
+        .unwrap();
+    assert!(
+        bitcoind.client.send_raw_transaction(&unauthorized).is_err(),
+        "consensus must reject a claim that omits the maker's authorization secret"
+    );
+
+    // The same output, same key, same preimage — the secret is the only
+    // difference, and now it spends.
+    let authorized = htlc
+        .create_authorized_hashlock_spend(
+            outpoint,
+            funding_output.value,
+            &hashlock_privkey,
+            &preimage,
+            &auth_secret,
+            miner_spk(bitcoind),
+        )
+        .unwrap();
+    let claim_txid = bitcoind.client.send_raw_transaction(&authorized).unwrap();
+    generate_blocks(bitcoind, 1);
+    assert!(
+        confirmations(bitcoind, &claim_txid) >= 1,
+        "the authorized claim must confirm"
+    );
+
+    // A wrong secret must not pass either: the script checks its hash.
+    let (_txid2, outpoint2, funding_output2) =
+        fund_script(bitcoind, &htlc.script_pubkey().unwrap(), value);
+    let wrong = htlc
+        .create_authorized_hashlock_spend(
+            outpoint2,
+            funding_output2.value,
+            &hashlock_privkey,
+            &preimage,
+            &[0xEEu8; 32],
+            miner_spk(bitcoind),
+        )
+        .unwrap();
+    assert!(
+        bitcoind.client.send_raw_transaction(&wrong).is_err(),
+        "consensus must reject a claim carrying the wrong authorization secret"
+    );
+
+    // The maker still reads the preimage off the 4-element witness.
+    let onchain = raw_tx_with_retry(bitcoind, &claim_txid);
+    assert_eq!(htlc.extract_preimage(&onchain), Some(preimage));
 }
 
 /// Refund path: the taker pays but never claims on-chain, so the maker
@@ -194,6 +299,7 @@ fn swap_out_settle_rejects_foreign_spend() {
         .claim_tx(
             OutPoint::default(),
             Amount::from_sat(50_000),
+            &maker.authorize().unwrap(),
             ScriptBuf::new(),
         )
         .unwrap();
@@ -205,8 +311,8 @@ fn swap_out_settle_rejects_foreign_spend() {
         .collect();
     assert_eq!(
         witness.len(),
-        3,
-        "hashlock witness is [sig, preimage, script]"
+        4,
+        "swap-out claim witness is [sig, preimage, auth secret, script]"
     );
     assert_eq!(witness[1], taker.preimage().0.to_vec());
     witness[1] = [0xAB; 32].to_vec();

@@ -68,8 +68,14 @@ default = []
 # The following feature set is in response to the issue described at https://github.com/rust-lang/rust/issues/45599
 # Only used for running the integration tests
 integration-test = []
-# Lightning backend over an LDK Server sidecar (gRPC).
-lightning = ["dep:ldk-server-client", "dep:tokio", "dep:lightning-invoice"]
+# Lightning swap protocol without a Lightning node: the HTLC scripts, invoice
+# checks and recovery records a taker needs for routed swaps (`ln-swap-routed`,
+# `ln-swaps`, `ln-recover`). Pulls in no node client and no async runtime.
+lightning-core = ["dep:lightning-invoice"]
+# Full Lightning support over an LDK Server sidecar (gRPC): everything in
+# `lightning-core`, plus the node backend that makers, and takers doing direct
+# swap-in and swap-out, need.
+lightning = ["lightning-core", "dep:ldk-server-client", "dep:tokio"]
 
 [package.metadata.cargo-machete]
 ignored = ["rustls"]
@@ -90,3 +96,16 @@ required-features = ["lightning"]
 [[example]]
 name = "ln_swap_out"
 required-features = ["lightning"]
+
+# Patched `ldk-server`: upstream cannot set a hold invoice's
+# `min_final_cltv_expiry_delta`, which a swap-out maker needs — it only learns
+# the preimage from the taker's on-chain claim, long after a payment-sized
+# delta would have failed the HTLC back. The branch adds that field and
+# carries upstream ldk-node PR #1137 cherry-picked onto the rev this release
+# already pins. Drop this once the field lands upstream.
+#
+# `ldk-server-client` pulls in only `ldk-server-grpc`, which is where the
+# proto change lives, so this rev builds openswap on its own; the ldk-node
+# cherry-pick is needed only to build the sidecar binary a maker runs.
+[patch."https://github.com/lightningdevkit/ldk-server"]
+ldk-server-client = { git = "https://github.com/citadel-foss/ldk-server", rev = "702aeba727c41fe62488084ebfb7bdf86d913dc9" }
