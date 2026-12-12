@@ -912,10 +912,7 @@ impl OfferSyncService {
             flag: &self.offerbook.is_syncing,
         };
 
-        let network = self
-            .network()
-            .inspect_err(|e| log::warn!("skipping offer fetches this cycle: {e:?}"))
-            .ok();
+        let network = self.network();
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -994,9 +991,13 @@ impl OfferSyncService {
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
             .makers_to_poll(now, &live_candidates);
 
-        if let (false, Some(network)) = (to_poll.is_empty(), network) {
-            let handles = self.spawn_offer_workers(to_poll, network)?;
-            Self::join_offer_workers(handles);
+        match network {
+            _ if to_poll.is_empty() => {}
+            Ok(network) => {
+                let handles = self.spawn_offer_workers(to_poll, network)?;
+                Self::join_offer_workers(handles);
+            }
+            Err(e) => self.defer_polls(&to_poll, e, now)?,
         }
 
         let finished_at = SystemTime::now()
@@ -1008,6 +1009,23 @@ impl OfferSyncService {
             .store(finished_at, Ordering::Relaxed);
 
         Ok(())
+    }
+
+    /// Schedules a non-penalizing retry for makers the backend left unpolled,
+    /// so a maker due for a recovery probe is not pruned for missing it.
+    fn defer_polls(
+        &self,
+        makers: &[MakerAddress],
+        cause: TakerError,
+        now: u64,
+    ) -> Result<(), TakerError> {
+        let down = OfferCheckError::BackendDown(cause);
+        let mut book = lock_debug!(self.offerbook.inner.write())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        for address in makers {
+            book.record_offer_failure(address, &down, now);
+        }
+        book.write_to_disk(&self.offerbook.path)
     }
 
     /// Downloads and verifies one maker's offer with no lock held, then takes the
@@ -4239,6 +4257,60 @@ pub(crate) mod tests {
             .unwrap()
             .iter()
             .any(|maker| maker.address == address));
+    }
+
+    /// A sync whose backend cannot name its network schedules a
+    /// non-penalizing retry for each maker it could not poll, so a maker near
+    /// the stale age is not pruned for a probe that never ran.
+    #[test]
+    fn a_sync_the_backend_cannot_serve_keeps_its_polls_due() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let address = addr("6120");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut maker = candidate(address.clone());
+        maker.first_seen_ts = Some(now - STALE_MAKER_AGE.as_secs() + 60);
+        let book = OfferBook {
+            makers: vec![maker],
+            ..OfferBook::default()
+        };
+        book.write_to_disk(&path).unwrap();
+        let handle = OfferBookHandle {
+            inner: Arc::new(RwLock::new(book)),
+            path: path.clone(),
+            is_syncing: Arc::new(AtomicBool::new(false)),
+            last_sync_ts: Arc::new(AtomicU64::new(0)),
+            bip324_required: Arc::new(AtomicBool::new(false)),
+        };
+        let config = CoreRpcConfig {
+            url: "127.0.0.1:0".to_string(),
+            ..CoreRpcConfig::default()
+        };
+        let service = OfferSyncService::new(
+            handle.clone(),
+            FileRegistry::new(),
+            0,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        service.run_once().unwrap();
+
+        for mut book in [
+            handle.snapshot().unwrap(),
+            OfferBook::read_from_disk(&path).unwrap(),
+        ] {
+            assert!(book.makers[0].backend_retry_pending);
+            assert!(book.makers[0]
+                .next_offer_check_ts
+                .is_some_and(|ts| ts > now));
+            assert_eq!(book.prune_stale_makers(now + 3_600), 0);
+            assert_eq!(book.makers[0].address, address);
+        }
     }
 
     #[test]
