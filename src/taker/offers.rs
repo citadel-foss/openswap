@@ -6,7 +6,7 @@
 //! It uses asynchronous channels for concurrent processing of maker offers.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     convert::TryFrom,
     fmt,
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ use std::{
 #[cfg(feature = "integration-test")]
 use std::net::TcpStream;
 
-use bitcoin::OutPoint;
+use bitcoin::{Network, OutPoint};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
@@ -35,10 +35,11 @@ use crate::{
         },
         contract::calculate_swap_fee,
         error::ProtocolError,
+        features::BIP324,
     },
-    utill::{read_message, send_message},
     wallet::{
-        verify_fidelity_checks, AnyBlockchain, Blockchain, FidelityBond, FidelityError, WalletError,
+        blockchain::network_for_chain_name, verify_fidelity_checks, AnyBlockchain, Blockchain,
+        FidelityBond, FidelityError, WalletError,
     },
     watch_tower::{registry_storage::FileRegistry, utils::is_valid_maker_address},
 };
@@ -57,18 +58,25 @@ const FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC: u64 = 30;
 /// Sleep delay in milliseconds between connection retry attempts.
 const FIRST_CONNECT_SLEEP_DELAY_SEC: u64 = 1000;
 
-use super::{api::handshake_with_maker, error::TakerError};
+use super::{
+    api::{Transport, Transports},
+    error::TakerError,
+};
 
 enum SyncCommand {
     SyncNow(mpsc::Sender<()>),
     PollMaker {
         address: MakerAddress,
-        done: mpsc::Sender<Option<MakerOfferCandidate>>,
+        done: mpsc::Sender<Result<Option<MakerOfferCandidate>, TakerError>>,
     },
     RemoveMaker {
         address: MakerAddress,
         done: mpsc::Sender<Result<bool, TakerError>>,
     },
+    /// Test only: end the sync thread alone, without touching the shutdown
+    /// flag it shares with the rest of the taker. Acked once no sync runs.
+    #[cfg(feature = "integration-test")]
+    Stop(mpsc::Sender<()>),
 }
 
 #[cfg(not(feature = "integration-test"))]
@@ -115,7 +123,14 @@ pub struct OfferAndAddress {
     pub protocol: MakerProtocol,
     /// Feature names from the maker's Hello that this build recognizes.
     #[serde(default)]
-    pub features: Vec<String>,
+    pub(crate) features: Vec<String>,
+}
+
+impl OfferAndAddress {
+    /// Feature names from the maker's Hello that this build recognizes.
+    pub fn features(&self) -> &[String] {
+        &self.features
+    }
 }
 
 /// Rank eligible makers by their estimated fee at a common amount and locktime.
@@ -167,7 +182,7 @@ pub struct MakerOfferCandidate {
     /// Feature names from the maker's last Hello that this build recognizes,
     /// so the list stays bounded by the registry.
     #[serde(default)]
-    pub features: Vec<String>,
+    pub(crate) features: Vec<String>,
 
     /// Timestamp(secs) of last successful offer download, used to avoid re-downloading offers too frequently.
     pub last_offer_update_ts: Option<u64>,
@@ -186,6 +201,11 @@ pub struct MakerOfferCandidate {
 }
 
 impl MakerOfferCandidate {
+    /// Feature names from the maker's last Hello that this build recognizes.
+    pub fn features(&self) -> &[String] {
+        &self.features
+    }
+
     fn mark_success(
         &mut self,
         offer: Offer,
@@ -450,6 +470,7 @@ pub struct OfferBookHandle {
     path: PathBuf,
     is_syncing: Arc<AtomicBool>,
     last_sync_ts: Arc<AtomicU64>,
+    bip324_required: Arc<AtomicBool>,
 }
 
 impl OfferBookHandle {
@@ -556,6 +577,56 @@ impl OfferBookHandle {
             .write_to_disk(&self.path)
     }
 
+    /// Makes every connection through this offerbook use BIP324, as the
+    /// taker's `require_features` asks, offer sync included.
+    pub(crate) fn require_bip324(&self, required: bool) {
+        self.bip324_required.store(required, Ordering::Relaxed);
+    }
+
+    /// How to reach `address`: BIP324 when it is required, else see
+    /// [`OfferBook::transport`].
+    pub(crate) fn transport(&self, address: &str) -> Result<Transport, TakerError> {
+        if self.bip324_required.load(Ordering::Relaxed) {
+            return Ok(Transport::Bip324);
+        }
+        Ok(lock_debug!(self.inner.read())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
+            .transport(&MakerAddress(address.to_string())))
+    }
+
+    /// Records BIP324 for `address` when `features`, from a Hello it sent over
+    /// BIP324, list it, and persists it at once. Fails while it is unsaved.
+    pub(crate) fn learn_transport(
+        &self,
+        address: &str,
+        features: &[String],
+    ) -> Result<(), TakerError> {
+        let mut book = lock_debug!(self.inner.write())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        if book.learn_transport(&MakerAddress(address.to_string()), features) {
+            book.save(&self.path)?;
+        }
+        Ok(())
+    }
+
+    /// Test hook: overwrite the tweakable point of `address`'s stored offer.
+    /// Returns `false` when the address has no stored offer.
+    #[cfg(feature = "integration-test")]
+    pub(crate) fn set_tweakable_point(
+        &self,
+        address: &str,
+        point: bitcoin::PublicKey,
+    ) -> Result<bool, TakerError> {
+        let mut book = lock_debug!(self.inner.write())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        let offer = book
+            .makers
+            .iter_mut()
+            .find(|m| m.address.to_string() == address)
+            .and_then(|m| m.offer.as_mut());
+        Ok(offer.map(|offer| offer.tweakable_point = point).is_some())
+    }
+
     /// Remove a maker from the offerbook by address.
     /// Returns `true` if an entry was removed, `false` if no matching address was found.
     pub fn remove(&self, address: &MakerAddress) -> Result<bool, TakerError> {
@@ -616,6 +687,7 @@ impl OfferBookHandle {
             path,
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
+            bip324_required: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -671,8 +743,9 @@ impl OfferSyncClient {
     /// Run a single-maker offer fetch + fidelity verification cycle for `address`
     /// and block until it completes. If the address is not already in the offerbook
     /// it is inserted. Returns the maker's final state after the poll, or an error
-    /// if a concurrent `remove_maker` evicted the entry before its state could be
-    /// captured.
+    /// if the poll could not run, for example because the backend cannot name
+    /// its network, or if a concurrent `remove_maker` evicted the entry before
+    /// its state could be captured.
     pub fn poll_maker(&self, address: MakerAddress) -> Result<MakerOfferCandidate, TakerError> {
         let (done_tx, done_rx) = mpsc::channel();
         let address_str = address.to_string();
@@ -680,7 +753,7 @@ impl OfferSyncClient {
             address,
             done: done_tx,
         })?;
-        done_rx.recv()?.ok_or_else(|| {
+        done_rx.recv()??.ok_or_else(|| {
             TakerError::General(format!(
                 "Maker {address_str} was removed before the poll could record a result"
             ))
@@ -689,6 +762,17 @@ impl OfferSyncClient {
 }
 
 impl OfferSyncHandle {
+    /// Test hook: stop offer synchronization only, leaving the taker's shared
+    /// shutdown flag (and so the watcher and backends) running. Returns once
+    /// no sync is in progress or will start.
+    #[cfg(feature = "integration-test")]
+    pub(crate) fn stop_sync_for_test(&self) -> Result<(), TakerError> {
+        let (done_tx, done_rx) = mpsc::channel();
+        self.cmd_tx.send(SyncCommand::Stop(done_tx))?;
+        done_rx.recv()?;
+        Ok(())
+    }
+
     /// Shutdown handler
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
@@ -721,8 +805,9 @@ impl OfferSyncHandle {
     /// Run a single-maker offer fetch + fidelity verification cycle for `address`
     /// and block until it completes. If the address is not already in the offerbook
     /// it is inserted. Returns the maker's final state after the poll, or an error
-    /// if a concurrent `remove_maker` evicted the entry before its state could be
-    /// captured.
+    /// if the poll could not run, for example because the backend cannot name
+    /// its network, or if a concurrent `remove_maker` evicted the entry before
+    /// its state could be captured.
     pub fn poll_maker(&self, address: MakerAddress) -> Result<MakerOfferCandidate, TakerError> {
         let (done_tx, done_rx) = mpsc::channel();
         let address_str = address.to_string();
@@ -730,7 +815,7 @@ impl OfferSyncHandle {
             address,
             done: done_tx,
         })?;
-        done_rx.recv()?.ok_or_else(|| {
+        done_rx.recv()??.ok_or_else(|| {
             TakerError::General(format!(
                 "Maker {address_str} was removed before the poll could record a result"
             ))
@@ -813,11 +898,21 @@ impl OfferSyncService {
         }
     }
 
+    /// The network of the backend, for the BIP324 magic.
+    fn network(&self) -> Result<Network, TakerError> {
+        let chain = self.blockchain.chain_name()?;
+        network_for_chain_name(&chain).ok_or_else(|| {
+            TakerError::General(format!("unsupported chain {chain:?} from the backend"))
+        })
+    }
+
     fn run_once(&self) -> Result<(), TakerError> {
         self.offerbook.is_syncing.store(true, Ordering::Relaxed);
         let _guard = SyncGuard {
             flag: &self.offerbook.is_syncing,
         };
+
+        let network = self.network();
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -896,9 +991,13 @@ impl OfferSyncService {
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
             .makers_to_poll(now, &live_candidates);
 
-        if !to_poll.is_empty() {
-            let handles = self.spawn_offer_workers(to_poll)?;
-            Self::join_offer_workers(handles);
+        match network {
+            _ if to_poll.is_empty() => {}
+            Ok(network) => {
+                let handles = self.spawn_offer_workers(to_poll, network)?;
+                Self::join_offer_workers(handles);
+            }
+            Err(e) => self.defer_polls(&to_poll, e, now)?,
         }
 
         let finished_at = SystemTime::now()
@@ -912,33 +1011,56 @@ impl OfferSyncService {
         Ok(())
     }
 
+    /// Schedules a non-penalizing retry for makers the backend left unpolled,
+    /// so a maker due for a recovery probe is not pruned for missing it.
+    fn defer_polls(
+        &self,
+        makers: &[MakerAddress],
+        cause: TakerError,
+        now: u64,
+    ) -> Result<(), TakerError> {
+        let down = OfferCheckError::BackendDown(cause);
+        let mut book = lock_debug!(self.offerbook.inner.write())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        for address in makers {
+            book.record_offer_failure(address, &down, now);
+        }
+        book.write_to_disk(&self.offerbook.path)
+    }
+
     /// Downloads and verifies one maker's offer with no lock held, then takes the
     /// write guard once to record the result and persist. Shared by the periodic
     /// worker pool and the manual `poll_one` path. Returns the recorded maker, or
     /// `None` if no entry exists for `addr` after the update (e.g. a concurrent
     /// `remove` raced the poll).
+    #[allow(clippy::too_many_arguments)]
     fn fetch_and_record_one(
         addr: MakerAddress,
         socks_port: u16,
+        network: Network,
         blockchain: &AnyBlockchain,
-        offerbook: &Arc<RwLock<OfferBook>>,
-        offerbook_path: &Path,
+        offerbook: &OfferBookHandle,
         now: u64,
         shutdown: &AtomicBool,
     ) -> Option<MakerOfferCandidate> {
         if shutdown.load(Ordering::Relaxed) {
             return None;
         }
-        let expected_bonds = match lock_debug!(offerbook.read()) {
-            Ok(book) => book.expected_bonds(&addr),
+        let (expected_bonds, identity) = match lock_debug!(offerbook.inner.read()) {
+            Ok(book) => (book.expected_bonds(&addr), book.identity(&addr)),
             Err(_) => {
                 log::error!("offerbook lock poisoned; skipping maker {addr}");
                 return None;
             }
         };
-        let downloaded = addr
-            .clone()
-            .download_offer_with_retries(socks_port, shutdown);
+        let transports = Transports::from_offerbook(offerbook.clone());
+        let downloaded = addr.clone().download_offer_with_retries(
+            socks_port,
+            network,
+            &transports,
+            identity.as_ref(),
+            shutdown,
+        );
         // Verify before taking the guard. The backend calls in here can block on a
         // slow server, which would serialize every worker in the pool behind it.
         let outcome = downloaded.map(|mut oa| {
@@ -970,7 +1092,7 @@ impl OfferSyncService {
         });
         // Poison means a worker panicked mid-update; skip this maker instead
         // of panicking the whole worker pool.
-        let mut book = match lock_debug!(offerbook.write()) {
+        let mut book = match lock_debug!(offerbook.inner.write()) {
             Ok(book) => book,
             Err(_) => {
                 log::error!("offerbook lock poisoned; skipping maker {addr}");
@@ -988,7 +1110,7 @@ impl OfferSyncService {
         // Capture the maker's final state while we still hold the write lock so
         // a concurrent `remove` can't yank it out from under the caller.
         let captured = book.makers.iter().find(|m| m.address == addr).cloned();
-        if let Err(e) = book.write_to_disk(offerbook_path) {
+        if let Err(e) = book.save(&offerbook.path) {
             log::warn!("Failed to persist offerbook: {:?}", e);
         }
         captured
@@ -996,46 +1118,44 @@ impl OfferSyncService {
 
     /// Performs a single offer fetch + fidelity verification cycle for one maker,
     /// updating the offerbook with the result. The maker is inserted if absent.
-    /// Returns the maker's final state after the poll, or `None` if a concurrent
-    /// `remove` evicted the entry before the recorded state could be captured.
-    fn poll_one(&self, address: MakerAddress) -> Option<MakerOfferCandidate> {
+    /// Returns the maker's final state after the poll, or `None` if a
+    /// concurrent `remove` evicted the entry before the recorded state could
+    /// be captured. Fails if the poll cannot run: a poisoned offerbook lock,
+    /// or a backend that cannot name its network.
+    fn poll_one(&self, address: MakerAddress) -> Result<Option<MakerOfferCandidate>, TakerError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_secs();
 
         // An explicit poll overrides automatic stale-maker suppression.
-        // Same poison policy as fetch_and_record_one: skip this poll.
-        let banned = match lock_debug!(self.offerbook.inner.write()) {
-            Ok(mut book) => {
-                book.upsert_for_poll(address.clone(), now);
-                book.makers
-                    .iter()
-                    .find(|m| m.address == address)
-                    .filter(|m| matches!(m.state, MakerState::Banned(_)))
-                    .cloned()
-            }
-            Err(_) => {
-                log::error!("offerbook lock poisoned; skipping poll of {address}");
-                return None;
-            }
+        let banned = {
+            let mut book = lock_debug!(self.offerbook.inner.write())
+                .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+            book.upsert_for_poll(address.clone(), now);
+            book.makers
+                .iter()
+                .find(|m| m.address == address)
+                .filter(|m| matches!(m.state, MakerState::Banned(_)))
+                .cloned()
         };
 
         // Contacting a banned maker could only produce an offer we must ignore.
         if let Some(banned) = banned {
             log::warn!("Refusing to poll banned maker {address}");
-            return Some(banned);
+            return Ok(Some(banned));
         }
 
-        Self::fetch_and_record_one(
+        let network = self.network()?;
+        Ok(Self::fetch_and_record_one(
             address,
             self.socks_port,
+            network,
             &self.blockchain,
-            &self.offerbook.inner,
-            &self.offerbook.path,
+            &self.offerbook,
             now,
             &self.shutdown,
-        )
+        ))
     }
 
     /// Spawns worker threads that fetch offers from makers and update the offerbook
@@ -1043,6 +1163,7 @@ impl OfferSyncService {
     fn spawn_offer_workers(
         &self,
         makers: Vec<MakerAddress>,
+        network: Network,
     ) -> Result<Vec<JoinHandle<()>>, TakerError> {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1050,8 +1171,7 @@ impl OfferSyncService {
             .min(makers.len());
 
         let queue = Arc::new(Mutex::new(makers.into_iter()));
-        let offerbook = self.offerbook.inner.clone();
-        let offerbook_path = self.offerbook.path.clone();
+        let offerbook = self.offerbook.clone();
         let socks_port = self.socks_port;
         let blockchain = self.blockchain.clone();
         let shutdown = self.shutdown.clone();
@@ -1060,8 +1180,7 @@ impl OfferSyncService {
 
         for i in 0..workers {
             let queue = Arc::clone(&queue);
-            let offerbook = Arc::clone(&offerbook);
-            let offerbook_path = offerbook_path.clone();
+            let offerbook = offerbook.clone();
             let blockchain = blockchain.clone();
             let shutdown = shutdown.clone();
 
@@ -1100,9 +1219,9 @@ impl OfferSyncService {
                         let _ = Self::fetch_and_record_one(
                             addr,
                             socks_port,
+                            network,
                             &backend,
                             &offerbook,
-                            &offerbook_path,
                             now,
                             &shutdown,
                         );
@@ -1172,7 +1291,13 @@ impl OfferSyncService {
                                     log::warn!("Manual offer sync failed: {e:?}");
                                 }
                                 let _ = done_tx.send(());
-                                self.drain_and_ack(&cmd_rx);
+                                // A Stop queued behind this sync ends the
+                                // thread here, before any further sync runs.
+                                if let Some(stop) = self.drain_and_ack(&cmd_rx) {
+                                    log::info!("Offer sync stopped for a test");
+                                    let _ = stop.send(());
+                                    return;
+                                }
                                 break;
                             }
                             Ok(SyncCommand::PollMaker { address, done }) => {
@@ -1184,6 +1309,12 @@ impl OfferSyncService {
                                 log::info!("Manual maker removal requested: {}", address);
                                 let result = self.offerbook.remove(&address);
                                 let _ = done.send(result);
+                            }
+                            #[cfg(feature = "integration-test")]
+                            Ok(SyncCommand::Stop(done)) => {
+                                log::info!("Offer sync stopped for a test");
+                                let _ = done.send(());
+                                return;
                             }
                             Err(mpsc::TryRecvError::Empty) => {}
                             Err(mpsc::TryRecvError::Disconnected) => return,
@@ -1227,7 +1358,9 @@ impl OfferSyncService {
     }
 
     /// Coalesce queued sync requests, but execute polls and removals in order.
-    fn drain_and_ack(&self, rx: &mpsc::Receiver<SyncCommand>) {
+    /// A test `Stop` ends the drain unacked and is returned, so the caller can
+    /// end the service before acking it; commands behind it are not run.
+    fn drain_and_ack(&self, rx: &mpsc::Receiver<SyncCommand>) -> Option<mpsc::Sender<()>> {
         while let Ok(command) = rx.try_recv() {
             match command {
                 SyncCommand::SyncNow(done) => {
@@ -1239,8 +1372,11 @@ impl OfferSyncService {
                 SyncCommand::RemoveMaker { address, done } => {
                     let _ = done.send(self.offerbook.remove(&address));
                 }
+                #[cfg(feature = "integration-test")]
+                SyncCommand::Stop(done) => return Some(done),
             }
         }
+        None
     }
 }
 
@@ -1393,6 +1529,17 @@ pub struct OfferBook {
 
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     suppressed_makers: HashMap<MakerAddress, SuppressedMaker>,
+
+    /// Makers that answered a Hello listing BIP324 over BIP324. Nothing
+    /// removes an address: not a later Hello without the name, pruning,
+    /// rediscovery or removal. Such a maker is never reached in plaintext
+    /// again, and one that stops serving BIP324 stays unreachable.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    bip324_makers: BTreeSet<MakerAddress>,
+
+    /// Whether `bip324_makers` gained an address no write has saved yet.
+    #[serde(skip)]
+    bip324_unsaved: bool,
 
     /// Addresses whose live discovered bonds disagree with each other or with
     /// the cached bond. Rebuilt on every sync, never persisted.
@@ -1760,6 +1907,7 @@ impl OfferBook {
         features: Vec<String>,
         now_ts: u64,
     ) {
+        self.learn_transport(address, &features);
         if let Some(m) = self.makers.iter_mut().find(|m| &m.address == address) {
             m.mark_success(offer, protocol, features, now_ts);
         }
@@ -1885,6 +2033,46 @@ impl OfferBook {
         self.makers.to_vec()
     }
 
+    /// The tweakable key of the offer last stored for `address`, if any.
+    fn identity(&self, address: &MakerAddress) -> Option<bitcoin::PublicKey> {
+        self.makers
+            .iter()
+            .find(|m| &m.address == address)
+            .and_then(|m| m.offer.as_ref())
+            .map(|offer| offer.tweakable_point)
+    }
+
+    /// How to reach `address`: BIP324 once it has answered over BIP324 with a
+    /// Hello listing it, else a probe.
+    pub(crate) fn transport(&self, address: &MakerAddress) -> Transport {
+        if self.bip324_makers.contains(address) {
+            Transport::Bip324
+        } else {
+            Transport::Probe
+        }
+    }
+
+    /// Records BIP324 for `address` when `features`, from a Hello it sent over
+    /// BIP324, list it. Returns whether a write is owed: the record is new, or
+    /// an earlier one has not been saved.
+    fn learn_transport(&mut self, address: &MakerAddress, features: &[String]) -> bool {
+        if !features.iter().any(|f| f == BIP324) {
+            return false;
+        }
+        if self.bip324_makers.insert(address.clone()) {
+            self.bip324_unsaved = true;
+        }
+        self.bip324_unsaved
+    }
+
+    /// [`write_to_disk`](Self::write_to_disk), then marks every BIP324 record
+    /// saved. A failed write leaves them owed, so the next one retries.
+    fn save(&mut self, path: &Path) -> Result<(), TakerError> {
+        self.write_to_disk(path)?;
+        self.bip324_unsaved = false;
+        Ok(())
+    }
+
     /// Gets the list of banned makers.
     /// Makers are included for both Legacy and Taproot requests.
     fn get_bad_makers(&self, protocol: &MakerProtocol) -> Vec<OfferAndAddress> {
@@ -1943,13 +2131,19 @@ impl MakerAddress {
     fn download_offer_with_retries(
         self,
         socks_port: u16,
+        network: Network,
+        transports: &Transports,
+        identity: Option<&bitcoin::PublicKey>,
         shutdown: &AtomicBool,
     ) -> Option<OfferAndAddress> {
         for attempt in 1..=FIRST_CONNECT_ATTEMPTS {
             if shutdown.load(Ordering::Relaxed) {
                 return None;
             }
-            match self.clone().download_offer_auto(socks_port) {
+            match self
+                .clone()
+                .download_offer_auto(socks_port, network, transports, identity)
+            {
                 Ok(offer) => return Some(offer),
                 Err(e) if attempt < FIRST_CONNECT_ATTEMPTS => {
                     log::debug!(
@@ -1978,8 +2172,15 @@ impl MakerAddress {
         None
     }
 
-    fn download_offer_auto(self, socks_port: u16) -> Result<OfferAndAddress, TakerError> {
-        let (offer, protocol, features) = self.fetch_offer(socks_port)?;
+    fn download_offer_auto(
+        self,
+        socks_port: u16,
+        network: Network,
+        transports: &Transports,
+        identity: Option<&bitcoin::PublicKey>,
+    ) -> Result<OfferAndAddress, TakerError> {
+        let (offer, protocol, features) =
+            self.fetch_offer(socks_port, network, transports, identity)?;
         Ok(OfferAndAddress {
             offer,
             address: self,
@@ -1990,46 +2191,62 @@ impl MakerAddress {
     }
 
     /// Download a single offer from a maker, with the features its Hello lists.
+    /// `identity` is the key of the offer last stored for it, if any; see
+    /// [`Transports::open`].
     fn fetch_offer(
         &self,
         socks_port: u16,
+        network: Network,
+        transports: &Transports,
+        identity: Option<&bitcoin::PublicKey>,
     ) -> Result<(Offer, MakerProtocol, Vec<String>), TakerError> {
         if !is_valid_maker_address(&self.0) {
             return Err(TakerError::General("invalid maker address".into()));
         }
         log::debug!("Downloading offer from maker: {}", self);
 
-        #[cfg(feature = "integration-test")]
-        let mut socket = {
-            let _ = socks_port;
-            // Integration test: self.0 is "ip:port"
-            TcpStream::connect(self.to_string())?
+        let connect = || -> Result<std::net::TcpStream, TakerError> {
+            #[cfg(feature = "integration-test")]
+            let socket = {
+                let _ = socks_port;
+                // Integration test: self.0 is "ip:port"
+                TcpStream::connect(self.to_string())?
+            };
+            #[cfg(not(feature = "integration-test"))]
+            let socket = {
+                use crate::protocol::common_messages::OPENSWAP_PORT;
+
+                // Production: self.0 is a .onion hostname, connect via the Tor proxy
+                socks5_connect(
+                    socks_port,
+                    &self.0,
+                    OPENSWAP_PORT,
+                    None,
+                    Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC),
+                )?
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
+            socket
+                .set_write_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
+            Ok(socket)
         };
-        #[cfg(not(feature = "integration-test"))]
-        let mut socket = {
-            use crate::protocol::common_messages::OPENSWAP_PORT;
-
-            // Production: self.0 is a .onion hostname, connect via the Tor proxy
-            socks5_connect(
-                socks_port,
-                &self.0,
-                OPENSWAP_PORT,
-                None,
-                Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC),
-            )?
-        };
-
-        socket.set_read_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
-        socket.set_write_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
-
-        let features = handshake_with_maker(&mut socket, &[])?;
+        let (mut socket, features) = transports.open(
+            connect,
+            network,
+            &self.0,
+            identity,
+            &[],
+            Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC),
+            None,
+        )?;
 
         // Send GetOffer
         let get_offer = RouterTakerToMakerMessage::GetOffer(RouterGetOffer);
-        send_message(&mut socket, &get_offer)?;
+        socket.send_message(&get_offer)?;
 
         // Read Offer
-        let offer_bytes = read_message(&mut socket)?;
+        let offer_bytes = socket.read_frame(None)?;
         let offer_msg: RouterMakerToTakerMessage = serde_cbor::from_slice(&offer_bytes)?;
 
         let router_offer = match offer_msg {
@@ -2042,6 +2259,8 @@ impl MakerAddress {
                 .into());
             }
         };
+        // Whoever answered must hold the key the offer advertises.
+        socket.authenticate(&router_offer.tweakable_point)?;
 
         // Convert router offer to legacy Offer format for storage
         let offer = Offer {
@@ -2881,6 +3100,7 @@ pub(crate) mod tests {
             path: path.clone(),
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
+            bip324_required: Arc::new(AtomicBool::new(false)),
         };
         let config = CoreRpcConfig {
             url: "127.0.0.1:0".to_string(),
@@ -3634,6 +3854,177 @@ pub(crate) mod tests {
         assert!(decoded_legacy.suppressed_makers.is_empty());
     }
 
+    /// A BIP324 record whose save fails stays owed: the next encrypted Hello
+    /// from that maker saves it, so a restart still finds it.
+    #[test]
+    fn a_bip324_record_that_failed_to_save_is_saved_by_the_next_hello() {
+        let dir = tempdir().unwrap();
+        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let address = addr("6203").to_string();
+        let features = [BIP324.to_string()];
+        std::fs::remove_file(&handle.path).ok();
+        std::fs::create_dir_all(handle.path.join("blocker")).unwrap();
+
+        assert!(handle.learn_transport(&address, &features).is_err());
+        assert!(handle.learn_transport(&address, &features).is_err());
+        std::fs::remove_dir_all(&handle.path).unwrap();
+        handle.learn_transport(&address, &features).unwrap();
+
+        let restarted = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        assert_eq!(restarted.transport(&address).unwrap(), Transport::Bip324);
+    }
+
+    /// Offer sync records BIP324 from the maker's encrypted Hello, before the
+    /// offer exchange that can still fail.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn offer_sync_records_bip324_before_the_offer_arrives() {
+        use crate::{
+            bip324_stream::Bip324Stream,
+            protocol::common_messages::{Hello, MakerToTakerMessage, TakerToMakerMessage},
+        };
+        let dir = tempdir().unwrap();
+        let transports =
+            Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = MakerAddress(listener.local_addr().unwrap().to_string());
+        let maker = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut server =
+                Bip324Stream::new(socket, Network::Regtest, bip324::Role::Responder, None).unwrap();
+            let _: TakerToMakerMessage = server.read_message().unwrap();
+            let reply = MakerToTakerMessage::Hello(Hello {
+                features: vec!["taproot".to_string(), BIP324.to_string()],
+                ..Default::default()
+            });
+            server.send_message(&reply).unwrap();
+        });
+
+        assert!(address
+            .fetch_offer(0, Network::Regtest, &transports, None)
+            .is_err());
+        maker.join().unwrap();
+        assert_eq!(
+            transports.of(&address.to_string()).unwrap(),
+            Transport::Bip324
+        );
+    }
+
+    /// A taker whose `require_features` asks for BIP324 syncs offers over
+    /// BIP324 only: a maker that serves only plaintext closes the handshake
+    /// and gets no plaintext retry, so it is never sent a `GetOffer`.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn offer_sync_requiring_bip324_never_retries_in_plaintext() {
+        use std::{io::Read, sync::atomic::AtomicUsize};
+        let dir = tempdir().unwrap();
+        let offerbook = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        offerbook.require_bip324(true);
+        let transports = Transports::from_offerbook(offerbook);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = MakerAddress(listener.local_addr().unwrap().to_string());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.read(&mut [0; 64]);
+            }
+        });
+
+        assert!(address
+            .fetch_offer(0, Network::Regtest, &transports, None)
+            .is_err());
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    /// A maker met over BIP324 keeps BIP324 through a later Hello without
+    /// it, stale pruning, rediscovery, a manual poll, removal and a restart.
+    /// An offerbook from before this record loads with no maker pinned.
+    #[test]
+    fn a_maker_met_over_bip324_keeps_it_for_good() {
+        let ttl = STALE_MAKER_AGE.as_secs();
+        let prune_ts = ttl * 2;
+        let pinned = addr("6201");
+        let unknown = addr("6202");
+        let outpoint = Some(OutPoint::new(Txid::from_slice(&[8; 32]).unwrap(), 0));
+        let dir =
+            std::env::temp_dir().join(format!("offerbook-bip324-{}", bip39::rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = OfferBookHandle::load_or_create(&dir).unwrap();
+        let address = pinned.to_string();
+        let transport = |handle: &OfferBookHandle, address: &MakerAddress| {
+            handle.transport(&address.to_string()).unwrap()
+        };
+
+        {
+            let mut book = lock_debug!(handle.inner.write()).unwrap();
+            book.insert_candidate(pinned.clone(), outpoint, Some(500), prune_ts - ttl, None);
+            book.insert_candidate(unknown.clone(), outpoint, Some(500), prune_ts - ttl, None);
+            book.mark_success(
+                &pinned,
+                dummy_offer(&address),
+                MakerProtocol::Unified,
+                vec!["taproot".to_string(), BIP324.to_string()],
+                prune_ts - ttl,
+            );
+        }
+        assert_eq!(transport(&handle, &pinned), Transport::Bip324);
+        assert_eq!(transport(&handle, &unknown), Transport::Probe);
+
+        {
+            let mut book = lock_debug!(handle.inner.write()).unwrap();
+            book.mark_success(
+                &pinned,
+                dummy_offer(&address),
+                MakerProtocol::Unified,
+                vec!["taproot".to_string()],
+                prune_ts - ttl,
+            );
+            assert!(book.makers[0].features.iter().all(|f| f != BIP324));
+            assert_eq!(book.prune_stale_makers(prune_ts), 2);
+            assert!(book.makers.is_empty());
+        }
+        assert_eq!(transport(&handle, &pinned), Transport::Bip324);
+
+        {
+            let mut book = lock_debug!(handle.inner.write()).unwrap();
+            assert!(book.upsert_discovered(pinned.clone(), outpoint, Some(500), prune_ts + ttl));
+            assert!(book.upsert_for_poll(unknown.clone(), prune_ts + ttl));
+            assert!(book.makers.iter().all(|m| m.features.is_empty()));
+        }
+        assert_eq!(transport(&handle, &pinned), Transport::Bip324);
+        assert_eq!(transport(&handle, &unknown), Transport::Probe);
+
+        assert!(handle.remove(&pinned).unwrap());
+        {
+            let mut book = lock_debug!(handle.inner.write()).unwrap();
+            assert!(book.upsert_for_poll(pinned.clone(), prune_ts + ttl));
+        }
+        assert_eq!(transport(&handle, &pinned), Transport::Bip324);
+
+        handle
+            .learn_transport(&unknown.to_string(), &["taproot".to_string()])
+            .unwrap();
+        handle.persist().unwrap();
+        let reloaded = OfferBookHandle::load_or_create(&dir).unwrap();
+        assert_eq!(transport(&reloaded, &pinned), Transport::Bip324);
+        assert_eq!(transport(&reloaded, &unknown), Transport::Probe);
+
+        let mut before: serde_json::Value =
+            serde_json::to_value(&*lock_debug!(reloaded.inner.read()).unwrap()).unwrap();
+        assert!(before
+            .as_object_mut()
+            .unwrap()
+            .remove("bip324_makers")
+            .is_some());
+        let decoded: OfferBook = serde_json::from_value(before).unwrap();
+        assert_eq!(decoded.transport(&pinned), Transport::Probe);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn legacy_candidate_fields_deserialize_and_backfill() {
         let now_ts = STALE_MAKER_AGE.as_secs();
@@ -3836,6 +4227,92 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A poll that cannot run because the backend cannot name its network
+    /// fails with that cause, not as if the maker had been removed, and the
+    /// maker stays in the offerbook.
+    #[test]
+    fn a_poll_the_backend_cannot_serve_fails_with_its_cause() {
+        let dir = tempdir().unwrap();
+        let offerbook = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let address = addr("6108");
+        let config = CoreRpcConfig {
+            url: "127.0.0.1:0".into(),
+            ..CoreRpcConfig::default()
+        };
+        let service = OfferSyncService::new(
+            offerbook.clone(),
+            FileRegistry::new(),
+            0,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let mut handle = service.start().unwrap();
+        let error = handle.poll_maker(address.clone()).unwrap_err();
+        handle.shutdown();
+        assert!(!format!("{error:?}").contains("removed"), "{:?}", error);
+        assert!(offerbook
+            .all_makers()
+            .unwrap()
+            .iter()
+            .any(|maker| maker.address == address));
+    }
+
+    /// A sync whose backend cannot name its network schedules a
+    /// non-penalizing retry for each maker it could not poll, so a maker near
+    /// the stale age is not pruned for a probe that never ran.
+    #[test]
+    fn a_sync_the_backend_cannot_serve_keeps_its_polls_due() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let address = addr("6120");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut maker = candidate(address.clone());
+        maker.first_seen_ts = Some(now - STALE_MAKER_AGE.as_secs() + 60);
+        let book = OfferBook {
+            makers: vec![maker],
+            ..OfferBook::default()
+        };
+        book.write_to_disk(&path).unwrap();
+        let handle = OfferBookHandle {
+            inner: Arc::new(RwLock::new(book)),
+            path: path.clone(),
+            is_syncing: Arc::new(AtomicBool::new(false)),
+            last_sync_ts: Arc::new(AtomicU64::new(0)),
+            bip324_required: Arc::new(AtomicBool::new(false)),
+        };
+        let config = CoreRpcConfig {
+            url: "127.0.0.1:0".to_string(),
+            ..CoreRpcConfig::default()
+        };
+        let service = OfferSyncService::new(
+            handle.clone(),
+            FileRegistry::new(),
+            0,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        service.run_once().unwrap();
+
+        for mut book in [
+            handle.snapshot().unwrap(),
+            OfferBook::read_from_disk(&path).unwrap(),
+        ] {
+            assert!(book.makers[0].backend_retry_pending);
+            assert!(book.makers[0]
+                .next_offer_check_ts
+                .is_some_and(|ts| ts > now));
+            assert_eq!(book.prune_stale_makers(now + 3_600), 0);
+            assert_eq!(book.makers[0].address, address);
+        }
+    }
+
     #[test]
     fn draining_sync_requests_preserves_polls_and_removals() {
         let dir = tempdir().unwrap();
@@ -3877,10 +4354,13 @@ pub(crate) mod tests {
             .unwrap();
         cmd_tx.send(SyncCommand::SyncNow(last_tx)).unwrap();
 
-        service.drain_and_ack(&cmd_rx);
+        assert!(service.drain_and_ack(&cmd_rx).is_none());
 
         sync_rx.try_recv().unwrap();
-        assert_eq!(poll_rx.try_recv().unwrap().unwrap().address, address);
+        assert_eq!(
+            poll_rx.try_recv().unwrap().unwrap().unwrap().address,
+            address
+        );
         assert!(remove_rx.try_recv().unwrap().unwrap());
         last_rx.try_recv().unwrap();
         assert!(offerbook.all_makers().unwrap().is_empty());
@@ -3888,6 +4368,48 @@ pub(crate) mod tests {
             .unwrap()
             .makers
             .is_empty());
+    }
+
+    /// A test `Stop` that arrives while a manual sync runs must not be acked
+    /// and dropped by the drain: the service would sync again afterwards and
+    /// could restore an offerbook entry the test has just changed.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn stop_queued_behind_a_sync_is_handed_back_unacked() {
+        let dir = tempdir().unwrap();
+        let offerbook = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let config = CoreRpcConfig {
+            url: "127.0.0.1:0".into(),
+            ..CoreRpcConfig::default()
+        };
+        let service = OfferSyncService::new(
+            offerbook,
+            FileRegistry::new(),
+            0,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (before_tx, before_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let (after_tx, after_rx) = mpsc::channel();
+        cmd_tx.send(SyncCommand::SyncNow(before_tx)).unwrap();
+        cmd_tx.send(SyncCommand::Stop(stop_tx)).unwrap();
+        cmd_tx.send(SyncCommand::SyncNow(after_tx)).unwrap();
+
+        let stop = service
+            .drain_and_ack(&cmd_rx)
+            .expect("the Stop is handed back to end the service");
+
+        before_rx.try_recv().unwrap();
+        // Not acked yet: the caller acks only once the loop is ending.
+        assert!(stop_rx.try_recv().is_err());
+        // Nothing behind the Stop runs, so no further sync is started.
+        assert!(after_rx.try_recv().is_err());
+        assert!(matches!(cmd_rx.try_recv(), Ok(SyncCommand::SyncNow(_))));
+        stop.send(()).unwrap();
+        stop_rx.try_recv().unwrap();
     }
 
     #[test]

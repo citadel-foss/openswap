@@ -22,6 +22,7 @@ use openswap::{
         lightning_handlers::{ln_watchdog_tick_now, LnMakerPhase},
         MakerServer,
     },
+    protocol::features::BIP324,
     taker::{error::TakerError, lightning_swap::LnSwapParams},
     wallet::{AddressType, LnPendingSwap},
 };
@@ -184,6 +185,120 @@ fn lightning_submarine_swaps_e2e(world: &mut World, taker_ln: Arc<MockLightningB
 
 /// With screening on, a maker must refuse a swap-in whose on-chain funding
 /// spends from a listed address, and must never pay the taker's invoice.
+/// A maker whose offer carries its real key but whose Hello signs the BIP324
+/// session with another key is refused before the taker sends any Lightning
+/// request: whoever answered has not proved it holds the offer's key.
+/// [`lightning_submarine_swaps_e2e`] is the control with a valid signature.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [SignSessionWithForeignKey],
+    takers = [Normal],
+    maker_lightning = [maker_ln.clone()],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_in_refuses_a_maker_that_signs_its_session_with_another_key(
+    world: &mut World,
+    maker_ln: Arc<MockLightningBackend>,
+) {
+    let maker = world.makers()[0].inner().clone();
+    let maker_address = world.makers()[0].address();
+    let taker = world.taker_mut().inner_mut();
+    let result = taker.lightning_swap_in(LnSwapParams {
+        amount: Amount::from_sat(50_000),
+        maker_address: Some(maker_address),
+        locktime: None,
+        min_confirmations: 1,
+    });
+    assert!(
+        matches!(&result, Err(TakerError::General(msg)) if msg.contains("channel authentication")),
+        "expected a channel authentication failure, got {:?}",
+        result
+    );
+    assert!(
+        maker.ln_swaps.lock().unwrap().is_empty(),
+        "the maker received a Lightning swap request"
+    );
+    assert_eq!(maker_ln.last_pay_cltv_bound(), None);
+    assert!(taker.recover_lightning_swaps().unwrap().is_empty());
+}
+
+/// A taker that requires BIP324 runs a Lightning swap-in with a maker that
+/// serves it: the encrypted session meets the requirement.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [maker_ln],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_in_requiring_bip324_completes_over_bip324(world: &mut World) {
+    let maker_address = world.makers()[0].address();
+    world.taker_mut().require_features(&[BIP324]);
+    let taker = world.taker_mut().inner_mut();
+    taker
+        .lightning_swap_in(LnSwapParams {
+            amount: Amount::from_sat(50_000),
+            maker_address: Some(maker_address),
+            locktime: None,
+            min_confirmations: 1,
+        })
+        .expect("a taker requiring BIP324 completes a swap-in over BIP324");
+}
+
+/// A taker that requires BIP324 refuses a maker that serves only plaintext
+/// before sending it any Lightning request.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [PlaintextOnly],
+    takers = [Normal],
+    maker_lightning = [maker_ln.clone()],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_in_requiring_bip324_refuses_a_plaintext_maker(
+    world: &mut World,
+    maker_ln: Arc<MockLightningBackend>,
+) {
+    let maker = world.makers()[0].inner().clone();
+    let maker_address = world.makers()[0].address();
+    world.taker_mut().require_features(&[BIP324]);
+    let taker = world.taker_mut().inner_mut();
+    let result = taker.lightning_swap_in(LnSwapParams {
+        amount: Amount::from_sat(50_000),
+        maker_address: Some(maker_address),
+        locktime: None,
+        min_confirmations: 1,
+    });
+    assert!(
+        result.is_err(),
+        "the plaintext maker was used: {:?}",
+        result
+    );
+    assert!(
+        maker.ln_swaps.lock().unwrap().is_empty(),
+        "the maker received a Lightning swap request"
+    );
+    assert_eq!(maker_ln.last_pay_cltv_bound(), None);
+    assert!(taker.recover_lightning_swaps().unwrap().is_empty());
+}
+
 #[world_test(
     backend = BitcoindBackend,
     bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
@@ -853,7 +968,7 @@ fn lightning_taker_recovery_withholds_a_claim_near_the_refund(world: &mut World)
     backend = BitcoindBackend,
     bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
     maker_behaviors = [Normal],
-    takers = [Normal],
+    takers = [PlaintextOnly],
     maker_lightning = [maker_ln],
     taker_lightning = [taker_ln],
     setup = [
@@ -939,7 +1054,7 @@ fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
     backend = BitcoindBackend,
     bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
     maker_behaviors = [Normal],
-    takers = [Normal],
+    takers = [PlaintextOnly],
     maker_lightning = [maker_ln],
     taker_lightning = [taker_ln],
     setup = [

@@ -6,6 +6,7 @@ use std::{
     time::Instant,
 };
 
+use bip324::SessionId;
 use bitcoin::{bip32::ChainCode, Amount, OutPoint, PublicKey, Transaction, Txid};
 
 use bitcoind::bitcoincore_rpc::{jsonrpc::error::Error as JsonRpcError, Error as BitcoinRpcError};
@@ -17,7 +18,7 @@ use crate::{
             AckSwapDetails, FidelityProof, GetOffer, Hello, MakerToTakerMessage, Offer,
             ProtocolVersion, SwapDetails, TakerToMakerMessage, UnsupportedMessage,
         },
-        features::{check_bounds, check_pins, supported, unmet_at_hello},
+        features::{check_bounds, check_pins, supported, unmet_at_hello, unmet_by_session},
         legacy_messages::LegacyTakerMessage,
         taproot_messages::TaprootTakerMessage,
     },
@@ -110,6 +111,16 @@ pub enum MakerBehavior {
     /// Drop the first handover response and keep the connection open, the
     /// way a stalled Tor stream loses both the reply and the close.
     StallHandoverResponse,
+    /// Act like a release before BIP324: serve every connection in plaintext
+    /// and list no BIP324 in Hello.
+    PlaintextOnly,
+    /// Sign the BIP324 session id with a key other than the offer's.
+    SignSessionWithForeignKey,
+    /// Ack SwapDetails naming a tweakable point other than the offer's.
+    AckWithForeignPoint,
+    /// Act like a maker whose BIP324 handshakes someone strips on the way:
+    /// serve every connection in plaintext but still list BIP324.
+    StripBip324,
     /// Close after sending the successful handover response, before sweeping
     /// incoming swapcoins.
     CloseAfterHandoverResponse,
@@ -237,6 +248,8 @@ pub(crate) fn past_refund_deadline(
 pub struct ConnectionState {
     /// Protocol version being used for this connection.
     pub protocol: ProtocolVersion,
+    /// BIP324 session id of this connection; `None` until the handshake is done.
+    pub session_id: Option<SessionId>,
     /// Current phase of the swap.
     pub phase: SwapPhase,
     /// Unique swap identifier.
@@ -297,10 +310,23 @@ pub enum SwapPhase {
     Completed,
 }
 
+impl ConnectionState {
+    /// A fresh state carrying a real BIP324 session id, for tests that call
+    /// the handlers directly instead of through the encrypted TCP server.
+    #[cfg(feature = "integration-test")]
+    pub fn with_test_session() -> Self {
+        ConnectionState {
+            session_id: Some(crate::bip324_stream::loopback_session_id()),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for ConnectionState {
     fn default() -> Self {
         ConnectionState {
             protocol: ProtocolVersion::Legacy,
+            session_id: None,
             phase: SwapPhase::AwaitingHello,
             swap_id: None,
             swap_amount: Amount::ZERO,
@@ -456,6 +482,13 @@ pub trait Maker: Send + Sync {
     fn get_tweakable_keypair(
         &self,
     ) -> Result<(bitcoin::secp256k1::SecretKey, PublicKey, ChainCode), MakerError>;
+
+    /// Sign a BIP324 session id with the tweakable key, without the wallet
+    /// lock, so a Hello is answered while the wallet is busy.
+    fn sign_session_id(
+        &self,
+        session_id: &bip324::SessionId,
+    ) -> bitcoin::secp256k1::ecdsa::Signature;
 
     /// Get the highest fidelity proof.
     fn get_fidelity_proof(&self) -> Result<FidelityProof, MakerError>;
@@ -1171,7 +1204,8 @@ pub fn handle_message<M: Maker>(
 }
 
 /// Handle the taker's Hello: it must list every unknown-family feature we
-/// require. Known ones are checked per flow when the swap is pinned.
+/// require, and the session must meet every transport we require. Known
+/// ones are checked per flow when the swap is pinned.
 fn handle_hello<M: Maker>(
     maker: &Arc<M>,
     state: &mut ConnectionState,
@@ -1186,7 +1220,16 @@ fn handle_hello<M: Maker>(
         })));
     }
 
-    if let Err(missing) = unmet_at_hello(&maker.required_hello_features(), &hello.features) {
+    let required = maker.required_hello_features();
+    let mut missing = unmet_at_hello(&required, &hello.features)
+        .err()
+        .unwrap_or_default();
+    missing.extend(
+        unmet_by_session(&required, state.session_id.is_some())
+            .err()
+            .unwrap_or_default(),
+    );
+    if !missing.is_empty() {
         log::info!(
             "[{}] Refusing a taker without required features {:?}",
             Maker::network_port(maker.as_ref()),
@@ -1198,10 +1241,47 @@ fn handle_hello<M: Maker>(
         })));
     }
 
+    // Sign the BIP324 session id with our tweakable key so the taker can bind
+    // this encrypted channel to the tweakable point our offer advertises. A
+    // plaintext connection, from a taker that predates BIP324, has none.
+    let session_id_sig = state
+        .session_id
+        .as_ref()
+        .map(|session_id| maker.sign_session_id(session_id));
+    #[cfg(feature = "integration-test")]
+    let session_id_sig = match (maker.behavior(), state.session_id.as_ref()) {
+        (MakerBehavior::SignSessionWithForeignKey, Some(session_id)) => Some(
+            crate::bip324_stream::sign_session_id(session_id, &foreign_test_key()),
+        ),
+        _ => session_id_sig,
+    };
+
     state.phase = SwapPhase::AwaitingOfferRequest;
     Ok(Some(MakerToTakerMessage::Hello(Hello {
-        features: supported().into_iter().map(String::from).collect(),
+        features: hello_features(maker.as_ref()),
+        session_id_sig,
     })))
+}
+
+/// A key that is not the maker's, for behaviors that claim another identity.
+#[cfg(feature = "integration-test")]
+fn foreign_test_key() -> bitcoin::secp256k1::SecretKey {
+    bitcoin::secp256k1::SecretKey::from_slice(&[0x07; 32]).expect("valid secret key")
+}
+
+/// The names the maker's Hello lists.
+fn hello_features<M: Maker>(maker: &M) -> Vec<String> {
+    #[cfg(feature = "integration-test")]
+    if maker.behavior() == MakerBehavior::PlaintextOnly {
+        return supported()
+            .into_iter()
+            .filter(|name| *name != crate::protocol::features::BIP324)
+            .map(String::from)
+            .collect();
+    }
+    #[cfg(not(feature = "integration-test"))]
+    let _ = maker;
+    supported().into_iter().map(String::from).collect()
 }
 
 /// Handle GetOffer message.
@@ -1438,6 +1518,13 @@ fn handle_swap_details<M: Maker>(
         return Err(MakerError::General("Test: closing after ack response"));
     }
 
+    #[cfg(feature = "integration-test")]
+    let tweakable_point = if maker.behavior() == MakerBehavior::AckWithForeignPoint {
+        PublicKey::new(foreign_test_key().public_key(&bitcoin::secp256k1::Secp256k1::new()))
+    } else {
+        tweakable_point
+    };
+
     Ok(Some(MakerToTakerMessage::AckSwapDetails(
         AckSwapDetails::accept(tweakable_point, funding_splits),
     )))
@@ -1609,6 +1696,45 @@ mod tests {
             assert!(maker.get_connection_state("compat-pins").unwrap().is_none());
             maker.watch_service.shutdown();
         }
+    }
+
+    /// A maker that requires BIP324 refuses a plaintext taker at its Hello,
+    /// whatever that Hello lists, and serves an encrypted one.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn a_required_transport_is_met_by_the_session() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(
+            dir.path(),
+            vec![crate::protocol::features::BIP324.to_string()],
+        );
+        let hello = || {
+            TakerToMakerMessage::Hello(Hello {
+                features: supported().into_iter().map(String::from).collect(),
+                session_id_sig: None,
+            })
+        };
+        let mut plaintext = ConnectionState::default();
+        let reply = handle_message(&maker, &mut plaintext, hello()).unwrap();
+        assert!(
+            matches!(&reply, Some(MakerToTakerMessage::Unsupported(refusal)) if refusal.reason.contains(crate::protocol::features::BIP324)),
+            "{:?}",
+            reply
+        );
+        assert_eq!(plaintext.phase, SwapPhase::AwaitingHello);
+
+        let mut encrypted = ConnectionState {
+            session_id: Some(crate::bip324_stream::loopback_session_id()),
+            ..Default::default()
+        };
+        let reply = handle_message(&maker, &mut encrypted, hello()).unwrap();
+        assert!(
+            matches!(&reply, Some(MakerToTakerMessage::Hello(hello)) if hello.session_id_sig.is_some()),
+            "{:?}",
+            reply
+        );
+        assert_eq!(encrypted.phase, SwapPhase::AwaitingOfferRequest);
+        maker.watch_service.shutdown();
     }
 
     /// A second handler for a swap whose funding is running is refused; the

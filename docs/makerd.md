@@ -11,6 +11,10 @@ The `makerd` server should run 24/7 to ensure it can process Taker requests and 
 
 The `maker-cli` is a command-line application that allows you to operate and manage `makerd` through RPC commands.
 
+### Peer Connections
+
+Takers connect over [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki). The connection is encrypted, and the Maker's first reply signs the session with its offer's key, so the Taker knows it reached the Maker whose offer it holds. The same port still serves Takers from releases before BIP324, in the plaintext framing they speak. The Maker's Hello lists `bip324-v1`. A Taker that has seen it over BIP324 never talks plaintext to this Maker again. Nothing needs configuring.
+
 ## Data, Configuration, and Wallets
 
 Maker stores all its data in a directory located by default at `$HOME/.openswap/maker`. This directory contains the following important files:
@@ -439,7 +443,7 @@ Go back only like this:
 ### Later releases
 
 - A newer wallet may need a feature your build does not have. Your build then refuses to open it and names the missing feature. Upgrade and try again.
-- The `require_features` setting lists features you insist on. Each one counts only in the swaps it belongs to. For example, `taproot` counts in Taproot swaps only. It does not turn Legacy swaps off, and no setting does. A name your node does not know counts in every swap. The list must sit on one line. That line takes no comment.
+- The `require_features` setting lists features you insist on. Each one counts only in the swaps it belongs to. For example, `taproot` counts in Taproot swaps only. It does not turn Legacy swaps off, and no setting does. `bip324-v1` is about the connection, not the swap: with it, your node serves only a Taker that connects over BIP324 and refuses a plaintext one. A name your node does not know counts in every swap. The list must sit on one line. That line takes no comment.
 - Changing the default of `require_features` in a later release counts as a break.
 
 ### A coin that stays locked
