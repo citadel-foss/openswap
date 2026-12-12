@@ -141,6 +141,7 @@ openswap maker::lightning_handlers::tests::offer_advertises_both_directions_on_t
 openswap maker::lightning_handlers::tests::old_core_can_refund_an_unspent_swap_out
 openswap maker::lightning_handlers::tests::only_a_rejection_leaves_the_connection_unpromoted
 openswap maker::lightning_handlers::tests::only_the_recorded_refund_is_ours
+openswap maker::lightning_handlers::tests::paid_swap_out_scan_wait_is_capped
 openswap maker::lightning_handlers::tests::paid_swap_out_waits_out_a_pending_core_scan
 openswap maker::lightning_handlers::tests::persisted_record_survives_serialization_and_still_spends
 openswap maker::lightning_handlers::tests::recorded_refund_recovery_survives_direct_lookup_failure
@@ -149,6 +150,7 @@ openswap maker::lightning_handlers::tests::refund_bookkeeping_round_trips_and_ol
 openswap maker::lightning_handlers::tests::refund_feerate_cap_keeps_half_the_value_and_no_dust
 openswap maker::lightning_handlers::tests::refund_feerate_escalates_to_the_cap_within_the_budget
 openswap maker::lightning_handlers::tests::refund_waits_for_the_chain_to_say_unspent
+openswap maker::lightning_handlers::tests::refused_swap_out_does_no_wallet_work
 openswap maker::lightning_handlers::tests::replaced_refunds_stay_ours
 openswap maker::lightning_handlers::tests::swap_debug_output_hides_its_secrets
 openswap maker::lightning_handlers::tests::swap_out_admission_refuses_a_locktime_that_cannot_be_authorized

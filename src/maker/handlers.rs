@@ -927,6 +927,14 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
+    /// Waits, within the funding scan budget, for a pending Core scan to
+    /// finish, since funding fails during one. `Ok(false)` when none was
+    /// pending.
+    #[cfg(feature = "lightning")]
+    fn wait_out_core_scan(&self) -> Result<bool, MakerError> {
+        Ok(false)
+    }
+
     /// Funds `address` with exactly `amount` for a Lightning HTLC, returning
     /// the transaction and the output's index.
     ///

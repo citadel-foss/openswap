@@ -886,7 +886,7 @@ pub struct MakerServer {
     /// One shared wallet sync for funding handlers waiting on a Core scan.
     funding_scan: Mutex<Weak<OnceLock<Result<(), String>>>>,
     #[cfg(test)]
-    funding_scan_clock: Mutex<Option<Instant>>,
+    pub(super) funding_scan_clock: Mutex<Option<Instant>>,
     /// Recently completed handovers, retained for exact retry replay.
     completed_handovers: Mutex<HashMap<String, CompletedHandover>>,
     /// Watch service for contract monitoring.
@@ -2599,6 +2599,32 @@ impl MakerServer {
         swap_started: Instant,
         scan_deadline: Instant,
     ) -> Result<(), WalletError> {
+        self.wait_for_shared_scan(scan_deadline, |now| {
+            let live = lock_debug!(self.ongoing_swaps.lock())
+                .map_err(|_| WalletError::SyncLockPoisoned)?
+                .get(swap_id)
+                .is_some_and(|state| {
+                    state.swap_start_time == swap_started
+                        && now.saturating_duration_since(state.last_activity)
+                            < IDLE_CONNECTION_TIMEOUT
+                });
+            if live {
+                Ok(())
+            } else {
+                Err(WalletError::General(
+                    "Funding input reservation expired".into(),
+                ))
+            }
+        })
+    }
+
+    /// Wait for a shared wallet sync to apply a pending scan, until
+    /// `scan_deadline` or until `live` gives up on the caller.
+    fn wait_for_shared_scan(
+        &self,
+        scan_deadline: Instant,
+        mut live: impl FnMut(Instant) -> Result<(), WalletError>,
+    ) -> Result<(), WalletError> {
         let sync = {
             let mut active =
                 lock_debug!(self.funding_scan.lock()).map_err(|_| WalletError::SyncLockPoisoned)?;
@@ -2629,19 +2655,7 @@ impl MakerServer {
                 return Err(WalletError::Interrupted("Shutdown requested"));
             }
             let now = self.funding_scan_now();
-            let live = lock_debug!(self.ongoing_swaps.lock())
-                .map_err(|_| WalletError::SyncLockPoisoned)?
-                .get(swap_id)
-                .is_some_and(|state| {
-                    state.swap_start_time == swap_started
-                        && now.saturating_duration_since(state.last_activity)
-                            < IDLE_CONNECTION_TIMEOUT
-                });
-            if !live {
-                return Err(WalletError::General(
-                    "Funding input reservation expired".into(),
-                ));
-            }
+            live(now)?;
             // A result first: one published while this slept may be seen
             // only after the deadline, but the scan still finished in time.
             if let Some(result) = sync.get() {
@@ -4556,6 +4570,22 @@ impl MakerTrait for MakerServer {
         )
         .map_err(MakerError::Wallet)?;
         Ok(())
+    }
+
+    #[cfg(feature = "lightning")]
+    fn wait_out_core_scan(&self) -> Result<bool, MakerError> {
+        let pending = lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .check_core_scan_before_allocation();
+        match pending {
+            Ok(()) => return Ok(false),
+            Err(WalletError::CoreScanPending) => {}
+            Err(e) => return Err(MakerError::Wallet(e)),
+        }
+        let deadline = self.funding_scan_now() + FUNDING_SCAN_WAIT_TIMEOUT;
+        self.wait_for_shared_scan(deadline, |_| Ok(()))
+            .map_err(MakerError::Wallet)?;
+        Ok(true)
     }
 
     #[cfg(feature = "lightning")]
