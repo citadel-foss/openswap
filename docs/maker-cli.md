@@ -547,11 +547,19 @@ $ ./maker-cli list-swaps
 }
 ```
 
-- It lists the newest 100 rows. Use `--limit <N>` for more, up to 10000. `omitted` says how many older rows were left out. A swap can take two rows: a swap that was recovered has its report and a recovery. The totals always cover every row.
+- It lists the newest 100 rows. Use `--limit <N>` for more, up to 10000. `omitted` says how many older rows were left out. A recovered swap can have both a swap report and a recovery.
 - `fees_earned` adds up the service fee of every completed swap. It leaves out the mining fee the maker gets back.
 - A maker only writes a report when a swap completes or is recovered. A swap that failed before that does not show up.
 - A recovery shows as `RecoveryHashlock` or `RecoveryTimelock`, with no amounts.
 - `unreadable_reports` counts reports saved by a newer version that this one cannot read. They are kept, but not listed.
+
+Use `--since` and `--until` to filter by swap completion time or recovery time. Both take Unix timestamps in seconds. The start is inclusive and the end is exclusive. You can supply either bound on its own.
+
+```bash
+$ ./maker-cli list-swaps --since 1793491200 --until 1796083200 --limit 0
+```
+
+This shows totals for November 2026 UTC. The totals cover the whole requested range, even when the row limit hides some or all rows. `unreadable_reports` always counts across the wallet. Date filters require a `makerd` version that supports them and cannot be used with `--swap-id`.
 
 To see the whole report of one swap, pass its id:
 

@@ -85,9 +85,15 @@ enum Commands {
         #[arg(long, short = 's')]
         swap_id: Option<String>,
         /// Most rows to list, newest first. The default is 100, the most 10000.
-        /// A swap can take two rows. The totals always cover every row.
+        /// Use 0 for totals only. The totals cover the full requested range.
         #[arg(long, short = 'n')]
         limit: Option<u32>,
+        /// Include reports at or after this Unix timestamp in seconds.
+        #[arg(long, conflicts_with = "swap_id")]
+        since: Option<u64>,
+        /// Include reports before this Unix timestamp in seconds.
+        #[arg(long, conflicts_with = "swap_id")]
+        until: Option<u64>,
     },
     /// Verify the deniability proof for a specific swap.
     VerifyDeniability {
@@ -244,8 +250,22 @@ fn main() -> Result<(), MakerError> {
         Commands::SyncWallet => {
             send_rpc_req(stream, &rpc_cookie, RpcMsgReq::SyncWallet)?;
         }
-        Commands::ListSwaps { swap_id, limit } => {
-            send_rpc_req(stream, &rpc_cookie, RpcMsgReq::ListSwaps { swap_id, limit })?;
+        Commands::ListSwaps {
+            swap_id,
+            limit,
+            since,
+            until,
+        } => {
+            let request = if since.is_some() || until.is_some() {
+                RpcMsgReq::ListSwapsInRange {
+                    since,
+                    until,
+                    limit,
+                }
+            } else {
+                RpcMsgReq::ListSwaps { swap_id, limit }
+            };
+            send_rpc_req(stream, &rpc_cookie, request)?;
         }
         Commands::VerifyDeniability { swap_id } => {
             send_rpc_req(
@@ -411,6 +431,16 @@ mod tests {
             stop_request_for(&["maker-cli", "stop", "--now"]),
             RpcMsgReq::Stop
         ));
+    }
+
+    #[test]
+    fn list_swaps_rejects_a_date_filter_with_a_swap_id() {
+        for flag in ["--since", "--until"] {
+            let error =
+                App::try_parse_from(["maker-cli", "list-swaps", "--swap-id", "swap-1", flag, "30"])
+                    .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     /// `ln-recover` answers only after a whole recovery pass, which can far

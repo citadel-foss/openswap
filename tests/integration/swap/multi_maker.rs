@@ -3,13 +3,8 @@
 //! Setup: 1 taker and 4 makers, all Normal; Taproot (MuSig2), P2TR.
 //! The taker routes one swap through all 4 makers.
 
-use std::time::Duration;
-
 use bitcoin::Amount;
-use openswap::{
-    maker::MakerServer, protocol::common_messages::ProtocolVersion, taker::SwapParams,
-    wallet::MakerReport,
-};
+use openswap::{protocol::common_messages::ProtocolVersion, taker::SwapParams};
 
 use crate::test_framework::*;
 
@@ -156,23 +151,4 @@ fn taproot_fees_priced_on_each_makers_amount(world: &mut World) {
             i
         );
     }
-}
-
-/// Waits for the maker's success report for `swap_id`; the maker writes it
-/// after its own sweep, which can land after the taker returns.
-fn wait_for_maker_report(maker: &MakerServer, swap_id: &str) -> MakerReport {
-    wait_for!(
-        Duration::from_secs(120),
-        every Duration::from_secs(1),
-        format!("maker report for {} in its wallet", swap_id),
-        maker
-            .wallet
-            .read()
-            .unwrap()
-            .swap_reports()
-            .maker
-            .into_values()
-            .flatten()
-            .find(|report| report.swap_id == swap_id)
-    )
 }

@@ -74,7 +74,7 @@ impl Wallet {
     /// wallet, with totals over all of them. It only reads, and skips the
     /// deniability proofs. `None` means [`DEFAULT_LISTED_SWAPS`].
     pub fn swap_history(&self, limit: Option<usize>) -> SwapHistory {
-        history_of(&self.store.reports, limit)
+        history_of(&self.store.reports, limit, HistoryRange::default())
     }
 
     /// The text `list-swaps` prints: the history, or with `swap_id` the
@@ -85,6 +85,21 @@ impl Wallet {
         limit: Option<usize>,
     ) -> Result<String, WalletError> {
         list_json(&self.store.reports, swap_id, limit)
+    }
+
+    /// Swap history and totals for an inclusive start and exclusive end.
+    pub(crate) fn swap_list_json_in_range(
+        &self,
+        since: Option<u64>,
+        until: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<String, WalletError> {
+        let range = HistoryRange::new(since, until)?;
+        Ok(serde_json::to_string_pretty(&history_of(
+            &self.store.reports,
+            limit,
+            range,
+        ))?)
     }
 
     /// Every report stored for `swap_id`, as JSON, or `None` if there is none.
@@ -798,9 +813,31 @@ fn decode_kind<T: DeserializeOwned>(stored: &StoredReports, kind: &str) -> Vec<T
         .collect()
 }
 
+#[derive(Clone, Copy, Default)]
+struct HistoryRange {
+    since: Option<u64>,
+    until: Option<u64>,
+}
+
+impl HistoryRange {
+    fn new(since: Option<u64>, until: Option<u64>) -> Result<Self, WalletError> {
+        if matches!((since, until), (Some(start), Some(end)) if start >= end) {
+            return Err(WalletError::General(
+                "--since must be earlier than --until".into(),
+            ));
+        }
+        Ok(Self { since, until })
+    }
+
+    fn contains(self, timestamp: u64) -> bool {
+        self.since.is_none_or(|start| timestamp >= start)
+            && self.until.is_none_or(|end| timestamp < end)
+    }
+}
+
 /// The history over `stored`. Only the taker, maker and recovery reports are
 /// decoded; the deniability proofs, which are large, are not.
-fn history_of(stored: &StoredReports, limit: Option<usize>) -> SwapHistory {
+fn history_of(stored: &StoredReports, limit: Option<usize>, range: HistoryRange) -> SwapHistory {
     let reports = SwapReportFile {
         taker: decode_kind(stored, TAKER_REPORTS),
         maker: HashMap::from([(String::new(), decode_kind(stored, MAKER_REPORTS))]),
@@ -815,7 +852,12 @@ fn history_of(stored: &StoredReports, limit: Option<usize>) -> SwapHistory {
         .map(|kind| stored.get(*kind).map_or(0, Vec::len))
         .sum();
     let limit = limit.unwrap_or(DEFAULT_LISTED_SWAPS).min(MAX_LISTED_SWAPS);
-    SwapHistory::from_reports(&reports, stored_count.saturating_sub(readable), limit)
+    SwapHistory::from_reports(
+        &reports,
+        stored_count.saturating_sub(readable),
+        limit,
+        range,
+    )
 }
 
 /// The swap id written in a stored report, read without decoding the rest.
@@ -936,7 +978,7 @@ fn list_json(
     limit: Option<usize>,
 ) -> Result<String, WalletError> {
     let json = match swap_id {
-        None => serde_json::to_string_pretty(&history_of(stored, limit)),
+        None => serde_json::to_string_pretty(&history_of(stored, limit, HistoryRange::default())),
         Some(id) => {
             let detail = detail_of(stored, id).ok_or_else(|| {
                 let unreadable = unreadable_for(stored, id);
@@ -983,7 +1025,7 @@ pub struct SwapSummary {
     pub fee_earned: Option<u64>,
 }
 
-/// Counts and fee sums over the whole history.
+/// Counts and fee sums over the requested history.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct SwapTotals {
     /// Swaps that completed.
@@ -996,7 +1038,7 @@ pub struct SwapTotals {
     pub fees_paid: u64,
     /// Service fees earned by this wallet as a maker, over completed swaps only.
     pub fees_earned: u64,
-    /// Stored reports this build can't read. They are kept, but not listed or counted.
+    /// Reports this build can't read, counted across the whole wallet.
     pub unreadable_reports: usize,
 }
 
@@ -1013,15 +1055,24 @@ pub struct SwapHistory {
 }
 
 impl SwapHistory {
-    /// Builds the totals over every report, and the rows of the newest `limit`.
-    fn from_reports(reports: &SwapReportFile, unreadable_reports: usize, limit: usize) -> Self {
+    /// Builds totals over the range, then keeps the newest `limit` rows.
+    fn from_reports(
+        reports: &SwapReportFile,
+        unreadable_reports: usize,
+        limit: usize,
+        range: HistoryRange,
+    ) -> Self {
         let mut totals = SwapTotals {
             unreadable_reports,
             ..SwapTotals::default()
         };
         let mut swaps = Vec::new();
 
-        for report in &reports.taker {
+        for report in reports
+            .taker
+            .iter()
+            .filter(|report| range.contains(report.end_timestamp))
+        {
             totals.count(&report.status);
             // The fee of a swap that did not finish is not final.
             let fee_paid = (report.status == SwapStatus::Success).then_some(report.fee_paid);
@@ -1038,7 +1089,12 @@ impl SwapHistory {
                 fee_earned: None,
             });
         }
-        for report in reports.maker.values().flatten() {
+        for report in reports
+            .maker
+            .values()
+            .flatten()
+            .filter(|report| range.contains(report.end_timestamp))
+        {
             totals.count(&report.status);
             let fee_earned = (report.status == SwapStatus::Success).then_some(report.fee_earned);
             totals.fees_earned = totals.fees_earned.saturating_add(fee_earned.unwrap_or(0));
@@ -1065,6 +1121,9 @@ impl SwapHistory {
                     continue;
                 }
             };
+            if !range.contains(report.timestamp) {
+                continue;
+            }
             totals.count(&status);
             swaps.push(SwapSummary {
                 swap_id: report.swap_id.clone(),
@@ -1681,6 +1740,10 @@ mod tests {
         assert!(history.swaps.iter().all(|s| s.swap_id != "swap-future"));
         assert_eq!(history.totals.unreadable_reports, 1);
         assert_eq!(history.totals.recovered, 1);
+
+        let range = HistoryRange::new(Some(30), Some(50)).unwrap();
+        let filtered = history_of(&wallet.store.reports, None, range);
+        assert_eq!(filtered.totals.unreadable_reports, 1);
     }
 
     #[test]
@@ -1698,6 +1761,38 @@ mod tests {
 
         assert_eq!(wallet.swap_history(Some(0)).swaps.len(), 0);
         assert_eq!(wallet.swap_history(Some(1_000_000)).swaps.len(), 4);
+    }
+
+    #[test]
+    fn history_range_filters_rows_and_totals_before_limiting() {
+        let dir = tempdir().unwrap();
+        let wallet = wallet_with_history(&dir.path().join("wallet.cbor"));
+        let list = |since, until, limit| {
+            let json = wallet.swap_list_json_in_range(since, until, limit).unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+
+        let history = list(Some(30), Some(50), None);
+        assert_eq!(history["swaps"][0]["end_timestamp"], 40);
+        assert_eq!(history["swaps"][1]["end_timestamp"], 30);
+        assert_eq!(history["swaps"].as_array().unwrap().len(), 2);
+        assert_eq!(history["totals"]["fees_earned"], 500);
+        assert_eq!(history["totals"]["fees_paid"], 0);
+        assert_eq!(history["totals"]["succeeded"], 1);
+        assert_eq!(history["totals"]["recovered"], 1);
+        assert_eq!(history["totals"]["failed"], 0);
+
+        let totals_only = list(Some(30), Some(50), Some(0));
+        assert_eq!(totals_only["swaps"], serde_json::json!([]));
+        assert_eq!(totals_only["omitted"], 2);
+        assert_eq!(totals_only["totals"], history["totals"]);
+
+        assert_eq!(list(None, Some(30), None)["totals"]["fees_paid"], 1_000);
+        assert_eq!(list(Some(50), None, None)["totals"]["failed"], 1);
+        assert_eq!(list(Some(51), None, None)["swaps"], serde_json::json!([]));
+        assert!(wallet
+            .swap_list_json_in_range(Some(50), Some(50), None)
+            .is_err());
     }
 
     #[test]
