@@ -86,6 +86,9 @@ pub enum MakerBehavior {
     /// Hold each funding step open long enough for a test to race a
     /// duplicate of its message in on a second connection.
     PauseInFundingStep,
+    /// Hold the Legacy signature handler at its funding step until the test
+    /// calls [`release_funding_step`], or for a minute if it never does.
+    HoldSignaturesInFundingStep,
     /// Close connection when receiving RespContractSigsForRecvrAndSender (abort3 scenario).
     CloseAtContractSigsForRecvrAndSender,
     /// Close connection when receiving ReqContractSigsForRecvr (abort3 scenario).
@@ -406,6 +409,37 @@ pub(crate) fn pause_in_funding_step<M: Maker>(maker: &M, swap_id: &str) {
     }
 }
 
+/// Swap ids whose held funding step may go on.
+#[cfg(feature = "integration-test")]
+static RELEASED_FUNDING_STEPS: (Mutex<Vec<String>>, std::sync::Condvar) =
+    (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+/// Holds `swap_id`'s funding step under
+/// [`MakerBehavior::HoldSignaturesInFundingStep`].
+#[cfg(feature = "integration-test")]
+pub(crate) fn hold_funding_step<M: Maker>(maker: &M, swap_id: &str) {
+    if maker.behavior() == MakerBehavior::HoldSignaturesInFundingStep {
+        log::warn!("Test behavior: holding the funding step until released");
+        let (released, changed) = &RELEASED_FUNDING_STEPS;
+        let released = released.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = std::time::Duration::from_secs(60);
+        let _ = changed.wait_timeout_while(released, limit, |released| {
+            !released.iter().any(|id| id == swap_id)
+        });
+    }
+}
+
+/// Lets `swap_id`'s held funding step go on.
+#[cfg(feature = "integration-test")]
+pub fn release_funding_step(swap_id: &str) {
+    let (released, changed) = &RELEASED_FUNDING_STEPS;
+    released
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(swap_id.to_string());
+    changed.notify_all();
+}
+
 /// Marks one swap's funding step as running, from claiming the coins through
 /// the last persisted state. A second handler for the same swap is refused while
 /// it is held, so two handlers never build different batches for one swap.
@@ -518,7 +552,20 @@ pub trait Maker: Send + Sync {
     /// Whether the backend still reports this contract outpoint unspent
     /// (mempool spends count). A lock or backend failure is an error, never
     /// `false` — a spent contract output must not fund another hop.
-    fn contract_output_unspent(&self, outpoint: &OutPoint) -> Result<bool, MakerError>;
+    fn contract_output_unspent(&self, outpoint: &OutPoint) -> Result<bool, MakerError> {
+        Ok(self.contract_output_confirmations(outpoint)?.is_some())
+    }
+
+    /// Confirmation depth of an unspent contract or funding output. The
+    /// default is an error, so an implementor without it fails closed.
+    fn contract_output_confirmations(
+        &self,
+        _outpoint: &OutPoint,
+    ) -> Result<Option<u32>, MakerError> {
+        Err(MakerError::General(
+            "contract_output_confirmations is not implemented",
+        ))
+    }
 
     /// True if any other live swap or any wallet swapcoin already references
     /// this contract txid. Replayed contract data must not fund a second swap.
@@ -885,6 +932,14 @@ pub trait Maker: Send + Sync {
         _required_confirms: u32,
     ) -> Result<(), MakerError> {
         Err(MakerError::General("lightning swaps not supported"))
+    }
+
+    /// Waits, within the funding scan budget, for a pending Core scan to
+    /// finish, since funding fails during one. `Ok(false)` when none was
+    /// pending.
+    #[cfg(feature = "lightning")]
+    fn wait_out_core_scan(&self) -> Result<bool, MakerError> {
+        Ok(false)
     }
 
     /// Funds `address` with exactly `amount` for a Lightning HTLC, returning

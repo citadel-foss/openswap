@@ -24,6 +24,7 @@
 
 use std::{
     net::TcpStream,
+    sync::RwLock,
     time::{Duration, Instant},
 };
 
@@ -54,7 +55,10 @@ use crate::{
         generate_keypair, read_message_assembled_within, read_message_until, send_message,
         MESSAGE_ASSEMBLY_TIMEOUT, MIN_RELAY_FEE_RATE,
     },
-    wallet::{AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap},
+    wallet::{
+        funding::CreateFundingTxesResult, AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast,
+        LnPendingSwap, Wallet, WalletError,
+    },
 };
 
 use super::{api::Taker, error::TakerError};
@@ -93,6 +97,12 @@ const DEFAULT_SWAP_OUT_LOCKTIME: u16 = 144;
 /// still exposed on the other; the margin also covers the first maker's wait
 /// for our funding to confirm, which eats into its payment budget.
 const ROUTED_HOP_TIMELOCK_MARGIN: u16 = 48;
+
+/// How long after requesting a swap-in the taker may still fund it. The maker
+/// forgets an unfunded swap-in after its confirmation budget, and the hold
+/// invoice it pays expires after an hour, so a long Core scan in between must
+/// not leave a funded HTLC that only the refund can recover.
+const SWAP_IN_FUNDING_WINDOW: Duration = Duration::from_secs(600);
 
 /// How long to listen for an early rejection from the first maker before
 /// assuming it accepted and is working on the payment.
@@ -899,7 +909,134 @@ impl LnMakerConn {
     }
 }
 
+/// A claim must not fail because a Core scan is still pending.
+fn claim_address(wallet: &RwLock<Wallet>) -> Result<bitcoin::Address, TakerError> {
+    Ok(Wallet::allocate_after_scan(
+        wallet,
+        &crate::utill::NO_SHUTDOWN,
+        |wallet| wallet.get_next_external_address(AddressType::P2WPKH),
+    )?)
+}
+
+/// The tip a first claim is decided at and the script it pays, or why it must
+/// wait. Taking the address can wait out a Core scan, which can use up the time
+/// left before the maker's refund opens, so `check` has the last word.
+fn first_claim_destination(
+    wallet: &RwLock<Wallet>,
+    mut check: impl FnMut() -> Result<(u64, Option<String>), TakerError>,
+) -> Result<Result<(u64, bitcoin::ScriptBuf), String>, TakerError> {
+    // Checked first too, so a claim that must wait uses up no address.
+    if let (_, Some(reason)) = check()? {
+        return Ok(Err(reason));
+    }
+    let destination = claim_address(wallet)?.script_pubkey();
+    Ok(match check()? {
+        (_, Some(reason)) => Err(reason),
+        (tip, None) => Ok((tip, destination)),
+    })
+}
+
+/// Wait out a pending Core scan before a maker accepts a swap-in, so the scan
+/// does not use up [`SWAP_IN_FUNDING_WINDOW`].
+fn settle_core_scan(wallet: &RwLock<Wallet>) -> Result<(), TakerError> {
+    Ok(Wallet::allocate_after_scan(
+        wallet,
+        &crate::utill::NO_SHUTDOWN,
+        |wallet| wallet.check_core_scan_before_allocation(),
+    )?)
+}
+
+/// Fund `address` with `value`, record the outpoint on `swap_id`'s pending
+/// swap, then broadcast, under one wallet guard. The transaction fixes its
+/// own outpoint before it reaches the network, and a crash between a
+/// broadcast and its record would strand the HTLC: recovery treats a record
+/// without an outpoint as "nothing was committed" and discards the only copy
+/// of our branch key. Its change address cannot be issued while a Core scan
+/// is pending: let a sync apply the scan, then plan again from what is left.
+/// Nothing is funded past `fund_by`, when the maker may have dropped the swap.
+fn fund_htlc(
+    wallet: &RwLock<Wallet>,
+    value: Amount,
+    address: &bitcoin::Address,
+    swap_id: &str,
+    fund_by: Instant,
+) -> Result<(OutPoint, Amount), TakerError> {
+    Wallet::allocate_after_scan(wallet, &crate::utill::NO_SHUTDOWN, |wallet| {
+        if Instant::now() >= fund_by {
+            return Err(WalletError::CoreScanTimeout);
+        }
+        // Before planning: the scan may hold the only eligible coin.
+        wallet.check_core_scan_before_allocation()?;
+        // One split, one destination: an HTLC output is a single exact
+        // payment, with no hop to reimburse and nothing to randomize.
+        // A Lightning HTLC is a script-path P2WSH contract, priced like
+        // the Legacy protocol's rather than Taproot's.
+        let plan = wallet.plan_funding(
+            value,
+            1,
+            MIN_RELAY_FEE_RATE,
+            u32::MAX,
+            None,
+            None,
+            None,
+            crate::protocol::ProtocolVersion::Legacy,
+        )?;
+        let result = wallet.execute_funding_plan(
+            &plan,
+            std::slice::from_ref(address),
+            MIN_RELAY_FEE_RATE,
+        )?;
+        // Nothing past this point waits on a scan, so it runs once.
+        Ok(record_and_send_htlc_funding(
+            wallet, result, address, swap_id,
+        ))
+    })?
+}
+
+fn record_and_send_htlc_funding(
+    wallet: &mut Wallet,
+    result: CreateFundingTxesResult,
+    address: &bitcoin::Address,
+    swap_id: &str,
+) -> Result<(OutPoint, Amount), TakerError> {
+    let tx = result
+        .funding_txes
+        .into_iter()
+        .next()
+        .ok_or_else(|| general("no funding tx created"))?;
+    // Locate the HTLC by its script: a positional fallback could point
+    // at the change output, whose value we cannot spend with the
+    // HTLC's keys.
+    let spk = address.script_pubkey();
+    let vout = tx
+        .output
+        .iter()
+        .position(|output| output.script_pubkey == spk)
+        .ok_or_else(|| general("funding tx has no HTLC output"))? as u32;
+    let outpoint = OutPoint {
+        txid: tx.compute_txid(),
+        vout,
+    };
+    let actual_value = tx.output[vout as usize].value;
+    if let Some(record) = wallet.store.ln_pending_swaps.get_mut(swap_id) {
+        record.outpoint = Some(outpoint);
+        record.value = Some(actual_value);
+    }
+    wallet.save_to_disk()?;
+    wallet.send_tx(&tx)?;
+    Ok((outpoint, actual_value))
+}
+
 impl Taker {
+    fn sync_lightning_wallet(&self) -> Result<(), TakerError> {
+        match Wallet::sync_and_save_shared(&self.wallet, &crate::utill::NO_SHUTDOWN) {
+            Err(WalletError::SyncLockPoisoned) => {
+                Err(TakerError::General("Failed to lock wallet".to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     #[cfg(feature = "lightning")]
     /// Injects a Lightning backend (tests only).
     #[cfg(feature = "integration-test")]
@@ -1314,15 +1451,14 @@ impl Taker {
         {
             return Ok(SpendStep::AwaitingAuthorization);
         }
-        let (tip, withheld) = self.claim_withheld_reason(chain, record, &funding.0)?;
-        if let Some(reason) = withheld {
-            log::warn!("{swap_id}: claim withheld: {reason}");
-            return Ok(SpendStep::Withheld(reason));
-        }
-        let destination = self
-            .write_wallet()?
-            .get_next_external_address(AddressType::P2WPKH)?
-            .script_pubkey();
+        let check = || self.claim_withheld_reason(chain, record, &funding.0);
+        let (tip, destination) = match first_claim_destination(&self.wallet, check)? {
+            Ok(decided) => decided,
+            Err(reason) => {
+                log::warn!("{swap_id}: claim withheld: {reason}");
+                return Ok(SpendStep::Withheld(reason));
+            }
+        };
         let tx = build_swap_out_claim(
             htlc,
             record,
@@ -1473,10 +1609,7 @@ impl Taker {
         let htlc = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime);
         let step = if record.is_swap_in {
             // Our money, refund branch (CSV-gated).
-            let destination = self
-                .write_wallet()?
-                .get_next_external_address(AddressType::P2WPKH)?
-                .script_pubkey();
+            let destination = claim_address(&self.wallet)?.script_pubkey();
             let spend = htlc
                 .create_timelock_spend(outpoint, value, &record.privkey, destination)
                 .map_err(|e| general(format!("recovery spend build: {e}")))?;
@@ -1674,6 +1807,7 @@ impl Taker {
         value: Amount,
         min_confirmations: u32,
         swap_id: &str,
+        fund_by: Instant,
     ) -> Result<(OutPoint, Amount), TakerError> {
         let network = self.read_wallet()?.store.network;
         let address = htlc
@@ -1681,55 +1815,7 @@ impl Taker {
             .map_err(|e| general(format!("htlc address: {e}")))?;
         let spk = address.script_pubkey();
 
-        // Build and record the funding, then broadcast. The transaction fixes
-        // its own outpoint before it reaches the network, and a crash between
-        // a broadcast and its record would strand the HTLC: recovery treats a
-        // record without an outpoint as "nothing was committed" and discards
-        // the only copy of our branch key.
-        let (outpoint, actual_value) = {
-            let mut wallet = self.write_wallet()?;
-            // One split, one destination: an HTLC output is a single exact
-            // payment, with no hop to reimburse and nothing to randomize.
-            // A Lightning HTLC is a script-path P2WSH contract, priced like
-            // the Legacy protocol's rather than Taproot's.
-            let plan = wallet.plan_funding(
-                value,
-                1,
-                MIN_RELAY_FEE_RATE,
-                u32::MAX,
-                None,
-                None,
-                None,
-                crate::protocol::ProtocolVersion::Legacy,
-            )?;
-            let result = wallet.execute_funding_plan(&plan, &[address], MIN_RELAY_FEE_RATE)?;
-            let tx = result
-                .funding_txes
-                .into_iter()
-                .next()
-                .ok_or_else(|| general("no funding tx created"))?;
-            // Locate the HTLC by its script: a positional fallback could point
-            // at the change output, whose value we cannot spend with the
-            // HTLC's keys.
-            let vout = tx
-                .output
-                .iter()
-                .position(|output| output.script_pubkey == spk)
-                .ok_or_else(|| general("funding tx has no HTLC output"))?
-                as u32;
-            let outpoint = OutPoint {
-                txid: tx.compute_txid(),
-                vout,
-            };
-            let actual_value = tx.output[vout as usize].value;
-            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(swap_id) {
-                record.outpoint = Some(outpoint);
-                record.value = Some(actual_value);
-            }
-            wallet.save_to_disk()?;
-            wallet.send_tx(&tx)?;
-            (outpoint, actual_value)
-        };
+        let (outpoint, actual_value) = fund_htlc(&self.wallet, value, &address, swap_id, fund_by)?;
         let _ = self.watch_service.register_watch_request(outpoint, spk);
 
         log::info!("HTLC funding broadcast: {outpoint}, waiting for {min_confirmations} conf");
@@ -1743,8 +1829,11 @@ impl Taker {
         let ln = self.ln_backend()?;
         let address =
             self.select_lightning_maker(params.maker_address.clone(), true, params.amount)?;
+        settle_core_scan(&self.wallet)?;
         let mut conn = self.connect_ln_maker(&address, true, params.amount)?;
         let expected_fee = advertised_fee(&conn.ln_offer, params.amount);
+
+        let fund_by = Instant::now() + SWAP_IN_FUNDING_WINDOW;
 
         // Fresh preimage, hold invoice on our node, refund key.
         let mut preimage_bytes = [0u8; 32];
@@ -1836,8 +1925,13 @@ impl Taker {
             },
         )?;
         let funding_value = total_with_fee(params.amount, accept.fee)?;
-        let (outpoint, actual_value) =
-            self.fund_htlc_output(&htlc, funding_value, params.min_confirmations, &swap_id)?;
+        let (outpoint, actual_value) = self.fund_htlc_output(
+            &htlc,
+            funding_value,
+            params.min_confirmations,
+            &swap_id,
+            fund_by,
+        )?;
 
         #[cfg(feature = "integration-test")]
         let announced_value = if self.behavior == super::api::TakerBehavior::ForgeSwapInFundedValue
@@ -2076,7 +2170,7 @@ impl Taker {
         // The record stays until the claim confirms; see `LnPendingSwap::claim`.
         let waited = self.await_swap_out_claim(&swap_id)?;
         self.run_ln_recovery("after a swap-out claim");
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_lightning_wallet()?;
         let claim_txid = match waited {
             ClaimWait::Confirmed(txid) => txid,
             ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
@@ -2123,6 +2217,9 @@ impl Taker {
         let (timelock_pubkey, timelock_privkey) = generate_keypair();
         let (hashlock_pubkey, hashlock_privkey) = generate_keypair();
         let out_locktime = params.locktime.unwrap_or(DEFAULT_SWAP_OUT_LOCKTIME);
+
+        settle_core_scan(&self.wallet)?;
+        let fund_by = Instant::now() + SWAP_IN_FUNDING_WINDOW;
 
         // ---- Hop 2 first: maker 1 cannot pay an invoice that does not exist ----
         let address2 =
@@ -2269,7 +2366,7 @@ impl Taker {
 
         let sent = total_with_fee(middle_amount, accept1.fee)?;
         let (outpoint1, value1) =
-            self.fund_htlc_output(&htlc1, sent, params.min_confirmations, &in_key)?;
+            self.fund_htlc_output(&htlc1, sent, params.min_confirmations, &in_key, fund_by)?;
         conn1.send(LightningTakerMessage::SwapInFunded(LnHtlcFunded {
             swap_id: swap_id.clone(),
             outpoint: outpoint1,
@@ -2371,7 +2468,7 @@ impl Taker {
             self.remove_pending_swap(&in_key)?;
         }
         self.run_ln_recovery("after a swap-out claim");
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_lightning_wallet()?;
         let claim_txid = match waited {
             ClaimWait::Confirmed(txid) => txid,
             ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
@@ -2482,7 +2579,7 @@ impl Taker {
         let (outcomes, failed) = recover_each(&records, |swap_id, record| {
             Ok(self.recover_ln_record(&chain, swap_id, record)?.0)
         });
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_lightning_wallet()?;
         if failed > 0 {
             return Err(general(format!(
                 "Lightning recovery failed for {failed} of {} record(s); every record was \
@@ -2498,6 +2595,222 @@ impl Taker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No cached coin can fund the HTLC, so a pending Core scan must delay
+    /// coin selection too. The funding is still broadcast exactly once.
+    #[test]
+    fn htlc_funding_waits_out_a_pending_core_scan() {
+        let (funded, sent, recorded) =
+            fund_htlc_during_a_core_scan(Duration::ZERO, Duration::from_secs(60));
+        let (outpoint, value) = funded.unwrap();
+        let [tx] = &sent[..] else {
+            panic!("expected one funding, got {:?}", sent);
+        };
+        assert_eq!(outpoint.txid, tx.compute_txid());
+        assert_eq!(value, Amount::from_sat(50_000));
+        assert_eq!(recorded, Some(outpoint));
+    }
+
+    /// A scan that outlasts the maker's acceptance must not fund a swap the
+    /// maker may have dropped.
+    #[test]
+    fn htlc_is_not_funded_once_a_core_scan_outlasts_the_acceptance() {
+        let (funded, sent, recorded) =
+            fund_htlc_during_a_core_scan(Duration::from_millis(500), Duration::from_millis(250));
+        assert!(
+            matches!(
+                funded,
+                Err(TakerError::Wallet(WalletError::CoreScanTimeout))
+            ),
+            "{:?}",
+            funded
+        );
+        assert!(sent.is_empty(), "{:?}", sent);
+        assert_eq!(recorded, None);
+    }
+
+    /// Asking a maker for a swap-in waits out a pending Core scan first.
+    #[test]
+    fn a_pending_core_scan_is_settled_before_a_swap_in_is_requested() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = crate::wallet::test_wallet(&dir.path().join("wallet"));
+        crate::wallet::pend_core_import(&mut wallet);
+        let wallet = RwLock::new(wallet);
+
+        settle_core_scan(&wallet).unwrap();
+        wallet
+            .write()
+            .unwrap()
+            .get_next_external_address(AddressType::P2WPKH)
+            .unwrap();
+    }
+
+    type Funded = Result<(OutPoint, Amount), TakerError>;
+
+    /// Funds an HTLC while a Core scan lasting `scan` is pending, at most
+    /// `window` from now. Returns the result, what was broadcast, and the
+    /// outpoint on the swap's record.
+    fn fund_htlc_during_a_core_scan(
+        scan: Duration,
+        window: Duration,
+    ) -> (Funded, Vec<bitcoin::Transaction>, Option<OutPoint>) {
+        use crate::wallet::{core_seed_utxo, pend_core_import_with_rpc, test_wallet};
+        use bitcoin::{
+            consensus::encode::{deserialize_hex, serialize_hex},
+            Network, Transaction,
+        };
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        let (_, mut small) = core_seed_utxo(&wallet, 0);
+        small["amount"] = json!(0.0001);
+        let (found, unspent) = core_seed_utxo(&wallet, 1);
+        let (other, _) = core_seed_utxo(&wallet, 2);
+        wallet
+            .update_utxo_cache(serde_json::from_value(json!([small])).unwrap())
+            .unwrap();
+        let (_, privkey) = generate_keypair();
+        wallet.store.ln_pending_swaps.insert(
+            "swap".to_string(),
+            LnPendingSwap {
+                is_swap_in: true,
+                preimage: None,
+                redeemscript: bitcoin::ScriptBuf::new(),
+                locktime: 144,
+                privkey,
+                outpoint: None,
+                value: None,
+                auth_secret: None,
+                claim: None,
+            },
+        );
+        wallet.save_to_disk().unwrap();
+        let address =
+            bitcoin::Address::from_script(&other.output[0].script_pubkey, Network::Regtest)
+                .unwrap();
+        let htlc_spk = address.script_pubkey();
+        let wallet_file = wallet.wallet_file_path.clone();
+        let sent = Arc::new(Mutex::new(Vec::<Transaction>::new()));
+        let broadcasts = sent.clone();
+        pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
+            "importdescriptors" => {
+                std::thread::sleep(scan);
+                None
+            }
+            "listunspent" => Some(json!([unspent])),
+            "getrawtransaction" => Some(json!(serialize_hex(&found))),
+            "sendrawtransaction" => {
+                let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                let txid = tx.compute_txid();
+                // Recovery reads a record without an outpoint as unfunded, so
+                // the outpoint must be on disk before the funding goes out.
+                let (saved, _) = crate::wallet::WalletStore::read_without_upgrade(
+                    &wallet_file,
+                    Some("test-password".to_string()),
+                )
+                .unwrap()
+                .unwrap();
+                let vout = tx
+                    .output
+                    .iter()
+                    .position(|output| output.script_pubkey == htlc_spk)
+                    .unwrap() as u32;
+                let record = &saved.ln_pending_swaps["swap"];
+                assert_eq!(record.outpoint, Some(OutPoint::new(txid, vout)));
+                assert_eq!(record.value, Some(tx.output[vout as usize].value));
+                broadcasts.lock().unwrap().push(tx);
+                Some(json!(txid))
+            }
+            _ => None,
+        });
+        let wallet = RwLock::new(wallet);
+
+        let fund_by = Instant::now() + window;
+        let funded = fund_htlc(&wallet, Amount::from_sat(50_000), &address, "swap", fund_by);
+        let sent = sent.lock().unwrap().clone();
+        let recorded = wallet.read().unwrap().store.ln_pending_swaps["swap"].outpoint;
+        (funded, sent, recorded)
+    }
+
+    /// A claim after funding waits out a pending Core scan instead of
+    /// leaving the funded HTLC unclaimed.
+    #[test]
+    fn claim_address_waits_out_a_pending_core_scan() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = crate::wallet::test_wallet(&dir.path().join("wallet"));
+        crate::wallet::pend_core_import(&mut wallet);
+        assert!(matches!(
+            wallet.get_next_external_address(AddressType::P2WPKH),
+            Err(WalletError::CoreScanPending)
+        ));
+        let wallet = RwLock::new(wallet);
+
+        let claim = claim_address(&wallet).unwrap();
+        // The sync cleared the scan, and the next address is a new one.
+        let next = wallet
+            .write()
+            .unwrap()
+            .get_next_external_address(AddressType::P2WPKH)
+            .unwrap();
+        assert_ne!(claim, next);
+    }
+
+    /// A first claim reveals the preimage, so a scan that uses up the time left
+    /// before the maker's refund withholds it.
+    #[test]
+    fn a_first_claim_is_withheld_once_a_core_scan_outlasts_its_window() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for scan_outlasts_window in [false, true] {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let mut wallet = crate::wallet::test_wallet(&dir.path().join("wallet"));
+            let scanned = std::sync::Arc::new(AtomicBool::new(false));
+            let seen = scanned.clone();
+            crate::wallet::pend_core_import_with_rpc(&mut wallet, move |method, _| {
+                if method == "importdescriptors" {
+                    seen.store(true, Ordering::SeqCst);
+                }
+                None
+            });
+            let wallet = RwLock::new(wallet);
+
+            let decided = first_claim_destination(&wallet, || {
+                let scanned = scanned.load(Ordering::SeqCst);
+                let reason = scanned && scan_outlasts_window;
+                let tip = if scanned { 112 } else { 100 };
+                Ok((tip, reason.then(|| "too late".to_string())))
+            })
+            .unwrap();
+
+            assert!(
+                scanned.load(Ordering::SeqCst),
+                "the scan must be waited out"
+            );
+            if scan_outlasts_window {
+                assert_eq!(decided, Err("too late".to_string()));
+            } else {
+                assert_eq!(decided.unwrap().0, 112);
+            }
+        }
+    }
+
+    /// A claim that must wait takes no address, and waits for no scan.
+    #[test]
+    fn a_withheld_first_claim_takes_no_address() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = crate::wallet::test_wallet(&dir.path().join("wallet"));
+        crate::wallet::pend_core_import(&mut wallet);
+        let wallet = RwLock::new(wallet);
+
+        let decided =
+            first_claim_destination(&wallet, || Ok((100, Some("too late".to_string())))).unwrap();
+
+        assert_eq!(decided, Err("too late".to_string()));
+        let wallet = wallet.read().unwrap();
+        assert!(wallet.check_core_scan_before_allocation().is_err());
+    }
 
     #[cfg(feature = "lightning")]
     /// The delta is a `u64` on the invoice but the wire locktime is a

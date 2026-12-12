@@ -5,19 +5,22 @@
 
 use crate::{
     security::{is_encrypted_cbor, load_sensitive_struct, KeyMaterial, SerdeJson},
-    utill::{get_taker_dir, is_unusable_fee_rate, parse_checked_address, MIN_RELAY_FEE_RATE},
+    utill::{
+        get_taker_dir, is_unusable_fee_rate, parse_checked_address, MIN_RELAY_FEE_RATE, NO_SHUTDOWN,
+    },
     wallet::{
         infer_address_type, AddressType, Destination, RestoreOptions, Wallet, WalletBackup,
         WalletError,
     },
 };
-use bitcoin::{Amount, OutPoint, Txid};
+use bitcoin::{Amount, OutPoint, Transaction, Txid};
 use bitcoind::bitcoincore_rpc::json::ListTransactionResult;
 
 use super::blockchain::{AnyBlockchain, BackendConfig, Blockchain};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::RwLock,
 };
 use zeroize::Zeroizing;
 
@@ -242,6 +245,9 @@ impl Wallet {
     }
 
     /// Sends specified Amount of Satoshis to an External Address
+    ///
+    /// A pending Core scan is waited out first. The caller's exclusive access
+    /// lasts that long, so use [`Self::send_to_address_shared`] on a live wallet.
     pub fn send_to_address(
         &mut self,
         amount: u64,
@@ -249,9 +255,66 @@ impl Wallet {
         fee_rate: Option<f64>,
         manually_selected_outpoints: Option<Vec<OutPoint>>,
     ) -> Result<Txid, WalletError> {
+        let mut payment = self.build_payment(
+            amount,
+            &address,
+            fee_rate,
+            manually_selected_outpoints.clone(),
+        );
+        if matches!(payment, Err(WalletError::CoreScanPending)) {
+            self.sync_and_save(&NO_SHUTDOWN)?;
+            payment = self.build_payment(amount, &address, fee_rate, manually_selected_outpoints);
+        }
+        let txid = self.send_tx(&payment?)?;
+        self.sync_and_save(&NO_SHUTDOWN)?;
+
+        Ok(txid)
+    }
+
+    /// [`Self::send_to_address`] for a live wallet: its write lock is free
+    /// while Core scans.
+    pub fn send_to_address_shared(
+        wallet: &RwLock<Self>,
+        amount: u64,
+        address: String,
+        fee_rate: Option<f64>,
+        manually_selected_outpoints: Option<Vec<OutPoint>>,
+    ) -> Result<Txid, WalletError> {
+        let txid = Self::allocate_after_scan(wallet, &NO_SHUTDOWN, |wallet| {
+            let tx = wallet.build_payment(
+                amount,
+                &address,
+                fee_rate,
+                manually_selected_outpoints.clone(),
+            )?;
+            // Under the guard that selected the coins, so nothing else spends
+            // them first. No broadcast result is retried: it runs once.
+            let sent = wallet.send_tx(&tx);
+            if sent.is_ok() {
+                // Spent, though the cache lists them until the next sync.
+                for input in &tx.input {
+                    wallet.store.utxo_cache.remove(&input.previous_output);
+                }
+            }
+            Ok(sent)
+        })??;
+        Self::sync_and_save_shared(wallet, &NO_SHUTDOWN)?;
+
+        Ok(txid)
+    }
+
+    /// Builds and signs a payment. Fails with [`WalletError::CoreScanPending`]
+    /// while a Core scan could still change which coins can pay it.
+    fn build_payment(
+        &mut self,
+        amount: u64,
+        address: &str,
+        fee_rate: Option<f64>,
+        manually_selected_outpoints: Option<Vec<OutPoint>>,
+    ) -> Result<Transaction, WalletError> {
         let amount = Amount::from_sat(amount);
 
-        let addr = parse_checked_address(&address, self.store.network).map_err(|e| {
+        let addr = parse_checked_address(address, self.store.network).map_err(|e| {
             log::debug!(
                 "Address validation failed for network {:?}: {:?}",
                 self.store.network,
@@ -262,6 +325,8 @@ impl Wallet {
 
         let fee_rate = checked_fee_rate(fee_rate)?;
 
+        // Before selecting: the scan may hold the only eligible coin.
+        self.check_core_scan_before_allocation()?;
         let coins_to_spend = self.coin_select(
             amount,
             fee_rate,
@@ -277,12 +342,7 @@ impl Wallet {
             change_address_type: AddressType::P2TR,
         };
 
-        let tx = self.spend_from_wallet(fee_rate, destination, &coins_to_spend)?;
-
-        let txid = self.send_tx(&tx)?;
-        self.sync_and_save(&crate::utill::NO_SHUTDOWN)?;
-
-        Ok(txid)
+        self.spend_from_wallet(fee_rate, destination, &coins_to_spend)
     }
 }
 
@@ -336,6 +396,181 @@ mod tests {
                 err
             );
         }
+    }
+
+    #[test]
+    fn send_to_address_waits_out_a_pending_core_scan() {
+        send_waits_out_a_pending_core_scan(false);
+    }
+
+    #[test]
+    fn shared_send_to_address_frees_the_wallet_during_a_pending_core_scan() {
+        send_waits_out_a_pending_core_scan(true);
+    }
+
+    /// A payment with change waits out a pending Core scan. No cached coin can
+    /// pay, so it must also select again from what the scan found.
+    fn send_waits_out_a_pending_core_scan(shared: bool) {
+        use crate::wallet::{core_seed_utxo, pend_core_import_with_rpc};
+        use bitcoin::{
+            consensus::encode::{deserialize_hex, serialize_hex},
+            Transaction,
+        };
+        use serde_json::json;
+        use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        let (_, mut small) = core_seed_utxo(&wallet, 0);
+        small["amount"] = json!(0.0001);
+        wallet
+            .update_utxo_cache(vec![serde_json::from_value(small).unwrap()])
+            .unwrap();
+        let (found, listed) = core_seed_utxo(&wallet, 1);
+        let found_input = OutPoint::new(found.compute_txid(), 0);
+
+        let live = Arc::new(OnceLock::<Arc<RwLock<Wallet>>>::new());
+        let free_while_scanning = Arc::new(Mutex::new(Vec::new()));
+        let sent = Arc::new(Mutex::new(Vec::<Transaction>::new()));
+        let (scanned, free, broadcasts) = (live.clone(), free_while_scanning.clone(), sent.clone());
+        pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
+            "importdescriptors" => {
+                let is_free = scanned.get().map(|wallet| wallet.try_write().is_ok());
+                free.lock().unwrap().extend(is_free);
+                None
+            }
+            "listunspent" if broadcasts.lock().unwrap().is_empty() => Some(json!([listed])),
+            "getrawtransaction" => Some(json!(serialize_hex(&found))),
+            "sendrawtransaction" => {
+                let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                let txid = tx.compute_txid();
+                broadcasts.lock().unwrap().push(tx);
+                Some(json!(txid))
+            }
+            _ => None,
+        });
+        let wallet = Arc::new(RwLock::new(wallet));
+        live.set(wallet.clone()).unwrap();
+
+        let txid = if shared {
+            Wallet::send_to_address_shared(&wallet, 50_000, destination(), None, None)
+        } else {
+            let mut wallet = wallet.write().unwrap();
+            wallet.send_to_address(50_000, destination(), None, None)
+        }
+        .unwrap();
+
+        let sent = sent.lock().unwrap();
+        let [tx] = &sent[..] else {
+            panic!("expected one payment, got {:?}", sent);
+        };
+        assert_eq!(tx.compute_txid(), txid);
+        assert_eq!(tx.input[0].previous_output, found_input);
+        assert_eq!(tx.output.len(), 2, "the payment must have change");
+        assert_eq!(tx.output[0].value, Amount::from_sat(50_000));
+        let free = free_while_scanning.lock().unwrap();
+        assert!(!free.is_empty(), "the pending import must be replayed");
+        assert!(
+            free.iter().all(|&is_free| is_free == shared),
+            "wallet free while scanning: {:?}",
+            free
+        );
+    }
+
+    /// Nothing else may select a shared payment's coins, neither before its
+    /// broadcast nor before the sync that follows it.
+    #[test]
+    fn shared_send_to_address_keeps_its_coins_from_other_payments() {
+        use crate::wallet::{core_seed_utxo, pend_core_import_with_rpc};
+        use bitcoin::consensus::encode::deserialize_hex;
+        use serde_json::json;
+        use std::{
+            sync::{mpsc, Arc, OnceLock},
+            thread,
+            time::Duration,
+        };
+
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        let (_, only_coin) = core_seed_utxo(&wallet, 0);
+        wallet
+            .update_utxo_cache(vec![serde_json::from_value(only_coin).unwrap()])
+            .unwrap();
+
+        let live = Arc::new(OnceLock::<Arc<RwLock<Wallet>>>::new());
+        let broadcasting = live.clone();
+        let (reached, broadcast) = mpsc::channel();
+        pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
+            "sendrawtransaction" => {
+                let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                let wallet_free = broadcasting.get().unwrap().try_read().is_ok();
+                reached.send(wallet_free).unwrap();
+                Some(json!(tx.compute_txid()))
+            }
+            _ => None,
+        });
+        wallet.store.pending_core_import = None;
+        let sync_lock = wallet.sync_lock.clone();
+        let wallet = Arc::new(RwLock::new(wallet));
+        live.set(wallet.clone()).unwrap();
+
+        // Keep the payment's own sync from dropping the spent coin.
+        let no_sync = sync_lock.lock().unwrap();
+        let payment = thread::spawn({
+            let wallet = wallet.clone();
+            move || Wallet::send_to_address_shared(&wallet, 50_000, destination(), None, None)
+        });
+        let wallet_free = broadcast.recv_timeout(Duration::from_secs(30)).unwrap();
+        let second = wallet
+            .write()
+            .unwrap()
+            .build_payment(50_000, &destination(), None, None);
+        drop(no_sync);
+        payment.join().unwrap().unwrap();
+
+        assert!(!wallet_free, "the wallet was free during the broadcast");
+        assert!(
+            matches!(second, Err(WalletError::InsufficientFund { .. })),
+            "{:?}",
+            second
+        );
+    }
+
+    /// An unreadable reply stands for any failed broadcast: the payment may
+    /// still land, so it is not sent again and its coin is not written off.
+    #[test]
+    fn shared_send_to_address_keeps_its_coins_after_a_failed_broadcast() {
+        use crate::wallet::{core_seed_utxo, pend_core_import_with_rpc};
+        use serde_json::json;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        let (funding, only_coin) = core_seed_utxo(&wallet, 0);
+        let coin = OutPoint::new(funding.compute_txid(), 0);
+        wallet
+            .update_utxo_cache(vec![serde_json::from_value(only_coin).unwrap()])
+            .unwrap();
+        let broadcasts = Arc::new(AtomicUsize::new(0));
+        let count = broadcasts.clone();
+        pend_core_import_with_rpc(&mut wallet, move |method, _| {
+            (method == "sendrawtransaction").then(|| {
+                count.fetch_add(1, Ordering::SeqCst);
+                json!("not a txid")
+            })
+        });
+        wallet.store.pending_core_import = None;
+        let wallet = RwLock::new(wallet);
+
+        let sent = Wallet::send_to_address_shared(&wallet, 50_000, destination(), None, None);
+
+        assert!(matches!(sent, Err(WalletError::Rpc(_))), "{:?}", sent);
+        assert_eq!(broadcasts.load(Ordering::SeqCst), 1);
+        let wallet = wallet.read().unwrap();
+        assert!(wallet.store.utxo_cache.contains_key(&coin));
     }
 
     /// Every GUI seed call needs the wallet password; a missing one is wrong.

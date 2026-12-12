@@ -58,10 +58,14 @@ use super::{
         SwapPhase, MAX_CONCURRENT_SWAPS, MAX_UNFUNDED_ADMISSIONS, MIN_CONTRACT_REACTION_TIME,
     },
     rpc::server::MakerRpc,
+    server::IDLE_CONNECTION_TIMEOUT,
 };
 
 /// How often a pending fidelity bond is checked for confirmation.
 const BOND_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+// Bound a single funding handler even if accepted keepalives keep its swap live.
+const FUNDING_SCAN_WAIT_TIMEOUT: Duration = IDLE_CONNECTION_TIMEOUT;
 
 // Covers all production response timeouts and finalization retry delays.
 const COMPLETED_HANDOVER_TTL: Duration = Duration::from_secs(65 * 60);
@@ -879,6 +883,10 @@ pub struct MakerServer {
     funding_claims: Mutex<()>,
     /// Swaps whose funding step a handler is running.
     funding_in_progress: Mutex<HashSet<String>>,
+    /// One shared wallet sync for funding handlers waiting on a Core scan.
+    funding_scan: Mutex<Weak<OnceLock<Result<(), String>>>>,
+    #[cfg(test)]
+    pub(super) funding_scan_clock: Mutex<Option<Instant>>,
     /// Recently completed handovers, retained for exact retry replay.
     completed_handovers: Mutex<HashMap<String, CompletedHandover>>,
     /// Watch service for contract monitoring.
@@ -1205,6 +1213,9 @@ impl MakerServer {
             last_settled: Mutex::new(None),
             funding_claims: Mutex::new(()),
             funding_in_progress: Mutex::new(HashSet::new()),
+            funding_scan: Mutex::default(),
+            #[cfg(test)]
+            funding_scan_clock: Mutex::default(),
             watch_service,
             completed_handovers: Mutex::new(HashMap::new()),
             thread_pool: Arc::new(ThreadPool::new(config.network_port)),
@@ -1478,6 +1489,15 @@ impl MakerServer {
         Ok(refused)
     }
 
+    /// Allocate addresses without failing on a pending Core scan.
+    fn allocate_address<T>(
+        &self,
+        allocate: impl FnMut(&mut Wallet) -> Result<T, WalletError>,
+    ) -> Result<T, MakerError> {
+        Wallet::allocate_after_scan(&self.wallet, &self.shutdown, allocate)
+            .map_err(MakerError::Wallet)
+    }
+
     /// Setup fidelity bond for this maker.
     pub fn setup_fidelity_bond(&self, maker_address: &str) -> Result<FidelityProof, MakerError> {
         // One deposit and one change address for the whole setup, across
@@ -1497,8 +1517,8 @@ impl MakerServer {
     /// One pass of [`Self::setup_fidelity_bond`]. `None` means a bond the
     /// backend refused needs another look, so setup starts over.
     /// `deposit` is the address the funds wait asks for, and `change` the one
-    /// each bond attempt pays its change to, both allocated by the first pass
-    /// that needs them.
+    /// each bond attempt pays its change to, both allocated before the first
+    /// funds wait.
     fn try_setup_fidelity_bond(
         &self,
         maker_address: &str,
@@ -1611,20 +1631,27 @@ impl MakerServer {
             let addr = match deposit {
                 Some(addr) => addr.clone(),
                 None => {
-                    let addr = lock_debug!(self.wallet.write())
-                        .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                        .get_next_external_address(AddressType::P2TR)
-                        .map_err(MakerError::Wallet)?;
+                    let addr =
+                        self.allocate_address(|w| w.get_next_external_address(AddressType::P2TR))?;
                     deposit.insert(addr).clone()
+                }
+            };
+            // Taken before any plan, so a sync for a pending scan cannot run
+            // between planning a bond and building it.
+            let change_addr = match change {
+                Some(addr) => addr.clone(),
+                None => {
+                    let addr = self.allocate_address(|w| {
+                        Ok(w.get_next_internal_addresses(1, AddressType::P2TR)?
+                            .remove(0))
+                    })?;
+                    change.insert(addr).clone()
                 }
             };
 
             while !self.shutdown.load(Ordering::Relaxed) {
                 log::info!("Sync at:----setup_fidelity_bond----");
-                lock_debug!(self.wallet.write())
-                    .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                    .sync_and_save(&self.shutdown)
-                    .map_err(MakerError::Wallet)?;
+                self.sync_and_save_wallet()?;
 
                 // Re-planned after every sync: a refused bond may have reached
                 // the backend, or its coins been freed, while funds were awaited.
@@ -1657,16 +1684,6 @@ impl MakerServer {
 
                 let mut wallet = lock_debug!(self.wallet.write())
                     .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-                let change_addr = match change {
-                    Some(addr) => addr.clone(),
-                    None => {
-                        let addr = wallet
-                            .get_next_internal_addresses(1, AddressType::P2TR)
-                            .map_err(MakerError::Wallet)?
-                            .remove(0);
-                        change.insert(addr).clone()
-                    }
-                };
                 let fidelity_result = wallet.create_fidelity_replacing(
                     amount,
                     locktime,
@@ -1802,10 +1819,7 @@ impl MakerServer {
                             Some(highest_proof);
 
                         log::info!("Sync at end:----setup_fidelity_bond----");
-                        lock_debug!(self.wallet.write())
-                            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                            .sync_and_save(&self.shutdown)
-                            .map_err(MakerError::Wallet)?;
+                        self.sync_and_save_wallet()?;
                         break;
                     }
                 }
@@ -1828,10 +1842,7 @@ impl MakerServer {
     pub fn check_swap_liquidity(&self) -> Result<(), MakerError> {
         const SYNC_INTERVAL: Duration = Duration::from_secs(10);
 
-        let addr = lock_debug!(self.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-            .get_next_external_address(AddressType::P2TR)
-            .map_err(MakerError::Wallet)?;
+        let addr = self.allocate_address(|w| w.get_next_external_address(AddressType::P2TR))?;
 
         // Fee settings no amount can pay would otherwise wait here forever.
         let min_required = min_swap_amount(&self.config);
@@ -1841,10 +1852,7 @@ impl MakerServer {
 
         while !self.shutdown.load(Ordering::Relaxed) {
             log::info!("Sync at:----check_swap_liquidity----");
-            lock_debug!(self.wallet.write())
-                .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                .sync_and_save(&self.shutdown)
-                .map_err(MakerError::Wallet)?;
+            self.sync_and_save_wallet()?;
 
             let offer_max_size = lock_debug!(self.wallet.read())
                 .map_err(|_| MakerError::General("Failed to lock wallet"))?
@@ -2313,43 +2321,31 @@ impl MakerServer {
         Ok(state.funding_plan.clone())
     }
 
-    /// Claim the plan's coins, then build and sign one funding tx per split; a
-    /// rebuild reuses the plan it claimed before. `gross` is the plan's
-    /// pre-netting total. A build failure releases the whole reservation.
-    fn execute_frozen_plan(
+    /// Claim the plan's coins, or re-plan onto free ones; a rebuild gets back
+    /// the plan it claimed before. `CoreScanPending` means the re-plan failed
+    /// during a scan that may still find coins.
+    fn claim_frozen_plan(
         &self,
         swap_id: &str,
         plan: &[SplitPlan],
         gross: Amount,
-        addresses: &[bitcoin::Address],
-        feerate: f64,
-    ) -> Result<(Vec<Transaction>, Vec<u32>, u64), MakerError> {
-        // Malice hook: build every split at the relay floor while the taker
-        // reimburses the negotiated rate; its real-fee check must catch the
-        // shortfall.
-        #[cfg(feature = "integration-test")]
-        let feerate = if self.behavior() == MakerBehavior::UnderpayFundingFee {
-            MIN_RELAY_FEE_RATE
-        } else {
-            feerate
-        };
-
+        terms: &NegotiatedTerms,
+        service_fee: u64,
+        swap_started: Instant,
+    ) -> Result<Vec<SplitPlan>, MakerError> {
         // Once a swap has claimed coins, every later pass reuses exactly that
         // claim: some of its funding may be out, or a concurrent pass may be
         // building from it. The lock makes the check and the claim one step.
         let _claiming =
             lock_debug!(self.funding_claims.lock()).map_err(|_| MakerError::MutexPossion)?;
-        let (claimed, terms, service_fee) = {
+        let claimed = {
             let swaps =
                 lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
             let state = swaps
                 .get(swap_id)
+                .filter(|state| state.swap_start_time == swap_started)
                 .ok_or(MakerError::General("No stored state for this swap"))?;
-            (
-                (!state.claimed_plan.is_empty()).then(|| state.claimed_plan.clone()),
-                state.negotiated,
-                state.service_fee_sats,
-            )
+            (!state.claimed_plan.is_empty()).then(|| state.claimed_plan.clone())
         };
         let fresh = claimed.is_none();
 
@@ -2386,7 +2382,15 @@ impl MakerServer {
             } else if wallet.claim_swap_inputs(swap_id, &inputs(plan)) {
                 Ok(plan.to_vec())
             } else {
-                replan_funding(&wallet, &terms, service_fee, plan, gross).and_then(|replanned| {
+                let replanned = replan_funding(&wallet, terms, service_fee, plan, gross);
+                // Checked under this guard: a scan ending between the two would
+                // leave the coins it found untried.
+                let scan = wallet.check_core_scan_before_allocation();
+                let replanned = replanned.map_err(|e| match scan {
+                    Err(pending) => MakerError::Wallet(pending),
+                    Ok(()) => e,
+                });
+                replanned.and_then(|replanned| {
                     if !wallet.claim_swap_inputs(swap_id, &inputs(&replanned)) {
                         return Err(MakerError::General(
                             "Re-planned funding inputs are not free",
@@ -2432,7 +2436,58 @@ impl MakerServer {
                 ));
             }
         }
-        drop(_claiming);
+        Ok(plan)
+    }
+
+    /// Claim the plan's coins, then build and sign one funding tx per split; a
+    /// rebuild reuses the plan it claimed before. `gross` is the plan's
+    /// pre-netting total. A build failure releases the whole reservation.
+    fn execute_frozen_plan(
+        &self,
+        swap_id: &str,
+        plan: &[SplitPlan],
+        gross: Amount,
+        addresses: &[bitcoin::Address],
+        feerate: f64,
+    ) -> Result<(Vec<Transaction>, Vec<u32>, u64), MakerError> {
+        // Malice hook: build every split at the relay floor while the taker
+        // reimburses the negotiated rate; its real-fee check must catch the
+        // shortfall.
+        #[cfg(feature = "integration-test")]
+        let feerate = if self.behavior() == MakerBehavior::UnderpayFundingFee {
+            MIN_RELAY_FEE_RATE
+        } else {
+            feerate
+        };
+
+        let (terms, service_fee, incoming_txids, swap_started) = {
+            let swaps =
+                lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+            let state = swaps
+                .get(swap_id)
+                .ok_or(MakerError::General("No stored state for this swap"))?;
+            (
+                state.negotiated,
+                state.service_fee_sats,
+                state.claimed_incoming_txids.clone(),
+                state.swap_start_time,
+            )
+        };
+        let mut scan_deadline = None;
+        let mut waited_for_scan = false;
+        // One deadline bounds every wait, here and below.
+        let plan = loop {
+            match self.claim_frozen_plan(swap_id, plan, gross, &terms, service_fee, swap_started) {
+                Err(MakerError::Wallet(WalletError::CoreScanPending)) => {
+                    let deadline = *scan_deadline
+                        .get_or_insert_with(|| self.funding_scan_now() + FUNDING_SCAN_WAIT_TIMEOUT);
+                    self.wait_for_funding_scan(swap_id, swap_started, deadline)
+                        .map_err(MakerError::Wallet)?;
+                    waited_for_scan = true;
+                }
+                claimed => break claimed?,
+            }
+        };
         #[cfg(feature = "integration-test")]
         if self.behavior() == MakerBehavior::AbandonFundingClaim {
             log::warn!(
@@ -2448,15 +2503,60 @@ impl MakerServer {
         // One wallet lock per split, not per batch: holding it across one
         // RPC-and-sign per split stalls every other connection.
         for (split, address) in plan.iter().zip(addresses.iter()) {
-            let executed = {
-                let mut wallet = lock_debug!(self.wallet.write())
-                    .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-                wallet.execute_funding_plan(
-                    std::slice::from_ref(split),
-                    std::slice::from_ref(address),
-                    feerate,
-                )
-            };
+            let executed = Wallet::retry_after_scan(
+                &self.wallet,
+                |wallet| {
+                    // An idle swap can lose its reservation while the wallet is
+                    // unlocked for the scan. Never sign using released inputs.
+                    let held = wallet.store.swap_locks.get(swap_id).is_some_and(|locks| {
+                        split
+                            .utxos
+                            .iter()
+                            .all(|input| locks.outpoints.contains(input))
+                    });
+                    if !held {
+                        return Err(WalletError::General(
+                            "Funding input reservation expired".into(),
+                        ));
+                    }
+                    if waited_for_scan && terms.protocol == ProtocolVersion::Taproot {
+                        // The scan may have outlasted the handler's checks on the
+                        // incoming contracts. Recheck before committing any funds.
+                        let height = wallet.blockchain.get_block_count()? as u32;
+                        if past_refund_deadline(terms.protocol, terms.timelock, None, height) {
+                            return Err(WalletError::General(
+                                "Taproot sweep deadline reached during the wallet scan".into(),
+                            ));
+                        }
+                        for txid in &incoming_txids {
+                            let confirmed = wallet
+                                .blockchain
+                                .get_tx_out(txid, 0, None)?
+                                .is_some_and(|out| {
+                                    out.confirmations >= self.config.required_confirms
+                                });
+                            if !confirmed {
+                                return Err(WalletError::General(
+                                    "Incoming Taproot funding is spent or no longer confirmed"
+                                        .into(),
+                                ));
+                            }
+                        }
+                    }
+                    let result = wallet.execute_funding_plan(
+                        std::slice::from_ref(split),
+                        std::slice::from_ref(address),
+                        feerate,
+                    );
+                    waited_for_scan = matches!(result, Err(WalletError::CoreScanPending));
+                    result
+                },
+                || {
+                    let deadline = *scan_deadline
+                        .get_or_insert_with(|| self.funding_scan_now() + FUNDING_SCAN_WAIT_TIMEOUT);
+                    self.wait_for_funding_scan(swap_id, swap_started, deadline)
+                },
+            );
             match executed {
                 Ok(result) => {
                     total_miner_fee += result.total_miner_fee;
@@ -2483,6 +2583,92 @@ impl MakerServer {
             }
         }
         Ok((funding_txes, payment_output_positions, total_miner_fee))
+    }
+
+    fn funding_scan_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = *self.funding_scan_clock.lock().unwrap() {
+            return now;
+        }
+        Instant::now()
+    }
+
+    fn wait_for_funding_scan(
+        &self,
+        swap_id: &str,
+        swap_started: Instant,
+        scan_deadline: Instant,
+    ) -> Result<(), WalletError> {
+        self.wait_for_shared_scan(scan_deadline, |now| {
+            let live = lock_debug!(self.ongoing_swaps.lock())
+                .map_err(|_| WalletError::SyncLockPoisoned)?
+                .get(swap_id)
+                .is_some_and(|state| {
+                    state.swap_start_time == swap_started
+                        && now.saturating_duration_since(state.last_activity)
+                            < IDLE_CONNECTION_TIMEOUT
+                });
+            if live {
+                Ok(())
+            } else {
+                Err(WalletError::General(
+                    "Funding input reservation expired".into(),
+                ))
+            }
+        })
+    }
+
+    /// Wait for a shared wallet sync to apply a pending scan, until
+    /// `scan_deadline` or until `live` gives up on the caller.
+    fn wait_for_shared_scan(
+        &self,
+        scan_deadline: Instant,
+        mut live: impl FnMut(Instant) -> Result<(), WalletError>,
+    ) -> Result<(), WalletError> {
+        let sync = {
+            let mut active =
+                lock_debug!(self.funding_scan.lock()).map_err(|_| WalletError::SyncLockPoisoned)?;
+            if let Some(sync) = active.upgrade().filter(|sync| sync.get().is_none()) {
+                sync
+            } else {
+                // Core can keep scanning after the peer expires. Let a shared,
+                // server-owned job finish and save the scan independently.
+                let sync = Arc::new(OnceLock::new());
+                let result = Arc::clone(&sync);
+                let wallet = Arc::clone(&self.wallet);
+                let shutdown = Arc::clone(&self.shutdown.requested);
+                let worker = thread::Builder::new()
+                    .name("funding-wallet-sync".into())
+                    .spawn(move || {
+                        let completed = Wallet::sync_and_save_shared(&wallet, &shutdown);
+                        let _ = result.set(completed.map_err(|error| error.to_string()));
+                    })?;
+                self.thread_pool
+                    .add_thread(worker)
+                    .map_err(|_| WalletError::SyncLockPoisoned)?;
+                *active = Arc::downgrade(&sync);
+                sync
+            }
+        };
+        loop {
+            if self.is_shutdown() {
+                return Err(WalletError::Interrupted("Shutdown requested"));
+            }
+            let now = self.funding_scan_now();
+            live(now)?;
+            // A result first: one published while this slept may be seen
+            // only after the deadline, but the scan still finished in time.
+            if let Some(result) = sync.get() {
+                return result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| WalletError::General(error.clone()));
+            }
+            if now >= scan_deadline {
+                return Err(WalletError::CoreScanTimeout);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
     /// Injects a Lightning backend (tests only): lets integration tests run
     /// the full swap stack against a mock Lightning node.
@@ -3027,14 +3213,23 @@ impl MakerTrait for MakerServer {
         Ok(())
     }
 
-    fn contract_output_unspent(&self, outpoint: &OutPoint) -> Result<bool, MakerError> {
+    fn contract_output_confirmations(
+        &self,
+        outpoint: &OutPoint,
+    ) -> Result<Option<u32>, MakerError> {
         let wallet = lock_debug!(self.wallet.read())
             .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        // Read the tip first: on Electrum a new tip drops the cached script
+        // answers, so a reorg cannot pair the funding's old height with it.
+        wallet
+            .blockchain
+            .get_block_count()
+            .map_err(MakerError::Wallet)?;
         Ok(wallet
             .blockchain
             .get_tx_out(&outpoint.txid, outpoint.vout, None)
             .map_err(MakerError::Wallet)?
-            .is_some())
+            .map(|output| output.confirmations))
     }
 
     fn contract_txid_seen(&self, txid: &Txid, except_swap_id: &str) -> Result<bool, MakerError> {
@@ -3147,10 +3342,7 @@ impl MakerTrait for MakerServer {
     }
 
     fn sync_and_save_wallet(&self) -> Result<(), MakerError> {
-        lock_debug!(self.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-            .sync_and_save(&self.shutdown)
-            .map_err(MakerError::Wallet)
+        Wallet::sync_and_save_shared(&self.wallet, &self.shutdown).map_err(MakerError::Wallet)
     }
 
     fn get_raw_transaction(&self, txid: &bitcoin::Txid) -> Result<Transaction, MakerError> {
@@ -3208,10 +3400,7 @@ impl MakerTrait for MakerServer {
             "[{}] Sync at:----sweep_incoming_swapcoins----",
             self.config.network_port
         );
-        lock_debug!(self.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-            .sync_and_save(&self.shutdown)
-            .map_err(MakerError::Wallet)?;
+        self.sync_and_save_wallet()?;
 
         Ok(sweep_outcome)
     }
@@ -3452,7 +3641,7 @@ impl MakerTrait for MakerServer {
         let mut swaps =
             lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
         if let Some(state) = swaps.get_mut(swap_id) {
-            state.last_activity = Instant::now();
+            state.last_activity = self.funding_scan_now();
         }
         Ok(())
     }
@@ -3838,17 +4027,16 @@ impl MakerTrait for MakerServer {
             plan
         };
 
-        let (openswap_addresses, my_multisig_privkeys): (Vec<_>, Vec<_>) = {
-            let mut wallet = lock_debug!(self.wallet.write())
-                .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-            next_multisig_pubkeys
-                .iter()
-                .map(|other_key| wallet.create_and_import_swap_address(other_key))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(MakerError::Wallet)?
-                .into_iter()
-                .unzip()
-        };
+        let (openswap_addresses, my_multisig_privkeys): (Vec<_>, Vec<_>) =
+            Wallet::with_sync_lock(&self.wallet, &self.shutdown, || {
+                let mut wallet =
+                    lock_debug!(self.wallet.write()).map_err(|_| WalletError::SyncLockPoisoned)?;
+                next_multisig_pubkeys
+                    .iter()
+                    .map(|other_key| wallet.create_and_import_swap_address(other_key))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|addresses| addresses.into_iter().unzip())
+            })?;
 
         let (funding_txes, payment_output_positions, total_miner_fee) = self.execute_frozen_plan(
             swap_id,
@@ -4385,6 +4573,22 @@ impl MakerTrait for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
+    fn wait_out_core_scan(&self) -> Result<bool, MakerError> {
+        let pending = lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .check_core_scan_before_allocation();
+        match pending {
+            Ok(()) => return Ok(false),
+            Err(WalletError::CoreScanPending) => {}
+            Err(e) => return Err(MakerError::Wallet(e)),
+        }
+        let deadline = self.funding_scan_now() + FUNDING_SCAN_WAIT_TIMEOUT;
+        self.wait_for_shared_scan(deadline, |_| Ok(()))
+            .map_err(MakerError::Wallet)?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "lightning")]
     fn fund_htlc(
         &self,
         swap_id: &str,
@@ -4476,11 +4680,7 @@ impl MakerTrait for MakerServer {
 
     #[cfg(feature = "lightning")]
     fn get_receive_address(&self) -> Result<bitcoin::Address, MakerError> {
-        let mut wallet = lock_debug!(self.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-        wallet
-            .get_next_external_address(crate::wallet::AddressType::P2WPKH)
-            .map_err(MakerError::Wallet)
+        self.allocate_address(|w| w.get_next_external_address(crate::wallet::AddressType::P2WPKH))
     }
 
     #[cfg(feature = "lightning")]
@@ -4784,6 +4984,65 @@ pub(crate) mod tests {
         );
     }
 
+    /// Electrum answers are cached for a few seconds. A same-height reorg that
+    /// remines the funding one block later must not leave the broadcast gate
+    /// counting its old depth.
+    #[test]
+    fn electrum_funding_depth_ignores_a_height_from_before_a_reorg() {
+        use crate::wallet::{blockchain::mock_electrum, AnyBlockchain, Electrum, ElectrumConfig};
+        use bitcoin::{consensus::encode::serialize_hex, TxIn, TxOut};
+        use serde_json::{json, Value};
+
+        let funding = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(40_000),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let txid = funding.compute_txid();
+        let reorged = Arc::new(AtomicBool::new(false));
+        let server = mock_electrum({
+            let reorged = reorged.clone();
+            let funding_hex = serialize_hex(&funding);
+            move |method, _| match method {
+                "blockchain.transaction.get" => Ok(json!(funding_hex)),
+                "blockchain.scripthash.listunspent" => {
+                    let height = 100 + u32::from(reorged.load(Ordering::SeqCst));
+                    Ok(json!([
+                        { "tx_hash": txid, "tx_pos": 0, "value": 40_000, "height": height }
+                    ]))
+                }
+                _ => Ok(Value::Null),
+            }
+        });
+        let header = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header;
+        server.set_tip(101, &header);
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        maker.wallet.write().unwrap().blockchain = AnyBlockchain::Electrum(
+            Electrum::new(&ElectrumConfig {
+                url: server.url.clone(),
+                ..Default::default()
+            })
+            .expect("connect to mock electrum"),
+        );
+        let depth = || {
+            maker
+                .contract_output_confirmations(&OutPoint::new(txid, 0))
+                .unwrap()
+        };
+        assert_eq!(depth(), Some(2));
+
+        let mut replacement = header;
+        replacement.nonce += 1;
+        server.set_tip(101, &replacement);
+        reorged.store(true, Ordering::SeqCst);
+        assert_eq!(depth(), Some(1));
+    }
+
     /// `is_tx_confirmed` shipped in v0.2.3 and is kept as a wrapper over
     /// `tx_confirmations`. It must keep its old answers: true once mined,
     /// false for a mempool or unknown transaction, and an error, not false,
@@ -4855,6 +5114,603 @@ pub(crate) mod tests {
             maker.is_tx_confirmed(&failing).is_err(),
             "a failed backend query read as unconfirmed"
         );
+    }
+
+    /// Startup and payout addresses wait out a pending Core scan instead of
+    /// failing, which would stop the maker or strand a payout.
+    #[test]
+    fn maker_allocation_waits_out_a_pending_core_scan() {
+        use crate::wallet::{pend_core_import, AddressType};
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        {
+            let mut wallet = maker.wallet.write().unwrap();
+            pend_core_import(&mut wallet);
+            assert!(matches!(
+                wallet.get_next_external_address(AddressType::P2TR),
+                Err(WalletError::CoreScanPending)
+            ));
+        }
+
+        let first = maker
+            .allocate_address(|w| w.get_next_external_address(AddressType::P2TR))
+            .unwrap();
+        // The sync cleared the scan, and the next address is a new one.
+        let next = maker
+            .wallet
+            .write()
+            .unwrap()
+            .get_next_external_address(AddressType::P2TR)
+            .unwrap();
+        assert_ne!(first, next);
+    }
+
+    #[test]
+    fn funding_change_waits_for_a_core_scan_and_rechecks_the_swap() {
+        for event in [
+            DuringScan::NoChange,
+            DuringScan::Drained,
+            DuringScan::Expired,
+            DuringScan::SweepDeadline,
+            DuringScan::LostConfirmation,
+        ] {
+            check_funding_during_scan(event);
+        }
+    }
+
+    /// A payment can take a planned coin while the scan that lists its change
+    /// is still running. The re-plan waits for that change, then rechecks the
+    /// swap before it commits any coin.
+    #[test]
+    fn funding_replan_waits_for_a_core_scan() {
+        use crate::wallet::{core_seed_utxo, pend_core_import_with_rpc};
+        use bitcoin::{
+            consensus::encode::serialize_hex, constants::genesis_block, Address, Network,
+        };
+        use serde_json::json;
+
+        for (protocol, deadline_passes) in [
+            (ProtocolVersion::Legacy, false),
+            (ProtocolVersion::Taproot, false),
+            (ProtocolVersion::Taproot, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let maker = compat_test_maker(dir.path(), Vec::new());
+            let (started, scanning) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            let height = Arc::new(AtomicUsize::new(1));
+            let (spent, change, destination) = {
+                let mut wallet = maker.wallet.write().unwrap();
+                // Not in the cache: the payment has just spent it.
+                let (spent, _) = core_seed_utxo(&wallet, 1);
+                // Index 0: the mock covers one index past the watch window.
+                let (change, mut change_utxo) = core_seed_utxo(&wallet, 0);
+                let (other, _) = core_seed_utxo(&wallet, 2);
+                change_utxo["confirmations"] = json!(0);
+                let change_input = OutPoint::new(change.compute_txid(), 0);
+                let paused = Mutex::new(Some(paused));
+                let height = height.clone();
+                pend_core_import_with_rpc(&mut wallet, move |method, _| match method {
+                    "importdescriptors" => {
+                        if let Some(paused) = paused.lock().unwrap().take() {
+                            started.send(()).unwrap();
+                            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+                        }
+                        None
+                    }
+                    "listunspent" => Some(json!([change_utxo])),
+                    "getrawtransaction" => Some(json!(serialize_hex(&change))),
+                    "getblockcount" => Some(json!(height.load(Ordering::SeqCst))),
+                    "gettxout" => Some(json!({
+                        "bestblock": genesis_block(Network::Regtest).block_hash(),
+                        "confirmations": 1,
+                        "value": 0.0005, "scriptPubKey": {"asm": "", "hex": "51"},
+                        "coinbase": false,
+                    })),
+                    _ => None,
+                });
+                (
+                    OutPoint::new(spent.compute_txid(), 0),
+                    change_input,
+                    Address::from_script(&other.output[0].script_pubkey, Network::Regtest).unwrap(),
+                )
+            };
+            let mut state = SwapState {
+                phase: SwapPhase::AwaitingContractData,
+                claimed_incoming_txids: vec![Txid::from_byte_array([2; 32])],
+                service_fee_sats: 5_000,
+                last_activity: Instant::now(),
+                ..Default::default()
+            };
+            state.negotiated.protocol = protocol;
+            state.negotiated.timelock = 100;
+            state.negotiated.swap_feerate = 1.0;
+            state.negotiated.max_input_budget = 4;
+            maker
+                .ongoing_swaps
+                .lock()
+                .unwrap()
+                .insert("swap".into(), state);
+
+            let (finished, result) = mpsc::channel();
+            let funding = thread::spawn({
+                let maker = maker.clone();
+                move || {
+                    let gross = Amount::from_sat(45_000);
+                    let plan = [super::SplitPlan {
+                        utxos: vec![spent],
+                        value: gross,
+                    }];
+                    let outcome =
+                        maker.execute_frozen_plan("swap", &plan, gross, &[destination], 1.0);
+                    finished.send(outcome).unwrap();
+                }
+            });
+            scanning
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the re-plan did not wait for the scan");
+            // The scan can be long: other swaps must still claim their coins.
+            assert!(maker.funding_claims.try_lock().is_ok());
+            assert!(maker.wallet.try_read().is_ok());
+            if deadline_passes {
+                height.store(1_000, Ordering::SeqCst);
+            }
+            resume.send(()).unwrap();
+            let outcome = result
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the scan did not finish");
+            funding.join().unwrap();
+            maker.thread_pool.join_all_threads().unwrap();
+
+            let wallet = maker.wallet.read().unwrap();
+            if deadline_passes {
+                assert!(
+                    matches!(
+                        &outcome,
+                        Err(MakerError::Wallet(WalletError::General(message)))
+                            if message == "Taproot sweep deadline reached during the wallet scan"
+                    ),
+                    "unexpected funding result: {:?}",
+                    outcome
+                );
+                assert!(!wallet.is_swap_reserved(&change));
+            } else {
+                let (txs, _, _) = outcome.unwrap();
+                assert_eq!(txs.len(), 1);
+                assert_eq!(txs[0].input[0].previous_output, change);
+                assert!(wallet.is_swap_reserved(&change));
+            }
+        }
+    }
+
+    #[test]
+    fn funding_scan_wait_uses_accepted_heartbeat() {
+        check_funding_during_scan(DuringScan::Heartbeat);
+    }
+
+    #[test]
+    fn funding_scan_wait_caps_a_live_swap() {
+        check_funding_during_scan(DuringScan::ScanTimeout);
+    }
+
+    #[test]
+    fn funding_scan_wait_keeps_its_budget_across_retries() {
+        check_funding_during_scan(DuringScan::SecondScan);
+    }
+
+    #[test]
+    fn funding_handlers_share_the_same_pending_scan_worker() {
+        check_funding_during_scan(DuringScan::SharedWorker);
+    }
+
+    /// A scan that finished in time is not a timeout, even when the waiter
+    /// first looks after the deadline.
+    #[test]
+    fn funding_scan_wait_takes_a_result_published_in_time() {
+        use super::FUNDING_SCAN_WAIT_TIMEOUT;
+
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let start = Instant::now();
+        let deadline = start + FUNDING_SCAN_WAIT_TIMEOUT;
+        *maker.funding_scan_clock.lock().unwrap() = Some(start);
+        maker.ongoing_swaps.lock().unwrap().insert(
+            "swap".into(),
+            SwapState {
+                swap_start_time: start,
+                // Still live at the deadline.
+                last_activity: start + Duration::from_secs(1),
+                ..Default::default()
+            },
+        );
+        // A scan already under way, which the waiter joins.
+        let sync = Arc::new(OnceLock::new());
+        *maker.funding_scan.lock().unwrap() = Arc::downgrade(&sync);
+        let waiter = {
+            let maker = maker.clone();
+            thread::spawn(move || maker.wait_for_funding_scan("swap", start, deadline))
+        };
+        let joined_by = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&sync) < 2 {
+            assert!(Instant::now() < joined_by, "the waiter must join the scan");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // The result lands, and the next look comes at the deadline.
+        let mut clock = maker.funding_scan_clock.lock().unwrap();
+        sync.set(Ok(())).unwrap();
+        *clock = Some(deadline);
+        drop(clock);
+
+        let waited = waiter.join().unwrap();
+        assert!(matches!(waited, Ok(())), "{:?}", waited);
+    }
+
+    enum DuringScan {
+        NoChange,
+        Drained,
+        Expired,
+        SweepDeadline,
+        LostConfirmation,
+        Heartbeat,
+        ScanTimeout,
+        SecondScan,
+        SharedWorker,
+    }
+
+    fn check_funding_during_scan(event: DuringScan) {
+        use super::{FUNDING_SCAN_WAIT_TIMEOUT, IDLE_CONNECTION_TIMEOUT};
+        use crate::{
+            maker::handlers::handle_message,
+            protocol::common_messages::TakerToMakerMessage,
+            wallet::{core_import_restorer, core_seed_utxo, pend_core_import_with_rpc},
+        };
+        use bitcoin::{constants::genesis_block, Address, Network};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let incoming = Txid::from_byte_array([2; 32]);
+        let other_incoming = Txid::from_byte_array([3; 32]);
+        let (started, scanning) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let height = Arc::new(AtomicUsize::new(1));
+        let confirmations = Arc::new(AtomicUsize::new(1));
+        let change_derivations = Arc::new(AtomicUsize::new(0));
+        let (input, other_input, destination) = {
+            let mut wallet = maker.wallet.write().unwrap();
+            let (first, first_utxo) = core_seed_utxo(&wallet, 0);
+            let (second, second_utxo) = core_seed_utxo(&wallet, 1);
+            let unspent = if matches!(event, DuringScan::SharedWorker) {
+                vec![first_utxo, second_utxo]
+            } else {
+                vec![first_utxo]
+            };
+            wallet
+                .update_utxo_cache(serde_json::from_value(json!(unspent)).unwrap())
+                .unwrap();
+            let pauses = if matches!(event, DuringScan::SecondScan) {
+                2
+            } else {
+                1
+            };
+            let paused = Mutex::new((pauses, paused));
+            let height = height.clone();
+            let confirmations = confirmations.clone();
+            let change_derivations = change_derivations.clone();
+            pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
+                "importdescriptors" => {
+                    let mut pause = paused.lock().unwrap();
+                    if pause.0 > 0 {
+                        pause.0 -= 1;
+                        started.send(()).unwrap();
+                        pause.1.recv_timeout(Duration::from_secs(15)).unwrap();
+                    }
+                    let count = params[0].as_array().unwrap().len();
+                    Some(json!(vec![json!({ "success": true }); count]))
+                }
+                "listunspent" => Some(json!(unspent)),
+                "getblockcount" => Some(json!(height.load(Ordering::SeqCst))),
+                "gettxout" => {
+                    assert!(params[0] == json!(incoming) || params[0] == json!(other_incoming));
+                    assert_eq!(params[1], json!(0));
+                    Some(json!({
+                        "bestblock": genesis_block(Network::Regtest).block_hash(),
+                        "confirmations": confirmations.load(Ordering::SeqCst),
+                        "value": 0.0005, "scriptPubKey": {"asm": "", "hex": "51"},
+                        "coinbase": false,
+                    }))
+                }
+                "deriveaddresses" => {
+                    change_derivations.fetch_add(1, Ordering::SeqCst);
+                    None
+                }
+                _ => None,
+            });
+            (
+                OutPoint::new(first.compute_txid(), 0),
+                OutPoint::new(second.compute_txid(), 0),
+                Address::from_script(&second.output[0].script_pubkey, Network::Regtest).unwrap(),
+            )
+        };
+        let start = Instant::now();
+        let uses_clock = matches!(
+            event,
+            DuringScan::Heartbeat | DuringScan::ScanTimeout | DuringScan::SecondScan
+        );
+        let mut state = SwapState {
+            phase: SwapPhase::AwaitingContractData,
+            claimed_incoming_txids: vec![incoming],
+            last_activity: start,
+            ..Default::default()
+        };
+        state.negotiated.protocol = if uses_clock {
+            ProtocolVersion::Legacy
+        } else {
+            ProtocolVersion::Taproot
+        };
+        state.negotiated.timelock = 100;
+        if uses_clock {
+            *maker.funding_scan_clock.lock().unwrap() = Some(start);
+        }
+        if matches!(event, DuringScan::Heartbeat) {
+            state.last_activity = start - (IDLE_CONNECTION_TIMEOUT - Duration::from_secs(2));
+        }
+        maker
+            .ongoing_swaps
+            .lock()
+            .unwrap()
+            .insert("swap".into(), state);
+        let script = destination.script_pubkey();
+        let value = Amount::from_sat(45_000);
+        let spawn_funding = |id: &'static str, input| {
+            let (finished, result) = mpsc::channel();
+            let maker = maker.clone();
+            let destination = destination.clone();
+            let funding = thread::spawn(move || {
+                let outcome = {
+                    let _funding = maker.begin_funding(id).unwrap();
+                    let plan = [super::SplitPlan {
+                        utxos: vec![input],
+                        value,
+                    }];
+                    maker.execute_frozen_plan(id, &plan, value, &[destination], 1.0)
+                };
+                finished.send(outcome).unwrap();
+            });
+            (funding, result)
+        };
+        let (funding, result) = spawn_funding("swap", input);
+
+        scanning.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(maker.wallet.try_read().unwrap().is_swap_reserved(&input));
+        let second_handler = if matches!(event, DuringScan::SharedWorker) {
+            let worker = maker.funding_scan.lock().unwrap().upgrade().unwrap();
+            let second_state = SwapState {
+                claimed_incoming_txids: vec![other_incoming],
+                claimed_plan: Vec::new(),
+                swap_start_time: Instant::now(),
+                ..maker.ongoing_swaps.lock().unwrap()["swap"].clone()
+            };
+            maker
+                .ongoing_swaps
+                .lock()
+                .unwrap()
+                .insert("other".into(), second_state);
+            let second = spawn_funding("other", other_input);
+            // Two waiters, the worker thread, and this observation. An
+            // extra worker would replace the active pointer and queue on
+            // the wallet sync lock, even though only one import is visible.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&worker) < 4 {
+                if let Ok(outcome) = second.1.try_recv() {
+                    panic!(
+                        "second funding handler returned before the scan completed: {:?}",
+                        outcome
+                    );
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "both handlers must share the same worker"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(Arc::ptr_eq(
+                &worker,
+                &maker.funding_scan.lock().unwrap().upgrade().unwrap()
+            ));
+            assert!(worker.get().is_none());
+            assert!(maker
+                .wallet
+                .try_read()
+                .unwrap()
+                .is_swap_reserved(&other_input));
+            Some(second)
+        } else {
+            None
+        };
+        if matches!(event, DuringScan::SecondScan) {
+            let restore_import = core_import_restorer(&maker.wallet.read().unwrap());
+            let first = maker.funding_scan.lock().unwrap().upgrade().unwrap();
+            // The handler reads the swap before the scan result, so holding
+            // the swaps keeps it in its first wait until the import is back.
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            resume.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while first.get().is_none() {
+                assert!(Instant::now() < deadline, "first scan did not finish");
+                thread::sleep(Duration::from_millis(10));
+            }
+            restore_import(&mut maker.wallet.write().unwrap());
+            // An active taker one second short of the first wait's budget.
+            let later = start + FUNDING_SCAN_WAIT_TIMEOUT - Duration::from_secs(1);
+            *maker.funding_scan_clock.lock().unwrap() = Some(later);
+            swaps.get_mut("swap").unwrap().last_activity = later;
+            drop(swaps);
+            // The second worker's import: the handler is in its second wait.
+            scanning.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(!Arc::ptr_eq(
+                &first,
+                &maker.funding_scan.lock().unwrap().upgrade().unwrap()
+            ));
+            *maker.funding_scan_clock.lock().unwrap() = Some(start + FUNDING_SCAN_WAIT_TIMEOUT);
+        }
+        if matches!(event, DuringScan::Heartbeat | DuringScan::ScanTimeout) {
+            let heartbeat_at = if matches!(event, DuringScan::Heartbeat) {
+                start + Duration::from_secs(1)
+            } else {
+                start + FUNDING_SCAN_WAIT_TIMEOUT - Duration::from_secs(1)
+            };
+            *maker.funding_scan_clock.lock().unwrap() = Some(heartbeat_at);
+            let mut peer = ConnectionState::new(ProtocolVersion::Legacy);
+            peer.swap_id = Some("swap".into());
+            handle_message(
+                &maker,
+                &mut peer,
+                TakerToMakerMessage::WaitingFundingConfirmation("swap".into()),
+            )
+            .unwrap();
+            assert_eq!(
+                maker.ongoing_swaps.lock().unwrap()["swap"].last_activity,
+                heartbeat_at
+            );
+            *maker.funding_scan_clock.lock().unwrap() =
+                Some(if matches!(event, DuringScan::Heartbeat) {
+                    start + Duration::from_secs(3)
+                } else {
+                    start + FUNDING_SCAN_WAIT_TIMEOUT
+                });
+        }
+        let expected_error = match event {
+            DuringScan::Drained => {
+                maker.drain_idle_swaps(Duration::ZERO).unwrap();
+                Some("Funding input reservation expired")
+            }
+            DuringScan::Expired => {
+                maker
+                    .ongoing_swaps
+                    .lock()
+                    .unwrap()
+                    .get_mut("swap")
+                    .unwrap()
+                    .last_activity = Instant::now() - IDLE_CONNECTION_TIMEOUT;
+                Some("Funding input reservation expired")
+            }
+            DuringScan::SweepDeadline => {
+                height.store(1_000, Ordering::SeqCst);
+                Some("Taproot sweep deadline reached during the wallet scan")
+            }
+            DuringScan::LostConfirmation => {
+                confirmations.store(0, Ordering::SeqCst);
+                Some("Incoming Taproot funding is spent or no longer confirmed")
+            }
+            _ => None,
+        };
+        let (outcome, continuing_scan) = if matches!(
+            event,
+            DuringScan::Drained
+                | DuringScan::Expired
+                | DuringScan::ScanTimeout
+                | DuringScan::SecondScan
+        ) {
+            let outcome = result.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(maker.begin_funding("swap").is_ok());
+            let wallet = maker.wallet.try_read().unwrap();
+            assert!(!wallet.is_swap_reserved(&input));
+            let sync = maker.funding_scan.lock().unwrap().upgrade().unwrap();
+            assert!(sync.get().is_none());
+            resume.send(()).unwrap();
+            (outcome, Some(sync))
+        } else {
+            resume.send(()).unwrap();
+            (result.recv_timeout(Duration::from_secs(10)).unwrap(), None)
+        };
+        funding.join().unwrap();
+        maker.thread_pool.join_all_threads().unwrap();
+        if let Some(sync) = continuing_scan {
+            assert!(matches!(sync.get(), Some(Ok(()))));
+        }
+        if let Some((handler, result)) = second_handler {
+            let (txs, _, _) = result
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            handler.join().unwrap();
+            assert_eq!(txs[0].input[0].previous_output, other_input);
+            assert!(maker.wallet.read().unwrap().is_swap_reserved(&other_input));
+        }
+        let wallet = maker.wallet.read().unwrap();
+        if matches!(event, DuringScan::ScanTimeout | DuringScan::SecondScan) {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(MakerError::Wallet(WalletError::CoreScanTimeout))
+                ),
+                "unexpected funding outcome: {:?}",
+                outcome
+            );
+            assert!(!wallet.is_swap_reserved(&input));
+            assert_eq!(change_derivations.load(Ordering::SeqCst), 0);
+        } else if let Some(expected) = expected_error {
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(MakerError::Wallet(WalletError::General(message))) if message == expected
+                ),
+                "unexpected funding result: {:?}",
+                outcome
+            );
+            assert!(!wallet.is_swap_reserved(&input));
+            assert_eq!(change_derivations.load(Ordering::SeqCst), 0);
+        } else {
+            let (txs, positions, fee) = outcome.unwrap();
+            assert_eq!(txs.len(), 1);
+            assert_eq!(txs[0].input[0].previous_output, input);
+            assert!(!txs[0].input[0].witness.is_empty());
+            assert_eq!(positions, [0]);
+            assert_eq!(txs[0].output[0].script_pubkey, script);
+            assert_eq!(txs[0].output[0].value, value);
+            assert_eq!(
+                txs[0].output[1].value.to_sat() + value.to_sat() + fee,
+                80_000
+            );
+            assert!(wallet.is_swap_reserved(&input));
+            let expected = if matches!(event, DuringScan::SharedWorker) {
+                2
+            } else {
+                1
+            };
+            assert_eq!(change_derivations.load(Ordering::SeqCst), expected);
+        }
+    }
+
+    /// The startup liquidity check gets past a pending Core scan instead of
+    /// failing on its address.
+    #[test]
+    fn liquidity_check_waits_out_a_pending_core_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut maker = compat_test_maker(dir.path(), Vec::new());
+        // Fees no swap can pay end the check right after it takes its address.
+        let config = &mut Arc::get_mut(&mut maker).unwrap().config;
+        config.amount_relative_fee_pct = 50.0;
+        config.time_relative_fee_pct = 5.0;
+        crate::wallet::pend_core_import(&mut maker.wallet.write().unwrap());
+
+        assert!(matches!(
+            maker.check_swap_liquidity(),
+            Err(MakerError::General(UNPRICEABLE_FEES))
+        ));
+    }
+
+    /// A Lightning sweep or refund address waits out a pending Core scan.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn lightning_receive_address_waits_out_a_pending_core_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        crate::wallet::pend_core_import(&mut maker.wallet.write().unwrap());
+
+        MakerTrait::get_receive_address(&*maker).unwrap();
     }
 
     /// A stop during the liquidity wait is a clean stop, not a finished setup:
@@ -4936,6 +5792,8 @@ pub(crate) mod tests {
             last_settled: Mutex::new(None),
             funding_claims: Mutex::new(()),
             funding_in_progress: Mutex::new(HashSet::new()),
+            funding_scan: Mutex::default(),
+            funding_scan_clock: Mutex::default(),
             completed_handovers: Mutex::new(HashMap::new()),
             watch_service,
             thread_pool: Arc::new(ThreadPool::new(0)),

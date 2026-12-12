@@ -1323,67 +1323,84 @@ fn handle_swap_out_paid<M: Maker>(
         return Ok(reject(swap_id, "held payment not observed"));
     };
 
-    // This is a liveness check, not the safety boundary. The claim branch
-    // also needs our authorization secret, which we publish only once
-    // funding has confirmed and a claim can still be settled in time (see
-    // `handle_swap_out_auth_request`). So slow funding costs us the funding
-    // fees, never the swap amount, and we do not have to guarantee the
-    // worst-case window up front the way an unauthorized claim branch would
-    // demand.
-    //
-    // What we do refuse is a hold that cannot work at all. Authorization
-    // needs the hold to outlast the refund window, which opens `locktime`
-    // blocks after the funding confirms, and the funding cannot confirm
-    // before the next block. A deadline short of that would fail
-    // authorization for certain.
-    let tip = maker.get_current_height()?;
-    // Worst case: our funding takes the whole confirmation budget, so the
-    // CSV clock starts that late and the taker can claim until then plus
-    // the locktime.
-    let claim_window_ends = tip
-        .saturating_add(FUNDING_CONF_BUDGET)
-        .saturating_add(swap.locktime as u32);
-    // If the taker never claims, our refund opens when its claim window
-    // closes. The payment must outlive the refund reaching finality: once the
-    // node fails it back, a reorg that swaps the refund for the taker's claim
-    // leaves us with neither side. A refund mined at height R is
-    // REFUND_FINALITY_DEPTH deep at R + REFUND_FINALITY_DEPTH - 1, and the
-    // node fails the payment when the tip reaches the deadline, so the
-    // deadline must be past that.
-    let refund_final_by = claim_window_ends
-        .saturating_add(REFUND_MINING_BUDGET)
-        .saturating_add(REFUND_FINALITY_DEPTH);
-    let required = claim_window_ends
-        .saturating_add(SETTLE_MARGIN)
-        .max(refund_final_by);
-    // A refused swap-out must not keep the taker's payment held until the
-    // watchdog's timer runs out. The record stays, so the watchdog retries
-    // the cancellation if this one fails.
-    match claim_deadline {
-        Some(deadline) if deadline >= required => {}
-        Some(deadline) => {
-            let _ = ctx.ln.fail_held_payment(swap.payment_hash);
-            return Ok(reject(
-                swap_id,
-                format!(
-                    "lightning claim deadline {deadline} is before {required}: the on-chain \
-                     claim window closes at {claim_window_ends} (tip {tip} + \
-                     {FUNDING_CONF_BUDGET} confirmation budget + {} locktime), and the hold \
-                     must outlast both a {SETTLE_MARGIN}-block settle margin and our refund \
-                     being mined within {REFUND_MINING_BUDGET} blocks and reaching \
-                     {REFUND_FINALITY_DEPTH} confirmations; the node's hold window is too \
-                     narrow for this locktime",
-                    swap.locktime
-                ),
-            ));
+    // Funding fails during a wallet scan, so wait for a pending one, but only
+    // once the payment is held and its window checked: a peer that has not
+    // paid must not be able to make us wait on, or start, a sync.
+    let mut waited_for_scan = false;
+    loop {
+        // This is a liveness check, not the safety boundary. The claim branch
+        // also needs our authorization secret, which we publish only once
+        // funding has confirmed and a claim can still be settled in time (see
+        // `handle_swap_out_auth_request`). So slow funding costs us the funding
+        // fees, never the swap amount, and we do not have to guarantee the
+        // worst-case window up front the way an unauthorized claim branch would
+        // demand.
+        //
+        // What we do refuse is a hold that cannot work at all. Authorization
+        // needs the hold to outlast the refund window, which opens `locktime`
+        // blocks after the funding confirms, and the funding cannot confirm
+        // before the next block. A deadline short of that would fail
+        // authorization for certain.
+        let tip = maker.get_current_height()?;
+        // Worst case: our funding takes the whole confirmation budget, so the
+        // CSV clock starts that late and the taker can claim until then plus
+        // the locktime.
+        let claim_window_ends = tip
+            .saturating_add(FUNDING_CONF_BUDGET)
+            .saturating_add(swap.locktime as u32);
+        // If the taker never claims, our refund opens when its claim window
+        // closes. The payment must outlive the refund reaching finality: once the
+        // node fails it back, a reorg that swaps the refund for the taker's claim
+        // leaves us with neither side. A refund mined at height R is
+        // REFUND_FINALITY_DEPTH deep at R + REFUND_FINALITY_DEPTH - 1, and the
+        // node fails the payment when the tip reaches the deadline, so the
+        // deadline must be past that.
+        let refund_final_by = claim_window_ends
+            .saturating_add(REFUND_MINING_BUDGET)
+            .saturating_add(REFUND_FINALITY_DEPTH);
+        let required = claim_window_ends
+            .saturating_add(SETTLE_MARGIN)
+            .max(refund_final_by);
+        // A refused swap-out must not keep the taker's payment held until the
+        // watchdog's timer runs out. The record stays, so the watchdog retries
+        // the cancellation if this one fails.
+        match claim_deadline {
+            Some(deadline) if deadline >= required => {}
+            Some(deadline) => {
+                let _ = ctx.ln.fail_held_payment(swap.payment_hash);
+                return Ok(reject(
+                    swap_id,
+                    format!(
+                        "lightning claim deadline {deadline} is before {required}: the on-chain \
+                         claim window closes at {claim_window_ends} (tip {tip} + \
+                         {FUNDING_CONF_BUDGET} confirmation budget + {} locktime), and the hold \
+                         must outlast both a {SETTLE_MARGIN}-block settle margin and our refund \
+                         being mined within {REFUND_MINING_BUDGET} blocks and reaching \
+                         {REFUND_FINALITY_DEPTH} confirmations; the node's hold window is too \
+                         narrow for this locktime",
+                        swap.locktime
+                    ),
+                ));
+            }
+            None => {
+                let _ = ctx.ln.fail_held_payment(swap.payment_hash);
+                return Ok(reject(
+                    swap_id,
+                    "backend reported no claim deadline, so the hold window cannot be checked",
+                ));
+            }
         }
-        None => {
-            let _ = ctx.ln.fail_held_payment(swap.payment_hash);
-            return Ok(reject(
-                swap_id,
-                "backend reported no claim deadline, so the hold window cannot be checked",
-            ));
+        if waited_for_scan || !maker.wait_out_core_scan()? {
+            break;
         }
+        waited_for_scan = true;
+        // The watchdog can drop the swap during the wait, and the tip moves
+        // on, so read the swap again and recheck the window.
+        swap = match maker.get_ln_swap(swap_id)? {
+            Some(swap) if swap.phase == LnMakerPhase::OutAccepted => swap,
+            Some(_) => return Err(MakerError::General("swap-out not awaiting payment")),
+            None => return Ok(reject(swap_id, "unknown swap")),
+        };
     }
 
     // Fund the HTLC from the wallet with exactly `amount` (the fee is
@@ -4107,6 +4124,229 @@ mod tests {
     #[test]
     fn closed_swap_out_is_not_recreated_after_the_lookup_guard() {
         refund_after_lookup(true, false);
+    }
+
+    /// A paid swap-out lets a pending Core scan finish before it funds. The
+    /// swap is read after that: one dropped during the scan is never funded.
+    #[test]
+    fn paid_swap_out_waits_out_a_pending_core_scan() {
+        use crate::{
+            lightning::{MockLightningBackend, PaymentId},
+            wallet::{core_seed_utxo, pend_core_import_with_rpc},
+        };
+        use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+        use serde_json::json;
+
+        for dropped in [false, true] {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let maker = compat_test_maker(dir.path(), vec![]);
+            let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutAccepted);
+            swap.funding = None;
+            swap.funding_height = None;
+            let payment_hash = swap.payment_hash;
+            let id = payment_hash.to_string();
+            maker.store_ln_swap(&id, swap).unwrap();
+
+            let ln = Arc::new(MockLightningBackend::new());
+            let router = LnEventRouter::new(ln.clone());
+            router.subscribe(payment_hash);
+            ln.push_event(LnEvent::PaymentClaimable {
+                payment_id: PaymentId(id.clone()),
+                payment_hash: Some(payment_hash),
+                amount_msat: Some(40_501_000),
+                claim_deadline: Some(10_000),
+            });
+            assert_eq!(router.pump_once(), 1);
+            let ctx = LnContext { ln, router };
+
+            let sent = Arc::new(Mutex::new(Vec::<bitcoin::Transaction>::new()));
+            let coin = {
+                let mut wallet = maker.wallet.write().unwrap();
+                let (tx, utxo) = core_seed_utxo(&wallet, 0);
+                let coin = OutPoint::new(tx.compute_txid(), 0);
+                let sent = sent.clone();
+                let weak = Arc::downgrade(&maker);
+                let id = id.clone();
+                pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
+                    "importdescriptors" => {
+                        if dropped {
+                            let maker = weak.upgrade().unwrap();
+                            maker.ln_swaps.lock().unwrap().remove(&id);
+                        }
+                        None
+                    }
+                    "listunspent" => Some(json!([utxo])),
+                    "getrawtransaction" => Some(json!(serialize_hex(&tx))),
+                    "estimatesmartfee" => Some(json!({ "feerate": 0.00001, "blocks": 2 })),
+                    "sendrawtransaction" => {
+                        let tx: bitcoin::Transaction =
+                            deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                        let txid = tx.compute_txid();
+                        sent.lock().unwrap().push(tx);
+                        Some(json!(txid))
+                    }
+                    _ => None,
+                });
+                coin
+            };
+
+            let reply = handle_swap_out_paid(&maker, &ctx, &id);
+            let sent = sent.lock().unwrap();
+            let swap = maker.get_ln_swap(&id).unwrap();
+            maker.watch_service.shutdown();
+            let reply = match reply.unwrap() {
+                Some(MakerToTakerMessage::Lightning(reply)) => *reply,
+                other => panic!("expected a Lightning reply, got {:?}", other),
+            };
+            if dropped {
+                assert!(
+                    matches!(reply, LightningMakerMessage::Reject(_)),
+                    "expected a rejection, got {}",
+                    reply
+                );
+                assert!(sent.is_empty(), "funded a swap dropped during the scan");
+                assert!(swap.is_none(), "dropped swap was recreated");
+            } else {
+                assert!(
+                    matches!(reply, LightningMakerMessage::SwapOutFunded(_)),
+                    "expected the funding, got {}",
+                    reply
+                );
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].input[0].previous_output, coin);
+                assert_eq!(swap.unwrap().phase, LnMakerPhase::OutFunded);
+            }
+        }
+    }
+
+    /// A stored swap-out whose held payment has arrived with `claim_deadline`,
+    /// on a Core wallet with an import pending that answers through `rpc`.
+    fn paid_swap_out_during_a_scan(
+        dir: &std::path::Path,
+        claim_deadline: u32,
+        rpc: impl Fn(&str, &serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'static,
+    ) -> (Arc<crate::maker::api::MakerServer>, LnContext, String) {
+        use crate::lightning::{MockLightningBackend, PaymentId};
+
+        let maker = compat_test_maker(dir, vec![]);
+        let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutAccepted);
+        swap.funding = None;
+        swap.funding_height = None;
+        let payment_hash = swap.payment_hash;
+        let id = payment_hash.to_string();
+        maker.store_ln_swap(&id, swap).unwrap();
+        let ln = Arc::new(MockLightningBackend::new());
+        let router = LnEventRouter::new(ln.clone());
+        router.subscribe(payment_hash);
+        ln.push_event(LnEvent::PaymentClaimable {
+            payment_id: PaymentId(id.clone()),
+            payment_hash: Some(payment_hash),
+            amount_msat: Some(40_501_000),
+            claim_deadline: Some(claim_deadline),
+        });
+        assert_eq!(router.pump_once(), 1);
+        crate::wallet::pend_core_import_with_rpc(&mut maker.wallet.write().unwrap(), rpc);
+        (maker, LnContext { ln, router }, id)
+    }
+
+    /// A swap-out the maker refuses costs it no wallet work, so a peer cannot
+    /// make it sync, or wait out a scan, just by sending `SwapOutPaid`.
+    #[test]
+    fn refused_swap_out_does_no_wallet_work() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = calls.clone();
+        // A hold that ends before the funding could even confirm.
+        let (maker, ctx, id) = paid_swap_out_during_a_scan(dir.path(), 1, move |method, _| {
+            seen.lock().unwrap().push(method.to_string());
+            None
+        });
+
+        let reply = handle_swap_out_paid(&maker, &ctx, &id);
+        maker.watch_service.shutdown();
+
+        match reply.unwrap() {
+            Some(MakerToTakerMessage::Lightning(reply)) => assert!(
+                matches!(*reply, LightningMakerMessage::Reject(_)),
+                "expected a rejection, got {}",
+                reply
+            ),
+            other => panic!("expected a Lightning reply, got {:?}", other),
+        }
+        let calls = calls.lock().unwrap();
+        assert!(
+            !calls.iter().any(|method| method == "importdescriptors"),
+            "synced the wallet: {:?}",
+            calls
+        );
+        let wallet = maker.wallet.read().unwrap();
+        assert!(wallet.check_core_scan_before_allocation().is_err());
+    }
+
+    /// The wait for a scan is capped like every other maker funding wait. At
+    /// the cap the swap is left unfunded and the scan runs on.
+    #[test]
+    fn paid_swap_out_scan_wait_is_capped() {
+        use serde_json::json;
+        use std::sync::mpsc;
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (started, scanning) = mpsc::channel();
+        let (resume, paused) = mpsc::channel::<()>();
+        let paused = Mutex::new(paused);
+        let broadcasts = Arc::new(Mutex::new(0));
+        let sent = broadcasts.clone();
+        let (maker, ctx, id) =
+            paid_swap_out_during_a_scan(dir.path(), 10_000, move |method, params| match method {
+                "importdescriptors" => {
+                    started.send(()).unwrap();
+                    let paused = paused.lock().unwrap();
+                    paused.recv_timeout(Duration::from_secs(15)).unwrap();
+                    let count = params[0].as_array().unwrap().len();
+                    Some(json!(vec![json!({ "success": true }); count]))
+                }
+                "sendrawtransaction" => {
+                    *sent.lock().unwrap() += 1;
+                    None
+                }
+                _ => None,
+            });
+        let start = Instant::now();
+        *maker.funding_scan_clock.lock().unwrap() = Some(start);
+
+        let (finished, handled) = mpsc::channel();
+        {
+            let maker = maker.clone();
+            std::thread::spawn(move || {
+                let _ = finished.send(handle_swap_out_paid(&maker, &ctx, &id).map(|_| ()));
+            });
+        }
+        scanning.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Well past any cap.
+        *maker.funding_scan_clock.lock().unwrap() = Some(start + Duration::from_secs(86_400));
+        let outcome = handled
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the handler must give up at the cap");
+        resume.send(()).unwrap();
+        maker.thread_pool.join_all_threads().unwrap();
+        maker.watch_service.shutdown();
+
+        assert!(
+            matches!(
+                outcome,
+                Err(MakerError::Wallet(
+                    crate::wallet::WalletError::CoreScanTimeout
+                ))
+            ),
+            "{:?}",
+            outcome
+        );
+        assert_eq!(*broadcasts.lock().unwrap(), 0);
+        let swaps = maker.ln_swaps.lock().unwrap();
+        assert_eq!(
+            swaps.values().next().unwrap().phase,
+            LnMakerPhase::OutAccepted
+        );
     }
 
     #[test]

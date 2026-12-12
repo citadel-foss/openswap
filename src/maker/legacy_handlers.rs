@@ -621,7 +621,10 @@ fn process_resp_contract_sigs_for_recvr_and_sender<M: Maker>(
     // The broadcast below must not race a resent ProofOfFunding rebuilding the batch.
     let _funding = maker.begin_funding(&resp.id)?;
     #[cfg(feature = "integration-test")]
-    super::handlers::pause_in_funding_step(maker.as_ref(), &resp.id);
+    {
+        super::handlers::pause_in_funding_step(maker.as_ref(), &resp.id);
+        super::handlers::hold_funding_step(maker.as_ref(), &resp.id);
+    }
 
     // The sync, persistence and broadcast loop below can outlive the idle
     // timeout; refresh the stored activity so the idle checker does not drain
@@ -717,7 +720,12 @@ fn process_resp_contract_sigs_for_recvr_and_sender<M: Maker>(
     maker.save_funding_batch(&state.incoming_swapcoins, &state.outgoing_swapcoins)?;
 
     refuse_if_breached(maker.as_ref(), &resp.id)?;
-    refuse_if_funding_spent(maker.as_ref(), state, &resp.id)?;
+    verify_incoming_funding(
+        maker.as_ref(),
+        state,
+        &resp.id,
+        maker.get_config().required_confirms,
+    )?;
 
     // Each coin is committed only once its own send is accepted. Recovery
     // never sends an uncommitted coin: it keeps it, and frees its inputs after
@@ -1026,7 +1034,7 @@ fn process_legacy_handover<M: Maker>(
         maker.network_port(),
     )?;
 
-    refuse_if_funding_spent(maker.as_ref(), state, &handover.id)?;
+    verify_incoming_funding(maker.as_ref(), state, &handover.id, 0)?;
 
     // Extract outgoing privkeys for response
     let mut privkeys = Vec::new();
@@ -1117,17 +1125,26 @@ pub(super) fn refuse_if_breached(maker: &impl Maker, swap_id: &str) -> Result<()
 
 /// Ask the backend directly before we give up funds: the watchtower misses a
 /// spend whose ZMQ notification was dropped.
-fn refuse_if_funding_spent(
+fn verify_incoming_funding(
     maker: &impl Maker,
     state: &ConnectionState,
     swap_id: &str,
+    required: u32,
 ) -> Result<(), MakerError> {
-    for (outpoint, _) in state.incoming_swapcoins.iter().filter_map(funding_watch) {
-        if !maker.contract_output_unspent(&outpoint)? {
+    for incoming in &state.incoming_swapcoins {
+        let (outpoint, _) = funding_watch(incoming).ok_or(MakerError::General(
+            "Incoming swapcoin has no funding watch",
+        ))?;
+        let Some(confirmations) = maker.contract_output_confirmations(&outpoint)? else {
             return Err(MakerError::ContractBroadcast {
                 swap_id: swap_id.to_string(),
                 spending_txid: None,
             });
+        };
+        if confirmations < required {
+            return Err(MakerError::General(
+                "Incoming Legacy funding is below the required confirmation depth",
+            ));
         }
     }
     Ok(())
