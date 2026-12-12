@@ -1018,6 +1018,8 @@ mod tests {
                 privkey: key,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
+                claim: None,
             },
         );
         store.ln_maker_swaps.insert(
@@ -1041,6 +1043,8 @@ mod tests {
                 funding_value: None,
                 funding_height: None,
                 claim_deadline: None,
+                auth_secret: None,
+                authorized_height: None,
             },
         );
         assert_eq!(

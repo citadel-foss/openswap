@@ -1,6 +1,6 @@
 //! Frozen samples of every wire message, including its foreign field types.
 
-#[cfg(feature = "lightning")]
+#[cfg(feature = "lightning-core")]
 use std::time::Duration;
 use std::{
     collections::BTreeMap,
@@ -20,7 +20,7 @@ use bitcoin::{
     secp256k1::{Message, Scalar, Secp256k1, SecretKey},
     Amount, Network, OutPoint, PublicKey,
 };
-#[cfg(feature = "lightning")]
+#[cfg(feature = "lightning-core")]
 use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
 
 use crate::{
@@ -252,7 +252,7 @@ pub(super) fn generate(release: &Path) {
         hashlock_nonce: Some(secret),
         next_hashlock_nonce: Some(nonce),
     };
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     let invoice = InvoiceBuilder::new(Currency::Regtest)
         .description("compatibility fixture".into())
         .payment_hash(payment_hash)
@@ -263,7 +263,7 @@ pub(super) fn generate(release: &Path) {
         .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &secret))
         .unwrap()
         .to_string();
-    #[cfg(not(feature = "lightning"))]
+    #[cfg(not(feature = "lightning-core"))]
     let invoice = include_str!("../../tests/fixtures/compat/v0.3.0/wire-invoice.txt")
         .trim()
         .to_string();
@@ -341,6 +341,7 @@ pub(super) fn generate(release: &Path) {
                 invoice,
                 fee: Amount::from_sat(100),
                 maker_timelock_pubkey: next_pubkey,
+                auth_hashvalue: Some(crate::protocol::Hash160::hash(&[5u8; 32])),
                 locktime: 144,
                 min_confirmations: 1,
             }),
