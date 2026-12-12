@@ -103,7 +103,7 @@ pub struct Wallet {
     pub(crate) store_enc_material: KeyMaterial,
     /// Wallet-side set of outpoints excluded from coin selection.
     pub(crate) locked_utxos: HashSet<OutPoint>,
-    /// The wallet loaded a persisted coin cache that a sweep must refresh.
+    /// Refresh the loaded coin cache or recover from an uncertain sweep before spending.
     pub(super) sweep_needs_sync: bool,
     /// Shared for library wallets, exclusive for daemons, held for the
     /// wallet's lifetime. `None` only offline.
@@ -4899,9 +4899,9 @@ impl Wallet {
         Ok(())
     }
 
-    /// A prior sweep may have broadcast but failed to save its spent-input
-    /// removal. Refresh a reopened wallet before trusting its cached coins.
-    pub(super) fn sync_before_sweep(&mut self) -> Result<(), WalletError> {
+    /// A prior sweep may have reached the network despite a failed reply or
+    /// cache write. Require a fresh view of the coins before another spend.
+    pub(super) fn sync_before_spend(&mut self) -> Result<(), WalletError> {
         if self.sweep_needs_sync {
             self.sync(&crate::utill::NO_SHUTDOWN)?;
         }
@@ -5616,6 +5616,9 @@ mod spendable_pool_tests {
             let sent = Arc::clone(&sent);
             move |method, params| match method {
                 "getblockcount" => Ok(serde_json::json!(101)),
+                "getnetworkinfo" => {
+                    Err(serde_json::json!({"code": -32603, "message": "refresh unavailable"}))
+                }
                 "sendrawtransaction" => {
                     let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
                     let (saved, _) =
@@ -5629,13 +5632,12 @@ mod spendable_pool_tests {
                     sent.push(tx);
                     match sent.len() {
                         2 => Err(serde_json::json!({"code": -32603, "message": "reply lost"})),
-                        3 => {
+                        4 => {
                             Err(serde_json::json!({"code": -26, "message": "transaction refused"}))
                         }
                         _ => Ok(serde_json::json!(txid)),
                     }
                 }
-                "getrawtransaction" => Err(serde_json::json!({"code": -5, "message": "not found"})),
                 _ => panic!("unexpected Core RPC method: {}", method),
             }
         });
@@ -5713,6 +5715,18 @@ mod spendable_pool_tests {
             .sweep_to_address(ambiguous_destination.to_string(), Some(20.0))
             .is_err());
 
+        // A retry must stop when it cannot refresh its spent inputs.
+        let retry = address_at(4).to_string();
+        let error = wallet
+            .sweep_to_address(retry.clone(), Some(20.0))
+            .unwrap_err();
+        assert!(error.to_string().contains("refresh unavailable"));
+        let error = wallet
+            .send_to_address(10_000, retry, Some(20.0), None)
+            .unwrap_err();
+        assert!(error.to_string().contains("refresh unavailable"));
+        assert_eq!(sent.lock().unwrap().len(), 2);
+
         // Reopen the checkpoint from before the lost reply and refresh the
         // cache with the output that reached the chain.
         let (checkpoint, _) =
@@ -5738,22 +5752,26 @@ mod spendable_pool_tests {
         assert_eq!(outpoints(&regular_pool), HashSet::from([regular]));
         assert_eq!(outpoints(&swap_pool), HashSet::from([recovered]));
 
-        let refused_destination = address_at(4);
-        assert!(wallet
-            .sweep_to_address(refused_destination.to_string(), Some(20.0))
-            .is_err());
-        let (saved, _) =
-            WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
-        assert!(!saved
-            .swept_incoming_swapcoins
-            .contains(&refused_destination.script_pubkey()));
-
+        wallet
+            .post_sync_updates(&crate::utill::NO_SHUTDOWN)
+            .unwrap();
         let next = wallet
-            .sweep_to_address(address_at(5).to_string(), Some(20.0))
+            .sweep_to_address(address_at(4).to_string(), Some(20.0))
             .unwrap();
         assert_eq!(next.inputs, 1);
         assert!(wallet.store.utxo_cache.contains_key(&regular));
         assert!(!wallet.store.utxo_cache.contains_key(&recovered));
+
+        let refused_destination = address_at(5);
+        let error = wallet
+            .sweep_to_address(refused_destination.to_string(), Some(20.0))
+            .unwrap_err();
+        assert!(error.to_string().contains("transaction refused"));
+        let (saved, _) =
+            WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
+        assert!(saved
+            .swept_incoming_swapcoins
+            .contains(&refused_destination.script_pubkey()));
     }
 
     #[test]

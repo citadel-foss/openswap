@@ -14,10 +14,7 @@ use crate::{
 use bitcoin::{Amount, OutPoint, Txid};
 use bitcoind::bitcoincore_rpc::json::ListTransactionResult;
 
-use super::{
-    blockchain::{AnyBlockchain, BackendConfig, Blockchain},
-    fidelity::is_nonduplicate_broadcast_refusal,
-};
+use super::blockchain::{AnyBlockchain, BackendConfig, Blockchain};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -265,6 +262,7 @@ impl Wallet {
 
         let fee_rate = checked_fee_rate(fee_rate)?;
 
+        self.sync_before_spend()?;
         let coins_to_spend = self.coin_select(
             amount,
             fee_rate,
@@ -312,7 +310,7 @@ impl Wallet {
 
         let fee_rate = checked_fee_rate(fee_rate)?;
 
-        self.sync_before_sweep()?;
+        self.sync_before_spend()?;
         let (regular, swap) = self.spendable_pools(&Default::default());
         let script = addr.script_pubkey();
         let pick = pick_sweep_pool(
@@ -346,18 +344,9 @@ impl Wallet {
         // Named by the transaction we built: the backend's reply is not used.
         let txid = tx.compute_txid();
         if let Err(error) = self.send_tx(&tx) {
-            if new_swap_tag
-                && is_nonduplicate_broadcast_refusal(&error)
-                && matches!(self.blockchain.is_tx_unknown(&txid), Ok(true))
-            {
-                self.store.swept_incoming_swapcoins.remove(&script);
-                if let Err(save_error) = self.save_to_disk() {
-                    self.store.swept_incoming_swapcoins.insert(script);
-                    log::error!(
-                        "Could not save removal of the refused sweep {txid} tag: {save_error:?}"
-                    );
-                }
-            }
+            // The backend may have received the signed transaction. Keep its
+            // provenance and refresh the cache before selecting inputs again.
+            self.sweep_needs_sync = true;
             return Err(error);
         }
 
