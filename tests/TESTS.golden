@@ -945,8 +945,11 @@ openswap::integration recovery::maker_abort::legacy_drop_at_proof_of_funding
 openswap::integration recovery::maker_abort::taproot_drop_after_sweep
 openswap::integration recovery::maker_abort::taproot_drop_at_contract_sigs_exchange
 openswap::integration recovery::maker_abort::taproot_drop_at_private_key_handover
+openswap::integration recovery::partial_sweep::legacy_taker_recovers_after_failed_save_after_full_sweep
+openswap::integration recovery::partial_sweep::legacy_taker_recovers_after_failed_save_after_partial_sweep
 openswap::integration recovery::partial_sweep::legacy_taker_recovers_rest_of_partial_sweep
 openswap::integration recovery::partial_sweep::legacy_taker_recovers_rest_of_partial_sweep_electrum
+openswap::integration recovery::partial_sweep::taproot_taker_recovers_after_failed_save_after_partial_sweep
 openswap::integration recovery::partial_sweep::taproot_taker_recovers_rest_of_partial_sweep
 openswap::integration recovery::refund_fee_bump::core_bumps_a_stuck_taproot_refund
 openswap::integration recovery::refund_fee_bump::electrum_bumps_a_stuck_legacy_refund

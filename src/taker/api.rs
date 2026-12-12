@@ -1648,7 +1648,10 @@ impl Taker {
         #[cfg(feature = "integration-test")]
         let incoming_contract_txids = {
             let mut txids = incoming_contract_txids;
-            if self.behavior == TakerBehavior::DeferLastIncomingSweep {
+            if matches!(
+                self.behavior,
+                TakerBehavior::DeferLastIncomingSweep | TakerBehavior::FailSaveAfterPartialSweep
+            ) {
                 if let Some(last) = self.swap_state()?.incoming_swapcoins.last() {
                     log::warn!("Test behavior: leaving the last incoming swapcoin to recovery");
                     txids.remove(&last.contract_tx.compute_txid());
@@ -1664,6 +1667,45 @@ impl Taker {
             Some(&incoming_contract_txids),
         )?;
         log::info!("Swept {} incoming swapcoins", swept.resolved.len());
+        let result = self.finish_swept_swap(
+            &initial_utxos,
+            swap_start_time,
+            &swept,
+            expected_incoming_swapcoins,
+        );
+        if result.is_err() {
+            // On any error the swap goes to recovery, which re-adds its coins
+            // from memory. A swept coin left the wallet once its sweep
+            // confirmed; brought back, a Legacy one waits on a contract output
+            // that is never spent.
+            let resolved: HashSet<_> = swept.resolved.iter().map(|(txid, _)| *txid).collect();
+            if let Ok(swap) = self.swap_state_mut() {
+                swap.incoming_swapcoins
+                    .retain(|coin| !resolved.contains(&coin.contract_tx.compute_txid()));
+            }
+        }
+        result
+    }
+
+    /// Everything after the finalization sweep: save, fail a partial sweep,
+    /// then report and clean up. Split out so `start_swap_inner` can drop the
+    /// swept coins from the swap on any error here.
+    fn finish_swept_swap(
+        &mut self,
+        initial_utxos: &[ListUnspentResultEntry],
+        swap_start_time: Instant,
+        swept: &RecoveryOutcome,
+        expected_incoming_swapcoins: usize,
+    ) -> Result<TakerReport, TakerError> {
+        #[cfg(feature = "integration-test")]
+        if matches!(
+            self.behavior,
+            TakerBehavior::FailSaveAfterSweep | TakerBehavior::FailSaveAfterPartialSweep
+        ) {
+            return Err(TakerError::General(
+                "Test behavior: failing the save after the finalization sweep".to_string(),
+            ));
+        }
         self.write_wallet()?
             .sync_and_save(&crate::utill::NO_SHUTDOWN)?;
         if expected_incoming_swapcoins == 0 || swept.resolved.len() < expected_incoming_swapcoins {
@@ -1672,24 +1714,17 @@ impl Taker {
                 swept.resolved.len(),
                 expected_incoming_swapcoins
             ));
-            self.emit_failure_report(&initial_utxos, swap_start_time, &err);
-            // Recovery re-adds the swap's coins from memory. A swept coin left
-            // the wallet once its sweep confirmed; brought back, a Legacy one
-            // waits on a contract output that is never spent.
-            let resolved: HashSet<_> = swept.resolved.iter().map(|(txid, _)| *txid).collect();
-            self.swap_state_mut()?
-                .incoming_swapcoins
-                .retain(|coin| !resolved.contains(&coin.contract_tx.compute_txid()));
+            self.emit_failure_report(initial_utxos, swap_start_time, &err);
             return Err(err);
         }
 
         // Generate, save, and return the SwapReport
         let report = self.generate_swap_report(
-            &initial_utxos,
+            initial_utxos,
             swap_start_time,
             SwapStatus::Success,
             None,
-            Some(&swept),
+            Some(swept),
         )?;
 
         {
@@ -4237,6 +4272,13 @@ pub enum TakerBehavior {
     /// contract a reorg put back in the mempool would be: the swap fails with
     /// the other coins swept, and recovery must claim the last one.
     DeferLastIncomingSweep,
+    /// Fail the save that follows the finalization sweep, so the swap goes to
+    /// recovery with its incoming coins already swept.
+    FailSaveAfterSweep,
+    /// [`Self::DeferLastIncomingSweep`] and [`Self::FailSaveAfterSweep`]
+    /// together: the save fails after a partial sweep, before the swap's
+    /// partial-sweep failure branch runs.
+    FailSaveAfterPartialSweep,
     /// Skew one funding split a sat below the contract floor while keeping the
     /// count and total exact (maker per-contract floor rejection tests).
     SkewSplitBelowFloor,
