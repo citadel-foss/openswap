@@ -184,7 +184,7 @@ fn generate_production_vector(release: &Path) {
 #[test]
 #[ignore = "writes the next release's storage fixtures; run explicitly with lightning"]
 fn generate_storage_compat_fixtures() {
-    if !cfg!(feature = "lightning") {
+    if !cfg!(feature = "lightning-core") {
         panic!("generate every Lightning sample too");
     }
     let release = fixture_root().join("v0.3.0");
@@ -195,7 +195,7 @@ fn generate_storage_compat_fixtures() {
 #[test]
 #[ignore = "writes the next release's fixtures; run explicitly with lightning"]
 fn generate_compat_fixtures() {
-    if !cfg!(feature = "lightning") {
+    if !cfg!(feature = "lightning-core") {
         panic!("generate every Lightning sample too");
     }
     let release = fixture_root().join("v0.3.0");

@@ -640,6 +640,10 @@ pub struct Taker {
     /// Test behavior.
     #[cfg(feature = "integration-test")]
     pub behavior: TakerBehavior,
+    /// Lightning recovery spends handed to the wallet backend, accepted or
+    /// not, so a test can check none was sent without reading logs.
+    #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
+    pub(crate) ln_recovery_submissions: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for Taker {
@@ -826,7 +830,18 @@ impl Taker {
             lightning: None,
             #[cfg(feature = "integration-test")]
             behavior: TakerBehavior::Normal,
+            #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
+            ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
         };
+        // A build without the node backend (`lightning-core`, or none) cannot
+        // use a sidecar; say so rather than ignore the setting silently.
+        #[cfg(not(feature = "lightning"))]
+        if taker.config.ldk_server_url.is_some() {
+            log::warn!(
+                "ldk_server_url is set but this taker was built without the `lightning` \
+                 feature, so it is ignored: only routed Lightning swaps (or none) are available"
+            );
+        }
         #[cfg(feature = "lightning")]
         {
             let network = taker
@@ -842,6 +857,11 @@ impl Taker {
             log::error!("Startup: could not release orphan funding claims: {:?}", e);
         }
         taker.init_recover_wallet();
+        // Lightning records are resolved by nothing else: a claim left
+        // unconfirmed, or a refund that matured while we were down, would
+        // wait for a manual `ln-recover`.
+        #[cfg(feature = "lightning-core")]
+        taker.run_ln_recovery("startup");
         Ok(taker)
     }
 
@@ -2883,6 +2903,29 @@ impl Taker {
         self.connect_and_greet(address, needed, None, timeout)
     }
 
+    // Only the Lightning swap-out's authorization exchange bounds its
+    // reconnect this way.
+    #[cfg(feature = "lightning-core")]
+    /// [`net_connect_with`](Self::net_connect_with), finished by `deadline`:
+    /// the connect gets what is left of it (at most `CONNECT_TIMEOUT_SECS`)
+    /// and the whole Hello reply, first byte included, what is left after
+    /// that. Later reads keep the ordinary per-read timeout.
+    pub(crate) fn net_connect_with_within(
+        &self,
+        address: &str,
+        needed: &[String],
+        deadline: Instant,
+    ) -> Result<(TcpStream, Vec<String>), TakerError> {
+        greet_maker_by(
+            address,
+            self.config.connection_type,
+            self.config.socks_port,
+            needed,
+            Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS),
+            deadline,
+        )
+    }
+
     /// Connect and exchange Hellos, optionally with a whole-frame timeout.
     fn connect_and_greet(
         &self,
@@ -2981,6 +3024,43 @@ fn greet_maker(
     Ok((stream, features))
 }
 
+/// [`greet_maker`] with the connect and the whole Hello exchange finished by
+/// `deadline`, so a slow connect cannot add its own timeout on top.
+#[cfg(feature = "lightning-core")]
+fn greet_maker_by(
+    address: &str,
+    connection_type: ConnectionType,
+    socks_port: u16,
+    needed: &[String],
+    read_timeout: Duration,
+    deadline: Instant,
+) -> Result<(TcpStream, Vec<String>), TakerError> {
+    let left = |what: &str| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(TakerError::General(format!(
+                "no time left to {what} maker {address}"
+            )))
+        } else {
+            Ok(left)
+        }
+    };
+    let connect_timeout = left("connect to")?.min(Duration::from_secs(CONNECT_TIMEOUT_SECS));
+    let mut stream = connect_to_maker_within(
+        address,
+        connection_type,
+        socks_port,
+        read_timeout,
+        connect_timeout,
+    )?;
+    let hello_timeout = left("greet")?;
+    let features = handshake_with_maker_within(&mut stream, needed, Some(hello_timeout))?;
+    stream
+        .set_read_timeout(Some(read_timeout))
+        .map_err(|e| TakerError::General(format!("Failed to set socket timeout: {}", e)))?;
+    Ok((stream, features))
+}
+
 /// Dial a direct maker endpoint within the same TCP budget as Tor.
 fn connect_to_clearnet_maker(address: &str, timeout: Duration) -> Result<TcpStream, TakerError> {
     // Clearnet endpoints use IP:port. Parsing also keeps DNS resolution
@@ -3002,9 +3082,26 @@ pub(crate) fn connect_to_maker(
     socks_port: u16,
     read_timeout: Duration,
 ) -> Result<TcpStream, TakerError> {
+    connect_to_maker_within(
+        address,
+        connection_type,
+        socks_port,
+        read_timeout,
+        Duration::from_secs(CONNECT_TIMEOUT_SECS),
+    )
+}
+
+/// [`connect_to_maker`] with the connect bounded by `timeout`.
+#[cfg_attr(feature = "integration-test", allow(unused_variables))]
+fn connect_to_maker_within(
+    address: &str,
+    connection_type: ConnectionType,
+    socks_port: u16,
+    read_timeout: Duration,
+    timeout: Duration,
+) -> Result<TcpStream, TakerError> {
     {
         log::debug!("Connecting to maker at {}", address);
-        let timeout = Duration::from_secs(CONNECT_TIMEOUT_SECS);
 
         #[cfg(feature = "integration-test")]
         let socket = connect_to_clearnet_maker(address, timeout)?;
@@ -4144,6 +4241,55 @@ mod tests {
         assert!(connect_to_clearnet_maker(&address, Duration::ZERO).is_err());
         let stream = connect_to_clearnet_maker(&address, Duration::from_secs(1)).unwrap();
         assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+    }
+
+    /// The swap-out authorization's reconnect is bounded by one deadline:
+    /// against a maker that accepts and never answers, it fails by the
+    /// deadline, not a fresh Hello timeout after the connect; and once the
+    /// deadline has passed it does not connect at all.
+    #[cfg(feature = "lightning-core")]
+    #[test]
+    fn a_greeting_by_a_deadline_ends_by_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+
+        let expired = std::time::Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        let result = greet_maker_by(
+            &address,
+            ConnectionType::Clearnet,
+            9050,
+            &[],
+            Duration::from_secs(60),
+            expired,
+        );
+        assert!(result.is_err(), "a passed deadline is an error");
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            listener.accept().is_err(),
+            "a passed deadline must not open a connection"
+        );
+        listener.set_nonblocking(false).unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = greet_maker_by(
+                &address,
+                ConnectionType::Clearnet,
+                9050,
+                &[],
+                Duration::from_secs(60),
+                started + Duration::from_millis(400),
+            );
+            let _ = sender.send((result.is_err(), started.elapsed()));
+        });
+        let (_silent_maker, _) = listener.accept().unwrap();
+        let (failed, took) = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the greeting outlived its deadline");
+        assert!(failed, "an unanswered Hello is an error");
+        assert!(took < Duration::from_secs(2), "took {:?}", took);
     }
 
     /// A maker that accepts the connection and never answers the Hello. The

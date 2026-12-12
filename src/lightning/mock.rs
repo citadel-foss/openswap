@@ -102,6 +102,10 @@ pub struct MockLightningBackend {
     /// call. The mock does no routing, but swaps must bound their routes, so
     /// tests assert on it.
     last_pay_cltv_bound: Mutex<Option<u32>>,
+    /// `min_final_cltv_expiry_delta` requested by the most recent
+    /// [`LightningBackend::create_hold_invoice`] call, so tests can check the
+    /// hold a swap-out asks for.
+    last_hold_cltv_delta: Mutex<Option<u16>>,
     /// Block height reported as the deadline for claiming a held payment.
     ///
     /// Defaults to a height far past any test's chain tip, modelling a node
@@ -132,6 +136,7 @@ impl MockLightningBackend {
             node_id: PublicKey::from_secret_key(&secp, &sk),
             node_sk: sk,
             last_pay_cltv_bound: Mutex::new(None),
+            last_hold_cltv_delta: Mutex::new(None),
             claim_deadline: Mutex::new(Some(1_000_000)),
             payment_record_lookups: AtomicUsize::new(0),
             fail_payment_record_lookups: AtomicBool::new(false),
@@ -161,6 +166,12 @@ impl MockLightningBackend {
         *self.last_pay_cltv_bound.lock().unwrap()
     }
 
+    /// The `min_final_cltv_expiry_delta` the last hold invoice on this node
+    /// was requested with, or `None` if none was (or none was specified).
+    pub fn last_hold_cltv_delta(&self) -> Option<u16> {
+        *self.last_hold_cltv_delta.lock().unwrap()
+    }
+
     /// Builds a real, signed BOLT11 invoice string so code under test can
     /// run genuine invoice verification against mock invoices.
     fn build_bolt11(
@@ -168,6 +179,7 @@ impl MockLightningBackend {
         payment_hash: sha256::Hash,
         amount_msat: Option<u64>,
         description: String,
+        min_final_cltv_expiry_delta: Option<u16>,
     ) -> String {
         use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
         let secp = Secp256k1::new();
@@ -182,7 +194,10 @@ impl MockLightningBackend {
                     .duration_since(std::time::UNIX_EPOCH)
                     .expect("system clock after unix epoch"),
             )
-            .min_final_cltv_expiry_delta(42);
+            // As LDK encodes it: the requested delta plus 3, or its 42 floor.
+            .min_final_cltv_expiry_delta(
+                min_final_cltv_expiry_delta.map_or(42, |delta| u64::from(delta) + 3),
+            );
         let builder = match amount_msat {
             Some(msat) => builder.amount_milli_satoshis(msat),
             None => builder,
@@ -443,7 +458,12 @@ impl LightningBackend for MockLightningBackend {
         preimage_bytes[..8].copy_from_slice(&id.to_be_bytes());
         let preimage = Preimage(preimage_bytes);
         let payment_hash = preimage.payment_hash();
-        let invoice = self.build_bolt11(payment_hash, params.amount_msat, params.description);
+        let invoice = self.build_bolt11(
+            payment_hash,
+            params.amount_msat,
+            params.description,
+            params.min_final_cltv_expiry_delta,
+        );
         self.ledger.lock()?.invoices.insert(
             payment_hash,
             MockInvoice {
@@ -545,7 +565,13 @@ impl LightningBackend for MockLightningBackend {
         payment_hash: sha256::Hash,
         params: InvoiceParams,
     ) -> Result<Bolt11Invoice, LightningError> {
-        let invoice = self.build_bolt11(payment_hash, params.amount_msat, params.description);
+        *self.last_hold_cltv_delta.lock()? = params.min_final_cltv_expiry_delta;
+        let invoice = self.build_bolt11(
+            payment_hash,
+            params.amount_msat,
+            params.description,
+            params.min_final_cltv_expiry_delta,
+        );
         let mut ledger = self.ledger.lock()?;
         if ledger.invoices.contains_key(&payment_hash) {
             return Err(LightningError::General(format!(
