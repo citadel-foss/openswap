@@ -968,7 +968,7 @@ fn lightning_taker_recovery_withholds_a_claim_near_the_refund(world: &mut World)
     backend = BitcoindBackend,
     bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
     maker_behaviors = [Normal],
-    takers = [Normal],
+    takers = [PlaintextOnly],
     maker_lightning = [maker_ln],
     taker_lightning = [taker_ln],
     setup = [
@@ -1054,7 +1054,7 @@ fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
     backend = BitcoindBackend,
     bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
     maker_behaviors = [Normal],
-    takers = [Normal],
+    takers = [PlaintextOnly],
     maker_lightning = [maker_ln],
     taker_lightning = [taker_ln],
     setup = [

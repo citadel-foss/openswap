@@ -144,7 +144,10 @@ pub(crate) enum AuthProxyRule {
 
 /// A relay between a taker and one maker that passes every message through
 /// unchanged except the ones its [`AuthProxyRule`] names. Point the taker at
-/// [`LnAuthProxy::address`] instead of the maker's.
+/// [`LnAuthProxy::address`] instead of the maker's. It reads the plaintext
+/// framing, so the taker must be a `PlaintextOnly` one: BIP324 keeps a relay
+/// from reading or rewriting the exchange, and the taker refuses a maker
+/// that lists BIP324 but answers in plaintext.
 pub(crate) struct LnAuthProxy {
     pub(crate) address: String,
     /// Authorization requests the relay has seen from the taker.
