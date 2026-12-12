@@ -651,28 +651,29 @@ drain_makerd() {
         print_error "Graceful stop needs timeout (gtimeout on macOS). Install GNU coreutils or use --now."
         return 1
     fi
+    # Only the port saved by the running maker identifies the endpoint. A
+    # default port on the host may belong to a different maker.
+    if ! rpc_port=$("${docker_probe[@]}" exec "$name" sed -nE \
+        's/^[[:blank:]]*rpc_port[[:blank:]]*=[[:blank:]]*([0-9]+)[[:blank:]]*(#.*)?$/\1/p' \
+        /home/openswap/.openswap/maker/config.toml 2>/dev/null) ||
+        ! [[ "$rpc_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( rpc_port > 65535 )); then
+        print_error "Cannot confirm makerd's RPC port. Leaving the stack running. Retry the command or use --now to stop immediately."
+        return 1
+    fi
     print_info "Asking makerd to finish its swaps. Waiting up to 65 minutes including shutdown..."
     print_info "Press Ctrl+C to stop waiting. makerd keeps draining on its own."
-    # makerd saves the RPC port it really bound in its config file. The saved
-    # settings can differ from it (a busy port, or `configure` after the start).
-    if rpc_port=$("${docker_probe[@]}" exec "$name" sed -n 's/^rpc_port *= *\([0-9]*\).*/\1/p' \
-        /home/openswap/.openswap/maker/config.toml 2>/dev/null); then
-        rpc_port=${rpc_port##*$'\n'}
-    else
-        rpc_port=""
-    fi
     # Allow the maker CLI's 20-second write and read budgets plus Docker startup.
     if stop_output=$("$timeout_cmd" --foreground -s KILL 45 docker exec "$name" maker-cli \
-        -p "127.0.0.1:${rpc_port:-$DEFAULT_MAKERD_RPC_PORT}" stop 2>&1); then
+        -p "127.0.0.1:$rpc_port" stop 2>&1); then
         [ -z "$stop_output" ] || printf '%s\n' "$stop_output"
     else
         stop_status=$?
         [ -z "$stop_output" ] || printf '%s\n' "$stop_output" >&2
-        # maker-cli ends a decoded RPC rejection with this exact error.
-        # A timeout or transport error leaves acceptance uncertain.
-        if [ "$stop_status" -eq 1 ] &&
+        # Older makers report an unknown request after authenticating the
+        # caller. An authentication or transport failure cannot confirm that.
+        if [ "$stop_status" -eq 1 ] && [[ "$stop_output" == 'unknown request:'* ]] &&
             [ "${stop_output##*$'\n'}" = 'Error: General("makerd rejected the request")' ]; then
-            print_warning "makerd rejected the drain request. Stopping it at once."
+            print_warning "This makerd does not support draining. Stopping it at once."
             return 0
         fi
         print_error "Could not confirm makerd accepted the drain. Leaving the stack running. Retry the command or use --now to stop immediately."
@@ -971,8 +972,8 @@ show_help() {
     echo "                     -d, --default   Use default configuration without prompting"
     echo "  stop [--now]     Stop the OpenSwap stack. makerd first finishes the swaps"
     echo "                   in progress (up to 65 minutes including shutdown). --now stops it at once"
-    echo "                   A rejected drain stops immediately. If the drain reply or maker state"
-    echo "                   cannot be confirmed, the stack stays running."
+    echo "                   Older makers without drain support stop immediately. If the maker's"
+    echo "                   state, RPC port, or drain reply is uncertain, the stack stays running."
     echo "  restart [--now]  Restart the OpenSwap stack, the same way"
     echo "  logs [service]   Show logs (optionally for specific service)"
     echo "                   Services: bitcoind, tor, makerd-internal (bundled Tor), makerd (your own Tor)"
