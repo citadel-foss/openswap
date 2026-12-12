@@ -1386,6 +1386,18 @@ fn checked_add_amount(
         .ok_or_else(|| electrum_err(format!("electrum: {what} exceeds max money")))
 }
 
+/// Validate history output totals before computing signed amounts and fees.
+fn history_output_total(
+    values: impl IntoIterator<Item = bitcoin::Amount>,
+) -> Result<SignedAmount, WalletError> {
+    let total = values
+        .into_iter()
+        .try_fold(bitcoin::Amount::ZERO, |total, value| {
+            checked_add_amount(total, value, "output total")
+        })?;
+    Ok(SignedAmount::from_sat(total.to_sat() as i64))
+}
+
 /// Confirmations for a mined height against a tip from the same server. A height
 /// above that tip is the server contradicting itself, not 0 confirmations.
 fn checked_confirmations(tip: u64, height: u64) -> Result<u32, WalletError> {
@@ -1942,10 +1954,9 @@ impl Blockchain for Electrum {
                 }
             }
             let is_send = spent_by_us > bitcoin::Amount::ZERO;
-            let output_total: bitcoin::Amount = tx.output.iter().map(|o| o.value).sum();
-            let fee = (is_send && !is_coinbase).then(|| {
-                SignedAmount::from_sat(output_total.to_sat() as i64 - input_total.to_sat() as i64)
-            });
+            let output_total = history_output_total(tx.output.iter().map(|output| output.value))?;
+            let mut fee = (is_send && !is_coinbase)
+                .then(|| output_total - SignedAmount::from_sat(input_total.to_sat() as i64));
 
             // Drop just this entry, and before the header fetch below, so a
             // garbage height costs no further server query.
@@ -1978,12 +1989,18 @@ impl Blockchain for Electrum {
                 (None, None, None)
             };
 
+            // A wallet-funded payment to a local receive address is both a
+            // send and a receive. Internal change stays hidden.
+            let wallet_funded = is_send && spent_by_us == input_total;
             for (vout, txout) in tx.output.iter().enumerate() {
                 let ours = watched_set.contains(&txout.script_pubkey);
+                let self_recipient = wallet_funded
+                    && ours
+                    && self
+                        .hd_origin_for_script(&txout.script_pubkey)
+                        .is_some_and(|origin| origin.keychain_idx == 0);
                 let category = if ours {
-                    // Paying ourselves on a send is not a payment to us, and
-                    // Core leaves such outputs out of the history too.
-                    if is_send {
+                    if is_send && !self_recipient {
                         continue;
                     }
                     GetTransactionResultDetailCategory::Receive
@@ -1994,7 +2011,7 @@ impl Blockchain for Electrum {
                 };
                 let value = SignedAmount::from_sat(txout.value.to_sat() as i64);
                 let amount = if ours { value } else { -value };
-                out.push(ListTransactionResult {
+                let row = ListTransactionResult {
                     info: WalletTxInfo {
                         confirmations,
                         blockhash,
@@ -2015,12 +2032,20 @@ impl Blockchain for Electrum {
                         amount,
                         label: None,
                         vout: vout as u32,
-                        fee: if ours { None } else { fee },
+                        fee: if ours { None } else { fee.take() },
                         abandoned: None,
                     },
                     trusted: None,
                     comment: None,
-                });
+                };
+                if self_recipient {
+                    let mut sent = row.clone();
+                    sent.detail.category = GetTransactionResultDetailCategory::Send;
+                    sent.detail.amount = -value;
+                    sent.detail.fee = fee.take();
+                    out.push(sent);
+                }
+                out.push(row);
             }
         }
         Ok(out)
@@ -4454,6 +4479,16 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(msg.contains("exceeds max money"), "got: {}", msg);
+    }
+
+    #[test]
+    fn history_output_total_enforces_max_money() {
+        let half = Amount::MAX_MONEY / 2;
+        let total = history_output_total([half, half]).unwrap();
+        assert_eq!(total.to_sat(), Amount::MAX_MONEY.to_sat() as i64);
+
+        let error = history_output_total([half, half, Amount::ONE_SAT]).unwrap_err();
+        assert!(error.to_string().contains("output total exceeds max money"));
     }
 
     #[test]
