@@ -338,6 +338,7 @@ openswap taker::offers::tests::a_disputed_maker_is_tied_to_the_bond_it_proves
 openswap taker::offers::tests::a_forged_bond_claim_cannot_remove_an_authenticated_maker
 openswap taker::offers::tests::a_lone_claim_against_the_cached_bond_is_proven_not_trusted
 openswap taker::offers::tests::a_maker_met_over_bip324_keeps_it_for_good
+openswap taker::offers::tests::a_poll_the_backend_cannot_serve_fails_with_its_cause
 openswap taker::offers::tests::a_violation_clears_the_suppression_record
 openswap taker::offers::tests::an_unpriceable_offer_does_not_ban_its_maker
 openswap taker::offers::tests::backend_down_leaves_maker_state_unchanged

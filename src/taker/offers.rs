@@ -67,7 +67,7 @@ enum SyncCommand {
     SyncNow(mpsc::Sender<()>),
     PollMaker {
         address: MakerAddress,
-        done: mpsc::Sender<Option<MakerOfferCandidate>>,
+        done: mpsc::Sender<Result<Option<MakerOfferCandidate>, TakerError>>,
     },
     RemoveMaker {
         address: MakerAddress,
@@ -743,8 +743,9 @@ impl OfferSyncClient {
     /// Run a single-maker offer fetch + fidelity verification cycle for `address`
     /// and block until it completes. If the address is not already in the offerbook
     /// it is inserted. Returns the maker's final state after the poll, or an error
-    /// if a concurrent `remove_maker` evicted the entry before its state could be
-    /// captured.
+    /// if the poll could not run, for example because the backend cannot name
+    /// its network, or if a concurrent `remove_maker` evicted the entry before
+    /// its state could be captured.
     pub fn poll_maker(&self, address: MakerAddress) -> Result<MakerOfferCandidate, TakerError> {
         let (done_tx, done_rx) = mpsc::channel();
         let address_str = address.to_string();
@@ -752,7 +753,7 @@ impl OfferSyncClient {
             address,
             done: done_tx,
         })?;
-        done_rx.recv()?.ok_or_else(|| {
+        done_rx.recv()??.ok_or_else(|| {
             TakerError::General(format!(
                 "Maker {address_str} was removed before the poll could record a result"
             ))
@@ -804,8 +805,9 @@ impl OfferSyncHandle {
     /// Run a single-maker offer fetch + fidelity verification cycle for `address`
     /// and block until it completes. If the address is not already in the offerbook
     /// it is inserted. Returns the maker's final state after the poll, or an error
-    /// if a concurrent `remove_maker` evicted the entry before its state could be
-    /// captured.
+    /// if the poll could not run, for example because the backend cannot name
+    /// its network, or if a concurrent `remove_maker` evicted the entry before
+    /// its state could be captured.
     pub fn poll_maker(&self, address: MakerAddress) -> Result<MakerOfferCandidate, TakerError> {
         let (done_tx, done_rx) = mpsc::channel();
         let address_str = address.to_string();
@@ -813,7 +815,7 @@ impl OfferSyncHandle {
             address,
             done: done_tx,
         })?;
-        done_rx.recv()?.ok_or_else(|| {
+        done_rx.recv()??.ok_or_else(|| {
             TakerError::General(format!(
                 "Maker {address_str} was removed before the poll could record a result"
             ))
@@ -896,22 +898,12 @@ impl OfferSyncService {
         }
     }
 
-    /// The network of the backend, for the BIP324 magic, or `None` (logged)
-    /// when the backend cannot say, which skips this cycle's offer fetches.
-    fn network(&self) -> Option<Network> {
-        match self.blockchain.chain_name() {
-            Ok(chain) => {
-                let network = network_for_chain_name(&chain);
-                if network.is_none() {
-                    log::warn!("unsupported chain {chain:?}; skipping offer fetches this cycle");
-                }
-                network
-            }
-            Err(e) => {
-                log::warn!("chain_name failed; skipping offer fetches this cycle: {e:?}");
-                None
-            }
-        }
+    /// The network of the backend, for the BIP324 magic.
+    fn network(&self) -> Result<Network, TakerError> {
+        let chain = self.blockchain.chain_name()?;
+        network_for_chain_name(&chain).ok_or_else(|| {
+            TakerError::General(format!("unsupported chain {chain:?} from the backend"))
+        })
     }
 
     fn run_once(&self) -> Result<(), TakerError> {
@@ -920,7 +912,10 @@ impl OfferSyncService {
             flag: &self.offerbook.is_syncing,
         };
 
-        let network = self.network();
+        let network = self
+            .network()
+            .inspect_err(|e| log::warn!("skipping offer fetches this cycle: {e:?}"))
+            .ok();
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1105,40 +1100,36 @@ impl OfferSyncService {
 
     /// Performs a single offer fetch + fidelity verification cycle for one maker,
     /// updating the offerbook with the result. The maker is inserted if absent.
-    /// Returns the maker's final state after the poll, or `None` if the backend
-    /// cannot name its network or a concurrent `remove` evicted the entry
-    /// before the recorded state could be captured.
-    fn poll_one(&self, address: MakerAddress) -> Option<MakerOfferCandidate> {
+    /// Returns the maker's final state after the poll, or `None` if a
+    /// concurrent `remove` evicted the entry before the recorded state could
+    /// be captured. Fails if the poll cannot run: a poisoned offerbook lock,
+    /// or a backend that cannot name its network.
+    fn poll_one(&self, address: MakerAddress) -> Result<Option<MakerOfferCandidate>, TakerError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_secs();
 
         // An explicit poll overrides automatic stale-maker suppression.
-        // Same poison policy as fetch_and_record_one: skip this poll.
-        let banned = match lock_debug!(self.offerbook.inner.write()) {
-            Ok(mut book) => {
-                book.upsert_for_poll(address.clone(), now);
-                book.makers
-                    .iter()
-                    .find(|m| m.address == address)
-                    .filter(|m| matches!(m.state, MakerState::Banned(_)))
-                    .cloned()
-            }
-            Err(_) => {
-                log::error!("offerbook lock poisoned; skipping poll of {address}");
-                return None;
-            }
+        let banned = {
+            let mut book = lock_debug!(self.offerbook.inner.write())
+                .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+            book.upsert_for_poll(address.clone(), now);
+            book.makers
+                .iter()
+                .find(|m| m.address == address)
+                .filter(|m| matches!(m.state, MakerState::Banned(_)))
+                .cloned()
         };
 
         // Contacting a banned maker could only produce an offer we must ignore.
         if let Some(banned) = banned {
             log::warn!("Refusing to poll banned maker {address}");
-            return Some(banned);
+            return Ok(Some(banned));
         }
 
         let network = self.network()?;
-        Self::fetch_and_record_one(
+        Ok(Self::fetch_and_record_one(
             address,
             self.socks_port,
             network,
@@ -1146,7 +1137,7 @@ impl OfferSyncService {
             &self.offerbook,
             now,
             &self.shutdown,
-        )
+        ))
     }
 
     /// Spawns worker threads that fetch offers from makers and update the offerbook
@@ -4218,6 +4209,38 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A poll that cannot run because the backend cannot name its network
+    /// fails with that cause, not as if the maker had been removed, and the
+    /// maker stays in the offerbook.
+    #[test]
+    fn a_poll_the_backend_cannot_serve_fails_with_its_cause() {
+        let dir = tempdir().unwrap();
+        let offerbook = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let address = addr("6108");
+        let config = CoreRpcConfig {
+            url: "127.0.0.1:0".into(),
+            ..CoreRpcConfig::default()
+        };
+        let service = OfferSyncService::new(
+            offerbook.clone(),
+            FileRegistry::new(),
+            0,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let mut handle = service.start().unwrap();
+        let error = handle.poll_maker(address.clone()).unwrap_err();
+        handle.shutdown();
+        assert!(!format!("{error:?}").contains("removed"), "{:?}", error);
+        assert!(offerbook
+            .all_makers()
+            .unwrap()
+            .iter()
+            .any(|maker| maker.address == address));
+    }
+
     #[test]
     fn draining_sync_requests_preserves_polls_and_removals() {
         let dir = tempdir().unwrap();
@@ -4262,7 +4285,10 @@ pub(crate) mod tests {
         assert!(service.drain_and_ack(&cmd_rx).is_none());
 
         sync_rx.try_recv().unwrap();
-        assert_eq!(poll_rx.try_recv().unwrap().unwrap().address, address);
+        assert_eq!(
+            poll_rx.try_recv().unwrap().unwrap().unwrap().address,
+            address
+        );
         assert!(remove_rx.try_recv().unwrap().unwrap());
         last_rx.try_recv().unwrap();
         assert!(offerbook.all_makers().unwrap().is_empty());
