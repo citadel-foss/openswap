@@ -651,6 +651,10 @@ pub struct Taker {
     /// Test behavior.
     #[cfg(feature = "integration-test")]
     pub behavior: TakerBehavior,
+    /// Lightning recovery spends handed to the wallet backend, accepted or
+    /// not, so a test can check none was sent without reading logs.
+    #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
+    pub(crate) ln_recovery_submissions: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for Taker {
@@ -835,7 +839,18 @@ impl Taker {
             lightning: None,
             #[cfg(feature = "integration-test")]
             behavior: TakerBehavior::Normal,
+            #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
+            ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
         };
+        // A build without the node backend (`lightning-core`, or none) cannot
+        // use a sidecar; say so rather than ignore the setting silently.
+        #[cfg(not(feature = "lightning"))]
+        if taker.config.ldk_server_url.is_some() {
+            log::warn!(
+                "ldk_server_url is set but this taker was built without the `lightning` \
+                 feature, so it is ignored: only routed Lightning swaps (or none) are available"
+            );
+        }
         #[cfg(feature = "lightning")]
         {
             let network = taker
@@ -851,6 +866,11 @@ impl Taker {
             log::error!("Startup: could not release orphan funding claims: {:?}", e);
         }
         taker.init_recover_wallet();
+        // Lightning records are resolved by nothing else: a claim left
+        // unconfirmed, or a refund that matured while we were down, would
+        // wait for a manual `ln-recover`.
+        #[cfg(feature = "lightning-core")]
+        taker.run_ln_recovery("startup");
         Ok(taker)
     }
 
@@ -2988,6 +3008,27 @@ impl Taker {
             Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS),
         )
     }
+
+    /// [`net_connect_with`](Self::net_connect_with), finished by `deadline`:
+    /// see [`Transports::greet_by`]. Only the Lightning swap-out's
+    /// authorization exchange bounds its reconnect this way.
+    #[cfg(feature = "lightning-core")]
+    pub(crate) fn net_connect_with_within(
+        &self,
+        address: &str,
+        needed: &[String],
+        deadline: Instant,
+    ) -> Result<(PeerStream, Vec<String>), TakerError> {
+        let identity = self.maker_identity(address)?;
+        self.transports().greet_by(
+            self.dial(),
+            address,
+            identity.as_ref(),
+            needed,
+            Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS),
+            deadline,
+        )
+    }
 }
 
 /// Chooses how to reach each maker and remembers which serve BIP324. Cheap
@@ -3046,6 +3087,51 @@ impl Transports {
             identity,
             needed,
             hello_timeout,
+            None,
+        )
+    }
+
+    /// [`greet`](Self::greet), finished by `deadline`: each connect gets what
+    /// is left of it (at most `CONNECT_TIMEOUT_SECS`), and the BIP324
+    /// handshake and the Hello, a plaintext retry included, end by it too.
+    /// Once it has passed, nothing is dialed. Later reads keep `read_timeout`.
+    #[cfg(feature = "lightning-core")]
+    pub(crate) fn greet_by(
+        &self,
+        dial: PeerDial,
+        address: &str,
+        identity: Option<&PublicKey>,
+        needed: &[String],
+        read_timeout: Duration,
+        deadline: Instant,
+    ) -> Result<(PeerStream, Vec<String>), TakerError> {
+        let left = || {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                Err(TakerError::General(format!(
+                    "no time left to reach maker {address}"
+                )))
+            } else {
+                Ok(left)
+            }
+        };
+        let hello_timeout = left()?;
+        self.open(
+            || {
+                dial_maker_within(
+                    address,
+                    dial.connection_type,
+                    dial.socks_port,
+                    read_timeout,
+                    left()?.min(Duration::from_secs(CONNECT_TIMEOUT_SECS)),
+                )
+            },
+            dial.network,
+            address,
+            identity,
+            needed,
+            hello_timeout,
+            Some(deadline),
         )
     }
 
@@ -3055,6 +3141,7 @@ impl Transports {
     /// `needed`, once the session is bound to `identity`, the key the maker
     /// is known by. With none known, the onion address vouches for it. The
     /// caller still authenticates the returned stream.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         &self,
         connect: impl Fn() -> Result<TcpStream, TakerError>,
@@ -3063,9 +3150,16 @@ impl Transports {
         identity: Option<&PublicKey>,
         needed: &[String],
         hello_timeout: Duration,
+        hello_by: Option<Instant>,
     ) -> Result<(PeerStream, Vec<String>), TakerError> {
-        let (stream, features) =
-            open_maker_session(connect, network, || self.of(address), &[], hello_timeout)?;
+        let (stream, features) = open_maker_session(
+            connect,
+            network,
+            || self.of(address),
+            &[],
+            hello_timeout,
+            hello_by,
+        )?;
         let bound = identity.is_none_or(|key| stream.authenticate(key).is_ok());
         if stream.is_encrypted() && bound {
             self.offerbook.learn_transport(address, &features)?;
@@ -3164,12 +3258,14 @@ pub(crate) fn greet_maker(
         || Ok(transport),
         needed,
         hello_timeout,
+        None,
     )
 }
 
 /// Open a session over a connection from `connect` and exchange Hellos. The
-/// maker gets `hello_timeout` from the first connect for the BIP324
-/// handshake and its whole Hello, a plaintext retry included. A
+/// maker gets `hello_timeout` from the first connect, and no later than
+/// `hello_by`, for the BIP324 handshake and its whole Hello, a plaintext
+/// retry included. A
 /// [`Transport::Probe`] that the maker closes during the handshake connects
 /// again in plaintext, unless `transport` no longer reads as a probe by then.
 pub(crate) fn open_maker_session(
@@ -3178,9 +3274,11 @@ pub(crate) fn open_maker_session(
     transport: impl Fn() -> Result<Transport, TakerError>,
     needed: &[String],
     hello_timeout: Duration,
+    hello_by: Option<Instant>,
 ) -> Result<(PeerStream, Vec<String>), TakerError> {
     let socket = connect()?;
-    let deadline = Instant::now() + hello_timeout;
+    let after = Instant::now() + hello_timeout;
+    let deadline = hello_by.map_or(after, |by| by.min(after));
     let first = transport()?;
     #[cfg(feature = "integration-test")]
     if first == Transport::PlaintextOnly {
@@ -3259,8 +3357,25 @@ fn dial_maker(
     socks_port: u16,
     read_timeout: Duration,
 ) -> Result<TcpStream, TakerError> {
+    dial_maker_within(
+        address,
+        connection_type,
+        socks_port,
+        read_timeout,
+        Duration::from_secs(CONNECT_TIMEOUT_SECS),
+    )
+}
+
+/// [`dial_maker`] with the connect bounded by `timeout`.
+#[cfg_attr(feature = "integration-test", allow(unused_variables))]
+fn dial_maker_within(
+    address: &str,
+    connection_type: ConnectionType,
+    socks_port: u16,
+    read_timeout: Duration,
+    timeout: Duration,
+) -> Result<TcpStream, TakerError> {
     log::debug!("Connecting to maker at {}", address);
-    let timeout = Duration::from_secs(CONNECT_TIMEOUT_SECS);
 
     #[cfg(feature = "integration-test")]
     let socket = connect_to_clearnet_maker(address, timeout)?;
@@ -4433,6 +4548,56 @@ mod tests {
         assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
     }
 
+    /// The swap-out authorization's reconnect is bounded by one deadline:
+    /// against a maker that accepts and never answers, it fails by the
+    /// deadline, not a fresh Hello timeout after the connect; and once the
+    /// deadline has passed it does not connect at all.
+    #[cfg(feature = "lightning-core")]
+    #[test]
+    fn a_greeting_by_a_deadline_ends_by_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+
+        let (_dir, transports) = temp_transports();
+        let expired = std::time::Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        let result = transports.greet_by(
+            test_dial(),
+            &address,
+            None,
+            &[],
+            Duration::from_secs(60),
+            expired,
+        );
+        assert!(result.is_err(), "a passed deadline is an error");
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            listener.accept().is_err(),
+            "a passed deadline must not open a connection"
+        );
+        listener.set_nonblocking(false).unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = transports.greet_by(
+                test_dial(),
+                &address,
+                None,
+                &[],
+                Duration::from_secs(60),
+                started + Duration::from_millis(400),
+            );
+            let _ = sender.send((result.is_err(), started.elapsed()));
+        });
+        let (_silent_maker, _) = listener.accept().unwrap();
+        let (failed, took) = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the greeting outlived its deadline");
+        assert!(failed, "an unanswered Hello is an error");
+        assert!(took < Duration::from_secs(2), "took {:?}", took);
+    }
+
     /// A maker that accepts the connection and never answers the BIP324
     /// handshake or the Hello. Both are read with the Hello timeout the caller
     /// gave, not the long read timeout, so a stalled handover retry gives up
@@ -4558,6 +4723,7 @@ mod tests {
             || Ok(transport),
             &["taproot".to_string()],
             Duration::from_secs(2),
+            None,
         )
     }
 
@@ -4872,6 +5038,7 @@ mod tests {
             || Ok(Transport::Probe),
             &[],
             Duration::from_secs(2),
+            None,
         );
         assert!(result.is_err());
         assert!(

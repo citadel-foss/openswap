@@ -16,14 +16,16 @@
 //! resolves. [`Taker::recover_lightning_swaps`] spends whatever those
 //! records can still claim — the hashlock branch when the preimage is ours
 //! (swap-out), the timelock branch otherwise (swap-in refund).
+//!
+//! A swap-out record outlives the claim's broadcast: it goes only once a
+//! spend of the HTLC confirms. Until then recovery rebroadcasts the claim
+//! and replaces it at a higher fee if it lingers, since an evicted claim
+//! would leave the maker free to refund after the preimage was revealed.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use bitcoin::{
-    hashes::sha256,
+    hashes::Hash as _,
     secp256k1::rand::{rngs::OsRng, RngCore},
     Amount, OutPoint, Txid,
 };
@@ -31,26 +33,40 @@ use bitcoin::{
 use crate::{
     bip324_stream::PeerStream,
     lightning::{
-        invoice::verify_invoice, swap::SwapHtlc, InvoiceParams, LightningBackend, LnEvent, Preimage,
+        invoice::verify_invoice,
+        swap::{SwapHtlc, SPEND_FEE_RATE},
+        swap_out::{swap_out_route_cltv_bound, CLAIM_CONF_BUDGET},
+        Preimage,
     },
     protocol::{
         common_messages::{GetOffer, MakerToTakerMessage, Offer, TakerToMakerMessage},
         features::{choose_pins, unmet_for_swap},
         lightning_messages::{
             LightningMakerMessage, LightningOffer, LightningTakerMessage, LnHtlcFunded,
-            LnSwapInRequest, LnSwapOutClaimed, LnSwapOutPaid, LnSwapOutRequest,
+            LnSwapInRequest, LnSwapOutAuthRequest, LnSwapOutClaimed, LnSwapOutPaid,
+            LnSwapOutRequest,
         },
+        Hash160,
     },
     utill::{generate_keypair, MIN_RELAY_FEE_RATE},
-    wallet::{AddressType, LnPendingSwap},
+    wallet::{AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap},
 };
 
-use super::{
-    api::{Taker, TakerInitConfig},
-    error::TakerError,
-};
+use super::{api::Taker, error::TakerError};
+
+// Only the direct swaps, which run over the taker's own Lightning node, need
+// these; a `lightning-core` build (routed swaps only) has no node.
+#[cfg(feature = "lightning")]
+use super::api::TakerInitConfig;
+#[cfg(feature = "lightning")]
+use crate::lightning::{InvoiceParams, LightningBackend, LnEvent};
+#[cfg(feature = "lightning")]
+use bitcoin::hashes::sha256;
+#[cfg(feature = "lightning")]
+use std::sync::Arc;
 
 /// Bound on every wait for a maker message or Lightning event.
+#[cfg(feature = "lightning")]
 const LN_STEP_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Safety margin (blocks) added over the invoice CLTV delta when deriving
@@ -58,20 +74,50 @@ const LN_STEP_TIMEOUT: Duration = Duration::from_secs(300);
 const CLTV_SAFETY_MARGIN: u16 = 12;
 
 /// Default headroom over the CLTV floor for the swap-in refund locktime.
+#[cfg(feature = "lightning")]
 const DEFAULT_LOCKTIME_HEADROOM: u16 = 48;
 
 /// Default swap-out refund locktime (maker's branch) in blocks.
 const DEFAULT_SWAP_OUT_LOCKTIME: u16 = 144;
 
-/// Extra blocks the first hop's refund gets over the second hop's in a
-/// routed swap. The hop we fund must stay locked until after the hop we
-/// claim from has resolved, or we could be refunded on one leg while still
-/// exposed on the other.
+/// Extra blocks the first hop's refund gets in a routed swap, over the later
+/// of the second hop's refund and the route the first maker pays over (the
+/// second maker's hold plus a forwarding allowance, plus
+/// [`CLTV_SAFETY_MARGIN`]). The hop we fund must stay locked until after the
+/// hop we claim from has resolved, or we could be refunded on one leg while
+/// still exposed on the other; the margin also covers the first maker's wait
+/// for our funding to confirm, which eats into its payment budget.
 const ROUTED_HOP_TIMELOCK_MARGIN: u16 = 48;
 
 /// How long to listen for an early rejection from the first maker before
 /// assuming it accepted and is working on the payment.
 const EARLY_REJECT_WINDOW: Duration = Duration::from_secs(5);
+
+/// Blocks a swap-out claim may stay unconfirmed, counted from the tip it was
+/// built at, before recovery replaces it with one paying more.
+const CLAIM_BUMP_INTERVAL: u64 = 3;
+
+/// Highest feerate (sat/vB) a replacement claim is built at.
+const MAX_CLAIM_FEE_RATE: f64 = 500.0;
+
+/// Blocks a first swap-out claim needs between the tip and the opening of the
+/// maker's refund branch; see [`claim_window_open`]. The maker sizes its
+/// swap-out admission floor on the same shared constant, so the two cannot
+/// drift apart.
+const CLAIM_REFUND_HEADROOM: u64 = crate::lightning::swap_out::CLAIM_REFUND_HEADROOM as u64;
+
+/// How often the wait for a swap-out claim to confirm checks the tip.
+const CLAIM_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long the taker keeps re-asking a maker whose authorization refusal
+/// says to ask again (see
+/// [`SWAP_OUT_AUTH_RETRY_REASON`](crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON)).
+/// Such a refusal means the chain moved under the maker's checks, which
+/// settles within a block or two; anything longer is a maker stalling.
+const AUTH_RETRY_WINDOW: Duration = Duration::from_secs(120);
+
+/// Pause between authorization requests after a retryable refusal.
+const AUTH_RETRY_PAUSE: Duration = Duration::from_secs(2);
 
 /// Hard ceiling on a maker's fee, as a percentage of the swap amount.
 ///
@@ -123,11 +169,42 @@ pub struct LnRoutedSwapParams {
     /// Second maker: receives Lightning and funds the taker's on-chain
     /// payout. `None` picks one from the offerbook.
     pub second_maker: Option<String>,
-    /// Refund locktime of the second hop, in blocks. The first hop gets
-    /// `ROUTED_HOP_TIMELOCK_MARGIN` more.
+    /// Refund locktime of the second hop, in blocks. The first hop's is
+    /// longer: it must also outlast the second maker's Lightning hold, which
+    /// itself outlasts this locktime.
     pub locktime: Option<u16>,
     /// Confirmations required on each HTLC funding output.
     pub min_confirmations: u32,
+}
+
+/// One outstanding Lightning swap, as [`Taker::list_lightning_swaps`]
+/// reports it.
+///
+/// Carries no key material: the preimage and the maker's authorization
+/// secret appear only as whether they are held, since those are what decide
+/// whether recovery can claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LnSwapStatus {
+    /// The swap id. A routed swap keeps two records, suffixed `-in` and
+    /// `-out`, one per hop.
+    pub swap_id: String,
+    /// `swap-in` when we funded the HTLC and the refund branch is ours,
+    /// `swap-out` when we claim it with the preimage.
+    pub direction: String,
+    /// Relative locktime (blocks, CSV) of the refund branch.
+    pub locktime: u16,
+    /// The HTLC funding outpoint, once known. `None` means nothing was ever
+    /// committed on-chain for this record, so recovery can simply drop it.
+    pub funding_outpoint: Option<String>,
+    /// The HTLC funding value in satoshis, once known.
+    pub value_sat: Option<u64>,
+    /// Whether we hold the preimage, which a swap-out claim needs.
+    pub holds_preimage: bool,
+    /// Whether the maker has released its authorization secret. Without it a
+    /// swap-out whose script commits to the secret cannot be claimed, so it
+    /// can only end in the maker's refund. A record from before authorized
+    /// claims holds a preimage-only script, which recovery claims without it.
+    pub claim_authorized: bool,
 }
 
 /// Outcome of a completed routed swap.
@@ -153,6 +230,7 @@ pub struct LnRoutedSwapReport {
     pub claim_txid: Txid,
 }
 
+#[cfg(feature = "lightning")]
 /// Builds the taker's Lightning backend from config. Shared with the maker
 /// so a fix to one reaches both.
 pub(crate) fn init_lightning_backend(
@@ -227,6 +305,7 @@ fn total_with_fee(amount: Amount, fee: Amount) -> Result<Amount, TakerError> {
         .ok_or_else(|| general(format!("{amount} plus a fee of {fee} overflows")))
 }
 
+#[cfg(feature = "lightning")]
 /// An invoice's final CLTV delta as a locktime-sized value. The wire
 /// locktime is a `u16`, so a delta that does not fit cannot be covered by
 /// any locktime we could send. Reject it rather than truncate: `as u16`
@@ -240,8 +319,453 @@ fn cltv_delta_blocks(delta: u64) -> Result<u16, TakerError> {
     Ok(delta as u16)
 }
 
+/// One status per recovery record, sorted by swap id.
+fn ln_swap_statuses(
+    records: &std::collections::HashMap<String, LnPendingSwap>,
+) -> Vec<LnSwapStatus> {
+    let mut swaps: Vec<_> = records
+        .iter()
+        .map(|(swap_id, record)| LnSwapStatus {
+            swap_id: swap_id.clone(),
+            direction: if record.is_swap_in {
+                "swap-in".to_string()
+            } else {
+                "swap-out".to_string()
+            },
+            locktime: record.locktime,
+            funding_outpoint: record.outpoint.map(|outpoint| outpoint.to_string()),
+            value_sat: record.value.map(|value| value.to_sat()),
+            // The secrets themselves stay in the wallet; what a caller
+            // needs is whether recovery can act, and on which branch.
+            holds_preimage: record.preimage.is_some(),
+            claim_authorized: record.auth_secret.is_some(),
+        })
+        .collect();
+    // A HashMap iterates arbitrarily; sort so repeated calls agree.
+    swaps.sort_by(|a, b| a.swap_id.cmp(&b.swap_id));
+    swaps
+}
+
 fn general(msg: impl Into<String>) -> TakerError {
     TakerError::General(msg.into())
+}
+
+/// Builds the claim of a swap-out HTLC at `fee_rate`: the authorized claim
+/// when the record holds the maker's secret, otherwise the preimage-only one
+/// an older script takes.
+fn build_swap_out_claim(
+    htlc: &SwapHtlc,
+    record: &LnPendingSwap,
+    preimage: &Preimage,
+    (outpoint, value): (OutPoint, Amount),
+    destination: bitcoin::ScriptBuf,
+    fee_rate: f64,
+) -> Result<bitcoin::Transaction, TakerError> {
+    match record.auth_secret {
+        Some(auth_secret) => htlc.create_authorized_hashlock_spend_at(
+            outpoint,
+            value,
+            &record.privkey,
+            preimage,
+            &auth_secret,
+            destination,
+            fee_rate,
+        ),
+        None => htlc.create_hashlock_spend_at(
+            outpoint,
+            value,
+            &record.privkey,
+            preimage,
+            destination,
+            fee_rate,
+        ),
+    }
+    .map_err(|e| general(format!("claim build: {e}")))
+}
+
+/// The feerate a lingering claim at `current` is replaced at, or `None` when
+/// it already pays the most a claim may.
+///
+/// Doubling clears BIP 125's incremental-relay rule with room to spare at
+/// every rate from 1 sat/vB up.
+fn next_claim_fee_rate(current: f64) -> Option<f64> {
+    let next = (current * 2.0).min(MAX_CLAIM_FEE_RATE);
+    (next > current).then_some(next)
+}
+
+/// The feerate a lingering `claim` is replaced at on a pass at `tip`, or
+/// `None` when it already pays the most a claim may.
+///
+/// Each step goes up from the higher of what the claim pays and the last
+/// replacement tried and refused, so a node that refuses one rate (its
+/// floor rose, say) is offered the next on a later block, up to
+/// [`MAX_CLAIM_FEE_RATE`]; without that, every pass would start again from
+/// the claim's own rate and offer the same refused replacement forever.
+/// Within the block a refusal happened in, that rate is tried again, as a
+/// refusal can be passing.
+fn replacement_fee_rate(claim: &LnClaimBroadcast, tip: u64) -> Option<f64> {
+    match claim.attempted {
+        Some((rate, at)) if rate > claim.fee_rate => {
+            if tip > at {
+                // At the cap, the cap is offered again.
+                next_claim_fee_rate(rate).or(Some(rate))
+            } else {
+                Some(rate)
+            }
+        }
+        _ => next_claim_fee_rate(claim.fee_rate),
+    }
+}
+
+/// Least a replacement claim must pay over the one it replaces, sat/vB.
+/// Bitcoin Core's default `incrementalrelayfee` is 1 sat/vB (0.1 since
+/// v28), and a replacement of the same size meets BIP 125 by paying that
+/// much more per vbyte.
+const MIN_CLAIM_RATE_STEP: f64 = 1.0;
+
+/// The rate a claim replacement is built at when `proposed`, costing
+/// `proposed_fee` sats, would spend more than `cap` sats: the highest rate
+/// whose fee stays under `cap` (fees scale with the rate, at a fixed size),
+/// rounded down to 0.1 sat/vB. `None` if that is not at least
+/// [`MIN_CLAIM_RATE_STEP`] above `current`, the rate the claim on record
+/// pays, so no valid replacement fits the cap.
+fn capped_claim_rate(proposed: f64, proposed_fee: u64, cap: u64, current: f64) -> Option<f64> {
+    if proposed_fee <= cap {
+        return Some(proposed);
+    }
+    let clamped = (proposed * cap as f64 / proposed_fee as f64 * 10.0).floor() / 10.0;
+    (clamped >= current + MIN_CLAIM_RATE_STEP).then_some(clamped)
+}
+
+/// The refund-proximity rule for a first swap-out claim: send it only while
+/// the maker's refund branch opens more than [`CLAIM_REFUND_HEADROOM`] blocks
+/// after the tip (`CLAIM_CONF_BUDGET` for the claim to confirm, plus
+/// `SETTLE_MARGIN`).
+///
+/// A claim publishes the preimage the moment it is broadcast. A maker that
+/// releases its secret late, or a claim that confirms slowly, can leave the
+/// refund branch open while that claim is still in the mempool: the maker
+/// then refunds and, holding the preimage, also settles our held payment,
+/// and we lose both sides.
+///
+/// Withholding the claim instead costs only time. Without the preimage the
+/// maker can settle nothing, so when it refunds our held payment fails back.
+/// The rule therefore yields only where the preimage can no longer hurt us,
+/// because there withholding would be pointless:
+///
+/// - A claim already broadcast (the record holds one) has made the preimage
+///   public, so it is kept alive whatever the window, and replaced at a
+///   higher fee if it lingers. Refusing then would hand the maker the HTLC as
+///   well as the payment.
+/// - Our own payment has settled (the maker already knows the preimage) or
+///   failed for good (the preimage settles nothing). Claiming risks only a
+///   fee. A routed swap's hop 2 has no payment of our own to look at, so
+///   only the window applies there.
+///
+/// With the funding's confirmation height unknown (not on the active chain)
+/// the window cannot be shown open, so the claim is withheld.
+///
+/// The record keeps the maker's secret either way, so recovery sends the
+/// claim if one of the exceptions comes to apply, and forgets the record
+/// once the maker's refund confirms.
+fn claim_window_open(confirmed_at: u64, locktime: u16, tip: u64) -> bool {
+    confirmed_at.saturating_add(locktime as u64) > tip.saturating_add(CLAIM_REFUND_HEADROOM)
+}
+
+/// The refund-proximity rule of [`claim_window_open`] for a first claim of
+/// a swap-out with refund `locktime` funded at `funding`, read at the
+/// decision point: the funding's confirmation height first, then the tip.
+///
+/// Read the other way round, a block mined during the height lookup would
+/// leave the check on a tip lower than the current one, and admit a claim
+/// with less headroom than the rule allows. Returns the tip it decided at,
+/// and why the claim must wait, if it must.
+fn refund_headroom_check(
+    chain: &AnyBlockchain,
+    locktime: u16,
+    funding: &OutPoint,
+) -> Result<(u64, Option<String>), TakerError> {
+    let confirmed_at = chain.tx_block_height(&funding.txid)?;
+    let tip = chain.get_block_count()?;
+    let reason = match confirmed_at {
+        Some(at) if claim_window_open(at, locktime, tip) => return Ok((tip, None)),
+        Some(at) => format!(
+            "the maker's refund opens at block {} (funding confirmed at {at} + locktime \
+             {locktime}), not more than {CLAIM_REFUND_HEADROOM} blocks after the tip {tip}, so \
+             a claim could lose the race and reveal the preimage for nothing",
+            at.saturating_add(locktime as u64),
+        ),
+        None => "the funding is not confirmed on the active chain, so when the maker's \
+                 refund opens is unknown"
+            .to_string(),
+    };
+    Ok((tip, Some(reason)))
+}
+
+/// Why the maker can no longer gain from learning the preimage, judged by
+/// the outcome of our payment to `payment_hash`: `"settled"` or `"failed"`,
+/// or `None` while the payment may still settle. See [`claim_window_open`].
+///
+/// A settlement counts only with a preimage that hashes to `payment_hash`:
+/// that is the proof we check ourselves, rather than the backend's word.
+///
+/// A fixed word, never the outcome itself: a settled outcome carries the
+/// preimage, and the reason goes to the log.
+#[cfg(feature = "lightning")]
+fn preimage_harmless_because(
+    outcome: &crate::lightning::PaymentOutcome,
+    payment_hash: &sha256::Hash,
+) -> Option<&'static str> {
+    use crate::lightning::PaymentOutcome;
+    match outcome {
+        PaymentOutcome::Settled(preimage) if preimage.payment_hash() == *payment_hash => {
+            Some("settled")
+        }
+        PaymentOutcome::Settled(_) => None,
+        PaymentOutcome::Failed => Some("failed"),
+        PaymentOutcome::Pending | PaymentOutcome::NotFound => None,
+    }
+}
+
+/// Asks for a swap-out's authorization secret through `ask`, asking again
+/// while the maker refuses with a retryable reason, until `deadline`.
+///
+/// `ask(reconnect, deadline)` sends one `SwapOutAuthRequest` and returns the
+/// reply, all of it (reconnecting, sending, reading the whole reply) by
+/// `deadline`; `reconnect` asks for a fresh connection first, after a failed
+/// exchange on a retry. Returns the secret, or the reason of a final
+/// refusal; any other reply, or a failed first exchange, is an error.
+///
+/// Whether to try again is decided after each exchange, so one that used up
+/// the window is not followed by a pause and another request.
+fn authorize_with_retries(
+    swap_id: &str,
+    deadline: Instant,
+    pause: Duration,
+    mut ask: impl FnMut(bool, Instant) -> Result<LightningMakerMessage, TakerError>,
+) -> Result<Result<[u8; 32], String>, TakerError> {
+    let mut reconnect = false;
+    let mut retrying = false;
+    loop {
+        let reply = ask(reconnect, deadline);
+        let can_retry = Instant::now() + pause < deadline;
+        match reply {
+            Ok(LightningMakerMessage::SwapOutAuthorized(auth)) if auth.swap_id == swap_id => {
+                return Ok(Ok(auth.auth_secret))
+            }
+            Ok(LightningMakerMessage::Reject(reject))
+                if can_retry
+                    && reject.reason
+                        == crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON =>
+            {
+                log::info!(
+                    "swap-out {swap_id}: maker asked us to repeat the authorization request: {}",
+                    reject.reason
+                );
+                reconnect = false;
+            }
+            Ok(LightningMakerMessage::Reject(reject)) => return Ok(Err(reject.reason)),
+            Ok(other) => return Err(general(format!("expected SwapOutAuthorized, got {other}"))),
+            // A maker drops a peer it refused once the short pending window
+            // passes; on a retry, a lost connection is worth one more try.
+            Err(e) if retrying && can_retry => {
+                log::info!("swap-out {swap_id}: authorization retry failed ({e:?}); reconnecting");
+                reconnect = true;
+            }
+            Err(e) => return Err(e),
+        }
+        retrying = true;
+        std::thread::sleep(pause);
+    }
+}
+
+/// Applies `change` to the recovery record stored under `swap_id` and saves
+/// the wallet. If the save fails the record is put back as it was, and the
+/// error returned.
+///
+/// Memory must never hold what the disk lacks: the next recovery pass reads
+/// the in-memory record. A first claim recorded but not saved is never
+/// sent, and a pass that found it in memory would treat it as broadcast,
+/// skipping the refund-proximity check a first claim must pass.
+fn update_pending_swap(
+    wallet: &mut crate::wallet::Wallet,
+    swap_id: &str,
+    change: impl FnOnce(&mut LnPendingSwap),
+) -> Result<(), TakerError> {
+    let record = wallet
+        .store
+        .ln_pending_swaps
+        .get_mut(swap_id)
+        .ok_or_else(|| general(format!("no recovery record for {swap_id}")))?;
+    let before = record.clone();
+    change(record);
+    if let Err(e) = wallet.save_to_disk() {
+        wallet
+            .store
+            .ln_pending_swaps
+            .insert(swap_id.to_string(), before);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Whether the HTLC at `outpoint` (paying `script`) has a confirmed spend,
+/// and if so where its record stands: `None` while it has none.
+///
+/// A swap-in's HTLC is resolved by any spend. A swap-out's pays us only if
+/// one of our claims (`claim` and the claims it replaced) confirmed; any
+/// other spend is the maker's refund.
+fn confirmed_spend_state(
+    chain: &AnyBlockchain,
+    outpoint: &OutPoint,
+    script: &bitcoin::Script,
+    is_swap_in: bool,
+    claim: Option<&LnClaimBroadcast>,
+) -> Result<Option<RecordState>, TakerError> {
+    if !chain.is_confirmed_spend(outpoint, script)? {
+        return Ok(None);
+    }
+    if is_swap_in {
+        return Ok(Some(RecordState::Resolved));
+    }
+    for txid in claim.into_iter().flat_map(LnClaimBroadcast::txids) {
+        if chain.tx_block_height(&txid)?.is_some() {
+            return Ok(Some(RecordState::ClaimConfirmed(txid)));
+        }
+    }
+    Ok(Some(RecordState::LostToRefund))
+}
+
+/// The record of `tx` replacing `claim` at `rate`, written before `tx` is
+/// sent: `claim` joins the ones replaced, so whichever of them confirms reads
+/// as our claim, not the maker's refund.
+fn replacement_claim(
+    claim: &LnClaimBroadcast,
+    tx: bitcoin::Transaction,
+    rate: f64,
+    tip: u64,
+) -> LnClaimBroadcast {
+    let current = claim.tx.compute_txid();
+    LnClaimBroadcast {
+        tx,
+        fee_rate: rate,
+        broadcast_height: tip,
+        replaced: claim.replaced.iter().copied().chain([current]).collect(),
+        attempted: None,
+        // A spend already seen unmatched keeps its clock: replacing the claim
+        // does not make that spend any newer.
+        unrecognized_spend_at: claim.unrecognized_spend_at,
+    }
+}
+
+/// `claim` back on record after the node refused its replacement `refused`:
+/// `claim` stays the one rebroadcast, and `refused` stays known, since a send
+/// that errored may still have reached the network.
+fn claim_after_refusal(claim: &LnClaimBroadcast, refused: Txid) -> LnClaimBroadcast {
+    let mut restored = claim.clone();
+    restored.replaced.push(refused);
+    restored
+}
+
+/// What to make of a confirmed HTLC spend that none of our claims match,
+/// at `tip`. With no claim on record it is the maker's refund. With one, the
+/// node's transaction index may simply not show our claim yet, so the first
+/// sighting is only marked, and the refund is concluded at a later block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnrecognizedSpend {
+    /// Call it the maker's refund.
+    LostToRefund,
+    /// Keep the record; mark the first sighting at this tip.
+    MarkAndWait(u64),
+    /// Keep the record; already marked at this block.
+    Wait,
+}
+
+fn judge_unrecognized_spend(claim: Option<&LnClaimBroadcast>, tip: u64) -> UnrecognizedSpend {
+    match claim.map(|claim| claim.unrecognized_spend_at) {
+        None => UnrecognizedSpend::LostToRefund,
+        Some(None) => UnrecognizedSpend::MarkAndWait(tip),
+        Some(Some(at)) if tip > at => UnrecognizedSpend::LostToRefund,
+        Some(Some(_)) => UnrecognizedSpend::Wait,
+    }
+}
+
+/// The chain tip as `(height, hash of the block at that height)`: what
+/// [`on_stable_tip`] compares. A new block or a reorg changes it.
+fn chain_tip_id(chain: &AnyBlockchain) -> Result<(u64, bitcoin::BlockHash), TakerError> {
+    let height = chain.get_block_count()?;
+    Ok((height, chain.get_block_hash(height)?))
+}
+
+/// Runs `check` between two reads of the chain tip through `tip`, and
+/// returns its answer only if the tip was the same both times: `None` means
+/// the chain moved while `check` read it, so its answer may mix two chains.
+fn on_stable_tip<T, Tip: PartialEq>(
+    mut tip: impl FnMut() -> Result<Tip, TakerError>,
+    check: impl FnOnce() -> Result<T, TakerError>,
+) -> Result<Option<T>, TakerError> {
+    let before = tip()?;
+    let answer = check()?;
+    Ok((tip()? == before).then_some(answer))
+}
+
+/// Where a recovery record stands after a pass over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordState {
+    /// Still on record: no confirmed spend yet, or none could be shown.
+    Pending,
+    /// Gone, with nothing more to tell: nothing was ever committed, or a
+    /// swap-in's HTLC was spent (our refund or the maker's claim).
+    Resolved,
+    /// Gone: our swap-out claim confirmed, in this transaction.
+    ClaimConfirmed(Txid),
+    /// Gone: a spend of the swap-out HTLC that is none of our claims
+    /// confirmed, which can only be the maker's refund. Nothing was paid.
+    LostToRefund,
+}
+
+/// How [`Taker::await_swap_out_claim`] saw a swap-out claim end.
+enum ClaimWait {
+    /// Our claim confirmed, in this transaction.
+    Confirmed(Txid),
+    /// The maker's refund confirmed instead.
+    LostToRefund,
+    /// Neither yet; the latest claim's txid, if one is on record. The
+    /// record stays for recovery.
+    Pending(Option<Txid>),
+}
+
+/// Runs `recover` over every record, whatever the others did, and returns
+/// a line per record and how many failed. A failed record's line says so;
+/// the record itself is left as it was.
+fn recover_each<T>(
+    records: &[(String, T)],
+    mut recover: impl FnMut(&str, &T) -> Result<String, TakerError>,
+) -> (Vec<String>, usize) {
+    let mut failed = 0;
+    let outcomes = records
+        .iter()
+        .map(|(swap_id, record)| {
+            recover(swap_id, record).unwrap_or_else(|e| {
+                failed += 1;
+                format!("{swap_id}: recovery failed: {e:?}; the record is kept for the next run")
+            })
+        })
+        .collect();
+    (outcomes, failed)
+}
+
+/// What one pass did about a record's spend.
+enum SpendStep {
+    /// A swap-out whose script needs the maker's secret, which it never
+    /// released: there is no claim to send.
+    AwaitingAuthorization,
+    /// A first claim held back under the refund-proximity rule (see
+    /// [`claim_window_open`]), and why.
+    Withheld(String),
+    /// A spend was handed to the backend: the swap-in refund, or the
+    /// swap-out claim (first broadcast, rebroadcast or replacement).
+    Sent(Result<Txid, TakerError>),
 }
 
 /// Reads the maker's reply to `GetOffer`.
@@ -261,6 +785,9 @@ fn read_offer(socket: &mut PeerStream) -> Result<Offer, TakerError> {
 struct LnMakerConn {
     socket: PeerStream,
     address: String,
+    /// The key the maker's offer advertised, which every reconnect must
+    /// present again.
+    tweakable_point: bitcoin::PublicKey,
     ln_offer: LightningOffer,
     /// Exact feature names this swap uses, sent in its request.
     pins: Vec<String>,
@@ -306,19 +833,63 @@ impl LnMakerConn {
     /// Reads the next Lightning-family reply, surfacing `Reject` and
     /// `Unsupported` as errors.
     fn read_ln(&mut self) -> Result<LightningMakerMessage, TakerError> {
+        match self.read_ln_reply()? {
+            LightningMakerMessage::Reject(reject) => {
+                Err(general(format!("maker rejected swap: {}", reject.reason)))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Like [`Self::read_ln`], but hands a `Reject` back as a message, for
+    /// the one exchange where some refusals are worth retrying.
+    fn read_ln_reply(&mut self) -> Result<LightningMakerMessage, TakerError> {
         let bytes = self
             .socket
             .read_frame(None)
             .map_err(|e| general(format!("read from maker failed: {e:?}")))?;
-        let msg: MakerToTakerMessage = serde_cbor::from_slice(&bytes)
+        Self::parse_ln_reply(&bytes)
+    }
+
+    /// Like [`Self::read_ln_reply`], but the reply's first byte must arrive
+    /// by `deadline`, whatever the stream's own read timeout, and the rest of
+    /// it by `deadline` too.
+    fn read_ln_reply_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<LightningMakerMessage, TakerError> {
+        let bytes = self
+            .socket
+            .read_frame(Some(deadline))
+            .map_err(|e| general(format!("read from maker failed: {e:?}")))?;
+        Self::parse_ln_reply(&bytes)
+    }
+
+    /// Sends `msg`, giving up if the write cannot finish by `deadline`. The
+    /// stream's own write timeout is back in place afterwards.
+    fn send_by(&mut self, msg: LightningTakerMessage, deadline: Instant) -> Result<(), TakerError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(general("no time left to send to the maker"));
+        }
+        let timeout = self
+            .socket
+            .write_timeout()
+            .map_err(|e| general(format!("socket: {e}")))?;
+        self.socket
+            .set_write_timeout(Some(left))
+            .map_err(|e| general(format!("socket: {e}")))?;
+        let sent = self.send(msg);
+        let restored = self.socket.set_write_timeout(timeout);
+        sent?;
+        restored.map_err(|e| general(format!("socket: {e}")))
+    }
+
+    fn parse_ln_reply(bytes: &[u8]) -> Result<LightningMakerMessage, TakerError> {
+        let msg: MakerToTakerMessage = serde_cbor::from_slice(bytes)
             .map_err(|e| general(format!("bad maker message: {e:?}")))?;
         match msg {
-            MakerToTakerMessage::Lightning(ln) => match *ln {
-                LightningMakerMessage::Reject(reject) => {
-                    Err(general(format!("maker rejected swap: {}", reject.reason)))
-                }
-                other => Ok(other),
-            },
+            MakerToTakerMessage::Lightning(ln) => Ok(*ln),
             MakerToTakerMessage::Unsupported(unsupported) => Err(general(format!(
                 "maker does not support {}: {}",
                 unsupported.what, unsupported.reason
@@ -329,12 +900,14 @@ impl LnMakerConn {
 }
 
 impl Taker {
+    #[cfg(feature = "lightning")]
     /// Injects a Lightning backend (tests only).
     #[cfg(feature = "integration-test")]
     pub fn set_lightning_backend(&mut self, backend: Arc<dyn LightningBackend>) {
         self.lightning = Some(backend);
     }
 
+    #[cfg(feature = "lightning")]
     fn ln_backend(&self) -> Result<Arc<dyn LightningBackend>, TakerError> {
         self.lightning
             .clone()
@@ -424,11 +997,13 @@ impl Taker {
         Ok(LnMakerConn {
             socket,
             address: address.to_string(),
+            tweakable_point: offer.tweakable_point,
             ln_offer,
             pins,
         })
     }
 
+    #[cfg(feature = "lightning")]
     /// Waits for a matching Lightning event on our own node.
     fn wait_ln_event(
         &self,
@@ -472,6 +1047,128 @@ impl Taker {
         }
     }
 
+    /// Waits until a swap-out's funding is deep enough for the maker to
+    /// authorize the claim. The maker refuses below [`AUTH_FUNDING_DEPTH`],
+    /// and a refusal ends the swap, so asking at a shallower `min_confirmations`
+    /// would fail every swap-out.
+    ///
+    /// [`AUTH_FUNDING_DEPTH`]: crate::lightning::swap_out::AUTH_FUNDING_DEPTH
+    fn wait_for_authorization_depth(
+        &self,
+        funding: &Txid,
+        min_confirmations: u32,
+    ) -> Result<(), TakerError> {
+        let depth = min_confirmations.max(crate::lightning::swap_out::AUTH_FUNDING_DEPTH);
+        self.wait_for_confirmations(&[*funding], depth)
+    }
+
+    /// Waits for `txids` to reach `depth` on a fresh backend connection, so
+    /// no wallet lock is held for a wait that can run for an hour: every
+    /// wallet writer would block behind it. The coinswap flows wait the same
+    /// way.
+    fn wait_for_confirmations(&self, txids: &[Txid], depth: u32) -> Result<(), TakerError> {
+        let chain = self.backend.connect()?;
+        crate::wallet::wait_for_tx_confirmation(
+            &chain,
+            txids,
+            depth,
+            crate::utill::TX_BROADCAST_TIMEOUT,
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Replaces a maker connection's socket with a fresh one.
+    ///
+    /// Waiting for the funding to reach [`AUTH_FUNDING_DEPTH`] takes about an
+    /// hour on mainnet, with nothing sent meanwhile, and a maker drops a
+    /// Lightning connection that has been quiet that long. The requests that
+    /// follow (authorization, then the claim notice) are answered by swap id
+    /// alone, so a bare handshake is enough: no offer or capacity check, which
+    /// could refuse a swap that is already funded.
+    ///
+    /// [`AUTH_FUNDING_DEPTH`]: crate::lightning::swap_out::AUTH_FUNDING_DEPTH
+    ///
+    /// The connect and the whole handshake finish by `deadline`: the connect
+    /// gets what is left of it (at most `CONNECT_TIMEOUT_SECS`), and the
+    /// Hello reply what is left after that. Later reads keep the ordinary
+    /// reply timeout.
+    fn reconnect_ln_maker(
+        &self,
+        conn: &mut LnMakerConn,
+        deadline: Instant,
+    ) -> Result<(), TakerError> {
+        let (socket, _) = self
+            .net_connect_with_within(&conn.address, &["ln-swap-out".to_string()], deadline)
+            .map_err(|e| general(format!("reconnecting to maker failed: {e:?}")))?;
+        socket
+            .authenticate(&conn.tweakable_point)
+            .map_err(|e| general(format!("maker failed channel authentication: {e:?}")))?;
+        conn.socket = socket;
+        Ok(())
+    }
+
+    /// Asks the maker on `conn` for a swap-out's authorization secret, over a
+    /// fresh connection (see [`Self::reconnect_ln_maker`]), repeating the
+    /// request while it refuses with a retryable reason. Returns the secret
+    /// or the reason of a final refusal.
+    ///
+    /// The whole exchange, every reconnect, send and reply read included,
+    /// runs within [`AUTH_RETRY_WINDOW`]: a maker that goes quiet after a
+    /// refusal cannot hold the swap for the ordinary reply timeout.
+    fn request_swap_out_authorization(
+        &self,
+        conn: &mut LnMakerConn,
+        swap_id: &str,
+    ) -> Result<Result<[u8; 32], String>, TakerError> {
+        let deadline = Instant::now() + AUTH_RETRY_WINDOW;
+        self.reconnect_ln_maker(conn, deadline)?;
+        authorize_with_retries(
+            swap_id,
+            deadline,
+            AUTH_RETRY_PAUSE,
+            |reconnect, deadline| {
+                if reconnect {
+                    self.reconnect_ln_maker(conn, deadline)?;
+                }
+                conn.send_by(
+                    LightningTakerMessage::SwapOutAuthRequest(LnSwapOutAuthRequest {
+                        swap_id: swap_id.to_string(),
+                    }),
+                    deadline,
+                )?;
+                conn.read_ln_reply_until(deadline)
+            },
+        )
+    }
+
+    /// How many Lightning recovery spends this taker has handed to its
+    /// wallet backend, accepted or not.
+    #[cfg(feature = "integration-test")]
+    pub fn ln_recovery_submissions(&self) -> usize {
+        self.ln_recovery_submissions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stores a recovery record as a swap would, so a test can put recovery
+    /// in a state a live swap reaches only through a peer misbehaving.
+    #[cfg(feature = "integration-test")]
+    pub fn plant_pending_swap(
+        &self,
+        swap_id: &str,
+        record: LnPendingSwap,
+    ) -> Result<(), TakerError> {
+        self.save_pending_swap(swap_id, record)
+    }
+
+    /// The recovery record stored under `swap_id`, secrets included, so a
+    /// test can see what recovery left behind.
+    #[cfg(feature = "integration-test")]
+    pub fn pending_swap_record(&self, swap_id: &str) -> Result<Option<LnPendingSwap>, TakerError> {
+        self.pending_swap(swap_id)
+    }
+
     fn save_pending_swap(&self, swap_id: &str, record: LnPendingSwap) -> Result<(), TakerError> {
         let mut wallet = self.write_wallet()?;
         wallet
@@ -487,6 +1184,509 @@ impl Taker {
         wallet.store.ln_pending_swaps.remove(swap_id);
         wallet.save_to_disk()?;
         Ok(())
+    }
+
+    fn pending_swap(&self, swap_id: &str) -> Result<Option<LnPendingSwap>, TakerError> {
+        Ok(self
+            .read_wallet()?
+            .store
+            .ln_pending_swaps
+            .get(swap_id)
+            .cloned())
+    }
+
+    /// Records `claim` as the swap-out claim to keep alive. On a failed save
+    /// the record is left as it was; see [`update_pending_swap`].
+    fn store_claim(&self, swap_id: &str, claim: LnClaimBroadcast) -> Result<(), TakerError> {
+        let mut wallet = self.write_wallet()?;
+        update_pending_swap(&mut wallet, swap_id, |record| record.claim = Some(claim))
+    }
+
+    /// Records that a replacement of the claim `current` at `rate` was not
+    /// accepted at `tip`; see [`LnClaimBroadcast::attempted`]. Does nothing
+    /// if the claim on record is no longer `current`.
+    fn note_claim_attempt(
+        &self,
+        swap_id: &str,
+        current: Txid,
+        rate: f64,
+        tip: u64,
+    ) -> Result<(), TakerError> {
+        let mut wallet = self.write_wallet()?;
+        update_pending_swap(&mut wallet, swap_id, |record| {
+            if let Some(claim) = &mut record.claim {
+                if claim.tx.compute_txid() == current {
+                    claim.attempted = Some((rate, tip));
+                }
+            }
+        })
+    }
+
+    /// A backend connection of its own for Lightning recovery's chain reads
+    /// and broadcasts, so no wallet guard is held across a network call: a
+    /// slow backend would otherwise block every wallet writer behind it.
+    /// [`Self::wait_for_confirmations`] connects the same way.
+    fn ln_chain(&self) -> Result<AnyBlockchain, TakerError> {
+        Ok(self.backend.connect()?)
+    }
+
+    /// Hands a Lightning HTLC spend to the backend, over `chain`.
+    fn submit_ln_spend(
+        &self,
+        chain: &AnyBlockchain,
+        tx: &bitcoin::Transaction,
+    ) -> Result<Txid, TakerError> {
+        #[cfg(feature = "integration-test")]
+        self.ln_recovery_submissions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(chain.send_raw_transaction(tx)?)
+    }
+
+    /// Broadcasts the claim of the swap-out recorded under `swap_id`, after
+    /// the maker's secret has been stored, and records it to keep alive.
+    fn claim_swap_out(&self, swap_id: &str) -> Result<Txid, TakerError> {
+        let record = self
+            .pending_swap(swap_id)?
+            .ok_or_else(|| general(format!("no recovery record for {swap_id}")))?;
+        let funding = match (record.outpoint, record.value) {
+            (Some(outpoint), Some(value)) => (outpoint, value),
+            _ => return Err(general("swap-out record has no funding to claim")),
+        };
+        let htlc = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime);
+        let chain = self.ln_chain()?;
+        match self.swap_out_spend_step(&chain, swap_id, &record, funding, &htlc)? {
+            SpendStep::Sent(Ok(txid)) => Ok(txid),
+            SpendStep::Sent(Err(e)) => Err(general(format!(
+                "claim broadcast failed: {e:?}; the claim stays on record and recovery \
+                 rebroadcasts it"
+            ))),
+            SpendStep::AwaitingAuthorization => {
+                Err(general("no authorization secret on record to claim with"))
+            }
+            SpendStep::Withheld(reason) => Err(general(format!(
+                "refusing to claim: {reason}. The record and the maker's secret are kept: \
+                 recovery claims if the preimage stops mattering, otherwise the maker \
+                 refunds and our held payment fails back"
+            ))),
+        }
+    }
+
+    /// Why a first claim of this swap-out must wait, or `None` to send it
+    /// now, under the rule [`claim_window_open`] describes, with the tip the
+    /// decision was made at.
+    fn claim_withheld_reason(
+        &self,
+        chain: &AnyBlockchain,
+        record: &LnPendingSwap,
+        funding: &OutPoint,
+    ) -> Result<(u64, Option<String>), TakerError> {
+        let (tip, reason) = refund_headroom_check(chain, record.locktime, funding)?;
+        let Some(reason) = reason else {
+            return Ok((tip, None));
+        };
+        #[cfg(feature = "lightning")]
+        if let (Some(ln), Some(preimage)) = (&self.lightning, record.preimage) {
+            let payment_hash = Preimage(preimage).payment_hash();
+            match ln.payment_outcome(payment_hash) {
+                Ok(outcome) => {
+                    if let Some(status) = preimage_harmless_because(&outcome, &payment_hash) {
+                        log::info!(
+                            "claiming although {reason}: our payment {status}, so the \
+                             preimage gains the maker nothing"
+                        );
+                        return Ok((tip, None));
+                    }
+                }
+                Err(e) => log::warn!("could not read our payment's outcome: {e:?}"),
+            }
+        }
+        Ok((tip, Some(reason)))
+    }
+
+    /// The swap-out half of a recovery pass: the first claim, or keeping an
+    /// earlier one alive.
+    fn swap_out_spend_step(
+        &self,
+        chain: &AnyBlockchain,
+        swap_id: &str,
+        record: &LnPendingSwap,
+        funding: (OutPoint, Amount),
+        htlc: &SwapHtlc,
+    ) -> Result<SpendStep, TakerError> {
+        let preimage = Preimage(
+            record
+                .preimage
+                .ok_or_else(|| general("swap-out record without preimage"))?,
+        );
+        if let Some(claim) = &record.claim {
+            let tip = chain.get_block_count()?;
+            return Ok(SpendStep::Sent(self.keep_claim_alive(
+                chain, swap_id, record, claim, &preimage, funding, htlc, tip,
+            )));
+        }
+        // A swap-out whose claim branch needs the maker's secret, which
+        // the maker never released (it refused, or we crashed before the
+        // reply): no witness we can build satisfies it. Building the
+        // preimage-only claim anyway would hand `P` to the backend in a
+        // spend consensus rejects, on every recovery run, and a maker that
+        // learned `P` could settle our payment and still refund. So send
+        // nothing; the maker refunds, our payment fails back, and recovery
+        // forgets the record once that refund confirms.
+        if record.auth_secret.is_none()
+            && crate::protocol::contract::ln_swapout_claim_needs_auth(&record.redeemscript)
+        {
+            return Ok(SpendStep::AwaitingAuthorization);
+        }
+        let (tip, withheld) = self.claim_withheld_reason(chain, record, &funding.0)?;
+        if let Some(reason) = withheld {
+            log::warn!("{swap_id}: claim withheld: {reason}");
+            return Ok(SpendStep::Withheld(reason));
+        }
+        let destination = self
+            .write_wallet()?
+            .get_next_external_address(AddressType::P2WPKH)?
+            .script_pubkey();
+        let tx = build_swap_out_claim(
+            htlc,
+            record,
+            &preimage,
+            funding,
+            destination,
+            SPEND_FEE_RATE,
+        )?;
+        // On record before it reaches the network: from the broadcast on,
+        // `P` may be public, and only a confirmed claim makes that safe.
+        self.store_claim(
+            swap_id,
+            LnClaimBroadcast {
+                tx: tx.clone(),
+                fee_rate: SPEND_FEE_RATE,
+                broadcast_height: tip,
+                replaced: Vec::new(),
+                attempted: None,
+                unrecognized_spend_at: None,
+            },
+        )?;
+        Ok(SpendStep::Sent(self.submit_ln_spend(chain, &tx)))
+    }
+
+    /// Rebroadcasts a recorded claim, first replacing it at a higher fee if
+    /// it has stayed unconfirmed [`CLAIM_BUMP_INTERVAL`] blocks.
+    ///
+    /// The claim may have been evicted, or may simply pay too little to be
+    /// mined before the maker's refund opens. Either way the preimage is
+    /// already out, so the only safe course is to get a claim confirmed. The
+    /// claim branch is ours alone to sign, and the claim signals BIP 125, so
+    /// a replacement to the same destination at a higher feerate is always
+    /// ours to make.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_claim_alive(
+        &self,
+        chain: &AnyBlockchain,
+        swap_id: &str,
+        record: &LnPendingSwap,
+        claim: &LnClaimBroadcast,
+        preimage: &Preimage,
+        funding: (OutPoint, Amount),
+        htlc: &SwapHtlc,
+        tip: u64,
+    ) -> Result<Txid, TakerError> {
+        let current = claim.tx.compute_txid();
+        let lingering = tip >= claim.broadcast_height.saturating_add(CLAIM_BUMP_INTERVAL)
+            && chain.tx_block_height(&current)?.is_none();
+        let destination = claim.tx.output.first().map(|out| out.script_pubkey.clone());
+        if let (true, Some(rate), Some(destination)) =
+            (lingering, replacement_fee_rate(claim, tip), destination)
+        {
+            let value = funding.1;
+            // Never more than half the HTLC in fees: past that the claim's
+            // output nears dust. A step that would cross that is clamped to
+            // the highest rate under it rather than dropped, so a claim one
+            // doubling short of the cap still gets every rate the cap allows.
+            let build = |rate: f64| {
+                build_swap_out_claim(htlc, record, preimage, funding, destination.clone(), rate)
+            };
+            let fee_of = |tx: &bitcoin::Transaction| (value - tx.output[0].value).to_sat();
+            let capped = build(rate).and_then(|tx| {
+                if fee_of(&tx) <= value.to_sat() / 2 {
+                    return Ok(Some((tx, rate)));
+                }
+                match capped_claim_rate(rate, fee_of(&tx), value.to_sat() / 2, claim.fee_rate) {
+                    Some(clamped) => {
+                        let tx = build(clamped)?;
+                        Ok((fee_of(&tx) <= value.to_sat() / 2).then_some((tx, clamped)))
+                    }
+                    None => Ok(None),
+                }
+            });
+            match capped {
+                Ok(None) => log::warn!(
+                    "{swap_id}: claim {current} is unconfirmed at {} sat/vB, and no replacement \
+                     a BIP 125 step above it stays under half the HTLC in fees; rebroadcasting \
+                     it as is",
+                    claim.fee_rate
+                ),
+                Ok(Some((tx, rate))) => {
+                    let replacement_txid = tx.compute_txid();
+                    // Recorded before it is sent: a replacement that goes out
+                    // and confirms while unrecorded (a crash, a failed save)
+                    // would read as the maker's refund, not our claim.
+                    self.store_claim(swap_id, replacement_claim(claim, tx.clone(), rate, tip))?;
+                    match self.submit_ln_spend(chain, &tx) {
+                        Ok(txid) => {
+                            log::info!(
+                                "{swap_id}: claim {current} unconfirmed after {} blocks; \
+                                 replaced by {txid} at {rate} sat/vB",
+                                tip.saturating_sub(claim.broadcast_height)
+                            );
+                            return Ok(txid);
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "{swap_id}: replacement claim at {rate} sat/vB not accepted: \
+                                 {e:?}; rebroadcasting {current}"
+                            );
+                            // Back to the claim that was accepted, which stays
+                            // the one rebroadcast. The refused replacement's
+                            // txid stays known: a send that errored may still
+                            // have reached the network, and if it confirms it
+                            // is our claim.
+                            if let Err(e) = self
+                                .store_claim(swap_id, claim_after_refusal(claim, replacement_txid))
+                            {
+                                log::warn!(
+                                    "{swap_id}: could not restore claim {current} on record, \
+                                     keeping the replacement there: {e:?}"
+                                );
+                            }
+                            // Remembered, so a later block tries above it rather
+                            // than this rate again. A failed save only costs
+                            // that: the claim itself is unchanged.
+                            if let Err(e) = self.note_claim_attempt(swap_id, current, rate, tip) {
+                                log::warn!("{swap_id}: could not record the refused rate: {e:?}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => log::warn!("{swap_id}: could not build a replacement claim: {e:?}"),
+            }
+        }
+        self.submit_ln_spend(chain, &claim.tx)
+    }
+
+    /// Resolves one recovery record as [`Self::recover_lightning_swaps`]
+    /// describes, returning its outcome line and where the record stands.
+    fn recover_ln_record(
+        &self,
+        chain: &AnyBlockchain,
+        swap_id: &str,
+        record: &LnPendingSwap,
+    ) -> Result<(String, RecordState), TakerError> {
+        let (outpoint, value) = match (record.outpoint, record.value) {
+            (Some(outpoint), Some(value)) => (outpoint, value),
+            _ => {
+                // Nothing was ever committed on-chain.
+                self.remove_pending_swap(swap_id)?;
+                return Ok((
+                    format!("{swap_id}: no on-chain commitment; forgotten"),
+                    RecordState::Resolved,
+                ));
+            }
+        };
+        let htlc = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime);
+        let step = if record.is_swap_in {
+            // Our money, refund branch (CSV-gated).
+            let destination = self
+                .write_wallet()?
+                .get_next_external_address(AddressType::P2WPKH)?
+                .script_pubkey();
+            let spend = htlc
+                .create_timelock_spend(outpoint, value, &record.privkey, destination)
+                .map_err(|e| general(format!("recovery spend build: {e}")))?;
+            SpendStep::Sent(self.submit_ln_spend(chain, &spend))
+        } else {
+            self.swap_out_spend_step(chain, swap_id, record, (outpoint, value), &htlc)?
+        };
+        match &step {
+            SpendStep::Sent(Ok(txid)) => {
+                log::info!("{swap_id}: recovery spend broadcast in {txid}")
+            }
+            SpendStep::Sent(Err(e)) => log::debug!("{swap_id}: recovery spend not accepted: {e:?}"),
+            SpendStep::AwaitingAuthorization | SpendStep::Withheld(_) => {}
+        }
+
+        // A record is the only copy of the key that reaches this HTLC, so it
+        // is dropped on one condition alone: the outpoint has a *confirmed*
+        // spend. Neither a successful broadcast nor an ambiguous backend
+        // error qualifies — a mempool spend can still be evicted or reorged
+        // out, and deleting on one strands the HTLC for good.
+        //
+        // The check reads the chain more than once (Core: the funding is
+        // mined, then its output is gone from the UTXO set), and a reorg
+        // between those reads can pass both without a confirmed spend. So it
+        // counts only if the tip stayed put around it; if the tip moved the
+        // record stays and the next pass checks again.
+        let script = htlc
+            .script_pubkey()
+            .map_err(|e| general(format!("htlc spk: {e}")))?;
+        //
+        // A swap-out's HTLC can go two ways, and which one matters: only our
+        // claim confirming pays us. Any other spend is the maker's refund.
+        //
+        // The claim on record now: this pass may have replaced it.
+        let claim = match self.pending_swap(swap_id)? {
+            Some(now) => now.claim,
+            None => record.claim.clone(),
+        };
+        let settled = on_stable_tip(
+            || chain_tip_id(chain),
+            || confirmed_spend_state(chain, &outpoint, &script, record.is_swap_in, claim.as_ref()),
+        );
+        // A spend none of our claims match may be our claim the node's
+        // transaction index has not caught up with: conclude the refund only
+        // at a later block than the first sighting.
+        let settled = match settled {
+            Ok(Some(Some(RecordState::LostToRefund))) => {
+                match judge_unrecognized_spend(claim.as_ref(), chain.get_block_count()?) {
+                    UnrecognizedSpend::LostToRefund => settled,
+                    UnrecognizedSpend::MarkAndWait(tip) => {
+                        let mut wallet = self.write_wallet()?;
+                        update_pending_swap(&mut wallet, swap_id, |record| {
+                            if let Some(claim) = &mut record.claim {
+                                claim.unrecognized_spend_at.get_or_insert(tip);
+                            }
+                        })?;
+                        return Ok((
+                            format!(
+                                "{swap_id}: the HTLC is spent by a transaction none of our \
+                                 claims match yet; kept, and called the maker's refund only if \
+                                 that still holds after the next block"
+                            ),
+                            RecordState::Pending,
+                        ));
+                    }
+                    UnrecognizedSpend::Wait => {
+                        return Ok((
+                            format!(
+                                "{swap_id}: the HTLC is spent by a transaction none of our \
+                                 claims match yet; waiting a block before calling it the \
+                                 maker's refund"
+                            ),
+                            RecordState::Pending,
+                        ))
+                    }
+                }
+            }
+            other => other,
+        };
+        Ok(match settled {
+            Ok(None) => (
+                format!(
+                    "{swap_id}: the chain tip moved while checking for a confirmed spend; \
+                     kept, checked again on the next pass"
+                ),
+                RecordState::Pending,
+            ),
+            // The HTLC is spent for good, so the key in the record reaches
+            // nothing any more, whichever way it went.
+            Ok(Some(Some(state))) => {
+                self.remove_pending_swap(swap_id)?;
+                let line = match (state, step) {
+                    (RecordState::ClaimConfirmed(txid), _) => {
+                        format!("{swap_id}: recovered via our claim {txid}")
+                    }
+                    (RecordState::LostToRefund, _) => format!(
+                        "{swap_id}: the maker's refund confirmed, not our claim; our Lightning \
+                         payment fails back unless the maker learned the preimage"
+                    ),
+                    (_, SpendStep::Sent(Ok(txid))) => format!("{swap_id}: recovered via {txid}"),
+                    _ => format!("{swap_id}: already resolved on-chain"),
+                };
+                (line, state)
+            }
+            Ok(Some(None)) => (
+                match step {
+                    SpendStep::AwaitingAuthorization => format!(
+                        "{swap_id}: maker never authorized the claim; waiting for its refund \
+                         and for our Lightning payment to fail back"
+                    ),
+                    SpendStep::Withheld(reason) => format!(
+                        "{swap_id}: claim withheld: {reason}; waiting for the maker's refund \
+                         and for our Lightning payment to fail back"
+                    ),
+                    SpendStep::Sent(Ok(txid)) => {
+                        format!("{swap_id}: recovery {txid} broadcast, awaiting confirmation")
+                    }
+                    SpendStep::Sent(Err(e)) if format!("{e:?}").contains("non-BIP68-final") => {
+                        format!(
+                            "{swap_id}: refund not yet mature (locktime {}); retry later",
+                            record.locktime
+                        )
+                    }
+                    SpendStep::Sent(Err(e)) => format!("{swap_id}: not yet recovered: {e:?}"),
+                },
+                RecordState::Pending,
+            ),
+            // The chain query itself failed, which says nothing about the
+            // outpoint. Keep the record and retry later.
+            Err(e) => (
+                format!("{swap_id}: spend status unknown: {e:?}"),
+                RecordState::Pending,
+            ),
+        })
+    }
+
+    /// Waits for the claim of the swap-out recorded under `swap_id` to
+    /// confirm, rebroadcasting and replacing it as recovery would on each new
+    /// block, for up to [`CLAIM_CONF_BUDGET`] blocks.
+    ///
+    /// Returns how the claim ended: confirmed (in which transaction), lost
+    /// to the maker's refund, or still pending with the latest claim's txid.
+    /// A pending one stays on record for recovery, which carries on the same
+    /// way.
+    fn await_swap_out_claim(&self, swap_id: &str) -> Result<ClaimWait, TakerError> {
+        let chain = self.ln_chain()?;
+        let start = chain.get_block_count()?;
+        let deadline = Instant::now() + crate::utill::TX_CONFIRMATION_TIMEOUT;
+        let mut latest: Option<LnClaimBroadcast> = None;
+        let mut last_tip = None;
+        loop {
+            let tip = chain.get_block_count()?;
+            if last_tip != Some(tip) {
+                last_tip = Some(tip);
+                let Some(record) = self.pending_swap(swap_id)? else {
+                    // Another recovery pass resolved it, which it does only
+                    // on a confirmed spend: ours if one of our claims is
+                    // mined, the maker's refund otherwise.
+                    for txid in latest.iter().flat_map(LnClaimBroadcast::txids) {
+                        if chain.tx_block_height(&txid)?.is_some() {
+                            return Ok(ClaimWait::Confirmed(txid));
+                        }
+                    }
+                    return Ok(ClaimWait::LostToRefund);
+                };
+                latest = record.claim.clone().or(latest);
+                let (outcome, state) = self.recover_ln_record(&chain, swap_id, &record)?;
+                log::debug!("{outcome}");
+                match state {
+                    RecordState::ClaimConfirmed(txid) => return Ok(ClaimWait::Confirmed(txid)),
+                    RecordState::LostToRefund => return Ok(ClaimWait::LostToRefund),
+                    RecordState::Resolved | RecordState::Pending => {}
+                }
+                if let Some(record) = self.pending_swap(swap_id)? {
+                    latest = record.claim.or(latest);
+                }
+            }
+            if tip >= start.saturating_add(CLAIM_CONF_BUDGET as u64) || Instant::now() > deadline {
+                let latest = latest.map(|claim| claim.tx.compute_txid());
+                log::warn!(
+                    "{swap_id}: claim {latest:?} not confirmed yet; the record is kept, and \
+                     Lightning recovery keeps rebroadcasting the claim and raising its fee"
+                );
+                return Ok(ClaimWait::Pending(latest));
+            }
+            std::thread::sleep(CLAIM_POLL_INTERVAL);
+        }
     }
 
     /// Funds `address` with `value` from the wallet and returns the
@@ -556,15 +1756,11 @@ impl Taker {
         let _ = self.watch_service.register_watch_request(outpoint, spk);
 
         log::info!("HTLC funding broadcast: {outpoint}, waiting for {min_confirmations} conf");
-        self.read_wallet()?.wait_for_tx_confirmation(
-            &[outpoint.txid],
-            min_confirmations,
-            None,
-            None,
-        )?;
+        self.wait_for_confirmations(&[outpoint.txid], min_confirmations)?;
         Ok((outpoint, actual_value))
     }
 
+    #[cfg(feature = "lightning")]
     /// Swap-in: pay on-chain BTC, receive Lightning balance.
     pub fn lightning_swap_in(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
         let ln = self.ln_backend()?;
@@ -588,6 +1784,9 @@ impl Taker {
                     amount_msat: Some(msat(params.amount)?),
                     description: format!("swap-in {swap_id}"),
                     expiry_secs: 3600,
+                    // Swap-in: we generated `P`, so nothing delays our claim
+                    // and the backend's default window is enough.
+                    min_final_cltv_expiry_delta: None,
                 },
             )
             .map_err(|e| general(format!("hold invoice: {e:?}")))?;
@@ -655,6 +1854,8 @@ impl Taker {
                 privkey: timelock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
+                claim: None,
             },
         )?;
         let funding_value = total_with_fee(params.amount, accept.fee)?;
@@ -707,6 +1908,7 @@ impl Taker {
         })
     }
 
+    #[cfg(feature = "lightning")]
     /// Swap-out: pay Lightning balance, receive on-chain BTC.
     pub fn lightning_swap_out(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
         let ln = self.ln_backend()?;
@@ -746,17 +1948,34 @@ impl Taker {
         // Never pay an invoice we did not verify: it must commit to OUR
         // payment hash and the agreed amount, or the maker could settle
         // instantly without funding anything.
-        verify_invoice(
+        let verified = verify_invoice(
             &accept.invoice,
             &payment_hash,
             msat(total_with_fee(params.amount, accept.fee)?)?,
         )
         .map_err(|e| general(format!("maker invoice failed verification: {e}")))?;
+        // The hold must be wide enough for the maker to authorize our claim,
+        // and no wider, so our payment is not locked longer than the swap
+        // needs.
+        let cltv_bound = swap_out_route_cltv_bound(verified.min_final_cltv_expiry_delta, locktime)
+            .map_err(|e| general(format!("maker invoice hold window: {e}")))?;
 
-        let htlc = SwapHtlc::new(
+        // A maker that commits to no authorization secret is offering the
+        // construction where a late-confirming funding output stays
+        // claimable after its held payment has failed back. We do not take
+        // that side of the trade even though it would be ours to profit
+        // from: it is the hole this flow was disabled for.
+        let auth_hashvalue = accept.auth_hashvalue.ok_or_else(|| {
+            general("maker offered a swap-out without an authorization commitment")
+        })?;
+        // The claim branch commits to the maker's authorization secret as
+        // well as our preimage: we cannot spend until the maker publishes it,
+        // which it only does once funding is safely confirmed.
+        let htlc = SwapHtlc::new_swap_out(
             &hashlock_pubkey,
             &accept.maker_timelock_pubkey,
             &payment_hash,
+            &auth_hashvalue,
             locktime,
         );
         self.save_pending_swap(
@@ -769,15 +1988,19 @@ impl Taker {
                 privkey: hashlock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
+                claim: None,
             },
         )?;
 
         // Pay the hold invoice: the payment parks at the maker (it cannot
         // settle without our preimage) and prompts it to fund the HTLC.
-        // Keep the payment's worst-case resolution inside the on-chain
-        // window we are about to claim within, so a swap cannot straddle the
-        // HTLC's timelock.
-        let cltv_bound = (locktime as u32).saturating_sub(CLTV_SAFETY_MARGIN as u32);
+        //
+        // The hold deliberately outlives the HTLC's refund window, because
+        // the claim branch never expires and the maker must be able to
+        // settle after any claim we could make. That costs us only time: the
+        // maker can settle only with `P`, which only our own claim reveals,
+        // so a payment still held when the maker refunds fails back.
         ln.pay_invoice(&accept.invoice, None, Some(cltv_bound))
             .map_err(|e| general(format!("pay invoice: {e:?}")))?;
         conn.send(LightningTakerMessage::SwapOutPaid(LnSwapOutPaid {
@@ -792,18 +2015,10 @@ impl Taker {
         }
 
         // Verify the funding against our own script derivation, then claim.
-        self.read_wallet()?.wait_for_tx_confirmation(
-            &[funded.outpoint.txid],
-            params.min_confirmations,
-            None,
-            None,
-        )?;
-        let funding_tx = {
-            use crate::wallet::blockchain::Blockchain;
-            self.read_wallet()?
-                .blockchain
-                .get_raw_transaction(&funded.outpoint.txid, None)?
-        };
+        self.wait_for_confirmations(&[funded.outpoint.txid], params.min_confirmations)?;
+        let funding_tx = self
+            .ln_chain()?
+            .get_raw_transaction(&funded.outpoint.txid, None)?;
         let output = funding_tx
             .output
             .get(funded.outpoint.vout as usize)
@@ -827,20 +2042,36 @@ impl Taker {
             wallet.save_to_disk()?;
         }
 
-        let destination = self
-            .write_wallet()?
-            .get_next_external_address(AddressType::P2WPKH)?
-            .script_pubkey();
-        let claim_tx = htlc
-            .create_hashlock_spend(
-                funded.outpoint,
-                output.value,
-                &hashlock_privkey,
-                &preimage,
-                destination,
-            )
-            .map_err(|e| general(format!("claim build: {e}")))?;
-        let claim_txid = self.read_wallet()?.send_tx(&claim_tx)?;
+        // The funding is confirmed and verified, so ask the maker to release
+        // the authorization secret. Until it does, the claim branch cannot be
+        // satisfied at all; a refusal means the swap unwinds through our
+        // Lightning refund and the maker's timelock.
+        self.wait_for_authorization_depth(&funded.outpoint.txid, params.min_confirmations)?;
+        let auth_secret = match self.request_swap_out_authorization(&mut conn, &swap_id)? {
+            Ok(secret) => secret,
+            Err(reason) => {
+                return Err(general(format!(
+                    "maker refused to authorize the claim: {reason}; the held payment will fail \
+                     back and the maker will refund on-chain"
+                )))
+            }
+        };
+        // Never trust the echo: a wrong secret would build a claim the script
+        // rejects, and we would learn that only from a failed broadcast.
+        if Hash160::hash(&auth_secret) != auth_hashvalue {
+            return Err(general(
+                "maker released a secret that does not match the hash the HTLC commits to",
+            ));
+        }
+        {
+            let mut wallet = self.write_wallet()?;
+            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(&swap_id) {
+                record.auth_secret = Some(auth_secret);
+            }
+            wallet.save_to_disk()?;
+        }
+
+        let claim_txid = self.claim_swap_out(&swap_id)?;
         log::info!("Swap-out {swap_id}: on-chain claim broadcast: {claim_txid}");
 
         // Courtesy notification so the maker settles immediately.
@@ -865,8 +2096,21 @@ impl Taker {
             log::warn!("swap-out {swap_id}: settlement not observed: {e:?}");
         }
 
-        self.remove_pending_swap(&swap_id)?;
+        // The record stays until the claim confirms; see `LnPendingSwap::claim`.
+        let waited = self.await_swap_out_claim(&swap_id)?;
+        self.run_ln_recovery("after a swap-out claim");
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        let claim_txid = match waited {
+            ClaimWait::Confirmed(txid) => txid,
+            ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
+            // Never report a claim that lost as the payout.
+            ClaimWait::LostToRefund => {
+                return Err(general(format!(
+                    "swap-out {swap_id}: the maker's refund confirmed instead of our claim \
+                     {claim_txid}; nothing was received on-chain"
+                )))
+            }
+        };
         Ok(LnSwapReport {
             swap_id,
             maker: conn.address,
@@ -934,20 +2178,32 @@ impl Taker {
         // fee. Verified against the invoice we are about to hand over, since
         // maker 1 will check the same thing and reject a mismatch.
         let middle_amount = total_with_fee(params.amount, accept2.fee)?;
-        let cltv_delta = cltv_delta_blocks(
-            verify_invoice(&accept2.invoice, &payment_hash, msat(middle_amount)?)
-                .map_err(|e| general(format!("second maker's invoice failed verification: {e}")))?
-                .min_final_cltv_expiry_delta,
-        )?;
+        let raw_delta = verify_invoice(&accept2.invoice, &payment_hash, msat(middle_amount)?)
+            .map_err(|e| general(format!("second maker's invoice failed verification: {e}")))?
+            .min_final_cltv_expiry_delta;
+        // Same hold-window check as a direct swap-out: maker 2 must be able
+        // to authorize our claim, and must not hold maker 1's payment (and so
+        // our hop-1 refund) longer than the swap needs.
+        let route_bound = swap_out_route_cltv_bound(raw_delta, out_locktime)
+            .map_err(|e| general(format!("second maker's invoice hold window: {e}")))?;
+        let route_bound =
+            <u16 as std::convert::TryFrom<u32>>::try_from(route_bound).map_err(|_| {
+                general(format!(
+                    "route CLTV budget {route_bound} exceeds a locktime"
+                ))
+            })?;
 
         // The hop we fund must outlive the hop we claim from, and must also
-        // clear the Lightning claim window maker 1 is exposed to.
-        let in_locktime = out_locktime.saturating_add(ROUTED_HOP_TIMELOCK_MARGIN);
-        if in_locktime < cltv_delta.saturating_add(CLTV_SAFETY_MARGIN) {
-            return Err(general(format!(
-                "first hop locktime {in_locktime} too short for invoice cltv delta {cltv_delta}"
-            )));
-        }
+        // cover the whole route maker 1 pays over: maker 2's hold, which
+        // outlasts hop 2's refund window (see `hold_cltv_delta`), plus the
+        // forwarding deltas of any nodes between the makers. Maker 1 bounds
+        // its payment at what is left of this locktime minus its safety
+        // margin, so anything less would fail the payment after we funded
+        // and leave our coins locked until this refund. The routed-hop
+        // margin covers maker 1's wait for our funding to confirm.
+        let in_locktime = out_locktime
+            .max(route_bound.saturating_add(CLTV_SAFETY_MARGIN))
+            .saturating_add(ROUTED_HOP_TIMELOCK_MARGIN);
 
         // ---- Hop 1: hand maker 2's invoice to maker 1 ----
         let address1 =
@@ -988,10 +2244,18 @@ impl Taker {
             &payment_hash,
             in_locktime,
         );
-        let htlc2 = SwapHtlc::new(
+        // Hop 2 is a swap-out, so maker 2 commits its claim branch to an
+        // authorization secret. Build the same script it funds, or our
+        // derived scriptPubKey would not match the output and the swap would
+        // fail verification.
+        let auth_hashvalue2 = accept2.auth_hashvalue.ok_or_else(|| {
+            general("second maker offered a swap-out without an authorization commitment")
+        })?;
+        let htlc2 = SwapHtlc::new_swap_out(
             &hashlock_pubkey,
             &accept2.maker_timelock_pubkey,
             &payment_hash,
+            &auth_hashvalue2,
             out_locktime,
         );
 
@@ -1007,6 +2271,8 @@ impl Taker {
                 privkey: timelock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
+                claim: None,
             },
         )?;
         self.save_pending_swap(
@@ -1019,6 +2285,8 @@ impl Taker {
                 privkey: hashlock_privkey,
                 outpoint: None,
                 value: None,
+                auth_secret: None,
+                claim: None,
             },
         )?;
 
@@ -1048,18 +2316,10 @@ impl Taker {
         if funded2.swap_id != swap_id {
             return Err(general("funding announced for a different swap"));
         }
-        self.read_wallet()?.wait_for_tx_confirmation(
-            &[funded2.outpoint.txid],
-            params.min_confirmations,
-            None,
-            None,
-        )?;
-        let funding_tx = {
-            use crate::wallet::blockchain::Blockchain;
-            self.read_wallet()?
-                .blockchain
-                .get_raw_transaction(&funded2.outpoint.txid, None)?
-        };
+        self.wait_for_confirmations(&[funded2.outpoint.txid], params.min_confirmations)?;
+        let funding_tx = self
+            .ln_chain()?
+            .get_raw_transaction(&funded2.outpoint.txid, None)?;
         let output2 = funding_tx
             .output
             .get(funded2.outpoint.vout as usize)
@@ -1083,21 +2343,35 @@ impl Taker {
             wallet.save_to_disk()?;
         }
 
+        // ---- Authorize hop 2 ----
+        // Hop 2's funding is confirmed and verified, so ask maker 2 to
+        // release the secret. A refusal means hop 2 unwinds through its own
+        // refund paths; hop 1 is unaffected because the preimage stays
+        // unpublished.
+        self.wait_for_authorization_depth(&funded2.outpoint.txid, params.min_confirmations)?;
+        let auth_secret2 = match self.request_swap_out_authorization(&mut conn2, &swap_id)? {
+            Ok(secret) => secret,
+            Err(reason) => {
+                return Err(general(format!(
+                    "second maker refused to authorize the claim: {reason}"
+                )))
+            }
+        };
+        if Hash160::hash(&auth_secret2) != auth_hashvalue2 {
+            return Err(general(
+                "second maker released a secret that does not match the hash its HTLC commits to",
+            ));
+        }
+        {
+            let mut wallet = self.write_wallet()?;
+            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(&out_key) {
+                record.auth_secret = Some(auth_secret2);
+            }
+            wallet.save_to_disk()?;
+        }
+
         // ---- Claim hop 2: publishes the preimage that unlocks hop 1 ----
-        let destination = self
-            .write_wallet()?
-            .get_next_external_address(AddressType::P2WPKH)?
-            .script_pubkey();
-        let claim_tx = htlc2
-            .create_hashlock_spend(
-                funded2.outpoint,
-                output2.value,
-                &hashlock_privkey,
-                &preimage,
-                destination,
-            )
-            .map_err(|e| general(format!("claim build: {e}")))?;
-        let claim_txid = self.read_wallet()?.send_tx(&claim_tx)?;
+        let claim_txid = self.claim_swap_out(&out_key)?;
         log::info!("routed swap {swap_id}: hop 2 claimed in {claim_txid}");
 
         let _ = conn2.send(LightningTakerMessage::SwapOutClaimed(LnSwapOutClaimed {
@@ -1110,9 +2384,28 @@ impl Taker {
             Err(e) => log::debug!("no completion message from second maker: {e:?}"),
         }
 
-        self.remove_pending_swap(&out_key)?;
-        self.remove_pending_swap(&in_key)?;
+        // Hop 2's record stays until its claim confirms. Hop 1's goes with
+        // it: once our claim confirms our payout is safe, and hop 1 is maker
+        // 1's to sweep with the preimage that claim published. Until then
+        // both stay, so recovery can still refund hop 1 if hop 2 unwinds,
+        // and hop 1's stays for good if maker 2's refund took hop 2.
+        let waited = self.await_swap_out_claim(&out_key)?;
+        if let ClaimWait::Confirmed(_) = waited {
+            self.remove_pending_swap(&in_key)?;
+        }
+        self.run_ln_recovery("after a swap-out claim");
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        let claim_txid = match waited {
+            ClaimWait::Confirmed(txid) => txid,
+            ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
+            ClaimWait::LostToRefund => {
+                return Err(general(format!(
+                    "routed swap {swap_id}: the second maker's refund confirmed instead of our \
+                     claim {claim_txid}; hop 1's record is kept, so recovery refunds it once its \
+                     locktime passes"
+                )))
+            }
+        };
 
         Ok(LnRoutedSwapReport {
             swap_id,
@@ -1127,10 +2420,76 @@ impl Taker {
         })
     }
 
+    /// Runs [`Self::recover_lightning_swaps`] if the wallet holds any
+    /// Lightning record, logging what it did. Never fails: a recovery error
+    /// leaves every record in place for the next run or `ln-recover`.
+    ///
+    /// Runs at startup and after each swap-out claim, so a claim left
+    /// unconfirmed, or a refund that has matured, is acted on without the
+    /// user having to ask.
+    pub(crate) fn run_ln_recovery(&self, when: &str) {
+        match self.read_wallet() {
+            Ok(wallet) if wallet.store.ln_pending_swaps.is_empty() => return,
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("Lightning recovery ({when}): wallet unavailable: {e:?}");
+                return;
+            }
+        }
+        match self.recover_lightning_swaps() {
+            Ok(outcomes) => {
+                for outcome in outcomes {
+                    log::info!("Lightning recovery ({when}): {outcome}");
+                }
+            }
+            Err(e) => log::error!(
+                "Lightning recovery ({when}) failed: {e:?}; its records are kept, run \
+                 `ln-recover` to retry"
+            ),
+        }
+    }
+
+    /// Lists the Lightning swaps this taker still has records for, without
+    /// touching any of them.
+    ///
+    /// [`Self::recover_lightning_swaps`] is the other way to learn what is
+    /// outstanding, but it resolves what it finds — claiming, refunding or
+    /// forgetting each record — so it cannot answer "what is outstanding?"
+    /// without also changing the answer. This can.
+    pub fn list_lightning_swaps(&self) -> Result<Vec<LnSwapStatus>, TakerError> {
+        Ok(ln_swap_statuses(
+            &self.read_wallet()?.store.ln_pending_swaps,
+        ))
+    }
+
+    /// [`Taker::list_lightning_swaps`] read straight from the wallet file,
+    /// without starting a taker.
+    ///
+    /// Starting one runs coinswap recovery, which can broadcast claims and
+    /// refunds; a listing must not. The file is read without upgrading it,
+    /// so nothing is written either.
+    pub fn list_lightning_swaps_from_file(
+        path: &std::path::Path,
+        password: zeroize::Zeroizing<String>,
+    ) -> Result<Vec<LnSwapStatus>, TakerError> {
+        Ok(ln_swap_statuses(
+            &crate::wallet::Wallet::ln_pending_swaps_from_file(path, password)?,
+        ))
+    }
+
     /// Resolves persisted Lightning swap records: claims with the preimage
     /// where we hold it, refunds through the timelock otherwise. Returns a
     /// human-readable line per record describing what happened.
-    pub fn recover_lightning_swaps(&mut self) -> Result<Vec<String>, TakerError> {
+    ///
+    /// A swap-out claim already broadcast is rebroadcast, and replaced at a
+    /// higher fee once it has stayed unconfirmed `CLAIM_BUMP_INTERVAL` (3)
+    /// blocks. Every record stays until a spend of its HTLC confirms.
+    ///
+    /// One record failing (a backend lookup erroring, say) does not stop the
+    /// others: it is reported, kept, and the rest still get their pass. If
+    /// any failed, the result is an error carrying every record's line, so
+    /// `ln-recover` exits non-zero only after all of them ran.
+    pub fn recover_lightning_swaps(&self) -> Result<Vec<String>, TakerError> {
         let records: Vec<(String, LnPendingSwap)> = self
             .read_wallet()?
             .store
@@ -1138,82 +2497,23 @@ impl Taker {
             .iter()
             .map(|(id, record)| (id.clone(), record.clone()))
             .collect();
-
-        let mut outcomes = Vec::new();
-        for (swap_id, record) in records {
-            let (outpoint, value) = match (record.outpoint, record.value) {
-                (Some(outpoint), Some(value)) => (outpoint, value),
-                _ => {
-                    // Nothing was ever committed on-chain.
-                    self.remove_pending_swap(&swap_id)?;
-                    outcomes.push(format!("{swap_id}: no on-chain commitment; forgotten"));
-                    continue;
-                }
-            };
-            let htlc = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime);
-            let destination = self
-                .write_wallet()?
-                .get_next_external_address(AddressType::P2WPKH)?
-                .script_pubkey();
-            let spend = if record.is_swap_in {
-                // Our money, refund branch (CSV-gated).
-                htlc.create_timelock_spend(outpoint, value, &record.privkey, destination)
-            } else {
-                // Claim with our own preimage.
-                let preimage = Preimage(
-                    record
-                        .preimage
-                        .ok_or_else(|| general("swap-out record without preimage"))?,
-                );
-                htlc.create_hashlock_spend(outpoint, value, &record.privkey, &preimage, destination)
-            }
-            .map_err(|e| general(format!("recovery spend build: {e}")))?;
-
-            // A record is the only copy of the key that reaches this HTLC, so
-            // it is dropped on one condition alone: the outpoint has a
-            // *confirmed* spend. Neither a successful broadcast nor an
-            // ambiguous backend error qualifies — a mempool spend can still
-            // be evicted or reorged out, and deleting on one strands the
-            // HTLC for good.
-            let broadcast = self.read_wallet()?.send_tx(&spend);
-            match &broadcast {
-                Ok(txid) => log::info!("{swap_id}: recovery spend broadcast in {txid}"),
-                Err(e) => log::debug!("{swap_id}: recovery spend not accepted: {e:?}"),
-            }
-
-            let script = htlc
-                .script_pubkey()
-                .map_err(|e| general(format!("htlc spk: {e}")))?;
-            let settled = {
-                use crate::wallet::blockchain::Blockchain;
-                self.read_wallet()?
-                    .blockchain
-                    .is_confirmed_spend(&outpoint, &script)
-            };
-            match settled {
-                Ok(true) => {
-                    self.remove_pending_swap(&swap_id)?;
-                    outcomes.push(match broadcast {
-                        Ok(txid) => format!("{swap_id}: recovered via {txid}"),
-                        Err(_) => format!("{swap_id}: already resolved on-chain"),
-                    });
-                }
-                Ok(false) => outcomes.push(match broadcast {
-                    Ok(txid) => {
-                        format!("{swap_id}: recovery {txid} broadcast, awaiting confirmation")
-                    }
-                    Err(e) if format!("{e:?}").contains("non-BIP68-final") => format!(
-                        "{swap_id}: refund not yet mature (locktime {}); retry later",
-                        record.locktime
-                    ),
-                    Err(e) => format!("{swap_id}: not yet recovered: {e:?}"),
-                }),
-                // The chain query itself failed, which says nothing about the
-                // outpoint. Keep the record and retry later.
-                Err(e) => outcomes.push(format!("{swap_id}: spend status unknown: {e:?}")),
-            }
+        if records.is_empty() {
+            return Ok(Vec::new());
         }
+
+        let chain = self.ln_chain()?;
+        let (outcomes, failed) = recover_each(&records, |swap_id, record| {
+            Ok(self.recover_ln_record(&chain, swap_id, record)?.0)
+        });
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        if failed > 0 {
+            return Err(general(format!(
+                "Lightning recovery failed for {failed} of {} record(s); every record was \
+                 tried, and the failed ones are kept:\n{}",
+                outcomes.len(),
+                outcomes.join("\n")
+            )));
+        }
         Ok(outcomes)
     }
 }
@@ -1223,6 +2523,7 @@ mod tests {
     use super::*;
     use crate::bip324_stream::{loopback_pair, Bip324Stream, MESSAGE_ASSEMBLY_TIMEOUT};
 
+    #[cfg(feature = "lightning")]
     /// The delta is a `u64` on the invoice but the wire locktime is a
     /// `u16`. A truncating cast maps 65,536 to 0, which then satisfies
     /// every locktime check and lets a counterparty hand us an invoice
@@ -1233,6 +2534,508 @@ mod tests {
         assert_eq!(cltv_delta_blocks(u16::MAX as u64).unwrap(), u16::MAX);
         assert!(cltv_delta_blocks(u16::MAX as u64 + 1).is_err());
         assert!(cltv_delta_blocks(u64::MAX).is_err());
+    }
+
+    /// A first claim goes out only while the refund opens more than the
+    /// claim budget plus the settle margin after the tip.
+    #[test]
+    fn first_claim_needs_the_refund_beyond_the_headroom() {
+        assert_eq!(CLAIM_REFUND_HEADROOM, 18);
+        // Funding at 100, locktime 30: the refund opens at 130.
+        assert!(claim_window_open(100, 30, 111));
+        assert!(!claim_window_open(100, 30, 112));
+        assert!(!claim_window_open(100, 30, 130));
+        assert!(!claim_window_open(100, 30, 500));
+        assert!(!claim_window_open(u64::MAX, u16::MAX, u64::MAX));
+    }
+
+    /// The rule yields only when our payment can no longer be settled
+    /// against us: settled already, or failed for good. The reason it gives
+    /// is a fixed word, since it is logged: a settled outcome carries the
+    /// preimage.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn preimage_matters_only_while_our_payment_can_still_settle() {
+        use crate::lightning::PaymentOutcome;
+        let preimage = Preimage([1; 32]);
+        let hash = preimage.payment_hash();
+        assert_eq!(
+            preimage_harmless_because(&PaymentOutcome::Settled(preimage), &hash),
+            Some("settled")
+        );
+        assert_eq!(
+            preimage_harmless_because(&PaymentOutcome::Failed, &hash),
+            Some("failed")
+        );
+        assert_eq!(
+            preimage_harmless_because(&PaymentOutcome::Pending, &hash),
+            None
+        );
+        assert_eq!(
+            preimage_harmless_because(&PaymentOutcome::NotFound, &hash),
+            None
+        );
+    }
+
+    /// A settlement whose preimage does not hash to our payment proves
+    /// nothing, so the claim stays withheld.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn a_settlement_with_the_wrong_preimage_does_not_lift_the_rule() {
+        use crate::lightning::PaymentOutcome;
+        let ours = Preimage([1; 32]).payment_hash();
+        let other = PaymentOutcome::Settled(Preimage([2; 32]));
+        assert_eq!(preimage_harmless_because(&other, &ours), None);
+    }
+
+    /// A swap-out record with funding on record and no claim yet.
+    fn sample_swap_out() -> LnPendingSwap {
+        LnPendingSwap {
+            is_swap_in: false,
+            preimage: Some([8; 32]),
+            redeemscript: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            locktime: 30,
+            privkey: bitcoin::secp256k1::SecretKey::from_slice(&[9; 32]).unwrap(),
+            outpoint: Some(OutPoint::new(Txid::from_byte_array([3; 32]), 0)),
+            value: Some(Amount::from_sat(50_000)),
+            auth_secret: None,
+            claim: None,
+        }
+    }
+
+    fn sample_claim(fee_rate: f64, broadcast_height: u64) -> LnClaimBroadcast {
+        LnClaimBroadcast {
+            tx: bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: Vec::new(),
+                output: Vec::new(),
+            },
+            fee_rate,
+            broadcast_height,
+            replaced: Vec::new(),
+            attempted: None,
+            unrecognized_spend_at: None,
+        }
+    }
+
+    /// A Core backend over a mock RPC served by `answer`.
+    fn mock_chain(
+        answer: impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, serde_json::Value>
+            + Send
+            + Sync
+            + 'static,
+    ) -> AnyBlockchain {
+        let (url, _) = crate::watch_tower::watcher::tests::mock_core_rpc(answer);
+        AnyBlockchain::CoreRPC(
+            crate::wallet::CoreRPC::new(&crate::wallet::CoreRpcConfig {
+                url,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    }
+
+    /// Core's answers for a transaction mined at `height` in block `block`.
+    fn mined_at(method: &str, height: u64, block: [u8; 32]) -> Option<serde_json::Value> {
+        use bitcoin::consensus::encode::serialize_hex;
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: Vec::new(),
+        };
+        let block = bitcoin::BlockHash::from_byte_array(block);
+        match method {
+            "getrawtransaction" => Some(serde_json::json!({
+                "hex": serialize_hex(&tx),
+                "txid": tx.compute_txid(),
+                "hash": tx.compute_wtxid(),
+                "size": tx.total_size(),
+                "vsize": tx.vsize(),
+                "version": 2,
+                "locktime": 0,
+                "vin": [{ "txid": tx.input[0].previous_output.txid, "vout": 0, "sequence": tx.input[0].sequence.0 }],
+                "vout": [],
+                "blockhash": block,
+                "confirmations": 1,
+            })),
+            "getblockheader" => Some(serde_json::json!({
+                "hash": block,
+                "confirmations": 1,
+                "height": height,
+                "version": 0x2000_0000,
+                "merkleroot": tx.compute_txid(),
+                "time": 0,
+                "mediantime": 0,
+                "nonce": 0,
+                "bits": "207fffff",
+                "difficulty": 1.0,
+                "chainwork": "00",
+                "nTx": 1,
+            })),
+            _ => None,
+        }
+    }
+
+    /// The first-claim check must use the tip current when it decides, read
+    /// after the funding's height. Here a block arrives during the height
+    /// lookup: with funding at 100 and locktime 30 the refund opens at 130,
+    /// which a stale tip of 111 would admit and the current 112 must not.
+    #[test]
+    fn first_claim_check_reads_the_tip_after_the_funding_height() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            Arc,
+        };
+        let looked_up = Arc::new(AtomicBool::new(false));
+        let chain = mock_chain({
+            let looked_up = looked_up.clone();
+            move |method, _| match method {
+                "getblockcount" if looked_up.load(SeqCst) => Ok(serde_json::json!(112)),
+                "getblockcount" => Ok(serde_json::json!(111)),
+                other => {
+                    looked_up.store(true, SeqCst);
+                    mined_at(other, 100, [7; 32])
+                        .ok_or_else(|| serde_json::json!({"code": -32601, "message": "unexpected"}))
+                }
+            }
+        });
+        let funding = OutPoint::new(Txid::from_byte_array([3; 32]), 0);
+        let (tip, reason) = refund_headroom_check(&chain, 30, &funding).unwrap();
+        assert_eq!(tip, 112);
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("tip 112")),
+            "{:?}",
+            reason
+        );
+    }
+
+    /// Core answers "spent and confirmed" from two reads: the funding is
+    /// mined, then its output is gone from the UTXO set. A reorg between
+    /// them passes both with no spend at all; here the funding's block is
+    /// replaced at the same height while the check runs. The answer must
+    /// not count, so the record is kept for the next pass.
+    #[test]
+    fn a_spend_check_across_a_reorg_does_not_count() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            Arc,
+        };
+        let hash_reads = Arc::new(AtomicUsize::new(0));
+        let chain = mock_chain({
+            let hash_reads = hash_reads.clone();
+            move |method, _| match method {
+                "getblockcount" => Ok(serde_json::json!(120)),
+                // The tip block at 120 is replaced between the two reads.
+                "getblockhash" => {
+                    let byte = if hash_reads.fetch_add(1, SeqCst) == 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    Ok(serde_json::json!(bitcoin::BlockHash::from_byte_array(
+                        [byte; 32]
+                    )))
+                }
+                // The funding reads as mined, its output as gone.
+                "gettxout" => Ok(serde_json::Value::Null),
+                other => mined_at(other, 100, [7; 32])
+                    .ok_or_else(|| serde_json::json!({"code": -32601, "message": "unexpected"})),
+            }
+        });
+        let outpoint = OutPoint::new(Txid::from_byte_array([3; 32]), 0);
+        let script = bitcoin::ScriptBuf::new();
+        assert!(chain.is_confirmed_spend(&outpoint, &script).unwrap());
+        let settled = on_stable_tip(
+            || chain_tip_id(&chain),
+            || Ok(chain.is_confirmed_spend(&outpoint, &script)?),
+        )
+        .unwrap();
+        assert_eq!(settled, None, "a check across a reorg counted");
+
+        // On a tip that holds still, the answer stands.
+        let calls = std::cell::Cell::new(0);
+        let held = on_stable_tip(
+            || Ok(7),
+            || {
+                calls.set(calls.get() + 1);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!((held, calls.get()), (Some(true), 1));
+    }
+
+    /// A confirmed spend of a swap-out HTLC pays us only if it is one of our
+    /// claims, the current one or one it replaced. Any other spend is the
+    /// maker's refund, which a routed swap must not take as its payout.
+    #[test]
+    fn a_confirmed_spend_is_ours_only_if_one_of_our_claims_is_mined() {
+        let funding = OutPoint::new(Txid::from_byte_array([3; 32]), 0);
+        let earlier = Txid::from_byte_array([4; 32]);
+        let mut claim = sample_claim(4.0, 100);
+        claim.replaced = vec![earlier];
+        let current = claim.tx.compute_txid();
+        let script = bitcoin::ScriptBuf::new();
+        let state = |mined: Vec<Txid>, is_swap_in: bool, claim: Option<&LnClaimBroadcast>| {
+            let chain = mock_chain(move |method, params| {
+                let mined_tx = mined
+                    .iter()
+                    .chain([&funding.txid])
+                    .any(|txid| params[0] == serde_json::json!(txid));
+                match method {
+                    // The funding's output is gone from the UTXO set.
+                    "gettxout" => Ok(serde_json::Value::Null),
+                    "getrawtransaction" if !mined_tx => {
+                        Err(serde_json::json!({"code": -5, "message": "No such transaction"}))
+                    }
+                    other => mined_at(other, 100, [7; 32]).ok_or_else(
+                        || serde_json::json!({"code": -32601, "message": "unexpected"}),
+                    ),
+                }
+            });
+            confirmed_spend_state(&chain, &funding, &script, is_swap_in, claim).unwrap()
+        };
+        assert_eq!(
+            state(Vec::new(), false, Some(&claim)),
+            Some(RecordState::LostToRefund)
+        );
+        assert_eq!(
+            state(Vec::new(), false, None),
+            Some(RecordState::LostToRefund)
+        );
+        assert_eq!(
+            state(vec![current], false, Some(&claim)),
+            Some(RecordState::ClaimConfirmed(current))
+        );
+        assert_eq!(
+            state(vec![earlier], false, Some(&claim)),
+            Some(RecordState::ClaimConfirmed(earlier))
+        );
+        assert_eq!(state(Vec::new(), true, None), Some(RecordState::Resolved));
+    }
+
+    /// A replacement claim is on record before it is sent, and a refused one
+    /// stays known: if either confirms, recovery reads our claim, not the
+    /// maker's refund. The cases are a crash between recording and sending
+    /// (the record already names the replacement) and a send that errored
+    /// but reached the network (the restored record still names it).
+    #[test]
+    fn a_replacement_claim_is_ours_whether_or_not_its_send_was_seen() {
+        let funding = OutPoint::new(Txid::from_byte_array([3; 32]), 0);
+        let original = sample_claim(2.0, 100);
+        let mut bumped_tx = original.tx.clone();
+        bumped_tx.lock_time = bitcoin::absolute::LockTime::from_consensus(1);
+        let bumped = bumped_tx.compute_txid();
+
+        let recorded = replacement_claim(&original, bumped_tx, 4.0, 103);
+        assert_eq!(recorded.tx.compute_txid(), bumped);
+        assert_eq!(recorded.replaced, vec![original.tx.compute_txid()]);
+        assert_eq!(recorded.broadcast_height, 103);
+
+        let restored = claim_after_refusal(&original, bumped);
+        assert_eq!(
+            restored.tx, original.tx,
+            "the accepted claim stays rebroadcast"
+        );
+        assert_eq!(restored.replaced, vec![bumped]);
+
+        let script = bitcoin::ScriptBuf::new();
+        for record in [&recorded, &restored] {
+            let chain = mock_chain(move |method, params| {
+                let mined = [bumped, funding.txid]
+                    .iter()
+                    .any(|txid| params[0] == serde_json::json!(txid));
+                match method {
+                    "gettxout" => Ok(serde_json::Value::Null),
+                    "getrawtransaction" if !mined => {
+                        Err(serde_json::json!({"code": -5, "message": "No such transaction"}))
+                    }
+                    other => mined_at(other, 100, [7; 32]).ok_or_else(
+                        || serde_json::json!({"code": -32601, "message": "unexpected"}),
+                    ),
+                }
+            });
+            assert_eq!(
+                confirmed_spend_state(&chain, &funding, &script, false, Some(record)).unwrap(),
+                Some(RecordState::ClaimConfirmed(bumped))
+            );
+        }
+    }
+
+    /// A replacement that would spend over half the HTLC is clamped to the
+    /// highest rate under that, not dropped, as long as the clamped rate is
+    /// still a valid replacement. Codex's example: a 30,000 sat HTLC whose
+    /// 150 vB claim pays 64 sat/vB doubles to 128 (19,200 sats, over the
+    /// 15,000 cap); 100 sat/vB fits and must be offered.
+    #[test]
+    fn a_claim_step_over_the_fee_cap_is_clamped_to_it() {
+        let vsize = 150.0;
+        let fee = |rate: f64| (rate * vsize).ceil() as u64;
+        assert_eq!(
+            capped_claim_rate(128.0, fee(128.0), 15_000, 64.0),
+            Some(100.0)
+        );
+        // Under the cap, the proposed rate stands.
+        assert_eq!(capped_claim_rate(32.0, fee(32.0), 15_000, 16.0), Some(32.0));
+        // At the cap already, nothing a BIP 125 step above fits.
+        assert_eq!(capped_claim_rate(200.0, fee(200.0), 15_000, 100.0), None);
+        assert_eq!(capped_claim_rate(200.0, fee(200.0), 15_000, 99.5), None);
+        assert_eq!(
+            capped_claim_rate(200.0, fee(200.0), 15_000, 99.0),
+            Some(100.0)
+        );
+        // A clamped rate never costs more than the cap.
+        for (proposed, cap) in [(128.0, 15_000), (77.7, 9_999), (500.0, 1_234)] {
+            if let Some(rate) = capped_claim_rate(proposed, fee(proposed), cap, 1.0) {
+                assert!(
+                    fee(rate) <= cap,
+                    "{} sat/vB costs {} over {}",
+                    rate,
+                    fee(rate),
+                    cap
+                );
+            }
+        }
+    }
+
+    /// An HTLC spend none of our claims match is the maker's refund only if
+    /// no claim is on record, or once it has stayed unmatched past the block
+    /// it was first seen at: the node's transaction index can lag its UTXO
+    /// set, so a claim that paid us may not resolve on the first pass.
+    #[test]
+    fn an_unmatched_spend_is_called_a_refund_only_a_block_later() {
+        assert_eq!(
+            judge_unrecognized_spend(None, 100),
+            UnrecognizedSpend::LostToRefund
+        );
+        let mut claim = sample_claim(2.0, 90);
+        assert_eq!(
+            judge_unrecognized_spend(Some(&claim), 100),
+            UnrecognizedSpend::MarkAndWait(100)
+        );
+        claim.unrecognized_spend_at = Some(100);
+        assert_eq!(
+            judge_unrecognized_spend(Some(&claim), 100),
+            UnrecognizedSpend::Wait
+        );
+        assert_eq!(
+            judge_unrecognized_spend(Some(&claim), 101),
+            UnrecognizedSpend::LostToRefund
+        );
+        // Replacing the claim does not restart the clock.
+        let replaced = replacement_claim(&claim, claim.tx.clone(), 4.0, 100);
+        assert_eq!(replaced.unrecognized_spend_at, Some(100));
+    }
+
+    /// A claim whose save fails must not stay in memory: the next recovery
+    /// pass would take it as broadcast and skip the refund-proximity check,
+    /// though it never reached the network.
+    #[test]
+    fn a_claim_that_fails_to_save_is_not_kept_in_memory() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let path = dir.path().join("w");
+        let mut wallet = crate::wallet::test_wallet(&path);
+        wallet
+            .store
+            .ln_pending_swaps
+            .insert("s".into(), sample_swap_out());
+        update_pending_swap(&mut wallet, "s", |r| r.locktime = 31).unwrap();
+
+        // A directory where the wallet file was, so the next save fails.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("occupied")).unwrap();
+        let claimed = update_pending_swap(&mut wallet, "s", |r| {
+            r.claim = Some(sample_claim(SPEND_FEE_RATE, 100))
+        });
+        assert!(claimed.is_err());
+        let record = &wallet.store.ln_pending_swaps["s"];
+        assert!(record.claim.is_none(), "an unsaved claim stayed in memory");
+        assert_eq!(record.locktime, 31, "the saved change must stay");
+    }
+
+    /// One record's failure must not cost the others their pass: each still
+    /// runs, and the failure is counted and reported, not raised.
+    #[test]
+    fn one_failing_record_does_not_stop_the_others() {
+        let records = vec![("a".to_string(), 1), ("b".to_string(), 2)];
+        let mut ran = Vec::new();
+        let (outcomes, failed) = recover_each(&records, |swap_id, n| {
+            ran.push(swap_id.to_string());
+            if *n == 1 {
+                Err(general("funding lookup failed"))
+            } else {
+                Ok(format!("{swap_id}: done"))
+            }
+        });
+        assert_eq!(ran, ["a", "b"]);
+        assert_eq!(failed, 1);
+        assert!(
+            outcomes[0].starts_with("a: recovery failed"),
+            "{:?}",
+            outcomes
+        );
+        assert_eq!(outcomes[1], "b: done");
+    }
+
+    /// Each replacement at least doubles the claim's rate, so it clears the
+    /// incremental-relay rule, and stops at the cap rather than passing it.
+    #[test]
+    fn claim_replacements_double_up_to_the_cap() {
+        assert_eq!(next_claim_fee_rate(SPEND_FEE_RATE), Some(4.0));
+        assert_eq!(next_claim_fee_rate(300.0), Some(MAX_CLAIM_FEE_RATE));
+        assert_eq!(next_claim_fee_rate(MAX_CLAIM_FEE_RATE), None);
+    }
+
+    /// A refused replacement must not be offered again on every later pass:
+    /// the next block tries the step above it. A node that refuses 2 and 4
+    /// sat/vB but takes 8 gets 8, though the claim on record still pays 2.
+    #[test]
+    fn a_refused_claim_replacement_is_followed_by_a_higher_one() {
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        assert_eq!(replacement_fee_rate(&claim, 103), Some(4.0));
+        // 4 sat/vB refused at 103: tried again within that block, then 8.
+        claim.attempted = Some((4.0, 103));
+        assert_eq!(replacement_fee_rate(&claim, 103), Some(4.0));
+        assert_eq!(replacement_fee_rate(&claim, 104), Some(8.0));
+        // Still within the cap, and the cap is offered again once reached.
+        claim.attempted = Some((300.0, 104));
+        assert_eq!(replacement_fee_rate(&claim, 105), Some(MAX_CLAIM_FEE_RATE));
+        claim.attempted = Some((MAX_CLAIM_FEE_RATE, 105));
+        assert_eq!(replacement_fee_rate(&claim, 106), Some(MAX_CLAIM_FEE_RATE));
+        // An attempt at or below what the claim pays says nothing new.
+        claim.fee_rate = 16.0;
+        claim.attempted = Some((8.0, 103));
+        assert_eq!(replacement_fee_rate(&claim, 104), Some(32.0));
+    }
+
+    /// Claim records written before the replaced claims and the refused
+    /// rate were kept still load, with neither.
+    #[test]
+    fn claim_records_from_before_the_attempt_field_load() {
+        #[derive(serde::Serialize)]
+        struct OldClaim {
+            tx: bitcoin::Transaction,
+            fee_rate: f64,
+            broadcast_height: u64,
+        }
+        let claim = sample_claim(4.0, 100);
+        let old = serde_cbor::to_vec(&OldClaim {
+            tx: claim.tx.clone(),
+            fee_rate: 4.0,
+            broadcast_height: 100,
+        })
+        .unwrap();
+        let read: LnClaimBroadcast = serde_cbor::from_slice(&old).unwrap();
+        assert_eq!(read, claim);
+        let round = serde_cbor::to_vec(&LnClaimBroadcast {
+            attempted: Some((8.0, 101)),
+            ..claim.clone()
+        })
+        .unwrap();
+        let read: LnClaimBroadcast = serde_cbor::from_slice(&round).unwrap();
+        assert_eq!(read.attempted, Some((8.0, 101)));
     }
 
     /// `amount + fee` and the millisatoshi conversion both take an amount
@@ -1260,6 +3063,7 @@ mod tests {
         LnMakerConn {
             socket: socket.into(),
             address: String::new(),
+            tweakable_point: generate_keypair().0,
             ln_offer: LightningOffer {
                 swap_in: true,
                 swap_out: true,
@@ -1282,6 +3086,167 @@ mod tests {
         (socket, peer)
     }
 
+    fn authorized(swap_id: &str) -> LightningMakerMessage {
+        LightningMakerMessage::SwapOutAuthorized(
+            crate::protocol::lightning_messages::LnSwapOutAuthorized {
+                swap_id: swap_id.to_string(),
+                auth_secret: [9; 32],
+            },
+        )
+    }
+
+    fn refused(reason: &str) -> LightningMakerMessage {
+        LightningMakerMessage::Reject(crate::protocol::lightning_messages::LnReject {
+            swap_id: "s".to_string(),
+            reason: reason.to_string(),
+        })
+    }
+
+    /// A refusal that says to ask again is retried on the same swap, and
+    /// the secret that follows is accepted. Every other refusal ends the
+    /// exchange at once.
+    #[test]
+    fn authorization_retries_only_ask_again_refusals() {
+        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
+        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
+        let window = Duration::from_secs(5);
+        let pause = Duration::from_millis(1);
+
+        let mut replies = vec![refused(&retry), refused(&retry), authorized("s")].into_iter();
+        let mut asked = 0;
+        let secret = authorize_with_retries("s", Instant::now() + window, pause, |reconnect, _| {
+            assert!(!reconnect);
+            asked += 1;
+            Ok(replies.next().unwrap())
+        })
+        .unwrap();
+        assert_eq!(secret, Ok([9; 32]));
+        assert_eq!(asked, 3);
+
+        let mut asked = 0;
+        let refusal = authorize_with_retries("s", Instant::now() + window, pause, |_, _| {
+            asked += 1;
+            Ok(refused(
+                "refusing to authorize: our refund branch opens at 130",
+            ))
+        })
+        .unwrap();
+        assert!(matches!(refusal, Err(reason) if reason.contains("refund branch")));
+        assert_eq!(asked, 1);
+
+        // Only the exact reason is retried, not one that merely ends alike.
+        let mut asked = 0;
+        let near_miss = format!("something else; {}", "ask again");
+        let refusal = authorize_with_retries("s", Instant::now() + window, pause, |_, _| {
+            asked += 1;
+            Ok(refused(&near_miss))
+        })
+        .unwrap();
+        assert_eq!(refusal, Err(near_miss.clone()));
+        assert_eq!(asked, 1);
+
+        // A secret for another swap is not ours to use.
+        assert!(
+            authorize_with_retries("s", Instant::now() + window, pause, |_, _| Ok(authorized(
+                "t"
+            )))
+            .is_err()
+        );
+    }
+
+    /// Retrying is bounded: a maker that never stops saying "ask again"
+    /// gets its refusal back as final once the window runs out. A dropped
+    /// connection on a retry is reopened; on the first ask it is an error.
+    #[test]
+    fn authorization_retries_stop_at_the_window() {
+        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
+        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
+        let start = Instant::now();
+        let refusal = authorize_with_retries(
+            "s",
+            start + Duration::from_millis(200),
+            Duration::from_millis(20),
+            |_, _| Ok(refused(&retry)),
+        )
+        .unwrap();
+        assert_eq!(refusal, Err(retry.clone()));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        assert!(authorize_with_retries(
+            "s",
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(1),
+            |_, _| Err(general("connection reset")),
+        )
+        .is_err());
+
+        let mut replies = vec![
+            Ok(refused(&retry)),
+            Err(general("connection reset")),
+            Ok(authorized("s")),
+        ]
+        .into_iter();
+        let mut reconnects = Vec::new();
+        let secret = authorize_with_retries(
+            "s",
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(1),
+            |reconnect, _| {
+                reconnects.push(reconnect);
+                replies.next().unwrap()
+            },
+        )
+        .unwrap();
+        assert_eq!(secret, Ok([9; 32]));
+        assert_eq!(reconnects, [false, false, true]);
+    }
+
+    /// Every exchange gets the window's deadline, and one that runs past it
+    /// is not followed by a pause and another request: the window bounds
+    /// the network exchange, not just the decision to retry.
+    #[test]
+    fn authorization_exchanges_run_within_the_window() {
+        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
+        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut seen = Vec::new();
+        let refusal = authorize_with_retries("s", deadline, Duration::from_millis(10), |_, by| {
+            seen.push(by);
+            // A slow exchange that ends after the window closed.
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(refused(&retry))
+        })
+        .unwrap();
+        assert_eq!(refusal, Err(retry));
+        assert_eq!(seen, [deadline], "asked again after the window closed");
+    }
+
+    /// The authorization reply read is bound by the deadline it is given,
+    /// not by the stream's own read timeout: a maker that goes quiet cannot
+    /// hold it open.
+    #[test]
+    fn authorization_reply_read_stops_at_its_deadline() {
+        let (socket, _silent) = loopback_pair(Some(Duration::from_secs(60)));
+        let mut conn = maker_conn(socket);
+        let start = Instant::now();
+        let read = conn.read_ln_reply_until(start + Duration::from_millis(300));
+        assert!(read.is_err(), "{:?}", read);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert!(conn
+            .send_by(
+                LightningTakerMessage::SwapOutAuthRequest(LnSwapOutAuthRequest {
+                    swap_id: "s".into(),
+                }),
+                start,
+            )
+            .is_err());
+    }
+
+    /// Longer than `MESSAGE_ASSEMBLY_TIMEOUT` at one byte every 3 s.
     fn long_swap_id() -> String {
         "a".repeat(64)
     }

@@ -1473,6 +1473,11 @@ impl Blockchain for Electrum {
             Err(WalletError::Electrum(ref e)) if is_unknown_txid(e) => return Ok(None),
             Err(e) => return Err(e),
         };
+        // The height comes from cached script history, which is only dropped
+        // when a changed tip is noticed. Read the tip first, so history cached
+        // before a reorg cannot report a block that is no longer on the
+        // active chain, as the trait requires.
+        self.tip()?;
         self.mined_height(&tx)
     }
 
@@ -2937,6 +2942,45 @@ pub(crate) mod tests {
     /// A transaction paying the test script, made distinct by `n`.
     fn deposit(n: u8) -> Transaction {
         spend_of(OutPoint::new(Txid::from_byte_array([n; 32]), 0))
+    }
+
+    /// A block reorged out must stop being reported at once, even while the
+    /// script history that named it is still cached: callers time refunds and
+    /// authorize claims against this height. Here the reorg replaces the tip
+    /// at the same height, well inside `SCRIPT_CACHE_TTL`.
+    #[test]
+    fn tx_block_height_drops_a_reorged_block_inside_the_cache_window() {
+        let tx = deposit(7);
+        let txid = tx.compute_txid();
+        let height = Arc::new(Mutex::new(Some(5)));
+        let server = {
+            let (height, hex) = (height.clone(), serialize_hex(&tx));
+            mock_electrum(move |method, _params| match method {
+                "blockchain.scripthash.get_history" => Ok(match *height.lock().unwrap() {
+                    Some(h) => json!([{ "tx_hash": txid, "height": h }]),
+                    None => json!([]),
+                }),
+                "blockchain.transaction.get" => Ok(json!(hex)),
+                method => Err(json!({ "code": -32601, "message": format!("unexpected {method}") })),
+            })
+        };
+        server.set_tip(5, &block_header(1));
+        let backend = Electrum::new(&ElectrumConfig {
+            url: server.url.clone(),
+            max_retries: 1,
+            ..Default::default()
+        })
+        .expect("connect to mock electrum");
+        assert_eq!(backend.tx_block_height(&txid).unwrap(), Some(5));
+
+        // Block 5 is replaced and the tx falls out of the chain.
+        server.set_tip(5, &block_header(2));
+        *height.lock().unwrap() = None;
+        assert_eq!(
+            backend.tx_block_height(&txid).unwrap(),
+            None,
+            "a height from the abandoned block was served from cache"
+        );
     }
 
     /// A transaction the server cannot serve leaves the spend unknown only if

@@ -567,6 +567,26 @@ impl PeerStream {
             Self::Plaintext(_) => Ok(()),
         }
     }
+
+    #[cfg(feature = "lightning-core")]
+    /// The socket's write timeout.
+    pub(crate) fn write_timeout(&self) -> io::Result<Option<Duration>> {
+        self.socket().write_timeout()
+    }
+
+    #[cfg(feature = "lightning-core")]
+    /// Sets the socket's write timeout, as [`TcpStream::set_write_timeout`].
+    pub(crate) fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.socket().set_write_timeout(timeout)
+    }
+
+    #[cfg(feature = "lightning-core")]
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Encrypted(stream) => &stream.writer,
+            Self::Plaintext(stream) => &stream.writer,
+        }
+    }
 }
 
 impl From<Bip324Stream> for PeerStream {

@@ -785,6 +785,44 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
+    /// Record that a swap-out's claim was authorized at `chain.tip`, on the
+    /// record as currently stored. Only `authorized_height` changes, so state
+    /// another writer stored since the caller's read (a refund txid, say) is
+    /// kept.
+    ///
+    /// The caller judged the request on `chain`, but may have waited a long
+    /// time for the wallet lock since. Once the lock is held the tip and the
+    /// funding height are read again, and nothing is recorded unless they
+    /// still match `chain`.
+    ///
+    /// Returns `Authorized` if the swap now is, including when another
+    /// writer got there first; `Refused` if the stored swap is no longer a
+    /// funded swap-out or a refund has been recorded; `ChainMoved` if the
+    /// chain no longer matches `chain`.
+    #[cfg(feature = "lightning")]
+    fn authorize_ln_swap_out(
+        &self,
+        _swap_id: &str,
+        _chain: super::lightning_handlers::SwapOutChainView,
+    ) -> Result<super::lightning_handlers::SwapOutAuthorization, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
+    /// Record a swap-out refund: `swap`'s refund txid and bookkeeping, and
+    /// the payout script and funding height the refund was built with, but
+    /// only while the stored swap is still a funded swap-out. Everything else
+    /// is kept as currently stored, so an authorization another writer
+    /// recorded since the caller's read survives. Returns whether the refund
+    /// was stored.
+    #[cfg(feature = "lightning")]
+    fn store_ln_swap_out_refund(
+        &self,
+        _swap_id: &str,
+        _swap: super::lightning_handlers::LnMakerSwap,
+    ) -> Result<bool, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
     /// How many Lightning swaps are currently in flight.
     #[cfg(feature = "lightning")]
     fn ln_swap_count(&self) -> usize {
@@ -838,6 +876,17 @@ pub trait Maker: Send + Sync {
         _outpoint: &bitcoin::OutPoint,
         _script: &bitcoin::ScriptBuf,
     ) -> Result<bool, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
+    /// Confirmations of the unspent output at `outpoint`, mempool included
+    /// (`0` while unconfirmed), or `None` when it is not unspent. Read from
+    /// the UTXO set, so it needs no transaction index.
+    #[cfg(feature = "lightning")]
+    fn htlc_output_confirmations(
+        &self,
+        _outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<u32>, MakerError> {
         Err(MakerError::General("lightning swaps not supported"))
     }
 

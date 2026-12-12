@@ -9,7 +9,7 @@ pub mod blocklist;
 #[cfg(test)]
 mod compat_fixtures;
 pub mod error;
-#[cfg(feature = "lightning")]
+#[cfg(feature = "lightning-core")]
 pub mod lightning;
 pub mod maker;
 pub mod protocol;
