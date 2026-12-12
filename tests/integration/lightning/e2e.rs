@@ -13,32 +13,19 @@ use std::{
     time::Duration,
 };
 
-use bitcoin::{
-    hashes::{sha256, Hash},
-    Amount, Network, OutPoint, TxOut, Txid,
-};
+use bitcoin::{hashes::sha256, Amount, Network, TxOut};
 use bitcoind::bitcoincore_rpc::{json::ScanTxOutRequest, RpcApi};
 use openswap::{
     blocklist::BlocklistError,
-    lightning::{LightningBackend, MockLightningBackend, PaymentOutcome},
+    lightning::{LightningBackend, MockLightningBackend, PaymentOutcome, Preimage, SwapHtlc},
     maker::{
-        handlers::Maker,
-        lightning_handlers::{ln_watchdog_tick_now, LnMakerPhase, ADMIT_NEW_SWAP_OUTS},
+        lightning_handlers::{ln_watchdog_tick_now, LnMakerPhase},
         MakerServer,
     },
-    taker::{
-        error::TakerError,
-        lightning_swap::{LnSwapParams, FAIL_RECOVERY_LOOKUP},
-    },
-    wallet::AddressType,
+    taker::{error::TakerError, lightning_swap::LnSwapParams},
+    wallet::{AddressType, LnPendingSwap},
 };
 
-use super::{
-    assert_left_to_recovery, join_after_claim_notice,
-    maker_restart::{node_script, pause_block_generation, record_refund},
-    mempool_spend_of, mine_only, mine_past_csv, recovery_txid, restart_maker, sole_swap_id,
-    stop_maker_at_claim_notice, tx_fee, MinerSkippingHtlcSpends, SpendFeerate,
-};
 use crate::test_framework::*;
 
 /// Two mock Lightning nodes over one shared ledger: the maker's first, the
@@ -53,18 +40,6 @@ fn maker_and_taker_nodes() -> (Arc<MockLightningBackend>, Arc<MockLightningBacke
         Some(500_000_000),
     );
     (maker_ln, taker_ln)
-}
-
-/// A swap-out of 40,000 sats through the first maker, with admission open
-/// (#1239) for as long as the returned switch lives.
-fn admitted_swap_out(world: &World) -> (Switch, LnSwapParams) {
-    let params = LnSwapParams {
-        amount: Amount::from_sat(40_000),
-        maker_address: Some(world.makers()[0].address()),
-        locktime: Some(30),
-        min_confirmations: 1,
-    };
-    (Switch::on(&ADMIT_NEW_SWAP_OUTS), params)
 }
 
 /// One maker, one taker; a swap-in followed by a swap-out over the same
@@ -90,7 +65,6 @@ fn lightning_submarine_swaps_e2e(world: &mut World, taker_ln: Arc<MockLightningB
     let maker = world.makers()[0].inner().clone();
     let maker_address = world.makers()[0].address();
     let taker = world.taker_mut().inner_mut();
-    let _market = SpendFeerate::set(10.0);
 
     // ---- Swap-in: taker pays on-chain, gains Lightning balance ----
     let swap_in = taker
@@ -105,19 +79,6 @@ fn lightning_submarine_swaps_e2e(world: &mut World, taker_ln: Arc<MockLightningB
     assert!(
         swap_in.fee.to_sat() >= 500,
         "fee must include the maker's base fee"
-    );
-    // The taker funded the HTLC at the market rate, not the relay floor.
-    let funding_txid = swap_in.funding_outpoint.txid;
-    let funding_vsize = bitcoind
-        .client
-        .get_raw_transaction(&funding_txid, None)
-        .unwrap()
-        .vsize();
-    let funding_rate = tx_fee(bitcoind, &funding_txid).to_sat() as f64 / funding_vsize as f64;
-    assert!(
-        funding_rate >= 10.0,
-        "the taker must fund the HTLC at the 10 sat/vB market rate, paid {:.2}",
-        funding_rate
     );
 
     // The maker learned the preimage and swept the HTLC: its claim spends
@@ -141,16 +102,17 @@ fn lightning_submarine_swaps_e2e(world: &mut World, taker_ln: Arc<MockLightningB
     // The swap-in above ran with swap-out admission closed (#1239), as every
     // maker now runs. The swap-out needs it open; the settlement and cleanup
     // checks after it run closed again.
-    let admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
     let swap_out = taker
         .lightning_swap_out(LnSwapParams {
             amount: Amount::from_sat(40_000),
             maker_address: Some(maker_address),
-            locktime: Some(30),
+            // Room for the taker's refund-proximity rule: the claim goes out
+            // only while the refund opens over 18 blocks after the tip, and
+            // the request comes at about 6 to 12 blocks deep.
+            locktime: Some(60),
             min_confirmations: 1,
         })
         .expect("swap-out must complete");
-    drop(admitted);
     log::info!("swap-out report: {swap_out:?}");
     let claim_txid = swap_out.claim_txid.expect("swap-out produces a claim tx");
 
@@ -166,11 +128,6 @@ fn lightning_submarine_swaps_e2e(world: &mut World, taker_ln: Arc<MockLightningB
             .and_then(|info| info.confirmations)
             .unwrap_or(0)
             >= 1
-    );
-    assert_eq!(
-        tx_fee(bitcoind, &claim_txid),
-        Amount::from_sat(1_500),
-        "the taker's claim must pay the market rate, 10 sat/vB for 150 vB"
     );
 
     // Both swaps fully resolved: no taker-side recovery records remain.
@@ -303,7 +260,6 @@ fn lightning_swap_in_refuses_blocklisted_funding(
 
     // The maker never paid, so it never learned the preimage: only the
     // taker's refund branch can resolve the HTLC.
-    let _market = SpendFeerate::set(10.0);
     let history = recover_all_lightning_swaps(taker, Duration::from_secs(300));
     assert!(
         history
@@ -311,12 +267,6 @@ fn lightning_swap_in_refuses_blocklisted_funding(
             .any(|line| line.contains("recovered via") || line.contains("already resolved")),
         "the taker must refund its swap-in HTLC, got: {:?}",
         history
-    );
-    let refund_txid = recovery_txid(&history).expect("recovery reports its refund txid");
-    assert_eq!(
-        tx_fee(world.bitcoind(), &refund_txid),
-        Amount::from_sat(1_500),
-        "the recovered refund must pay the market rate, 10 sat/vB for 150 vB"
     );
 
     // The swap failing is not enough: the maker must have refused this swap's
@@ -485,7 +435,6 @@ fn lightning_swap_in_refuses_announced_value_mismatch(
 )]
 fn lightning_swap_out_refuses_blocklisted_funding(world: &mut World) {
     // The taker still screens swap-outs from makers that admit them.
-    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
     let blocked_address = world.sole_regular_utxo_address(0);
     world
         .taker()
@@ -525,433 +474,551 @@ fn lightning_swap_out_refuses_blocklisted_funding(world: &mut World) {
     );
 }
 
-/// A taker that stops once the maker has funded its swap-out, before its
-/// claim goes out, leaves the HTLC to recovery. Recovery claims it with the
-/// preimage, priced from the market like the direct claim, and a later pass
-/// at a higher rate does not replace that claim while it is pending.
+/// A swap-out whose claim branch needs the maker's secret cannot be claimed
+/// with the preimage alone, and trying hands `P` to the wallet backend in a
+/// spend consensus rejects. So when the maker never released its secret,
+/// recovery must send nothing, keep the record, and forget it only once the
+/// maker's refund has confirmed.
 #[world_test(
     backend = BitcoindBackend,
-    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
     maker_behaviors = [Normal],
-    takers = [StopBeforeSwapOutClaim],
-    maker_lightning = [maker_ln],
-    taker_lightning = [taker_ln],
-    setup = [
-        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
-        start_makers(120),
-    ],
+    takers = [Normal],
 )]
-fn lightning_swap_out_recovery_claims_at_the_market_rate(world: &mut World) {
-    let (_admitted, params) = admitted_swap_out(world);
+fn lightning_taker_recovery_never_claims_without_authorization(world: &mut World) {
+    use bitcoin::{
+        hashes::{hash160, Hash as _},
+        secp256k1::{Secp256k1, SecretKey},
+        OutPoint, PublicKey,
+    };
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
+    let secp = Secp256k1::new();
+    let key = |byte: u8| {
+        let secret = SecretKey::from_slice(&[byte; 32]).unwrap();
+        (secret, PublicKey::new(secret.public_key(&secp)))
+    };
+    let (taker_sk, taker_pk) = key(0x21);
+    let (maker_sk, maker_pk) = key(0x22);
+    let preimage = Preimage([0x23; 32]);
+    let auth_hash = hash160::Hash::hash(&[0x24; 32]);
+    let locktime: u16 = 10;
+    let amount = Amount::from_sat(50_000);
+    let htlc = SwapHtlc::new_swap_out(
+        &taker_pk,
+        &maker_pk,
+        &preimage.payment_hash(),
+        &auth_hash,
+        locktime,
+    );
+
+    framework.set_block_gen_paused(true);
+    let txid = send_to_address(bitcoind, &htlc.address(Network::Regtest).unwrap(), amount);
+    generate_blocks(bitcoind, 1);
+    let funding = raw_tx_with_retry(bitcoind, &txid);
+    let spk = htlc.script_pubkey().unwrap();
+    let vout = funding
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == spk)
+        .expect("the HTLC output") as u32;
+    let outpoint = OutPoint { txid, vout };
+
     let taker = world.taker_mut().inner_mut();
-    let market = SpendFeerate::set(10.0);
+    taker
+        .plant_pending_swap(
+            "unauthorized",
+            LnPendingSwap {
+                is_swap_in: false,
+                preimage: Some(preimage.0),
+                redeemscript: htlc.redeemscript().clone(),
+                locktime,
+                privkey: taker_sk,
+                outpoint: Some(outpoint),
+                value: Some(amount),
+                auth_secret: None,
+                claim: None,
+            },
+        )
+        .unwrap();
 
-    let result = taker.lightning_swap_out(params);
-    assert!(
-        result.is_err(),
-        "the taker must stop before its claim, got: {:?}",
-        result
-    );
-
-    // The chain holds still, so the claim is still in the mempool when
-    // recovery runs again after the market moves.
-    pause_block_generation(&framework);
-
-    // A funding the node does not have is reported, and nothing is sent or
-    // marked for it.
-    let unknown = OutPoint::new(Txid::from_byte_array([0x5d; 32]), 0);
-    let funding = taker.set_ln_outpoints_for_test(unknown).unwrap()[0].expect("a funded record");
-    let lost = taker.recover_lightning_swaps().unwrap();
-    assert!(
-        lost.len() == 1 && lost[0].contains("not found"),
-        "an unknown funding must be reported: {:?}",
-        lost
-    );
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    // No claim was handed to the backend at all, accepted or not: a refused
+    // preimage-only claim would still have carried `P` there. Counted at the
+    // `send_tx` call itself, so the check holds at any log level.
     assert_eq!(
-        taker.set_ln_claims_sent_for_test(false).unwrap(),
-        vec![false],
-        "no claim may go out for a funding that is not there"
-    );
-    taker.set_ln_outpoints_for_test(funding).unwrap();
-
-    let first = taker.recover_lightning_swaps().unwrap();
-    let claim_txid = recovery_txid(&first).expect("recovery reports its claim txid");
-    assert_eq!(
-        tx_fee(bitcoind, &claim_txid),
-        Amount::from_sat(1_500),
-        "the recovered claim must pay the market rate, 10 sat/vB for 150 vB"
-    );
-    // Unmarked, as a claim an older build sent: the next pass learns it.
-    assert_eq!(
-        taker.set_ln_claims_sent_for_test(false).unwrap(),
-        vec![true],
-        "recovery must record that its claim went out"
-    );
-
-    // A second pass at a higher rate leaves the pending claim alone. A
-    // rebuild would replace it, and evict anything spending its output.
-    market.set_rate(40.0);
-    let second = taker.recover_lightning_swaps().unwrap();
-    assert_eq!(
-        recovery_txid(&second),
-        None,
-        "recovery sent another spend: {:?}",
-        second
+        taker.ln_recovery_submissions(),
+        0,
+        "recovery submitted a claim without the maker's secret"
     );
     assert!(
-        bitcoind.client.get_mempool_entry(&claim_txid).is_ok(),
-        "the first claim left the mempool: {:?}",
-        second
+        outcomes.len() == 1 && outcomes[0].contains("never authorized"),
+        "{:?}",
+        outcomes
     );
-
-    assert_eq!(
-        taker.set_ln_claims_sent_for_test(true).unwrap(),
-        vec![true],
-        "a claim seen pending must be recorded as sent"
-    );
-
-    // Either lookup failing keeps the record and sends nothing, until a
-    // later pass can read the chain again.
-    for lookup in [1, 2] {
-        FAIL_RECOVERY_LOOKUP.store(lookup, std::sync::atomic::Ordering::SeqCst);
-        let failed = taker.recover_lightning_swaps().unwrap();
-        FAIL_RECOVERY_LOOKUP.store(0, std::sync::atomic::Ordering::SeqCst);
-        assert!(
-            failed.len() == 1 && failed[0].contains("spend status unknown"),
-            "lookup {lookup} failing must keep the record: {:?}",
-            failed
-        );
-        assert!(
-            bitcoind.client.get_mempool_entry(&claim_txid).is_ok(),
-            "lookup {} failing replaced the claim",
-            lookup
-        );
-    }
-
-    framework.set_block_gen_paused(false);
-    recover_all_lightning_swaps(taker, Duration::from_secs(300));
+    // Nothing reached the node: the output is unspent even counting the
+    // mempool, so no claim carrying the preimage was accepted or relayed.
     assert!(
         bitcoind
             .client
-            .get_raw_transaction_info(&claim_txid, None)
-            .ok()
-            .and_then(|info| info.confirmations)
-            .unwrap_or(0)
-            >= 1,
-        "the first claim must be the spend that confirms"
+            .get_tx_out(&txid, vout, Some(true))
+            .unwrap()
+            .is_some(),
+        "recovery spent the HTLC without the maker's secret"
     );
+    assert_eq!(taker.list_lightning_swaps().unwrap().len(), 1);
+
+    // The maker refunds once the CSV matures; then the record goes.
+    generate_blocks(bitcoind, locktime as u64);
+    let destination = bitcoind
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .assume_checked()
+        .script_pubkey();
+    let refund = htlc
+        .create_timelock_spend(outpoint, amount, &maker_sk, destination)
+        .unwrap();
+    bitcoind.client.send_raw_transaction(&refund).unwrap();
+    generate_blocks(bitcoind, 1);
+
+    // The record goes, and recovery says the refund took the HTLC: that is
+    // no payout, and must not read as one.
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("the maker's refund confirmed, not our claim"),
+        "{:?}",
+        outcomes
+    );
+    assert!(taker.list_lightning_swaps().unwrap().is_empty());
+    framework.set_block_gen_paused(false);
 }
 
-/// The maker's refund can reach the mempool before the taker's recovery runs.
-/// A claim never sent leaves it alone, so the preimage stays private. Once a
-/// claim went out, the refund is not taken for it: the claim outbids it, and a
-/// later pass leaves that claim alone.
+/// The taker waits for the maker's funding to reach `AUTH_FUNDING_DEPTH`
+/// before asking for the authorization secret, which on mainnet is about an
+/// hour with nothing sent. A maker drops a Lightning connection that quiet,
+/// so the request must not rely on it. The chain stalls here past the
+/// maker's idle cutoff (60 s in test builds) while the taker waits; the swap
+/// must still complete.
 #[world_test(
     backend = BitcoindBackend,
     bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
     maker_behaviors = [Normal],
-    takers = [StopBeforeSwapOutClaim],
+    takers = [Normal],
     maker_lightning = [maker_ln],
     taker_lightning = [taker_ln],
     setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
         fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
         start_makers(120),
     ],
 )]
-fn lightning_swap_out_recovery_outbids_the_makers_pending_refund(world: &mut World) {
-    let (_admitted, params) = admitted_swap_out(world);
+fn lightning_swap_out_survives_the_maker_dropping_a_quiet_connection(world: &mut World) {
+    let framework = world.framework().clone();
+    let maker = world.makers()[0].inner().clone();
+    let maker_address = world.makers()[0].address();
+    let taker = world.taker_mut().inner_mut();
+
+    let report = thread::scope(|scope| {
+        let swap = scope.spawn(|| {
+            taker.lightning_swap_out(LnSwapParams {
+                amount: Amount::from_sat(40_000),
+                maker_address: Some(maker_address),
+                locktime: Some(60),
+                min_confirmations: 1,
+            })
+        });
+        wait_until!(
+            Duration::from_secs(120),
+            every Duration::from_millis(200),
+            "the maker to fund the swap-out",
+            maker
+                .ln_swaps
+                .lock()
+                .unwrap()
+                .values()
+                .any(|swap| swap.phase == LnMakerPhase::OutFunded)
+        );
+        // No blocks, so the taker sits in its depth wait with nothing to
+        // send, past the point the maker gives up on the connection.
+        framework.set_block_gen_paused(true);
+        thread::sleep(Duration::from_secs(75));
+        framework.set_block_gen_paused(false);
+        swap.join().unwrap()
+    });
+    let report = report.expect("the swap-out must complete after the maker hung up");
+    assert!(report.claim_txid.is_some(), "{:?}", report);
+}
+
+/// A swap-out HTLC funded straight from the node, with the taker's record
+/// planted as a swap would leave it once the maker's secret arrived.
+/// Returns the funding outpoint.
+fn plant_authorized_swap_out(
+    bitcoind: &bitcoind::BitcoinD,
+    taker: &openswap::taker::Taker,
+    swap_id: &str,
+    locktime: u16,
+    amount: Amount,
+) -> bitcoin::OutPoint {
+    use bitcoin::{
+        hashes::{hash160, Hash as _},
+        secp256k1::{Secp256k1, SecretKey},
+        OutPoint, PublicKey,
+    };
+    let secp = Secp256k1::new();
+    let key = |byte: u8| {
+        let secret = SecretKey::from_slice(&[byte; 32]).unwrap();
+        (secret, PublicKey::new(secret.public_key(&secp)))
+    };
+    let (taker_sk, taker_pk) = key(0x31);
+    let (_, maker_pk) = key(0x32);
+    let preimage = Preimage([0x33; 32]);
+    let auth_secret = [0x34; 32];
+    let htlc = SwapHtlc::new_swap_out(
+        &taker_pk,
+        &maker_pk,
+        &preimage.payment_hash(),
+        &hash160::Hash::hash(&auth_secret),
+        locktime,
+    );
+    let txid = send_to_address(bitcoind, &htlc.address(Network::Regtest).unwrap(), amount);
+    generate_blocks(bitcoind, 1);
+    let spk = htlc.script_pubkey().unwrap();
+    let vout = raw_tx_with_retry(bitcoind, &txid)
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == spk)
+        .expect("the HTLC output") as u32;
+    let outpoint = OutPoint { txid, vout };
+    taker
+        .plant_pending_swap(
+            swap_id,
+            LnPendingSwap {
+                is_swap_in: false,
+                preimage: Some(preimage.0),
+                redeemscript: htlc.redeemscript().clone(),
+                locktime,
+                privkey: taker_sk,
+                outpoint: Some(outpoint),
+                value: Some(amount),
+                auth_secret: Some(auth_secret),
+                claim: None,
+            },
+        )
+        .unwrap();
+    outpoint
+}
+
+/// A broadcast claim is not a resolved swap-out: evicted, it would leave the
+/// maker free to refund after the preimage went public. The record must
+/// stay, recovery must send its claim again and replace one that lingers at
+/// a higher fee, and the record may go only once a claim confirms.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_taker_keeps_a_swap_out_claim_alive_until_it_confirms(world: &mut World) {
+    use super::maker_restart::mine_empty_blocks;
+    use bitcoin::Txid;
+
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
-    let maker = world.makers()[0].inner().clone();
+    framework.set_block_gen_paused(true);
+    let amount = Amount::from_sat(50_000);
     let taker = world.taker_mut().inner_mut();
-    let market = SpendFeerate::set(10.0);
-
-    let result = taker.lightning_swap_out(params);
-    assert!(
-        result.is_err(),
-        "the taker must stop before its claim, got: {:?}",
-        result
-    );
-
-    // The refund window passes and the maker refunds, unconfirmed.
-    pause_block_generation(&framework);
-    generate_blocks(bitcoind, 32);
-    ln_watchdog_tick_now(&maker);
-    let pending = bitcoind.client.get_raw_mempool().unwrap();
-    let [refund] = pending.as_slice() else {
-        panic!("expected the maker's refund alone, found {:?}", pending);
+    let outpoint = plant_authorized_swap_out(bitcoind, taker, "claim-alive", 100, amount);
+    let in_mempool = |txid: &Txid| bitcoind.client.get_mempool_entry(txid).is_ok();
+    let claim = |taker: &openswap::taker::Taker| {
+        taker
+            .pending_swap_record("claim-alive")
+            .unwrap()
+            .expect("the record is kept")
+            .claim
+            .expect("the claim is on record")
     };
 
-    market.set_rate(40.0);
-    let held = taker.recover_lightning_swaps().unwrap();
-    assert_eq!(
-        recovery_txid(&held),
-        None,
-        "recovery published a preimage never sent: {:?}",
-        held
-    );
+    // ---- First claim: broadcast and recorded, the record kept ----
+    let outcomes = taker.recover_lightning_swaps().unwrap();
     assert!(
-        bitcoind.client.get_mempool_entry(refund).is_ok(),
-        "the maker's refund left the mempool: {:?}",
-        held
+        outcomes.len() == 1 && outcomes[0].contains("awaiting confirmation"),
+        "{:?}",
+        outcomes
     );
+    let first = claim(taker);
+    let first_txid = first.tx.compute_txid();
+    assert!(in_mempool(&first_txid));
+    assert!(first.tx.is_explicitly_rbf(), "the claim must signal RBF");
 
-    // As after a claim that went out and was then lost.
+    // ---- Lingering: replaced at a higher fee, to the same destination ----
+    mine_empty_blocks(bitcoind, 3);
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    let bumped = claim(taker);
+    let bumped_txid = bumped.tx.compute_txid();
+    assert_ne!(bumped_txid, first_txid, "{:?}", outcomes);
+    assert!(bumped.fee_rate > first.fee_rate);
+    assert!(bumped.tx.output[0].value < first.tx.output[0].value);
     assert_eq!(
-        taker.set_ln_claims_sent_for_test(true).unwrap(),
-        vec![false]
+        bumped.tx.output[0].script_pubkey,
+        first.tx.output[0].script_pubkey
     );
-    let first = taker.recover_lightning_swaps().unwrap();
-    let claim_txid =
-        recovery_txid(&first).unwrap_or_else(|| panic!("recovery sent no claim: {:?}", first));
-    assert!(
-        bitcoind.client.get_mempool_entry(&claim_txid).is_ok(),
-        "the claim is not in the mempool"
-    );
-    assert!(
-        bitcoind.client.get_mempool_entry(refund).is_err(),
-        "the maker's refund is still in the mempool"
-    );
-    assert!(
-        tx_fee(bitcoind, &claim_txid) >= Amount::from_sat(6_000),
-        "the claim must pay at least the market rate"
-    );
+    assert!(in_mempool(&bumped_txid) && !in_mempool(&first_txid));
 
-    let second = taker.recover_lightning_swaps().unwrap();
-    assert_eq!(
-        recovery_txid(&second),
-        None,
-        "recovery replaced its own claim: {:?}",
-        second
+    // ---- A recorded claim missing from the mempool is sent again ----
+    // Stands in for an eviction: a valid claim on record that the node does
+    // not hold.
+    let mut record = taker.pending_swap_record("claim-alive").unwrap().unwrap();
+    let mut missing = bumped.clone();
+    missing.fee_rate = bumped.fee_rate * 2.0;
+    missing.broadcast_height = bitcoind.client.get_block_count().unwrap();
+    missing.tx = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime)
+        .create_authorized_hashlock_spend_at(
+            outpoint,
+            amount,
+            &record.privkey,
+            &Preimage(record.preimage.unwrap()),
+            &record.auth_secret.unwrap(),
+            bumped.tx.output[0].script_pubkey.clone(),
+            missing.fee_rate,
+        )
+        .unwrap();
+    let missing_txid = missing.tx.compute_txid();
+    assert!(!in_mempool(&missing_txid));
+    record.claim = Some(missing);
+    taker.plant_pending_swap("claim-alive", record).unwrap();
+    taker.recover_lightning_swaps().unwrap();
+    assert!(
+        in_mempool(&missing_txid),
+        "the recorded claim was not sent again"
     );
+    assert_eq!(claim(taker).tx.compute_txid(), missing_txid);
 
+    // ---- Confirmed: only now does the record go ----
+    generate_blocks(bitcoind, 1);
+    assert!(confirmations(bitcoind, &missing_txid) >= 1);
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        outcomes.len() == 1
+            && (outcomes[0].contains("recovered via") || outcomes[0].contains("already resolved")),
+        "{:?}",
+        outcomes
+    );
+    assert!(taker.list_lightning_swaps().unwrap().is_empty());
     framework.set_block_gen_paused(false);
-    recover_all_lightning_swaps(taker, Duration::from_secs(300));
 }
 
-/// A swap-out marks its record when it sends its claim, so a taker that stops
-/// right after can still contest a refund that displaces it.
+/// Recovery sends no first claim once the maker's refund is too close: the
+/// claim would race the refund with the preimage public. It keeps the record
+/// and the secret, and hands nothing to the backend.
 #[world_test(
     backend = BitcoindBackend,
-    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
-    maker_behaviors = [Normal],
-    takers = [StopAfterSwapOutClaim],
-    maker_lightning = [maker_ln],
-    taker_lightning = [taker_ln],
-    setup = [
-        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
-        start_makers(120),
-    ],
-)]
-fn lightning_swap_out_records_the_claim_it_sent(world: &mut World) {
-    let (_admitted, params) = admitted_swap_out(world);
-    let framework = world.framework().clone();
-    let bitcoind = &framework.bitcoind;
-    let taker = world.taker_mut().inner_mut();
-
-    let stopped = taker
-        .lightning_swap_out(params)
-        .expect_err("the taker must stop after its claim");
-    let message = format!("{:?}", stopped);
-    let claim: Txid = message
-        .split_once("Test: stopped after the swap-out claim ")
-        .and_then(|(_, rest)| rest.get(..64)?.parse().ok())
-        .unwrap_or_else(|| panic!("the taker stopped elsewhere: {}", message));
-    // The record's funding, read and put back.
-    let funding =
-        taker.set_ln_outpoints_for_test(OutPoint::null()).unwrap()[0].expect("a funded record");
-    taker.set_ln_outpoints_for_test(funding).unwrap();
-    let sent = bitcoind
-        .client
-        .get_raw_transaction(&claim, None)
-        .expect("the claim reached the node");
-    assert_eq!(
-        sent.input[0].previous_output, funding,
-        "the claim must spend the funded HTLC"
-    );
-    assert_eq!(
-        taker.set_ln_claims_sent_for_test(true).unwrap(),
-        vec![true],
-        "the record must be marked once the claim went out"
-    );
-
-    recover_all_lightning_swaps(taker, Duration::from_secs(300));
-}
-
-/// The maker goes down as the taker's claim reaches it: no
-/// `SwapOutComplete`, and the held payment is not settled while the taker
-/// waits. The swap-out call returns an error saying recovery finishes the
-/// swap and keeps the record, the taker's only key to the HTLC. The claim
-/// confirms and recovery closes the record; back up, the maker settles the
-/// held payment from the claim.
-#[world_test(
-    backend = BitcoindBackend,
-    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
     maker_behaviors = [Normal],
     takers = [Normal],
-    maker_lightning = [maker_ln.clone()],
-    taker_lightning = [taker_ln.clone()],
-    setup = [
-        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
-        start_makers(120),
-    ],
 )]
-fn direct_keeps_record_without_completion(
-    world: &mut World,
-    maker_ln: Arc<MockLightningBackend>,
-    taker_ln: Arc<MockLightningBackend>,
-) {
-    let (_admitted, params) = admitted_swap_out(world);
-    let maker = world.makers()[0].inner().clone();
-    let _market = SpendFeerate::set(10.0);
-    let stopping = stop_maker_at_claim_notice(maker.clone());
-
-    let taker = world.taker_mut().inner_mut();
-    assert_left_to_recovery(taker.lightning_swap_out(params));
-    join_after_claim_notice(stopping);
-    let swap_id = sole_swap_id(&maker);
-    let hash: sha256::Hash = swap_id.parse().unwrap();
-    assert_eq!(
-        taker.set_ln_claims_sent_for_test(true).unwrap(),
-        vec![true],
-        "the record must be kept, marked with the claim that went out"
-    );
-    assert_eq!(
-        taker_ln.payment_outcome(hash).unwrap(),
-        PaymentOutcome::Pending,
-        "nothing settled the payment yet"
-    );
-
-    // The claim confirms, and only then does recovery close the record.
-    let history = recover_all_lightning_swaps(taker, Duration::from_secs(300));
-    assert!(
-        history.contains(&format!("{swap_id}: already resolved on-chain")),
-        "recovery must close the record on the confirmed claim: {:?}",
-        history
-    );
-
-    // Back up, the maker reads the claim's preimage and settles.
-    world.shutdown_makers();
-    let maker = restart_maker(world, maker, &maker_ln);
-    wait_until!(
-        Duration::from_secs(60),
-        every Duration::from_secs(1),
-        "the restarted maker to settle from the claim",
-        {
-            ln_watchdog_tick_now(&maker);
-            maker.get_ln_swap(&swap_id).unwrap().is_none()
-        }
-    );
-    assert!(
-        matches!(
-            taker_ln.payment_outcome(hash).unwrap(),
-            PaymentOutcome::Settled(preimage) if preimage.payment_hash() == hash
-        ),
-        "the claim's preimage must settle the taker's payment"
-    );
-    maker.shutdown.store(true, Relaxed);
-    maker.watch_service.shutdown();
-}
-
-/// As in [`direct_keeps_record_without_completion`], but the
-/// claim stays in the mempool, and the maker's refund replaces it past the
-/// CSV and is mined. The record survives the error, recovery closes it on
-/// the refund, and the maker fails the held payment back, so the taker's
-/// Lightning funds return.
-#[world_test(
-    backend = BitcoindBackend,
-    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
-    maker_behaviors = [Normal],
-    takers = [Normal],
-    maker_lightning = [maker_ln.clone()],
-    taker_lightning = [taker_ln.clone()],
-    setup = [
-        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
-        start_makers(120),
-    ],
-)]
-fn direct_record_survives_a_refund(
-    world: &mut World,
-    maker_ln: Arc<MockLightningBackend>,
-    taker_ln: Arc<MockLightningBackend>,
-) {
-    let (_admitted, params) = admitted_swap_out(world);
+fn lightning_taker_recovery_withholds_a_claim_near_the_refund(world: &mut World) {
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
-    let maker = world.makers()[0].inner().clone();
-    let _market = SpendFeerate::set(10.0);
-    pause_block_generation(&framework);
-    let miner = MinerSkippingHtlcSpends::start(framework.clone(), maker.clone());
-    let stopping = stop_maker_at_claim_notice(maker.clone());
-
+    framework.set_block_gen_paused(true);
     let taker = world.taker_mut().inner_mut();
-    assert_left_to_recovery(taker.lightning_swap_out(params));
-    join_after_claim_notice(stopping);
-    drop(miner);
-    let swap_id = sole_swap_id(&maker);
-    let hash: sha256::Hash = swap_id.parse().unwrap();
-    let swap = maker
-        .get_ln_swap(&swap_id)
-        .unwrap()
-        .expect("the swap is open");
-    let (funding, _) = swap.funding.expect("the swap is funded");
-    let claim = mempool_spend_of(bitcoind, funding).expect("the taker's claim is pending");
-    assert!(swap.htlc.extract_preimage(&claim).is_some());
-    assert_eq!(
-        taker.set_ln_claims_sent_for_test(true).unwrap(),
-        vec![true],
-        "the record must be kept, marked with the claim that went out"
-    );
-    assert_eq!(
-        taker_ln.payment_outcome(hash).unwrap(),
-        PaymentOutcome::Pending
-    );
+    // Locktime 10: the refund opens 10 blocks after the funding, inside the
+    // 18-block headroom from the start.
+    let outpoint =
+        plant_authorized_swap_out(bitcoind, taker, "too-late", 10, Amount::from_sat(50_000));
 
-    // Back up past the CSV, the maker's refund replaces the pending claim.
-    world.shutdown_makers();
-    let maker = restart_maker(world, maker, &maker_ln);
-    mine_past_csv(bitcoind, &funding.txid, swap.locktime);
-    let refund = record_refund(&maker, &swap_id, node_script(bitcoind), 50.0);
-    mine_only(
-        bitcoind,
-        &[bitcoin::consensus::encode::serialize_hex(&refund)],
-    )
-    .unwrap();
-    assert_eq!(confirmations(bitcoind, &refund.compute_txid()), 1);
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("claim withheld"),
+        "{:?}",
+        outcomes
+    );
+    assert_eq!(taker.ln_recovery_submissions(), 0, "a claim was submitted");
     assert!(
         bitcoind
             .client
-            .get_mempool_entry(&claim.compute_txid())
-            .is_err(),
-        "the refund must have replaced the claim"
+            .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))
+            .unwrap()
+            .is_some(),
+        "the HTLC was spent"
+    );
+    let record = taker.pending_swap_record("too-late").unwrap().unwrap();
+    assert!(record.auth_secret.is_some() && record.claim.is_none());
+    framework.set_block_gen_paused(false);
+}
+
+/// A maker that releases its secret only once its refund is close leaves a
+/// claim racing that refund with the preimage already public. The taker
+/// must refuse to claim, keep the record and the secret, and reveal
+/// nothing. The relay mines blocks before passing the secret on, as a
+/// maker stalling its reply would.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [maker_ln],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let miner = framework.clone();
+    // Locktime 60: the maker authorizes while the refund opens more than
+    // 12 blocks out, and the request comes at about 6 to 12 blocks deep.
+    // Forty more blocks leave the refund within the taker's 18-block
+    // headroom, but not yet open.
+    let proxy = LnAuthProxy::start(
+        world.makers()[0].address(),
+        AuthProxyRule::BeforeAuthorized(Box::new(move || generate_blocks(&miner.bitcoind, 40))),
+    );
+    let taker = world.taker_mut().inner_mut();
+    // A backend can refuse a spend after it has seen the witness, so an
+    // unspent HTLC alone does not show the preimage stayed home: nothing may
+    // be handed to the backend at all.
+    let submitted_before = taker.ln_recovery_submissions();
+    let err = taker
+        .lightning_swap_out(LnSwapParams {
+            amount: Amount::from_sat(40_000),
+            maker_address: Some(proxy.address.clone()),
+            locktime: Some(60),
+            min_confirmations: 1,
+        })
+        .expect_err("a claim authorized this late must be withheld");
+    assert_eq!(
+        taker.ln_recovery_submissions(),
+        submitted_before,
+        "the live swap handed a claim to the backend"
+    );
+    assert_eq!(proxy.auth_requests.load(Relaxed), 1);
+    assert!(
+        format!("{err:?}").contains("refusing to claim"),
+        "{:?}",
+        err
     );
 
-    // Final, the refund closes the swap and fails the payment back.
-    framework.set_block_gen_paused(false);
-    wait_until!(
-        Duration::from_secs(120),
-        every Duration::from_secs(1),
-        "the maker to close the refunded swap",
-        {
-            ln_watchdog_tick_now(&maker);
-            maker.get_ln_swap(&swap_id).unwrap().is_none()
-        }
+    let swaps = taker.list_lightning_swaps().unwrap();
+    assert_eq!(swaps.len(), 1, "{:?}", swaps);
+    let record = taker
+        .pending_swap_record(&swaps[0].swap_id)
+        .unwrap()
+        .expect("the record is kept");
+    assert!(record.auth_secret.is_some(), "the secret must be kept");
+    assert!(record.claim.is_none(), "no claim may be on record");
+    let funding = record.outpoint.expect("the funding is on record");
+    assert!(
+        bitcoind
+            .client
+            .get_tx_out(&funding.txid, funding.vout, Some(true))
+            .unwrap()
+            .is_some(),
+        "the HTLC was spent: a claim revealed the preimage"
+    );
+
+    // Recovery holds to the same rule.
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("claim withheld"),
+        "{:?}",
+        outcomes
     );
     assert_eq!(
-        taker_ln.payment_outcome(hash).unwrap(),
-        PaymentOutcome::Failed,
-        "the refunded swap's payment must fail back to the taker"
+        taker.ln_recovery_submissions(),
+        submitted_before,
+        "recovery handed a claim to the backend"
     );
+}
 
-    let taker = world.taker_mut().inner_mut();
-    let history = recover_all_lightning_swaps(taker, Duration::from_secs(300));
-    assert!(
-        history.contains(&format!("{swap_id}: already resolved on-chain")),
-        "recovery must close the record on the confirmed refund: {:?}",
-        history
+/// A maker whose chain view moved while it checked the funding refuses the
+/// authorization with "ask again". The taker must repeat the request on the
+/// same swap rather than abandon a funded swap-out; here the relay answers
+/// the first request with that refusal, and the maker authorizes the next.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [maker_ln],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_out_retries_an_ask_again_refusal(world: &mut World) {
+    use openswap::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
+    let proxy = LnAuthProxy::start(
+        world.makers()[0].address(),
+        AuthProxyRule::RefuseFirstRequest(SWAP_OUT_AUTH_RETRY_REASON.to_string()),
     );
-    maker.shutdown.store(true, Relaxed);
-    maker.watch_service.shutdown();
+    let taker = world.taker_mut().inner_mut();
+    let report = taker
+        .lightning_swap_out(LnSwapParams {
+            amount: Amount::from_sat(40_000),
+            maker_address: Some(proxy.address.clone()),
+            locktime: Some(60),
+            min_confirmations: 1,
+        })
+        .expect("the swap-out must complete after a retryable refusal");
+    assert!(report.claim_txid.is_some(), "{:?}", report);
+    assert!(
+        proxy.auth_requests.load(Relaxed) >= 2,
+        "the taker never asked again"
+    );
+    assert!(taker.list_lightning_swaps().unwrap().is_empty());
+}
+
+/// Nothing but recovery resolves a Lightning record, so a taker must run it
+/// when it starts: here a swap-out claim never sent before a restart goes
+/// out on startup, and the record goes once it confirms and the taker
+/// starts again.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_taker_recovers_swaps_on_startup(world: &mut World) {
+    use openswap::taker::Taker;
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    framework.set_block_gen_paused(true);
+    let outpoint = plant_authorized_swap_out(
+        bitcoind,
+        world.taker_mut().inner_mut(),
+        "on-startup",
+        100,
+        Amount::from_sat(50_000),
+    );
+    let restart = |world: &mut World| {
+        world.drop_takers();
+        let taker = Taker::init(framework.taker_init_config::<BitcoindBackend>(0))
+            .expect("the taker restarts");
+        world.adopt_taker(taker);
+    };
+
+    restart(world);
+    let claim = world
+        .taker_mut()
+        .inner_mut()
+        .pending_swap_record("on-startup")
+        .unwrap()
+        .expect("the record stays until the claim confirms")
+        .claim
+        .expect("startup recovery claimed");
+    let claim_txid = claim.tx.compute_txid();
+    assert!(bitcoind.client.get_mempool_entry(&claim_txid).is_ok());
+    assert_eq!(claim.tx.input[0].previous_output, outpoint);
+
+    generate_blocks(bitcoind, 1);
+    restart(world);
+    assert!(world
+        .taker_mut()
+        .inner_mut()
+        .list_lightning_swaps()
+        .unwrap()
+        .is_empty());
+    framework.set_block_gen_paused(false);
 }

@@ -107,6 +107,9 @@ pub enum MakerBehavior {
     CloseAtPrivateKeyHandover,
     /// Process a handover but drop its first response.
     DropHandoverResponse,
+    /// Drop the first handover response and keep the connection open, the
+    /// way a stalled Tor stream loses both the reply and the close.
+    StallHandoverResponse,
     /// Close after sending the successful handover response, before sweeping
     /// incoming swapcoins.
     CloseAfterHandoverResponse,
@@ -460,6 +463,12 @@ pub trait Maker: Send + Sync {
     /// Get maker configuration values.
     fn get_config(&self) -> MakerConfig;
 
+    /// Feature requirements for Hello. The server can read these independently
+    /// of the wallet-backed offer configuration.
+    fn required_hello_features(&self) -> Vec<String> {
+        self.get_config().require_features
+    }
+
     /// Lightning submarine-swap terms, when a Lightning backend is
     /// configured and reachable. Deliberately kept off [`MakerConfig`]:
     /// `get_config` runs on every coinswap message, and deriving these
@@ -743,6 +752,44 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
+    /// Record that a swap-out's claim was authorized at `chain.tip`, on the
+    /// record as currently stored. Only `authorized_height` changes, so state
+    /// another writer stored since the caller's read (a refund txid, say) is
+    /// kept.
+    ///
+    /// The caller judged the request on `chain`, but may have waited a long
+    /// time for the wallet lock since. Once the lock is held the tip and the
+    /// funding height are read again, and nothing is recorded unless they
+    /// still match `chain`.
+    ///
+    /// Returns `Authorized` if the swap now is, including when another
+    /// writer got there first; `Refused` if the stored swap is no longer a
+    /// funded swap-out or a refund has been recorded; `ChainMoved` if the
+    /// chain no longer matches `chain`.
+    #[cfg(feature = "lightning")]
+    fn authorize_ln_swap_out(
+        &self,
+        _swap_id: &str,
+        _chain: super::lightning_handlers::SwapOutChainView,
+    ) -> Result<super::lightning_handlers::SwapOutAuthorization, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
+    /// Record a swap-out refund: `swap`'s refund txid and bookkeeping, and
+    /// the payout script and funding height the refund was built with, but
+    /// only while the stored swap is still a funded swap-out. Everything else
+    /// is kept as currently stored, so an authorization another writer
+    /// recorded since the caller's read survives. Returns whether the refund
+    /// was stored.
+    #[cfg(feature = "lightning")]
+    fn store_ln_swap_out_refund(
+        &self,
+        _swap_id: &str,
+        _swap: super::lightning_handlers::LnMakerSwap,
+    ) -> Result<bool, MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
     /// How many Lightning swaps are currently in flight.
     #[cfg(feature = "lightning")]
     fn ln_swap_count(&self) -> usize {
@@ -790,7 +837,7 @@ pub trait Maker: Send + Sync {
     /// the rate every spend used before spends were priced from the market.
     #[cfg(feature = "lightning")]
     fn htlc_spend_feerate(&self) -> f64 {
-        crate::lightning::swap::SPEND_FEE_RATE_FLOOR
+        crate::lightning::swap::SPEND_FEE_RATE
     }
 
     /// Feerate (sat/vB) a replacement must add over the spend it replaces:
@@ -880,24 +927,14 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
-    /// Whether `txid` is mined, from a lookup of the txid alone. Only Core's
-    /// txindex answers that; elsewhere, and on any failure, `false`, since
-    /// reading the scripts a transaction pays would read ones its author chose.
-    /// Settlement uses it to skip the spender read once Core names the claim.
+    /// Confirmations of the unspent output at `outpoint`, mempool included
+    /// (`0` while unconfirmed), or `None` when it is not unspent. Read from
+    /// the UTXO set, so it needs no transaction index.
     #[cfg(feature = "lightning")]
-    fn mined_by_txid(&self, _txid: &bitcoin::Txid) -> bool {
-        false
-    }
-
-    /// The mined transaction spending `outpoint`, if any; never a mempool
-    /// spend. One read that names the spender, so a decision on it cannot
-    /// mix two moments of the chain.
-    #[cfg(feature = "lightning")]
-    fn htlc_confirmed_spend(
+    fn htlc_output_confirmations(
         &self,
         _outpoint: &bitcoin::OutPoint,
-        _script: &bitcoin::ScriptBuf,
-    ) -> Result<Option<bitcoin::Transaction>, MakerError> {
+    ) -> Result<Option<u32>, MakerError> {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
@@ -1230,8 +1267,7 @@ fn handle_hello<M: Maker>(
         })));
     }
 
-    let config = maker.get_config();
-    if let Err(missing) = unmet_at_hello(&config.require_features, &hello.features) {
+    if let Err(missing) = unmet_at_hello(&maker.required_hello_features(), &hello.features) {
         log::info!(
             "[{}] Refusing a taker without required features {:?}",
             Maker::network_port(maker.as_ref()),

@@ -8,30 +8,20 @@
 //! `MockLightningBackend`, so maker 1's payment really parks at maker 2 and
 //! its settlement really releases the preimage back to maker 1.
 
-use std::{
-    sync::{atomic::Ordering::SeqCst, Arc},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
-use bitcoin::{hashes::sha256, Amount};
+use bitcoin::Amount;
 use bitcoind::bitcoincore_rpc::RpcApi;
 use openswap::{
     blocklist::BlocklistError,
-    lightning::{LightningBackend, MockLightningBackend, PaymentOutcome},
-    maker::{
-        handlers::Maker,
-        lightning_handlers::{ln_watchdog_tick_now, ADMIT_NEW_SWAP_OUTS, DROP_SWAP_OUT_CLAIMED},
+    lightning::{
+        swap_out::{hold_cltv_delta, LDK_INVOICE_DELTA_SLACK, ROUTE_HOPS_CLTV_ALLOWANCE},
+        LightningBackend, MockLightningBackend,
     },
     taker::{error::TakerError, lightning_swap::LnRoutedSwapParams},
     wallet::AddressType,
 };
 
-use super::{
-    assert_left_to_recovery,
-    maker_restart::{node_script, pause_block_generation, record_refund},
-    mempool_spend_of, mine_only, mine_past_csv, recovery_txid, sole_swap_id, tx_fee,
-    MinerSkippingHtlcSpends, SpendFeerate,
-};
 use crate::test_framework::*;
 
 /// One node per maker over a shared ledger, each with a ready channel to the
@@ -59,14 +49,12 @@ fn routed_nodes() -> (Arc<MockLightningBackend>, Arc<MockLightningBackend>) {
 )]
 fn lightning_routed_swap_e2e(world: &mut World, ln1: Arc<MockLightningBackend>) {
     // Hop 2 is a swap-out, so it needs the second maker to admit one.
-    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
     // A handle of its own, so the node stays reachable while the taker is borrowed.
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let first_maker = world.makers()[0].address();
     let second_maker = world.makers()[1].address();
     let taker = world.taker_mut().inner_mut();
-    let _market = SpendFeerate::set(10.0);
 
     let report = taker
         .lightning_swap_routed(LnRoutedSwapParams {
@@ -101,11 +89,6 @@ fn lightning_routed_swap_e2e(world: &mut World, ln1: Arc<MockLightningBackend>) 
             .unwrap_or(0)
             >= 1
     );
-    assert_eq!(
-        tx_fee(bitcoind, &report.claim_txid),
-        Amount::from_sat(1_500),
-        "the hop-2 claim must pay the market rate, 10 sat/vB for 150 vB"
-    );
 
     // Maker 1 learned the preimage over Lightning and swept hop 1: its
     // funding outpoint stops being spendable. This is the proof the three
@@ -127,10 +110,12 @@ fn lightning_routed_swap_e2e(world: &mut World, ln1: Arc<MockLightningBackend>) 
 
     // Maker 1 must have bounded the Lightning route's CLTV budget rather
     // than paying with LDK's 1008-block default: its own refund window is
-    // only `locktime` blocks away. Hop 1's locktime is the requested 60 plus
-    // the taker's 48-block routed-hop margin, and the maker budgets what is
-    // left of it after the funding's age, minus its 12-block safety margin.
-    // The age at payment time lies between zero and the funding's age now.
+    // only `locktime` blocks away. Hop 1's locktime must clear the route
+    // maker 1 pays over: maker 2's hold (which outlasts hop 2's 60-block
+    // refund window) plus the forwarding allowance, plus the taker's
+    // 12-block safety margin and its 48-block routed-hop margin. The maker budgets what is left of that
+    // after the funding's age, minus its own 12-block safety margin. The age
+    // at payment time lies between zero and the funding's age now.
     let bound = ln1
         .last_pay_cltv_bound()
         .expect("first maker must bound its route CLTV");
@@ -144,7 +129,15 @@ fn lightning_routed_swap_e2e(world: &mut World, ln1: Arc<MockLightningBackend>) 
         .unwrap()
         .height as u32;
     let age_now = bitcoind.client.get_block_count().unwrap() as u32 - funding_height;
-    let max_bound = 60 + 48 - 12;
+    let invoice_delta = u32::from(hold_cltv_delta(60)) + LDK_INVOICE_DELTA_SLACK;
+    // The whole route maker 1 pays over: the hold plus the forwarding
+    // allowance for nodes between the makers.
+    let in_locktime = invoice_delta + ROUTE_HOPS_CLTV_ALLOWANCE + 12 + 48;
+    assert!(
+        in_locktime > 60 + 48,
+        "hop 1 must outlast the hold, not just hop 2"
+    );
+    let max_bound = in_locktime - 12;
     assert!(
         bound <= max_bound && bound >= max_bound.saturating_sub(age_now),
         "route CLTV bound {} must be hop 1's remaining locktime minus the margin \
@@ -184,7 +177,6 @@ fn lightning_routed_swap_e2e(world: &mut World, ln1: Arc<MockLightningBackend>) 
 )]
 fn lightning_routed_swap_refuses_blocklisted_second_hop(world: &mut World) {
     // Hop 2 is a swap-out, so it needs the second maker to admit one.
-    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
     let blocked_address = world.sole_regular_utxo_address(1);
     world
         .taker()
@@ -231,268 +223,4 @@ fn lightning_routed_swap_refuses_blocklisted_second_hop(world: &mut World) {
         "hop 1 must be refunded, got: {:?}",
         history
     );
-}
-
-/// With swap-out admission closed (#1239), a routed swap stops at its second
-/// hop, before the taker funds the first: hop 2 is a swap-out, which the
-/// second maker no longer offers. The taker never asks the first maker for
-/// an HTLC, so nothing is funded, recorded or left to recover on any side.
-#[world_test(
-    backend = BitcoindBackend,
-    bind = [(ln1, ln2) = routed_nodes()],
-    maker_behaviors = [Normal, Normal],
-    takers = [Normal],
-    maker_lightning = [ln1, ln2],
-    setup = [
-        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
-        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
-        start_makers(120),
-    ],
-)]
-fn lightning_routed_swap_is_refused_before_hop_one_funding(world: &mut World) {
-    let first = world.makers()[0].inner().clone();
-    let second = world.makers()[1].inner().clone();
-    let first_maker = world.makers()[0].address();
-    let second_maker = world.makers()[1].address();
-    let taker = world.taker_mut().inner_mut();
-
-    match taker.lightning_swap_routed(LnRoutedSwapParams {
-        amount: Amount::from_sat(40_000),
-        first_maker: Some(first_maker),
-        second_maker: Some(second_maker),
-        locktime: Some(60),
-        min_confirmations: 1,
-    }) {
-        Err(TakerError::General(reason)) => assert_eq!(
-            reason, "maker does not offer this swap direction",
-            "the second maker's offer must refuse hop 2"
-        ),
-        Err(other) => panic!("expected the second hop to be refused, got {:?}", other),
-        Ok(report) => panic!(
-            "a routed swap completed with admission closed: {:?}",
-            report
-        ),
-    }
-
-    // The taker writes its recovery records just before funding hop 1, so
-    // none existing means it funded nothing.
-    let outcomes = taker.recover_lightning_swaps().unwrap();
-    assert!(
-        outcomes.is_empty(),
-        "no lightning swap may be on record, got: {:?}",
-        outcomes
-    );
-    assert!(
-        first.ln_swaps.lock().unwrap().is_empty(),
-        "the first maker must never have been asked for hop 1"
-    );
-    assert!(
-        second.ln_swaps.lock().unwrap().is_empty(),
-        "the second maker must not have taken on hop 2"
-    );
-}
-
-/// The second maker drops the taker's claim notice of hop
-/// 2, settling nothing and sending no `SwapOutComplete`, as when its refund
-/// replaced the claim. The routed call returns an error saying recovery
-/// finishes the swap and keeps both records: hop 2's, to claim, and hop 1's,
-/// to refund. The claim is still pending when the call returns.
-#[world_test(
-    backend = BitcoindBackend,
-    bind = [(ln1, ln2) = routed_nodes()],
-    maker_behaviors = [Normal, Normal],
-    takers = [Normal],
-    maker_lightning = [ln1.clone(), ln2],
-    setup = [
-        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
-        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
-        start_makers(120),
-    ],
-    cases = [
-        /// The second maker's refund replaces the claim past its CSV and is
-        /// mined: it fails the payment back, so the first maker never sweeps
-        /// hop 1, and recovery refunds hop 1 to the taker after its CSV.
-        routed_keeps_both_records_when_settlement_is_refused(refund_wins = true),
-        /// The claim confirms later: the second maker settles from it, the
-        /// first sweeps hop 1, and recovery closes both records.
-        routed_keeps_both_records_until_a_late_claim_confirms(refund_wins = false),
-    ],
-)]
-fn run_routed_keeps_both_records(
-    world: &mut World,
-    ln1: Arc<MockLightningBackend>,
-    refund_wins: bool,
-) {
-    let _admitted = Switch::on(&ADMIT_NEW_SWAP_OUTS);
-    let framework = world.framework().clone();
-    let bitcoind = &framework.bitcoind;
-    let first = world.makers()[0].inner().clone();
-    let second = world.makers()[1].inner().clone();
-    let first_maker = world.makers()[0].address();
-    let second_maker = world.makers()[1].address();
-    let _market = SpendFeerate::set(10.0);
-    pause_block_generation(&framework);
-    let miner = MinerSkippingHtlcSpends::start(framework.clone(), second.clone());
-    DROP_SWAP_OUT_CLAIMED.store(true, SeqCst);
-
-    let taker = world.taker_mut().inner_mut();
-    let result = taker.lightning_swap_routed(LnRoutedSwapParams {
-        amount: Amount::from_sat(40_000),
-        first_maker: Some(first_maker),
-        second_maker: Some(second_maker),
-        locktime: Some(60),
-        min_confirmations: 1,
-    });
-    drop(miner);
-    assert!(
-        !DROP_SWAP_OUT_CLAIMED.load(SeqCst),
-        "the second maker never got the claim notice: {:?}",
-        result
-    );
-    assert_left_to_recovery(result);
-    let swap_id = sole_swap_id(&second);
-    let hash: sha256::Hash = swap_id.parse().unwrap();
-    let (in_key, out_key) = (format!("{swap_id}-in"), format!("{swap_id}-out"));
-    let hop1 = first
-        .get_ln_swap(&swap_id)
-        .unwrap()
-        .and_then(|swap| swap.funding)
-        .expect("hop 1 is funded")
-        .0;
-    let hop2 = second
-        .get_ln_swap(&swap_id)
-        .unwrap()
-        .expect("hop 2 is open");
-    let (funding2, _) = hop2.funding.expect("hop 2 is funded");
-    let claim = mempool_spend_of(bitcoind, funding2).expect("the taker's claim is pending");
-    // Saved by the routed send itself, before recovery could repair it.
-    assert_eq!(
-        taker.set_ln_claims_sent_for_test(true).unwrap(),
-        vec![true],
-        "hop 2's claim must be recorded as sent"
-    );
-
-    // Both records are there: the pending claim is left alone, and hop 1
-    // cannot be refunded yet.
-    let outcomes = taker.recover_lightning_swaps().unwrap();
-    assert!(
-        outcomes.contains(&format!("{out_key}: spend pending, awaiting confirmation")),
-        "hop 2's record must be kept: {:?}",
-        outcomes
-    );
-    assert!(
-        outcomes
-            .iter()
-            .any(|line| line.starts_with(&format!("{in_key}: refund not yet mature"))),
-        "hop 1's record must be kept: {:?}",
-        outcomes
-    );
-    assert_eq!(
-        ln1.payment_outcome(hash).unwrap(),
-        PaymentOutcome::Pending,
-        "nothing settled the payment between the makers yet"
-    );
-
-    if refund_wins {
-        // Past hop 2's CSV, its refund replaces the pending claim.
-        mine_past_csv(bitcoind, &funding2.txid, hop2.locktime);
-        let refund = record_refund(&second, &swap_id, node_script(bitcoind), 50.0);
-        assert_eq!(refund.input[0].previous_output, funding2);
-        mine_only(
-            bitcoind,
-            &[bitcoin::consensus::encode::serialize_hex(&refund)],
-        )
-        .unwrap();
-        assert!(
-            bitcoind
-                .client
-                .get_mempool_entry(&claim.compute_txid())
-                .is_err(),
-            "the refund must have replaced the claim"
-        );
-        framework.set_block_gen_paused(false);
-        // Final, the refund closes hop 2 and fails the payment back: the
-        // first maker never learns the preimage.
-        wait_until!(
-            Duration::from_secs(120),
-            every Duration::from_secs(1),
-            "the second maker to close the refunded hop",
-            {
-                ln_watchdog_tick_now(&second);
-                second.get_ln_swap(&swap_id).unwrap().is_none()
-            }
-        );
-        assert_eq!(ln1.payment_outcome(hash).unwrap(), PaymentOutcome::Failed);
-
-        let history = recover_all_lightning_swaps(taker, Duration::from_secs(300));
-        assert!(
-            history.contains(&format!("{out_key}: already resolved on-chain")),
-            "hop 2's record must close on the refund: {:?}",
-            history
-        );
-        // Hop 1 comes back to the taker through its own refund.
-        let hop1_lines: Vec<String> = history
-            .iter()
-            .filter(|line| line.starts_with(&format!("{in_key}: ")))
-            .cloned()
-            .collect();
-        let refund1 = recovery_txid(&hop1_lines)
-            .unwrap_or_else(|| panic!("recovery never refunded hop 1: {:?}", history));
-        let refund1 = bitcoind
-            .client
-            .get_raw_transaction_info(&refund1, None)
-            .unwrap();
-        assert!(refund1.confirmations.unwrap_or(0) >= 1);
-        assert!(refund1
-            .transaction()
-            .unwrap()
-            .input
-            .iter()
-            .any(|input| input.previous_output == hop1));
-    } else {
-        // The claim confirms after all.
-        framework.set_block_gen_paused(false);
-        wait_until!(
-            Duration::from_secs(60),
-            every Duration::from_secs(1),
-            "the taker's claim of hop 2 to confirm",
-            confirmations(bitcoind, &claim.compute_txid()) >= 1
-        );
-        // The second maker settles from it, which hands the first the
-        // preimage to sweep hop 1.
-        wait_until!(
-            Duration::from_secs(120),
-            every Duration::from_secs(1),
-            "the second maker to settle from the claim",
-            {
-                ln_watchdog_tick_now(&second);
-                second.get_ln_swap(&swap_id).unwrap().is_none()
-            }
-        );
-        assert!(matches!(
-            ln1.payment_outcome(hash).unwrap(),
-            PaymentOutcome::Settled(preimage) if preimage.payment_hash() == hash
-        ));
-        wait_until!(
-            Duration::from_secs(120),
-            every Duration::from_secs(1),
-            "the first maker to sweep hop 1",
-            {
-                ln_watchdog_tick_now(&first);
-                bitcoind
-                    .client
-                    .get_tx_out(&hop1.txid, hop1.vout, Some(false))
-                    .unwrap()
-                    .is_none()
-            }
-        );
-        let history = recover_all_lightning_swaps(taker, Duration::from_secs(300));
-        for key in [&out_key, &in_key] {
-            assert!(
-                history.contains(&format!("{key}: already resolved on-chain")),
-                "{key}'s record must close on chain: {:?}",
-                history
-            );
-        }
-    }
 }

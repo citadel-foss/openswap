@@ -1,4 +1,6 @@
 mod messages;
 pub mod server;
 
-pub use messages::{AuthenticatedRpcRequest, RpcMsgReq, RpcMsgResp};
+pub use messages::{
+    AuthenticatedRpcRequest, LnChannelSummary, LnNodeStatus, LnSwapSummary, RpcMsgReq, RpcMsgResp,
+};

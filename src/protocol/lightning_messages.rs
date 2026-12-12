@@ -15,6 +15,8 @@
 //! - *swap-out*: taker pays Lightning balance, receives on-chain BTC.
 
 use bitcoin::{hashes::sha256, Amount, OutPoint, PublicKey, Txid};
+
+use super::Hash160;
 use serde::{Deserialize, Serialize};
 
 /// Lightning submarine-swap terms advertised inside an offer.
@@ -150,6 +152,22 @@ pub struct LnSwapOutAccept {
     pub fee: Amount,
     /// Maker pubkey for the timelock (refund) branch of the HTLC script.
     pub maker_timelock_pubkey: PublicKey,
+    /// `hash160` of the maker's authorization secret, committed in the claim
+    /// branch of the HTLC script.
+    ///
+    /// The taker needs it to derive the script and check the funding output,
+    /// but it cannot claim until the maker reveals the secret itself in
+    /// [`LnSwapOutAuthorized`]. That is what keeps a late-confirming funding
+    /// output from staying claimable after the maker's held Lightning
+    /// payment has failed back.
+    ///
+    /// Optional only so that messages serialized before authorized claims
+    /// existed still decode. `None` means the peer offers the older
+    /// claim-on-preimage-alone construction, which a taker must refuse: it
+    /// is the construction that could cost the maker the swap amount, and
+    /// accepting it would reintroduce exactly that.
+    #[serde(default)]
+    pub auth_hashvalue: Option<Hash160>,
     /// Agreed refund locktime (echo of the requested terms).
     pub locktime: u16,
     /// Agreed confirmation requirement (echo of the requested terms).
@@ -162,6 +180,34 @@ pub struct LnSwapOutAccept {
 pub struct LnSwapOutPaid {
     /// Swap identifier (hex payment hash).
     pub swap_id: String,
+}
+
+/// Taker -> Maker: the funding output has reached the agreed confirmation
+/// depth; release the authorization secret so the claim can be built.
+///
+/// Sent after the taker has verified the funding output, so the maker can
+/// decide against the chain it can see rather than against an estimate made
+/// when it funded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LnSwapOutAuthRequest {
+    /// Swap identifier (hex payment hash).
+    pub swap_id: String,
+}
+
+/// Maker -> Taker: the authorization secret for the claim branch.
+///
+/// The maker sends this only once it has seen the funding confirmed on the
+/// active chain *and* the held payment can still be collected after a claim.
+/// If either fails it answers [`LnReject`] instead and refunds through the
+/// timelock branch: releasing the secret late is exactly the loss the second
+/// secret exists to prevent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LnSwapOutAuthorized {
+    /// Swap identifier (hex payment hash).
+    pub swap_id: String,
+    /// The maker's authorization secret, whose `hash160` is the
+    /// `auth_hashvalue` of [`LnSwapOutAccept`].
+    pub auth_secret: [u8; 32],
 }
 
 /// Maker -> Taker: the swap-out settled — the maker extracted the preimage
@@ -196,6 +242,15 @@ pub struct LnReject {
     pub reason: String,
 }
 
+/// The exact [`LnReject::reason`] a maker gives when it refuses an
+/// [`LnSwapOutAuthRequest`] only because the chain kept moving while it read
+/// the funding's confirmation height and the tip, so it could not judge the
+/// request on one consistent view. Nothing is wrong with the swap: the taker
+/// should ask again after a short wait. Every other refusal reason is
+/// free-form text and not meant to be matched.
+pub const SWAP_OUT_AUTH_RETRY_REASON: &str =
+    "the chain moved while the funding was being checked; ask again";
+
 /// Lightning family messages sent from Taker to Maker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LightningTakerMessage {
@@ -209,6 +264,8 @@ pub enum LightningTakerMessage {
     SwapOutPaid(LnSwapOutPaid),
     /// Announce the broadcast swap-out claim transaction.
     SwapOutClaimed(LnSwapOutClaimed),
+    /// Ask for the claim branch's authorization secret.
+    SwapOutAuthRequest(LnSwapOutAuthRequest),
 }
 
 impl LightningTakerMessage {
@@ -220,6 +277,7 @@ impl LightningTakerMessage {
             LightningTakerMessage::SwapOutRequest(m) => &m.swap_id,
             LightningTakerMessage::SwapOutPaid(m) => &m.swap_id,
             LightningTakerMessage::SwapOutClaimed(m) => &m.swap_id,
+            LightningTakerMessage::SwapOutAuthRequest(m) => &m.swap_id,
         }
     }
 }
@@ -232,6 +290,7 @@ impl std::fmt::Display for LightningTakerMessage {
             LightningTakerMessage::SwapOutRequest(_) => "SwapOutRequest",
             LightningTakerMessage::SwapOutPaid(_) => "SwapOutPaid",
             LightningTakerMessage::SwapOutClaimed(_) => "SwapOutClaimed",
+            LightningTakerMessage::SwapOutAuthRequest(_) => "SwapOutAuthRequest",
         };
         write!(f, "{}", name)
     }
@@ -248,6 +307,8 @@ pub enum LightningMakerMessage {
     SwapOutAccept(LnSwapOutAccept),
     /// Announce the confirmed swap-out HTLC funding output.
     SwapOutFunded(LnHtlcFunded),
+    /// Release the claim branch's authorization secret.
+    SwapOutAuthorized(LnSwapOutAuthorized),
     /// The swap-out settled on both layers.
     SwapOutComplete(LnSwapOutComplete),
     /// Decline a Lightning swap request.
@@ -262,6 +323,7 @@ impl LightningMakerMessage {
             LightningMakerMessage::SwapInComplete(m) => &m.swap_id,
             LightningMakerMessage::SwapOutAccept(m) => &m.swap_id,
             LightningMakerMessage::SwapOutFunded(m) => &m.swap_id,
+            LightningMakerMessage::SwapOutAuthorized(m) => &m.swap_id,
             LightningMakerMessage::SwapOutComplete(m) => &m.swap_id,
             LightningMakerMessage::Reject(m) => &m.swap_id,
         }
@@ -275,6 +337,7 @@ impl std::fmt::Display for LightningMakerMessage {
             LightningMakerMessage::SwapInComplete(_) => "SwapInComplete",
             LightningMakerMessage::SwapOutAccept(_) => "SwapOutAccept",
             LightningMakerMessage::SwapOutFunded(_) => "SwapOutFunded",
+            LightningMakerMessage::SwapOutAuthorized(_) => "SwapOutAuthorized",
             LightningMakerMessage::SwapOutComplete(_) => "SwapOutComplete",
             LightningMakerMessage::Reject(_) => "Reject",
         };

@@ -372,12 +372,16 @@ impl LightningBackend for LdkServerBackend {
         params: InvoiceParams,
     ) -> Result<Bolt11Invoice, LightningError> {
         let request = proto_api::Bolt11ReceiveForHashRequest {
+            min_final_cltv_expiry_delta: params.min_final_cltv_expiry_delta.map(u32::from),
             amount_msat: params.amount_msat,
             description: Some(invoice_description(params.description)),
             expiry_secs: params.expiry_secs,
             payment_hash: payment_hash.to_string(),
         };
         let response = self.call(self.client.bolt11_receive_for_hash(request))?;
+        if let Some(requested) = params.min_final_cltv_expiry_delta {
+            check_encoded_delta(&response.invoice, requested)?;
+        }
         Ok(Bolt11Invoice {
             invoice: response.invoice,
             payment_hash,
@@ -407,7 +411,7 @@ impl LightningBackend for LdkServerBackend {
         payment_hash: sha256::Hash,
     ) -> Result<PaymentOutcome, LightningError> {
         let payment = self.payment_record(payment_hash)?;
-        Ok(payment_outcome_of(payment.as_ref()))
+        Ok(payment_outcome_of(payment.as_ref(), payment_hash))
     }
 
     fn has_payment_record(&self, payment_hash: sha256::Hash) -> Result<bool, LightningError> {
@@ -451,6 +455,25 @@ fn parse_preimage(hex: &str) -> Result<Preimage, LightningError> {
     <[u8; 32]>::from_hex(hex)
         .map(Preimage)
         .map_err(|e| LightningError::InvalidResponse(format!("invalid preimage '{hex}': {e}")))
+}
+
+/// Refuses a hold invoice whose encoded final CLTV delta is below what was
+/// requested. A sidecar that ignores the field (stock ldk-server does)
+/// still answers with an invoice, and `InvoiceParams` promises such a
+/// backend rejects the request: handing that invoice on would only fail
+/// the swap later, with a less useful message.
+fn check_encoded_delta(invoice: &str, requested: u16) -> Result<(), LightningError> {
+    let parsed: lightning_invoice::Bolt11Invoice = invoice
+        .parse()
+        .map_err(|e| LightningError::InvalidInvoice(format!("{e:?}")))?;
+    let encoded = parsed.min_final_cltv_expiry_delta();
+    if encoded < u64::from(requested) {
+        return Err(LightningError::InvalidResponse(format!(
+            "hold invoice encodes a final CLTV delta of {encoded}, below the {requested} \
+             requested; the sidecar does not honour min_final_cltv_expiry_delta"
+        )));
+    }
+    Ok(())
 }
 
 fn invoice_description(description: String) -> proto_types::Bolt11InvoiceDescription {
@@ -516,8 +539,12 @@ fn extract_payment_fields(payment: Option<&proto_types::Payment>) -> PaymentFiel
     }
 }
 
-/// Reads an outbound payment's outcome from the server's record for its id.
-fn payment_outcome_of(payment: Option<&proto_types::Payment>) -> PaymentOutcome {
+/// Reads the outcome of our outbound payment to `payment_hash` from the
+/// server's record for its id.
+fn payment_outcome_of(
+    payment: Option<&proto_types::Payment>,
+    payment_hash: sha256::Hash,
+) -> PaymentOutcome {
     // The server answers an unknown id with no payment.
     let Some(payment) = payment else {
         return PaymentOutcome::NotFound;
@@ -531,9 +558,18 @@ fn payment_outcome_of(payment: Option<&proto_types::Payment>) -> PaymentOutcome 
         return PaymentOutcome::NotFound;
     }
     // A preimage proves settlement whatever the status says: LDK can report
-    // a failure after a success, and the success then stands.
+    // a failure after a success, and the success then stands. But only a
+    // preimage that hashes to the payment's hash is a proof; any other is the
+    // server's word alone, and proves neither settlement nor failure.
     if let Some(preimage) = extract_payment_fields(Some(payment)).preimage {
-        return PaymentOutcome::Settled(preimage);
+        if preimage.payment_hash() == payment_hash {
+            return PaymentOutcome::Settled(preimage);
+        }
+        log::warn!(
+            "payment {payment_hash}: the node's record holds a preimage for another \
+             hash; treating the payment as pending"
+        );
+        return PaymentOutcome::Pending;
     }
     // LDK reports a failure only once no HTLC of the payment is left
     // pending. A success without a preimage proves nothing, so it counts as
@@ -729,10 +765,13 @@ mod tests {
     #[test]
     fn payment_outcome_trusts_only_outbound_records() {
         use proto_types::{PaymentDirection, PaymentStatus};
-        let outcome =
-            |direction, status| payment_outcome_of(Some(&unsettled_payment(direction, status)));
+        let preimage = Preimage([5u8; 32]);
+        let hash = preimage.payment_hash();
+        let outcome = |direction, status| {
+            payment_outcome_of(Some(&unsettled_payment(direction, status)), hash)
+        };
 
-        assert_eq!(payment_outcome_of(None), PaymentOutcome::NotFound);
+        assert_eq!(payment_outcome_of(None, hash), PaymentOutcome::NotFound);
         assert_eq!(
             outcome(PaymentDirection::Outbound, PaymentStatus::Pending),
             PaymentOutcome::Pending
@@ -760,22 +799,45 @@ mod tests {
         // A status this client does not know reads as pending.
         let mut unknown = unsettled_payment(PaymentDirection::Outbound, PaymentStatus::Pending);
         unknown.status = 7;
-        assert_eq!(payment_outcome_of(Some(&unknown)), PaymentOutcome::Pending);
+        assert_eq!(
+            payment_outcome_of(Some(&unknown), hash),
+            PaymentOutcome::Pending
+        );
 
         // An outbound preimage proves settlement whatever the status says.
-        let preimage = Preimage([5u8; 32]);
         let mut settled = bolt11_payment(Some(&preimage));
         settled.direction = PaymentDirection::Outbound.into();
         settled.status = PaymentStatus::Failed.into();
         assert_eq!(
-            payment_outcome_of(Some(&settled)),
+            payment_outcome_of(Some(&settled), hash),
             PaymentOutcome::Settled(preimage)
         );
         // An inbound preimage for the hash proves only that someone paid us,
         // as a completed swap-out's hold invoice leaves behind.
         settled.direction = PaymentDirection::Inbound.into();
         settled.status = PaymentStatus::Succeeded.into();
-        assert_eq!(payment_outcome_of(Some(&settled)), PaymentOutcome::NotFound);
+        assert_eq!(
+            payment_outcome_of(Some(&settled), hash),
+            PaymentOutcome::NotFound
+        );
+    }
+
+    /// A preimage that does not hash to the payment's hash proves nothing:
+    /// the record reads as pending, whatever its status says.
+    #[test]
+    fn payment_outcome_needs_a_preimage_matching_the_hash() {
+        use proto_types::{PaymentDirection, PaymentStatus};
+        let ours = Preimage([5u8; 32]).payment_hash();
+        for status in [PaymentStatus::Succeeded, PaymentStatus::Failed] {
+            let mut wrong = bolt11_payment(Some(&Preimage([6u8; 32])));
+            wrong.direction = PaymentDirection::Outbound.into();
+            wrong.status = status.into();
+            assert_eq!(
+                payment_outcome_of(Some(&wrong), ours),
+                PaymentOutcome::Pending,
+                "status {status:?}"
+            );
+        }
     }
 
     #[test]
@@ -907,5 +969,40 @@ mod tests {
         let preimage = Preimage([1u8; 32]);
         assert_eq!(parse_preimage(&preimage.to_hex()).unwrap(), preimage);
         assert!(parse_preimage("deadbeef").is_err());
+    }
+
+    /// A sidecar that ignores the requested delta encodes its own default
+    /// (42 in LDK 0.2); that must be refused, not handed on.
+    #[test]
+    fn hold_invoices_below_the_requested_delta_are_refused() {
+        use crate::lightning::{InvoiceParams, LightningBackend, MockLightningBackend};
+        let node = MockLightningBackend::new();
+        let invoice = |n: u8, delta: Option<u16>| {
+            node.create_hold_invoice(
+                bitcoin::hashes::sha256::Hash::hash(&[n]),
+                InvoiceParams {
+                    amount_msat: Some(1_000),
+                    min_final_cltv_expiry_delta: delta,
+                    ..InvoiceParams::default()
+                },
+            )
+            .unwrap()
+            .invoice
+        };
+        // As a sidecar ignoring the field would answer.
+        let ignored = invoice(1, None);
+        assert!(matches!(
+            check_encoded_delta(&ignored, 231),
+            Err(LightningError::InvalidResponse(_))
+        ));
+        // Honoured: LDK encodes the request plus 3.
+        let honoured = invoice(2, Some(231));
+        assert!(check_encoded_delta(&honoured, 231).is_ok());
+        assert!(check_encoded_delta(&honoured, 234).is_ok());
+        assert!(check_encoded_delta(&honoured, 235).is_err());
+        assert!(matches!(
+            check_encoded_delta("not an invoice", 231),
+            Err(LightningError::InvalidInvoice(_))
+        ));
     }
 }

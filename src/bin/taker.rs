@@ -249,7 +249,7 @@ enum Commands {
     /// as the middle hop. Needs no Lightning node of your own: maker 1 takes
     /// the on-chain funds and forwards over Lightning to maker 2, which pays
     /// you back on-chain.
-    #[cfg(feature = "lightning")]
+    #[cfg(feature = "lightning-core")]
     LnSwapRouted {
         /// On-chain amount in sats to receive back. Both makers' fees are
         /// funded on top of this.
@@ -269,6 +269,31 @@ enum Commands {
         min_confirmations: u32,
     },
 
+    /// List the Lightning swaps this wallet still has records for, without
+    /// resolving any of them. `ln-recover` is what acts on them.
+    ///
+    /// Reads the wallet file only: no chain sync and no recovery of any
+    /// kind, so it never broadcasts.
+    #[cfg(feature = "lightning-core")]
+    LnSwaps,
+    /// Resolve the Lightning swaps on record: claim where we hold the
+    /// preimage and the maker has authorized it, refund through the timelock
+    /// otherwise, and forget records with nothing on-chain behind them.
+    ///
+    /// `recover` does this too, alongside its full coinswap recovery. Like
+    /// every command that opens the wallet, this one first starts (or
+    /// attempts) any coinswap recovery already pending at startup, which can
+    /// broadcast; that recovery may still be running in the background, for
+    /// example while a refund matures, when the Lightning records are
+    /// resolved. Opening the wallet also runs one Lightning recovery pass,
+    /// so a record may already be resolved before this command acts, and it
+    /// then reports only what is left. Beyond that it acts only on the
+    /// Lightning records.
+    ///
+    /// A record whose recovery fails is reported and kept, and the others
+    /// still run; the command then exits with an error.
+    #[cfg(feature = "lightning-core")]
+    LnRecover,
     /// Swap Lightning balance for on-chain BTC via a maker (reverse submarine swap).
     #[cfg(feature = "lightning")]
     LnSwapOut {
@@ -286,11 +311,9 @@ enum Commands {
         min_confirmations: u32,
     },
 
-    /// Backup the selected wallet.
+    /// Back up an existing wallet.
     ///
-    /// You can specify a custom wallet using the default `-w, --WALLET` parameter:
-    ///
-    /// -w, --wallet_name WALLET-NAME
+    /// Use `-w, --WALLET` to select a different wallet.
     ///
     /// The backup will be created in the current working directory with the filename:
     /// `<wallet_name>-backup.json`.
@@ -373,9 +396,16 @@ impl Commands {
             | Commands::RemoveMaker { .. }
             | Commands::OpenSwap { .. } => true,
             #[cfg(feature = "lightning")]
-            Commands::LnSwapIn { .. }
-            | Commands::LnSwapOut { .. }
-            | Commands::LnSwapRouted { .. } => true,
+            Commands::LnSwapIn { .. } | Commands::LnSwapOut { .. } => true,
+            #[cfg(feature = "lightning-core")]
+            Commands::LnSwapRouted { .. } => true,
+            // Reads the wallet's own records; talks to nobody.
+            #[cfg(feature = "lightning-core")]
+            Commands::LnSwaps => false,
+            // Recovery spends on-chain and talks to the backend, not to a
+            // maker over Tor.
+            #[cfg(feature = "lightning-core")]
+            Commands::LnRecover => false,
             Commands::ListUtxo
             | Commands::ListUtxoRegular
             | Commands::ListUtxoSwap
@@ -588,6 +618,48 @@ fn run() -> Result<(), TakerError> {
         );
         return Ok(());
     }
+    let wallet_path = data_dir.join("wallets").join(&wallet_name);
+    if matches!(args.command, Commands::Backup) && !wallet_path.try_exists()? {
+        return Err(TakerError::General(format!(
+            "no wallet at {wallet_path:?} to back up"
+        )));
+    }
+
+    // Offline for the same reason, and more: starting a taker runs coinswap
+    // recovery, which can broadcast, and a listing must not change anything.
+    #[cfg(feature = "lightning-core")]
+    if let Commands::LnSwaps = &args.command {
+        let path = data_dir.join("wallets").join(&wallet_name);
+        if !path.exists() {
+            return Err(TakerError::General(format!("no wallet file at {path:?}")));
+        }
+        let password = match wallet_password {
+            Some(password) => password,
+            None => openswap::utill::prompt_password("Enter wallet passphrase: ".to_string())?,
+        };
+        let swaps = Taker::list_lightning_swaps_from_file(&path, password)?;
+        if swaps.is_empty() {
+            println!("No Lightning swaps on record");
+        }
+        for swap in swaps {
+            let funding = match (swap.funding_outpoint, swap.value_sat) {
+                (Some(outpoint), Some(value)) => format!("{outpoint} ({value} sats)"),
+                // No outpoint means nothing was committed on-chain, which is
+                // why recovery can drop such a record.
+                _ => "not funded".to_string(),
+            };
+            println!(
+                "{} {} locktime {} funding {} preimage {} authorized {}",
+                swap.swap_id,
+                swap.direction,
+                swap.locktime,
+                funding,
+                swap.holds_preimage,
+                swap.claim_authorized,
+            );
+        }
+        return Ok(());
+    }
     // Static settings live in the file (auto-created with defaults if missing).
     // Read it here, before the backend bakes the proxy address in, so a
     // non-default `socks_port` reaches Tor instead of being silently ignored.
@@ -610,6 +682,11 @@ fn run() -> Result<(), TakerError> {
             zmq_addr: CoreRpcConfig::resolve_zmq_addr(args.zmq.as_deref(), &args.rpc),
         }),
     };
+
+    if matches!(args.command, Commands::Backup) {
+        Wallet::backup_existing_interactive(&wallet_path, &backend, wallet_password)?;
+        return Ok(());
+    }
 
     if let Commands::Restore {
         ref backup_file,
@@ -635,11 +712,7 @@ fn run() -> Result<(), TakerError> {
         return Ok(());
     }
 
-    Wallet::init_interactive(
-        &data_dir.join("wallets").join(&wallet_name),
-        &backend,
-        wallet_password.as_deref().cloned(),
-    )?;
+    Wallet::init_interactive(&wallet_path, &backend, wallet_password.as_deref().cloned())?;
 
     // CLI wins where a flag exists; the file fills in the rest.
     let config = TakerInitConfig {
@@ -974,7 +1047,7 @@ fn run() -> Result<(), TakerError> {
                 }
                 Err(e) => Err(e),
             };
-            #[cfg(feature = "lightning")]
+            #[cfg(feature = "lightning-core")]
             for outcome in taker.recover_lightning_swaps()? {
                 println!("{outcome}");
             }
@@ -1002,7 +1075,7 @@ fn run() -> Result<(), TakerError> {
                 report.funding_outpoint
             );
         }
-        #[cfg(feature = "lightning")]
+        #[cfg(feature = "lightning-core")]
         Commands::LnSwapRouted {
             amount,
             first_maker,
@@ -1053,15 +1126,25 @@ fn run() -> Result<(), TakerError> {
                 report.claim_txid.map(|t| t.to_string()).unwrap_or_default()
             );
         }
-        Commands::Backup => {
-            let wallet = lock_debug!(taker.get_wallet().read()).unwrap();
-            Wallet::backup_interactive(&wallet, None)?;
-        }
-        Commands::Restore { .. } | Commands::ShowSeed | Commands::AttachSeed => {
+        Commands::Backup | Commands::Restore { .. } | Commands::ShowSeed | Commands::AttachSeed => {
             // Handled above before taker init
             unreachable!()
         }
         Commands::ListSwaps { .. } => {
+            // Handled above before taker init
+            unreachable!()
+        }
+        #[cfg(feature = "lightning-core")]
+        Commands::LnRecover => {
+            // A failure must reach the exit status: scripts run this.
+            let outcomes = taker.recover_lightning_swaps()?;
+            if outcomes.is_empty() {
+                println!("No Lightning swaps to recover");
+            }
+            outcomes.iter().for_each(|outcome| println!("{outcome}"));
+        }
+        #[cfg(feature = "lightning-core")]
+        Commands::LnSwaps => {
             // Handled above before taker init
             unreachable!()
         }

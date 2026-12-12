@@ -295,7 +295,7 @@ fn generate_blocks_once(bitcoind: &BitcoinD, n: u64) {
 
 /// [`generate_blocks`] that returns the RPC error instead of panicking, for
 /// callers that must survive the node going away.
-pub(in crate::test_framework) fn try_generate_blocks(
+pub(crate) fn try_generate_blocks(
     bitcoind: &BitcoinD,
     n: u64,
 ) -> Result<(), bitcoind::bitcoincore_rpc::Error> {
@@ -329,10 +329,52 @@ pub(crate) fn wait_for_bitcoind_exit(datadir: &Path, timeout: std::time::Duratio
     let start = std::time::Instant::now();
     while pid_file.exists() {
         if start.elapsed() > timeout {
-            log::warn!("bitcoind still running {:?} after stop", timeout);
+            // Returning here used to leave the node running for the rest of
+            // the session. Nothing else reaps it: a failing test keeps its
+            // datadir deliberately, so there is no later cleanup pass, and
+            // every survivor goes on competing for CPU, ports and disk with
+            // the tests that follow — which is how one failure turns into a
+            // run of unrelated timeouts.
+            kill_bitcoind(&pid_file, timeout);
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     log::info!("bitcoind exited {:?} after stop", start.elapsed());
+}
+
+/// Kills the bitcoind recorded in `pid_file` after a graceful stop failed to
+/// take effect.
+///
+/// Only ever used on a node this framework started, identified by the pid
+/// file inside the datadir it owns, so there is no risk of signalling an
+/// unrelated process.
+fn kill_bitcoind(pid_file: &Path, waited: std::time::Duration) {
+    let pid = std::fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok());
+    let Some(pid) = pid else {
+        log::warn!(
+            "bitcoind still running after {:?} and its pid file is unreadable; \
+             it has to be killed by hand",
+            waited
+        );
+        return;
+    };
+    log::warn!("bitcoind (pid {pid}) ignored stop for {waited:?}; killing it");
+    match std::process::Command::new("kill")
+        .arg("-9")
+        .arg(pid.to_string())
+        .status()
+    {
+        Ok(status) if status.success() => {
+            // Core never got to clean up, so the stale pid file would make a
+            // later `wait_for_bitcoind_exit` on the same datadir spin for the
+            // full timeout against a process that is already gone.
+            let _ = std::fs::remove_file(pid_file);
+            log::info!("bitcoind (pid {pid}) killed");
+        }
+        Ok(status) => log::warn!("killing bitcoind (pid {pid}) failed: {status}"),
+        Err(e) => log::warn!("could not kill bitcoind (pid {pid}): {e}"),
+    }
 }

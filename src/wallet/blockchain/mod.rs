@@ -191,6 +191,12 @@ pub trait Blockchain: Send + Sync + 'static {
     }
     /// Height of the block that mined `txid`, or `None` if it is unconfirmed or
     /// unknown to the backend.
+    ///
+    /// The height must be one on the **active chain**. A transaction whose
+    /// only block has been reorged out counts as unconfirmed: callers time
+    /// refunds and prune recovery records against this height, so a height
+    /// from an abandoned chain would have them act on a confirmation that no
+    /// longer exists.
     fn tx_block_height(&self, txid: &Txid) -> Result<Option<u64>, WalletError>;
     /// True only when the spend of `outpoint` is confirmed on chain.
     ///
