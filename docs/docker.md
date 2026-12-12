@@ -192,7 +192,13 @@ docker exec -it openswap-makerd maker-cli get-balances
 docker exec -it openswap-makerd maker-cli stop
 ```
 
-`maker-cli stop` drains the maker: it takes no new swaps and exits once the swaps in progress finish, within an hour at most. The command returns before the container has exited, so wait for it to stop. `docker stop` and the `docker-setup` stop, restart and seed commands stop the maker at once, as before.
+`maker-cli stop` drains the maker: it takes no new swaps and exits once the swaps in progress finish, within an hour at most. The command returns before the container has exited.
+
+Docker starts a container again when its process exits by itself, and the compose file uses `restart: unless-stopped`. So after a drain, makerd comes back on its own. Use `./docker-setup stop` instead. It drains the maker, waits for it to exit, and then stops the stack, so the maker stays down. `./docker-setup restart` does the same and then starts the stack again. The seed commands also drain the maker before they stop it. If interrupted during the drain, Docker restarts makerd when it finishes. The script gives the lookup of the running maker's RPC port up to five seconds and gives the stop request up to 45 seconds. It stops immediately when an older maker reports that it does not support the drain request. The stack stays running if the port lookup, authentication, or drain request fails, or if the script cannot read makerd's state after retrying. Once makerd accepts the request, the script waits up to 65 minutes, including time spent querying Docker.
+
+Draining a running maker requires GNU coreutils `timeout`. On macOS, install coreutils (for example, `brew install coreutils`) to make `gtimeout` available. Add `--now` (for example `./docker-setup stop --now`) to stop at once. Swaps in progress then settle on-chain.
+
+To do it by hand, run `docker exec openswap-makerd maker-cli -p 127.0.0.1:<rpc-port> stop`. The port is the `rpc_port` line in the maker's `config.toml` (default 6103). Wait until the maker's log says it has shut down, and then run `docker stop openswap-makerd`. Docker may already have started the maker again by then. It waits a few seconds before it does anything, and `docker stop` keeps it down. A plain `docker stop` stops the maker at once.
 
 ### Taker
 
