@@ -1287,6 +1287,14 @@ fn handle_swap_out_paid<M: Maker>(
     ctx: &LnContext,
     swap_id: &str,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
+    // Funding fails during a wallet scan, so let one finish first. Nothing may
+    // be read before this wait: the watchdog can cancel the swap during it.
+    if maker
+        .get_ln_swap(swap_id)?
+        .is_some_and(|swap| swap.phase == LnMakerPhase::OutAccepted)
+    {
+        maker.sync_and_save_wallet()?;
+    }
     let mut swap = match maker.get_ln_swap(swap_id)? {
         Some(swap) if swap.phase == LnMakerPhase::OutAccepted => swap,
         Some(swap) if swap.phase == LnMakerPhase::OutFunded => {
@@ -4107,6 +4115,99 @@ mod tests {
     #[test]
     fn closed_swap_out_is_not_recreated_after_the_lookup_guard() {
         refund_after_lookup(true, false);
+    }
+
+    /// A paid swap-out lets a pending Core scan finish before it funds. The
+    /// swap is read after that: one dropped during the scan is never funded.
+    #[test]
+    fn paid_swap_out_waits_out_a_pending_core_scan() {
+        use crate::{
+            lightning::{MockLightningBackend, PaymentId},
+            wallet::{core_seed_utxo, pend_core_import_with_rpc},
+        };
+        use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+        use serde_json::json;
+
+        for dropped in [false, true] {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let maker = compat_test_maker(dir.path(), vec![]);
+            let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutAccepted);
+            swap.funding = None;
+            swap.funding_height = None;
+            let payment_hash = swap.payment_hash;
+            let id = payment_hash.to_string();
+            maker.store_ln_swap(&id, swap).unwrap();
+
+            let ln = Arc::new(MockLightningBackend::new());
+            let router = LnEventRouter::new(ln.clone());
+            router.subscribe(payment_hash);
+            ln.push_event(LnEvent::PaymentClaimable {
+                payment_id: PaymentId(id.clone()),
+                payment_hash: Some(payment_hash),
+                amount_msat: Some(40_501_000),
+                claim_deadline: Some(10_000),
+            });
+            assert_eq!(router.pump_once(), 1);
+            let ctx = LnContext { ln, router };
+
+            let sent = Arc::new(Mutex::new(Vec::<bitcoin::Transaction>::new()));
+            let coin = {
+                let mut wallet = maker.wallet.write().unwrap();
+                let (tx, utxo) = core_seed_utxo(&wallet, 0);
+                let coin = OutPoint::new(tx.compute_txid(), 0);
+                let sent = sent.clone();
+                let weak = Arc::downgrade(&maker);
+                let id = id.clone();
+                pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
+                    "importdescriptors" => {
+                        if dropped {
+                            let maker = weak.upgrade().unwrap();
+                            maker.ln_swaps.lock().unwrap().remove(&id);
+                        }
+                        None
+                    }
+                    "listunspent" => Some(json!([utxo])),
+                    "getrawtransaction" => Some(json!(serialize_hex(&tx))),
+                    "estimatesmartfee" => Some(json!({ "feerate": 0.00001, "blocks": 2 })),
+                    "sendrawtransaction" => {
+                        let tx: bitcoin::Transaction =
+                            deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                        let txid = tx.compute_txid();
+                        sent.lock().unwrap().push(tx);
+                        Some(json!(txid))
+                    }
+                    _ => None,
+                });
+                coin
+            };
+
+            let reply = handle_swap_out_paid(&maker, &ctx, &id);
+            let sent = sent.lock().unwrap();
+            let swap = maker.get_ln_swap(&id).unwrap();
+            maker.watch_service.shutdown();
+            let reply = match reply.unwrap() {
+                Some(MakerToTakerMessage::Lightning(reply)) => *reply,
+                other => panic!("expected a Lightning reply, got {:?}", other),
+            };
+            if dropped {
+                assert!(
+                    matches!(reply, LightningMakerMessage::Reject(_)),
+                    "expected a rejection, got {}",
+                    reply
+                );
+                assert!(sent.is_empty(), "funded a swap dropped during the scan");
+                assert!(swap.is_none(), "dropped swap was recreated");
+            } else {
+                assert!(
+                    matches!(reply, LightningMakerMessage::SwapOutFunded(_)),
+                    "expected the funding, got {}",
+                    reply
+                );
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].input[0].previous_output, coin);
+                assert_eq!(swap.unwrap().phase, LnMakerPhase::OutFunded);
+            }
+        }
     }
 
     #[test]

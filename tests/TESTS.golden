@@ -140,6 +140,7 @@ openswap maker::lightning_handlers::tests::offer_advertises_both_directions_on_t
 openswap maker::lightning_handlers::tests::old_core_can_refund_an_unspent_swap_out
 openswap maker::lightning_handlers::tests::only_a_rejection_leaves_the_connection_unpromoted
 openswap maker::lightning_handlers::tests::only_the_recorded_refund_is_ours
+openswap maker::lightning_handlers::tests::paid_swap_out_waits_out_a_pending_core_scan
 openswap maker::lightning_handlers::tests::persisted_record_survives_serialization_and_still_spends
 openswap maker::lightning_handlers::tests::recorded_refund_recovery_survives_direct_lookup_failure
 openswap maker::lightning_handlers::tests::recorded_spend_stays_spent
