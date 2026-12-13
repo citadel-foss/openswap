@@ -686,7 +686,7 @@ pub(crate) fn loopback_pair(taker_idle: Option<Duration>) -> (Bip324Stream, Bip3
 
 /// A real session id from a loopback handshake, for tests that drive the
 /// maker's handlers without a socket. `SessionId` has no public constructor.
-#[cfg(feature = "integration-test")]
+#[cfg(all(test, feature = "integration-test"))]
 pub(crate) fn loopback_session_id() -> SessionId {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().expect("loopback address");
@@ -761,6 +761,16 @@ mod tests {
             taker.authenticate(&other),
             Err(NetError::Bip324Error(Bip324Error::SessionIdSigInvalid(_)))
         ));
+
+        let (mut second_taker, second_maker) = pair(Network::Regtest);
+        assert_ne!(second_taker.session_id(), maker.session_id());
+        second_taker.set_maker_session_sig(Some(sign_session_id(maker.session_id(), &sk)));
+        assert!(matches!(
+            second_taker.authenticate(&point),
+            Err(NetError::Bip324Error(Bip324Error::SessionIdSigInvalid(_)))
+        ));
+        second_taker.set_maker_session_sig(Some(sign_session_id(second_maker.session_id(), &sk)));
+        second_taker.authenticate(&point).unwrap();
     }
 
     #[test]

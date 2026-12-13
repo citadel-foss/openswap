@@ -121,6 +121,10 @@ pub enum MakerBehavior {
     /// Act like a maker whose BIP324 handshakes someone strips on the way:
     /// serve every connection in plaintext but still list BIP324.
     StripBip324,
+    /// Refuse the first swap-out authorization request of each swap with the
+    /// "ask again" reason, as a maker whose chain view moved would, and
+    /// record the swap in `lightning_handlers::ASKED_AGAIN`.
+    AskAgainOnFirstSwapOutAuth,
     /// Close after sending the successful handover response, before sweeping
     /// incoming swapcoins.
     CloseAfterHandoverResponse,
@@ -248,8 +252,6 @@ pub(crate) fn past_refund_deadline(
 pub struct ConnectionState {
     /// Protocol version being used for this connection.
     pub protocol: ProtocolVersion,
-    /// BIP324 session id of this connection; `None` until the handshake is done.
-    pub session_id: Option<SessionId>,
     /// Current phase of the swap.
     pub phase: SwapPhase,
     /// Unique swap identifier.
@@ -310,23 +312,10 @@ pub enum SwapPhase {
     Completed,
 }
 
-impl ConnectionState {
-    /// A fresh state carrying a real BIP324 session id, for tests that call
-    /// the handlers directly instead of through the encrypted TCP server.
-    #[cfg(feature = "integration-test")]
-    pub fn with_test_session() -> Self {
-        ConnectionState {
-            session_id: Some(crate::bip324_stream::loopback_session_id()),
-            ..Self::default()
-        }
-    }
-}
-
 impl Default for ConnectionState {
     fn default() -> Self {
         ConnectionState {
             protocol: ProtocolVersion::Legacy,
-            session_id: None,
             phase: SwapPhase::AwaitingHello,
             swap_id: None,
             swap_amount: Amount::ZERO,
@@ -1080,11 +1069,23 @@ pub struct MakerConfig {
     pub name: String,
 }
 
-/// Message handler
+/// Message handler for a connection with no BIP324 session, as a plaintext
+/// one has.
 pub fn handle_message<M: Maker>(
     maker: &Arc<M>,
     state: &mut ConnectionState,
     message: TakerToMakerMessage,
+) -> Result<Option<MakerToTakerMessage>, MakerError> {
+    handle_message_in_session(maker, state, message, None)
+}
+
+/// Message handler for a connection whose BIP324 session id, if any, is
+/// `session_id`. The Hello signs it and meets a required transport with it.
+pub(crate) fn handle_message_in_session<M: Maker>(
+    maker: &Arc<M>,
+    state: &mut ConnectionState,
+    message: TakerToMakerMessage,
+    session_id: Option<&SessionId>,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
     state.touch();
 
@@ -1097,7 +1098,7 @@ pub fn handle_message<M: Maker>(
     );
 
     match message {
-        TakerToMakerMessage::Hello(hello) => handle_hello(maker, state, hello),
+        TakerToMakerMessage::Hello(hello) => handle_hello(maker, state, hello, session_id),
         TakerToMakerMessage::GetOffer(get_offer) => handle_get_offer(maker, state, get_offer),
         TakerToMakerMessage::SwapDetails(details) => handle_swap_details(maker, state, details),
 
@@ -1210,6 +1211,7 @@ fn handle_hello<M: Maker>(
     maker: &Arc<M>,
     state: &mut ConnectionState,
     hello: Hello,
+    session_id: Option<&SessionId>,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
     state.expect_phase(&[SwapPhase::AwaitingHello])?;
 
@@ -1225,7 +1227,7 @@ fn handle_hello<M: Maker>(
         .err()
         .unwrap_or_default();
     missing.extend(
-        unmet_by_session(&required, state.session_id.is_some())
+        unmet_by_session(&required, session_id.is_some())
             .err()
             .unwrap_or_default(),
     );
@@ -1244,12 +1246,9 @@ fn handle_hello<M: Maker>(
     // Sign the BIP324 session id with our tweakable key so the taker can bind
     // this encrypted channel to the tweakable point our offer advertises. A
     // plaintext connection, from a taker that predates BIP324, has none.
-    let session_id_sig = state
-        .session_id
-        .as_ref()
-        .map(|session_id| maker.sign_session_id(session_id));
+    let session_id_sig = session_id.map(|session_id| maker.sign_session_id(session_id));
     #[cfg(feature = "integration-test")]
-    let session_id_sig = match (maker.behavior(), state.session_id.as_ref()) {
+    let session_id_sig = match (maker.behavior(), session_id) {
         (MakerBehavior::SignSessionWithForeignKey, Some(session_id)) => Some(
             crate::bip324_stream::sign_session_id(session_id, &foreign_test_key()),
         ),
@@ -1723,11 +1722,10 @@ mod tests {
         );
         assert_eq!(plaintext.phase, SwapPhase::AwaitingHello);
 
-        let mut encrypted = ConnectionState {
-            session_id: Some(crate::bip324_stream::loopback_session_id()),
-            ..Default::default()
-        };
-        let reply = handle_message(&maker, &mut encrypted, hello()).unwrap();
+        let mut encrypted = ConnectionState::default();
+        let session_id = crate::bip324_stream::loopback_session_id();
+        let reply =
+            handle_message_in_session(&maker, &mut encrypted, hello(), Some(&session_id)).unwrap();
         assert!(
             matches!(&reply, Some(MakerToTakerMessage::Hello(hello)) if hello.session_id_sig.is_some()),
             "{:?}",

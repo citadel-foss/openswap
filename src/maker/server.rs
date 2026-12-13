@@ -33,7 +33,8 @@ use super::{
     api::MakerServer,
     error::MakerError,
     handlers::{
-        emit_maker_success_report, handle_message, ConnectionState, Maker, MAX_CONCURRENT_SWAPS,
+        emit_maker_success_report, handle_message_in_session, ConnectionState, Maker,
+        MAX_CONCURRENT_SWAPS,
     },
 };
 
@@ -692,7 +693,7 @@ fn handle_connection(
     } else {
         PeerStream::accept(socket, maker.network(), pending_deadline)?
     };
-    state.session_id = peer.session_id().copied();
+    let session_id = peer.session_id().copied();
 
     loop {
         // Check for shutdown
@@ -815,7 +816,7 @@ fn handle_connection(
         let response = if let Some(response) = cached_response {
             Some(response)
         } else {
-            match handle_message(&maker, &mut state, message) {
+            match handle_message_in_session(&maker, &mut state, message, session_id.as_ref()) {
                 Ok(resp) => resp,
                 Err(e) => {
                     log::error!("[{}] Handler error: {:?}", maker.config.network_port, e);
