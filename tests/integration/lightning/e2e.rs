@@ -299,6 +299,53 @@ fn lightning_swap_in_requiring_bip324_refuses_a_plaintext_maker(
     assert!(taker.recover_lightning_swaps().unwrap().is_empty());
 }
 
+/// A taker that requires BIP324 but reaches a maker in plaintext refuses it
+/// at the session check, naming the missing transport, before sending it any
+/// Lightning request. The maker itself is normal, so the Hello succeeds and
+/// only that check stands in the way.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [Normal],
+    takers = [PlaintextOnly],
+    maker_lightning = [maker_ln.clone()],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_in_requiring_bip324_refuses_a_plaintext_session(
+    world: &mut World,
+    maker_ln: Arc<MockLightningBackend>,
+) {
+    let maker = world.makers()[0].inner().clone();
+    let maker_address = world.makers()[0].address();
+    world.taker_mut().require_features(&[BIP324]);
+    let taker = world.taker_mut().inner_mut();
+    let err = taker
+        .lightning_swap_in(LnSwapParams {
+            amount: Amount::from_sat(50_000),
+            maker_address: Some(maker_address),
+            locktime: None,
+            min_confirmations: 1,
+        })
+        .expect_err("a plaintext session must not meet a BIP324 requirement");
+    assert!(
+        format!("{err:?}").contains("cannot meet required features")
+            && format!("{err:?}").contains(BIP324),
+        "{:?}",
+        err
+    );
+    assert!(
+        maker.ln_swaps.lock().unwrap().is_empty(),
+        "the maker received a Lightning swap request"
+    );
+    assert_eq!(maker_ln.last_pay_cltv_bound(), None);
+    assert!(taker.recover_lightning_swaps().unwrap().is_empty());
+}
+
 #[world_test(
     backend = BitcoindBackend,
     bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
@@ -1083,6 +1130,44 @@ fn lightning_swap_out_retries_an_ask_again_refusal(world: &mut World) {
         proxy.auth_requests.load(Relaxed) >= 2,
         "the taker never asked again"
     );
+    assert!(taker.list_lightning_swaps().unwrap().is_empty());
+}
+
+/// The "ask again" retry over BIP324: a maker that refuses the first
+/// authorization request that way gets a second one, and the swap-out
+/// completes. The relay test above can only watch it in plaintext.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [AskAgainOnFirstSwapOutAuth],
+    takers = [Normal],
+    maker_lightning = [maker_ln],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_out_retries_an_ask_again_refusal_over_bip324(world: &mut World) {
+    use openswap::maker::lightning_handlers::ASKED_AGAIN;
+    let maker_address = world.makers()[0].address();
+    world.taker_mut().require_features(&[BIP324]);
+    let taker = world.taker_mut().inner_mut();
+    let report = taker
+        .lightning_swap_out(LnSwapParams {
+            amount: Amount::from_sat(40_000),
+            maker_address: Some(maker_address),
+            locktime: Some(60),
+            min_confirmations: 1,
+        })
+        .expect("the swap-out must complete over BIP324 after a retryable refusal");
+    assert!(
+        ASKED_AGAIN.is_on_for(&report.swap_id),
+        "the maker never refused the first request"
+    );
+    ASKED_AGAIN.turn_off(&report.swap_id);
+    assert!(report.claim_txid.is_some(), "{:?}", report);
     assert!(taker.list_lightning_swaps().unwrap().is_empty());
 }
 
