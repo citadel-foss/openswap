@@ -570,6 +570,14 @@ impl OfferBookHandle {
             .all_makers())
     }
 
+    /// The tweakable key of `address`'s stored offer, whatever state the
+    /// maker is in. `None` when it has no stored offer.
+    pub(crate) fn identity(&self, address: &str) -> Result<Option<bitcoin::PublicKey>, TakerError> {
+        Ok(lock_debug!(self.inner.read())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
+            .identity(&MakerAddress(address.to_string())))
+    }
+
     /// Persist offerbook on disk
     pub fn persist(&self) -> Result<(), TakerError> {
         lock_debug!(self.inner.read())
@@ -902,6 +910,10 @@ impl OfferSyncService {
     fn network(&self) -> Result<Network, TakerError> {
         let chain = self.blockchain.chain_name()?;
         network_for_chain_name(&chain).ok_or_else(|| {
+            log::error!(
+                "the backend reports chain {chain:?}, which this build does not support; \
+                 offers are not fetched until the backend configuration is fixed"
+            );
             TakerError::General(format!("unsupported chain {chain:?} from the backend"))
         })
     }
@@ -1012,7 +1024,8 @@ impl OfferSyncService {
     }
 
     /// Schedules a non-penalizing retry for makers the backend left unpolled,
-    /// so a maker due for a recovery probe is not pruned for missing it.
+    /// so a maker due for a recovery probe is not pruned for missing it. A
+    /// failed save is logged: the retries already hold in memory.
     fn defer_polls(
         &self,
         makers: &[MakerAddress],
@@ -1025,7 +1038,10 @@ impl OfferSyncService {
         for address in makers {
             book.record_offer_failure(address, &down, now);
         }
-        book.write_to_disk(&self.offerbook.path)
+        if let Err(e) = book.write_to_disk(&self.offerbook.path) {
+            log::warn!("failed to persist deferred offer polls: {e:?}");
+        }
+        Ok(())
     }
 
     /// Downloads and verifies one maker's offer with no lock held, then takes the
@@ -4239,11 +4255,16 @@ pub(crate) mod tests {
             url: "127.0.0.1:0".into(),
             ..CoreRpcConfig::default()
         };
+        let blockchain = Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap()));
+        let backend_error = format!(
+            "{:?}",
+            TakerError::from(blockchain.chain_name().unwrap_err())
+        );
         let service = OfferSyncService::new(
             offerbook.clone(),
             FileRegistry::new(),
             0,
-            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            blockchain,
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
         );
@@ -4251,7 +4272,7 @@ pub(crate) mod tests {
         let mut handle = service.start().unwrap();
         let error = handle.poll_maker(address.clone()).unwrap_err();
         handle.shutdown();
-        assert!(!format!("{error:?}").contains("removed"), "{:?}", error);
+        assert_eq!(format!("{error:?}"), backend_error);
         assert!(offerbook
             .all_makers()
             .unwrap()
@@ -4259,13 +4280,37 @@ pub(crate) mod tests {
             .any(|maker| maker.address == address));
     }
 
-    /// A sync whose backend cannot name its network schedules a
-    /// non-penalizing retry for each maker it could not poll, so a maker near
-    /// the stale age is not pruned for a probe that never ran.
+    /// A banned maker still has a known key: whoever answers at its address
+    /// must present it, as for any other maker in the offerbook.
     #[test]
-    fn a_sync_the_backend_cannot_serve_keeps_its_polls_due() {
+    fn a_banned_maker_keeps_its_identity() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("offerbook.json");
+        let address = addr("6121");
+        let offer = dummy_offer(&address.to_string());
+        let point = offer.tweakable_point;
+        let mut maker = candidate(address.clone());
+        maker.offer = Some(offer);
+        let mut book = OfferBook {
+            makers: vec![maker],
+            ..OfferBook::default()
+        };
+        book.ban(&address, BanReason::ProvenViolation, 0);
+        let handle = OfferBookHandle {
+            inner: Arc::new(RwLock::new(book)),
+            path: dir.path().join("offerbook.json"),
+            is_syncing: Arc::new(AtomicBool::new(false)),
+            last_sync_ts: Arc::new(AtomicU64::new(0)),
+            bip324_required: Arc::new(AtomicBool::new(false)),
+        };
+
+        assert!(handle.good_makers().unwrap().is_empty());
+        assert_eq!(handle.identity(&address.to_string()).unwrap(), Some(point));
+        assert_eq!(handle.identity(&addr("6122").to_string()).unwrap(), None);
+    }
+
+    /// An offer sync, with a backend that cannot name its network, over an
+    /// offerbook at `path` holding one maker a minute short of the stale age.
+    fn sync_of_a_nearly_stale_maker(path: &Path) -> (OfferSyncService, MakerAddress, u64) {
         let address = addr("6120");
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -4277,10 +4322,10 @@ pub(crate) mod tests {
             makers: vec![maker],
             ..OfferBook::default()
         };
-        book.write_to_disk(&path).unwrap();
+        book.write_to_disk(path).unwrap();
         let handle = OfferBookHandle {
             inner: Arc::new(RwLock::new(book)),
-            path: path.clone(),
+            path: path.to_path_buf(),
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
             bip324_required: Arc::new(AtomicBool::new(false)),
@@ -4290,18 +4335,29 @@ pub(crate) mod tests {
             ..CoreRpcConfig::default()
         };
         let service = OfferSyncService::new(
-            handle.clone(),
+            handle,
             FileRegistry::new(),
             0,
             Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         );
+        (service, address, now)
+    }
+
+    /// A sync whose backend cannot name its network schedules a
+    /// non-penalizing retry for each maker it could not poll, so a maker near
+    /// the stale age is not pruned for a probe that never ran.
+    #[test]
+    fn a_sync_the_backend_cannot_serve_keeps_its_polls_due() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let (service, address, now) = sync_of_a_nearly_stale_maker(&path);
 
         service.run_once().unwrap();
 
         for mut book in [
-            handle.snapshot().unwrap(),
+            service.offerbook.snapshot().unwrap(),
             OfferBook::read_from_disk(&path).unwrap(),
         ] {
             assert!(book.makers[0].backend_retry_pending);
@@ -4311,6 +4367,22 @@ pub(crate) mod tests {
             assert_eq!(book.prune_stale_makers(now + 3_600), 0);
             assert_eq!(book.makers[0].address, address);
         }
+    }
+
+    /// Failing to save those retries does not fail the sync: it still
+    /// finishes, and the retries hold in memory.
+    #[test]
+    fn a_sync_that_cannot_save_its_deferred_polls_still_finishes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let (service, _, now) = sync_of_a_nearly_stale_maker(&path);
+        std::fs::create_dir(path.with_extension("partial")).unwrap();
+
+        service.run_once().unwrap();
+
+        assert!(service.offerbook.last_sync_ts.load(Ordering::Relaxed) >= now);
+        assert!(service.offerbook.snapshot().unwrap().makers[0].backend_retry_pending);
+        assert!(!OfferBook::read_from_disk(&path).unwrap().makers[0].backend_retry_pending);
     }
 
     #[test]

@@ -964,13 +964,8 @@ impl Taker {
         // key; otherwise whoever answered could substitute its own. An
         // explicit address not in the offerbook has no known key and is
         // trusted on first use, bound to the key in its own offer.
-        let known = self
-            .offerbook
-            .good_makers()?
-            .into_iter()
-            .find(|m| m.address.to_string() == address);
-        if let Some(known) = known {
-            if known.offer.tweakable_point != offer.tweakable_point {
+        if let Some(known) = self.offerbook.identity(address)? {
+            if known != offer.tweakable_point {
                 return Err(general("maker's offer key differs from the offerbook"));
             }
         }

@@ -3015,13 +3015,7 @@ impl Taker {
         if recorded.is_some() {
             return Ok(recorded);
         }
-        Ok(self
-            .offerbook
-            .all_makers()?
-            .into_iter()
-            .find(|m| m.address.to_string() == address)
-            .and_then(|m| m.offer)
-            .map(|offer| offer.tweakable_point))
+        self.offerbook.identity(address)
     }
 
     /// How this taker chooses and learns the transport to each maker.
