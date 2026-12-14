@@ -1071,9 +1071,6 @@ impl MakerServer {
         // Misconfiguration (no txindex, dead ZMQ) must fail here, not mid-swap.
         if let AnyBlockchain::CoreRPC(core) = &blockchain {
             core.check_node_requirements().map_err(MakerError::Wallet)?;
-            #[cfg(feature = "lightning")]
-            core.require_v24_for_lightning(config.ldk_server_url.is_some())
-                .map_err(MakerError::Wallet)?;
         }
         // Take the passphrase out of the config: the wallet keeps the derived
         // key material, so the cleartext passphrase must not linger in the
@@ -4357,8 +4354,11 @@ impl MakerTrait for MakerServer {
 
     #[cfg(feature = "lightning")]
     fn read_refund_input(&self, txid: &bitcoin::Txid) -> Option<Transaction> {
-        let reads = crate::lightning::swap::reads_refund_inputs(
-            &lock_debug!(self.wallet.read()).ok()?.blockchain,
+        // Only on Core: on Electrum each read has no deadline, and the
+        // bounded family read already gives the refund's own fee.
+        let reads = matches!(
+            lock_debug!(self.wallet.read()).ok()?.blockchain,
+            AnyBlockchain::CoreRPC(_)
         );
         reads.then(|| self.get_raw_transaction(txid).ok()).flatten()
     }

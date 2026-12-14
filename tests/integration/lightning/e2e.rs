@@ -708,6 +708,320 @@ fn plant_authorized_swap_out(
     outpoint
 }
 
+/// The claim of a swap-out planted by [`plant_authorized_swap_out`] to
+/// `destination` at `rate`, built from its record.
+fn authorized_claim_at(
+    record: &LnPendingSwap,
+    destination: bitcoin::ScriptBuf,
+    rate: f64,
+) -> bitcoin::Transaction {
+    SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime)
+        .create_authorized_hashlock_spend_at(
+            record.outpoint.unwrap(),
+            record.value.unwrap(),
+            &record.privkey,
+            &Preimage(record.preimage.unwrap()),
+            &record.auth_secret.unwrap(),
+            destination,
+            rate,
+        )
+        .unwrap()
+}
+
+/// A first swap-out claim is priced at the backend's estimate, and the
+/// record names that rate, so a claim that lingers is replaced at double
+/// it.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_taker_first_claim_is_priced_at_the_estimate(world: &mut World) {
+    use super::maker_restart::{mine_empty_blocks, SpendFeerate};
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    framework.set_block_gen_paused(true);
+    let _market = SpendFeerate::set(10.0);
+    let taker = world.taker_mut().inner_mut();
+    plant_authorized_swap_out(
+        bitcoind,
+        taker,
+        "at-estimate",
+        100,
+        Amount::from_sat(50_000),
+    );
+    let record = |taker: &openswap::taker::Taker| {
+        taker
+            .pending_swap_record("at-estimate")
+            .unwrap()
+            .expect("the record is kept")
+    };
+
+    taker.recover_lightning_swaps().unwrap();
+    let first = record(taker).claim.expect("the claim is on record");
+    assert_eq!(first.fee_rate, 10.0);
+    let destination = first.tx.output[0].script_pubkey.clone();
+    assert_eq!(
+        first.tx,
+        authorized_claim_at(&record(taker), destination.clone(), 10.0)
+    );
+
+    mine_empty_blocks(bitcoind, 3);
+    taker.recover_lightning_swaps().unwrap();
+    let bumped = record(taker).claim.expect("the claim is on record");
+    assert_eq!(bumped.fee_rate, 20.0);
+    assert_eq!(
+        bumped.tx,
+        authorized_claim_at(&record(taker), destination, 20.0)
+    );
+    framework.set_block_gen_paused(false);
+}
+
+/// A first claim never asks more than the 500 sat/vB a replacement stops
+/// at, and an estimate whose fee would pass half the HTLC falls back to the
+/// fixed rate: at 200 sat/vB a 40,000 sat HTLC's claim would pay about
+/// 30,000 sat, which no replacement could then bump.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_taker_first_claim_stays_under_the_replacement_caps(world: &mut World) {
+    use super::maker_restart::SpendFeerate;
+    use openswap::lightning::swap::SPEND_FEE_RATE;
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    framework.set_block_gen_paused(true);
+    let market = SpendFeerate::set(700.0);
+    let taker = world.taker_mut().inner_mut();
+    let record = |taker: &openswap::taker::Taker, swap_id: &str| {
+        taker
+            .pending_swap_record(swap_id)
+            .unwrap()
+            .expect("the record is kept")
+    };
+
+    plant_authorized_swap_out(bitcoind, taker, "ceiling", 100, Amount::from_sat(1_000_000));
+    taker.recover_lightning_swaps().unwrap();
+    let claim = record(taker, "ceiling")
+        .claim
+        .expect("the claim is on record");
+    assert_eq!(claim.fee_rate, 500.0);
+    assert_eq!(
+        claim.tx,
+        authorized_claim_at(
+            &record(taker, "ceiling"),
+            claim.tx.output[0].script_pubkey.clone(),
+            500.0
+        )
+    );
+
+    market.set_rate(200.0);
+    plant_authorized_swap_out(bitcoind, taker, "half", 100, Amount::from_sat(40_000));
+    taker.recover_lightning_swaps().unwrap();
+    let claim = record(taker, "half").claim.expect("the claim is on record");
+    assert_eq!(claim.fee_rate, SPEND_FEE_RATE);
+    assert_eq!(
+        claim.tx,
+        authorized_claim_at(
+            &record(taker, "half"),
+            claim.tx.output[0].script_pubkey.clone(),
+            SPEND_FEE_RATE
+        )
+    );
+    framework.set_block_gen_paused(false);
+}
+
+/// A swap-in HTLC funded straight from the node with a 10-block refund, and
+/// the taker's record planted as a funded swap-in leaves it. Returns the
+/// HTLC, its funding, and the maker's key and preimage to sweep it with.
+fn plant_funded_swap_in(
+    bitcoind: &bitcoind::BitcoinD,
+    taker: &openswap::taker::Taker,
+    swap_id: &str,
+) -> (
+    SwapHtlc,
+    bitcoin::OutPoint,
+    bitcoin::secp256k1::SecretKey,
+    Preimage,
+) {
+    use bitcoin::{
+        secp256k1::{Secp256k1, SecretKey},
+        OutPoint, PublicKey,
+    };
+    let secp = Secp256k1::new();
+    let key = |byte: u8| {
+        let secret = SecretKey::from_slice(&[byte; 32]).unwrap();
+        (secret, PublicKey::new(secret.public_key(&secp)))
+    };
+    let (maker_sk, maker_pk) = key(0x41);
+    let (taker_sk, taker_pk) = key(0x42);
+    let preimage = Preimage([0x43; 32]);
+    let amount = Amount::from_sat(50_000);
+    let htlc = SwapHtlc::new(&maker_pk, &taker_pk, &preimage.payment_hash(), 10);
+    let txid = send_to_address(bitcoind, &htlc.address(Network::Regtest).unwrap(), amount);
+    generate_blocks(bitcoind, 1);
+    let spk = htlc.script_pubkey().unwrap();
+    let vout = raw_tx_with_retry(bitcoind, &txid)
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == spk)
+        .expect("the HTLC output") as u32;
+    let outpoint = OutPoint { txid, vout };
+    taker
+        .plant_pending_swap(
+            swap_id,
+            LnPendingSwap {
+                is_swap_in: true,
+                preimage: None,
+                redeemscript: htlc.redeemscript().clone(),
+                locktime: 10,
+                privkey: taker_sk,
+                outpoint: Some(outpoint),
+                value: Some(amount),
+                auth_secret: None,
+                claim: None,
+            },
+        )
+        .unwrap();
+    (htlc, outpoint, maker_sk, preimage)
+}
+
+/// Swap-in recovery leaves a spend the node already holds alone: priced at
+/// a newer rate, a refund could replace the maker's sweep. Here the
+/// maker's sweep is pending, so nothing is sent and the record stays.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_swap_in_recovery_leaves_a_pending_sweep_alone(world: &mut World) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    framework.set_block_gen_paused(true);
+    let taker = world.taker_mut().inner_mut();
+    let (htlc, outpoint, maker_sk, preimage) = plant_funded_swap_in(bitcoind, taker, "swept");
+    let destination = bitcoind
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .assume_checked()
+        .script_pubkey();
+    let sweep = htlc
+        .create_hashlock_spend(
+            outpoint,
+            Amount::from_sat(50_000),
+            &maker_sk,
+            &preimage,
+            destination,
+        )
+        .unwrap();
+    let sweep_txid = bitcoind.client.send_raw_transaction(&sweep).unwrap();
+
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("spend pending"),
+        "{:?}",
+        outcomes
+    );
+    assert_eq!(taker.ln_recovery_submissions(), 0, "a refund was submitted");
+    assert!(bitcoind.client.get_mempool_entry(&sweep_txid).is_ok());
+    assert!(taker.pending_swap_record("swept").unwrap().is_some());
+    framework.set_block_gen_paused(false);
+}
+
+/// While what spends a swap-in HTLC cannot be read, recovery sends no
+/// refund, which could replace a spend it cannot see, and keeps the record
+/// for the next run.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_swap_in_recovery_sends_nothing_while_the_spend_is_unknown(world: &mut World) {
+    use openswap::maker::lightning_handlers::FAIL_PENDING_SPEND_LOOKUP;
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    framework.set_block_gen_paused(true);
+    let taker = world.taker_mut().inner_mut();
+    let (_, outpoint, ..) = plant_funded_swap_in(bitcoind, taker, "unknown");
+    // Past the 10-block refund, so a refund sent now would be valid.
+    generate_blocks(bitcoind, 10);
+
+    let outcomes = {
+        let _failing = SwapOn::on(&FAIL_PENDING_SPEND_LOOKUP, "unknown");
+        taker.recover_lightning_swaps().unwrap()
+    };
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("spend status unknown"),
+        "{:?}",
+        outcomes
+    );
+    assert_eq!(taker.ln_recovery_submissions(), 0, "a refund was submitted");
+    assert!(bitcoind
+        .client
+        .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))
+        .unwrap()
+        .is_some());
+    assert!(taker.pending_swap_record("unknown").unwrap().is_some());
+    framework.set_block_gen_paused(false);
+}
+
+/// A taker funds its swap-in HTLC at the backend's estimate, and at the
+/// relay floor when that estimate would put more than half the HTLC into
+/// the funding's fee.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [maker_ln],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_in_funds_at_the_estimate_within_half_the_htlc(world: &mut World) {
+    use super::maker_restart::SpendFeerate;
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker_address = world.makers()[0].address();
+    let taker = world.taker_mut().inner_mut();
+    // Fee and vsize of the funding of the swap-in `taker` runs.
+    let funded = |taker: &mut openswap::taker::Taker| {
+        let report = taker
+            .lightning_swap_in(LnSwapParams {
+                amount: Amount::from_sat(50_000),
+                maker_address: Some(maker_address.clone()),
+                locktime: None,
+                min_confirmations: 1,
+            })
+            .expect("swap-in must complete");
+        let funding = raw_tx_with_retry(bitcoind, &report.funding_outpoint.txid);
+        let inputs: Amount = funding
+            .input
+            .iter()
+            .map(|input| {
+                let spent = input.previous_output;
+                raw_tx_with_retry(bitcoind, &spent.txid).output[spent.vout as usize].value
+            })
+            .sum();
+        let outputs: Amount = funding.output.iter().map(|output| output.value).sum();
+        ((inputs - outputs).to_sat(), funding.vsize() as u64)
+    };
+
+    let market = SpendFeerate::set(25.0);
+    let (fee, vsize) = funded(taker);
+    assert!(fee >= 25 * vsize, "{} sat for {} vB", fee, vsize);
+
+    // 5,000 sat/vB would put over 25,000 sat into the funding.
+    market.set_rate(5_000.0);
+    let (fee, vsize) = funded(taker);
+    assert!(fee < 2 * vsize, "{} sat for {} vB", fee, vsize);
+}
+
 /// A broadcast claim is not a resolved swap-out: evicted, it would leave the
 /// maker free to refund after the preimage went public. The record must
 /// stay, recovery must send its claim again and replace one that lingers at

@@ -48,6 +48,7 @@ openswap lightning::mock::tests::preimage_payment_hash_is_sha256
 openswap lightning::mock::tests::regular_invoice_round_trip
 openswap lightning::mock::tests::shared_across_threads_as_trait_object
 openswap lightning::swap::tests::authorized_hashlock_spend_publishes_both_secrets
+openswap lightning::swap::tests::estimate_spend_falls_back_to_the_fixed_rate_past_half_the_htlc
 openswap lightning::swap::tests::estimate_spend_falls_back_to_the_fixed_rate_when_the_rate_leaves_dust
 openswap lightning::swap::tests::extract_preimage_from_hashlock_spend
 openswap lightning::swap::tests::extract_preimage_reads_both_witness_layouts
@@ -123,8 +124,10 @@ openswap maker::handlers::tests::taproot_refund_deadline_is_exact_at_the_boundar
 openswap maker::legacy_verification::tests::locktime_that_overflows_the_refund_step_is_rejected
 openswap maker::legacy_verification::tests::normal_locktime_is_accepted
 openswap maker::lightning_handlers::tests::a_bid_on_an_unread_family_is_recorded_before_it_is_sent
+openswap maker::lightning_handlers::tests::a_bump_paying_less_per_vbyte_than_the_pending_spend_is_not_sent
 openswap maker::lightning_handlers::tests::a_draining_maker_refuses_new_lightning_swaps
 openswap maker::lightning_handlers::tests::a_fallback_spend_records_the_floor_it_pays
+openswap maker::lightning_handlers::tests::a_first_sweep_over_half_the_htlc_goes_out_at_the_fixed_rate
 openswap maker::lightning_handlers::tests::a_held_sweep_that_replaces_the_refund_is_kept
 openswap maker::lightning_handlers::tests::a_pending_spend_is_bumped_past_the_step_while_its_output_is_unspent
 openswap maker::lightning_handlers::tests::a_pending_spend_is_read_by_its_fee_not_by_the_record
@@ -137,6 +140,8 @@ openswap maker::lightning_handlers::tests::a_refund_the_htlc_cannot_outbid_is_le
 openswap maker::lightning_handlers::tests::a_refused_first_refund_is_bumped_after_the_next_block
 openswap maker::lightning_handlers::tests::a_sent_or_refused_refund_misses_a_block
 openswap maker::lightning_handlers::tests::a_sent_refund_counts_from_the_tip_before_the_send
+openswap maker::lightning_handlers::tests::a_sweep_is_not_bumped_past_half_the_htlc
+openswap maker::lightning_handlers::tests::a_swept_swap_in_is_not_swept_again
 openswap maker::lightning_handlers::tests::a_taker_refund_is_outbid_by_fee_and_by_feerate
 openswap maker::lightning_handlers::tests::a_taker_refund_is_priced_from_every_input
 openswap maker::lightning_handlers::tests::an_evicted_spend_a_swap_builds_on_is_resent_as_recorded
@@ -182,6 +187,7 @@ openswap maker::rpc::server::tests::lightning_commands_explain_themselves_withou
 openswap maker::rpc::server::tests::ln_swaps_reports_an_unreadable_inventory_as_an_error
 openswap maker::rpc::server::tests::rpc_checks_the_token_before_the_request
 openswap maker::rpc::server::tests::rpc_cookie_is_random_and_authenticated
+openswap maker::rpc::server::tests::send_to_address_claims_its_coins_until_the_send_is_out
 openswap maker::rpc::server::tests::send_to_address_clears_the_relay_floor_over_rpc
 openswap maker::rpc::server::tests::send_to_address_rejects_unusable_rates_over_rpc
 openswap maker::rpc::server::tests::stop_after_swaps_starts_a_drain_and_stop_does_not
@@ -546,7 +552,6 @@ openswap wallet::blockchain::corerpc::tests::imported_range_covers_needs_the_ran
 openswap wallet::blockchain::corerpc::tests::init_interactive_refuses_core_before_v22_without_a_wallet_file
 openswap wallet::blockchain::corerpc::tests::legacy_mempool_spend_lookup_preserves_errors_and_finds_claims
 openswap wallet::blockchain::corerpc::tests::legacy_spend_lookup_skips_the_mempool_for_an_unknown_funding_tx
-openswap wallet::blockchain::corerpc::tests::lightning_needs_core_v24
 openswap wallet::blockchain::corerpc::tests::load_or_init_refuses_core_before_v22_for_an_existing_wallet
 openswap wallet::blockchain::corerpc::tests::load_or_init_refuses_core_before_v22_without_a_wallet_file
 openswap wallet::blockchain::corerpc::tests::package_fee_reads_a_core_32_mempool_entry
@@ -896,12 +901,17 @@ openswap::integration fidelity::timelock_violation::fidelity_limit_violation
 openswap::integration lightning::draining_maker::a_draining_maker_refuses_new_lightning_swaps
 openswap::integration lightning::draining_maker::a_lightning_swap_in_progress_does_not_hold_the_drain
 openswap::integration lightning::e2e::lightning_submarine_swaps_e2e
+openswap::integration lightning::e2e::lightning_swap_in_funds_at_the_estimate_within_half_the_htlc
+openswap::integration lightning::e2e::lightning_swap_in_recovery_leaves_a_pending_sweep_alone
+openswap::integration lightning::e2e::lightning_swap_in_recovery_sends_nothing_while_the_spend_is_unknown
 openswap::integration lightning::e2e::lightning_swap_in_refuses_announced_value_mismatch
 openswap::integration lightning::e2e::lightning_swap_in_refuses_blocklisted_funding
 openswap::integration lightning::e2e::lightning_swap_out_refuses_blocklisted_funding
 openswap::integration lightning::e2e::lightning_swap_out_retries_an_ask_again_refusal
 openswap::integration lightning::e2e::lightning_swap_out_survives_the_maker_dropping_a_quiet_connection
 openswap::integration lightning::e2e::lightning_swap_out_withholds_a_claim_authorized_too_late
+openswap::integration lightning::e2e::lightning_taker_first_claim_is_priced_at_the_estimate
+openswap::integration lightning::e2e::lightning_taker_first_claim_stays_under_the_replacement_caps
 openswap::integration lightning::e2e::lightning_taker_keeps_a_swap_out_claim_alive_until_it_confirms
 openswap::integration lightning::e2e::lightning_taker_recovers_swaps_on_startup
 openswap::integration lightning::e2e::lightning_taker_recovery_never_claims_without_authorization

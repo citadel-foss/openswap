@@ -519,21 +519,6 @@ impl CoreRPC {
         Ok(())
     }
 
-    /// The Lightning watchdog asks the node what spends an HTLC through
-    /// `gettxspendingprevout`, which Core added in 24.0. On an older node
-    /// every lookup would fail and no sweep or refund would be sent again,
-    /// so a maker running `lightning` swaps needs 24.0. Without them the
-    /// node is not asked.
-    #[cfg(feature = "lightning-core")]
-    pub(crate) fn require_v24_for_lightning(&self, lightning: bool) -> Result<(), WalletError> {
-        if lightning && self.rpc.version()? < 240_000 {
-            return Err(WalletError::General(
-                "Lightning swaps need Bitcoin Core v24.0 or newer".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Connect and subscribe the ZMQ notification socket up front.
     ///
     /// The watchtower calls this **before** its startup mempool scan so the SUB
@@ -1722,23 +1707,6 @@ pub(crate) mod tests {
             ("getnetworkinfo", json!({ "version": 210100 })),
             ("getnetworkinfo", json!({ "version": 210100 })),
         ])
-    }
-
-    /// A maker running Lightning swaps needs Core 24.0 for
-    /// `gettxspendingprevout`: 22 and 23 are refused and 24 is taken. Without
-    /// Lightning the check does not ask the node.
-    #[cfg(feature = "lightning-core")]
-    #[test]
-    fn lightning_needs_core_v24() {
-        for (version, taken) in [(220_000, false), (230_000, false), (240_000, true)] {
-            let (core, server) = mock_core(vec![("getnetworkinfo", json!({ "version": version }))]);
-            let result = core.require_v24_for_lightning(true);
-            assert_eq!(result.is_ok(), taken, "Core {}: {:?}", version, result);
-            assert_eq!(server.join().unwrap(), ["getnetworkinfo"]);
-        }
-        let (core, server) = mock_core(vec![]);
-        assert!(core.require_v24_for_lightning(false).is_ok());
-        assert!(server.join().unwrap().is_empty(), "the node was asked");
     }
 
     /// The restore's backend probe refuses Core 0.21, so no wallet file is left.

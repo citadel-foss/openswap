@@ -5366,16 +5366,16 @@ fn swap_in_request_fails_when_payment_record_lookup_fails(
 
 /// Names the market feerate HTLC spends see, and clears it on drop so it
 /// cannot leak into another test in this process.
-struct SpendFeerate;
+pub(super) struct SpendFeerate;
 
 impl SpendFeerate {
-    fn set(rate: f64) -> Self {
+    pub(super) fn set(rate: f64) -> Self {
         let guard = SpendFeerate;
         guard.set_rate(rate);
         guard
     }
 
-    fn set_rate(&self, rate: f64) {
+    pub(super) fn set_rate(&self, rate: f64) {
         std::env::set_var(SPEND_FEERATE_ENV, rate.to_string());
     }
 }
@@ -5577,9 +5577,9 @@ fn watchdog_contests_a_taker_refund_whose_family_it_cannot_read(
     let recorded = maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate;
     let refund = broadcast_taker_refund(bitcoind, &swap, funding);
     let value = swap.amount + swap.fee;
-    let refund_vsize = bitcoind.client.get_mempool_entry(&refund).unwrap().vsize;
-    let rate = (300.0 / refund_vsize as f64 + 1.0).max(3.0);
-    let fee = Amount::from_sat((rate * 150.0).ceil() as u64);
+    // The 300 sat refund is 128 vB, so its feerate plus the 1 sat/vB step
+    // sets the rate: 3.34375 sat/vB, 502 sat for 150 vB.
+    let fee = Amount::from_sat(502);
 
     {
         let _unread = SwapOn::on(&FAIL_REFUND_FAMILY_LOOKUP, &id);
@@ -5602,8 +5602,7 @@ fn watchdog_contests_a_taker_refund_whose_family_it_cannot_read(
         .expect("a sweep rate is on record");
     assert_ne!(Some(taken), recorded, "the accepted bid must be recorded");
     assert_eq!(
-        Amount::from_sat((taken * 150.0).ceil() as u64),
-        fee,
+        taken, 3.34375,
         "the recorded rate must rebuild the sweep the node took"
     );
     // The pending spend is now our sweep: the next pass resends it.
@@ -5645,11 +5644,10 @@ fn watchdog_contests_a_taker_refund_of_a_swept_swap_in(
         Amount::from_sat(300)
     );
 
-    // The refund is smaller than the 150 vB the sweep is priced for, so its
-    // own feerate, plus the 1 sat/vB step, sets the rate.
-    let refund_vsize = bitcoind.client.get_mempool_entry(&refund).unwrap().vsize;
-    let rate = (300.0 / refund_vsize as f64 + 1.0).max(3.0);
-    let fee = Amount::from_sat((rate * 150.0).ceil() as u64);
+    // The refund is 128 vB, smaller than the 150 vB the sweep is priced
+    // for, so its own feerate, plus the 1 sat/vB step, sets the rate:
+    // 3.34375 sat/vB, 502 sat for 150 vB.
+    let fee = Amount::from_sat(502);
 
     ln_watchdog_tick_now(&maker);
     assert_eq!(
@@ -5663,7 +5661,7 @@ fn watchdog_contests_a_taker_refund_of_a_swept_swap_in(
     );
     assert_eq!(
         maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
-        Some(rate),
+        Some(3.34375),
         "the contested rate must be recorded"
     );
     // The pending spend is now our sweep: the next pass resends it.
@@ -6300,24 +6298,11 @@ fn run_watchdog_outbids_a_wide_taker_refund(world: &mut World, ln: Arc<MockLight
     let preimage = Preimage([0xb6; 32]);
     let (swap, funding) = swept_past_its_refund_window(bitcoind, &maker, &preimage);
     let value = swap.amount + swap.fee;
+    // 1,647 vB paying 4,941 sat.
     let refund = broadcast_wide_taker_refund(bitcoind, &swap, funding, 50);
-    let refund_tx = bitcoind.client.get_raw_transaction(&refund, None).unwrap();
-    let refund_fee = value
-        - refund_tx
-            .output
-            .iter()
-            .map(|output| output.value)
-            .sum::<Amount>();
     // A child of one output, so only a read of the whole family prices the
     // sweep high enough: bidding against the refund alone would be refused.
-    let child_fee = Amount::from_sat(300);
-    let child = spend_with_fee(bitcoind, refund, child_fee);
-    // It pays both fees plus the 1 sat/vB step for 150 vB, and more per
-    // vbyte than the refund by that step.
-    let to_beat = refund_fee + child_fee;
-    let rate = (to_beat.to_sat() as f64 / 150.0 + 1.0)
-        .max(refund_fee.to_sat() as f64 / refund_tx.vsize() as f64 + 1.0)
-        .max(SPEND_FEE_RATE);
+    let child = spend_with_fee(bitcoind, refund, Amount::from_sat(300));
 
     let gone = |txid: &Txid| bitcoind.client.get_mempool_entry(txid).is_err();
     wait_until!(
@@ -6331,10 +6316,9 @@ fn run_watchdog_outbids_a_wide_taker_refund(world: &mut World, ln: Arc<MockLight
     );
     assert_eq!(
         mempool_spend_fee(bitcoind, funding, value),
-        Amount::from_sat((rate * 150.0).ceil() as u64),
-        "the sweep must outbid the {} sat refund and its {} sat child",
-        refund_fee.to_sat(),
-        child_fee.to_sat()
+        Amount::from_sat(5_391),
+        "the sweep must pay the refund's 4,941 sat and the child's 300 plus the 1 sat/vB step, \
+         35.94 sat/vB for 150 vB"
     );
 
     finish(&framework, &maker);
