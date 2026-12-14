@@ -5322,6 +5322,8 @@ impl WalletSync<'_> {
             let tip = core.get_block_count()?;
             let start = if start > tip {
                 log::warn!("Wallet last synced height {start} exceeds chain height {tip}, rescanning from 0");
+                // Keep the lowered height if the import fails before its checkpoint.
+                w.store.last_synced_height = Some(0);
                 0
             } else {
                 start
@@ -5545,6 +5547,40 @@ mod shared_sync_tests {
             .iter()
             .any(|rpc| rpc == "importdescriptors"));
         assert!(wallet.store.pending_core_import.is_none());
+    }
+
+    /// A Core node behind the saved height lowers the scan start to 0. A pass
+    /// that then fails before its import checkpoint must keep that start, or a
+    /// retry after the node catches up would scan from the old height.
+    #[test]
+    fn lowered_scan_height_survives_a_failed_sync() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        let wallet_name = wallet.store.file_name.clone();
+        let (url, _) = mock_core_rpc(move |method, _| match method {
+            "getnetworkinfo" => Ok(json!({ "version": 280100 })),
+            "listwallets" => Ok(json!([wallet_name])),
+            "getwalletinfo" => Ok(json!({ "descriptors": true, "scanning": false })),
+            "listdescriptors" => Ok(json!({ "descriptors": [] })),
+            "getblockcount" => Ok(json!(1)),
+            "getblockhash" => Err(json!({"code": -1, "message": "connection dropped"})),
+            _ => panic!("unexpected Core RPC {}", method),
+        });
+        let shutdown = super::timelock_reconcile_tests::shutdown_after(10);
+        wallet.blockchain = AnyBlockchain::CoreRPC(
+            super::super::CoreRPC::with_shutdown_flag(
+                &CoreRpcConfig {
+                    url,
+                    ..Default::default()
+                },
+                shutdown.clone(),
+            )
+            .unwrap(),
+        );
+        wallet.store.last_synced_height = Some(100);
+
+        assert!(WalletSync::Owned(&mut wallet).sync(&shutdown).is_err());
+        assert_eq!(wallet.store.last_synced_height, Some(0));
     }
 
     enum ImportTest {

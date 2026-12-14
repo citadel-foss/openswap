@@ -524,6 +524,7 @@ openswap wallet::api::shared_sync_tests::core_sync_without_an_import_does_not_bl
 openswap wallet::api::shared_sync_tests::failed_final_save_keeps_the_pending_import_and_restore
 openswap wallet::api::shared_sync_tests::failed_restore_rescan_keeps_address_allocation_blocked
 openswap wallet::api::shared_sync_tests::interrupted_core_import_can_be_retried
+openswap wallet::api::shared_sync_tests::lowered_scan_height_survives_a_failed_sync
 openswap wallet::api::shared_sync_tests::restore_rescan_blocks_address_allocation_until_applied
 openswap wallet::api::shared_sync_tests::unsaved_import_checkpoint_fails_the_sync
 openswap wallet::api::swap_reservation_tests::a_reservation_survives_a_wallet_reload
