@@ -5910,20 +5910,19 @@ fn a_sweep_below_its_recorded_rate_is_recorded(world: &mut World, ln: Arc<MockLi
     let mut swept = maker.get_ln_swap(&id).unwrap().unwrap();
     swept.sweep_feerate = Some(300.0);
     maker.store_ln_swap(&id, swept).unwrap();
-    let refund = broadcast_taker_refund(bitcoind, &swap, funding);
-    let refund_vsize = bitcoind.client.get_mempool_entry(&refund).unwrap().vsize;
-    let rate = (300.0 / refund_vsize as f64 + 1.0).max(3.0);
-    let fee = Amount::from_sat((rate * 150.0).ceil() as u64);
+    // The planted record is unreachable by the code; it tests the guard.
+    broadcast_taker_refund(bitcoind, &swap, funding);
 
     ln_watchdog_tick_now(&maker);
+    // Observed on CI: the 300 sat refund is 128 vB.
     assert_eq!(
         mempool_spend_fee(bitcoind, funding, value),
-        fee,
+        Amount::from_sat(502),
         "the sweep must replace the refund at the least rate that does"
     );
     assert_eq!(
         maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
-        Some(rate),
+        Some(3.34375),
         "a rate below the recorded one must be recorded too"
     );
 

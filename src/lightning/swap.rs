@@ -96,7 +96,7 @@ fn priced_vsize(unsigned: &Transaction, witness: &[usize]) -> u64 {
 
 /// Feerate (sat/vB) HTLC spends are built at unless the caller names one,
 /// and the floor of a spend priced at the backend's estimate, which falls
-/// back to it (see [`htlc_spend_feerate`] and [`spend_at_estimate`]). The
+/// back to it (see [`htlc_spend_feerate`] and `spend_at_estimate`). The
 /// swap-out maker's refund and the taker's swap-out claim are replaced at a
 /// higher rate when they linger (see [`SwapHtlc::create_timelock_spend_at`]
 /// and [`SwapHtlc::create_authorized_hashlock_spend_at`]).
@@ -145,10 +145,14 @@ pub(crate) fn spend_at_estimate<E>(
         let capped = (SPEND_FEE_RATE * max_fee.to_sat() as f64 / fixed_fee.to_sat() as f64 * 10.0)
             .floor()
             / 10.0;
-        if capped > SPEND_FEE_RATE && capped < feerate {
-            if let Ok(tx) = build(capped) {
-                if fits(&tx) {
-                    return Ok((tx, capped));
+        // A float product can round the fee one sat over, so one step lower
+        // is tried too.
+        for rate in [capped, capped - 0.1] {
+            if rate > SPEND_FEE_RATE && rate < feerate {
+                if let Ok(tx) = build(rate) {
+                    if fits(&tx) {
+                        return Ok((tx, rate));
+                    }
                 }
             }
         }

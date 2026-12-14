@@ -1072,8 +1072,10 @@ fn lightning_swap_in_funds_at_the_estimate_within_half_the_htlc(world: &mut Worl
         vsize
     );
 
-    // 5,000 sat/vB would put over 25,000 sat into the funding.
-    market.set_rate(5_000.0);
+    // The HTLC holds 50,502 sat with the maker's fee. At 160 sat/vB it clears
+    // the 48,330 sat contract floor, but a one-input funding, 165 vB by the
+    // code's `funding_tx_vsize`, costs 26,400 sat, over half of it.
+    market.set_rate(160.0);
     let coins: Vec<_> = taker
         .get_wallet()
         .read()
