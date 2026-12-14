@@ -52,6 +52,7 @@ fn spawn_replacement_bitcoind(staticdir: PathBuf, extra_args: &[&str]) -> bitcoi
     let mut conf = bitcoind::Conf::default();
     conf.args.push("-txindex=1");
     conf.args.push("-deprecatedrpc=warnings");
+    conf.args.extend_from_slice(RPC_BIND_ARGS);
     conf.args.extend_from_slice(extra_args);
     conf.p2p = bitcoind::P2P::Yes;
     conf.staticdir = Some(staticdir);

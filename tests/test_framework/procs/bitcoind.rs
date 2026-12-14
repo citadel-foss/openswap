@@ -199,6 +199,13 @@ fn install_bitcoind(bitcoin_bin_dir: &Path, os: &str, arch: &str) {
     fs::remove_dir_all(&staging).unwrap();
 }
 
+/// Binds RPC to 127.0.0.1 only, the address the `bitcoind` crate polls. By
+/// default bitcoind also binds ::1 and keeps running when only the 127.0.0.1
+/// bind fails (port taken), so the crate's readiness loop, which has no
+/// timeout, polls forever. With one bind address a failed bind exits bitcoind,
+/// and the crate and `init_bitcoind`'s callers retry on fresh ports.
+pub(crate) const RPC_BIND_ARGS: &[&str] = &["-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1"];
+
 /// Initiate the bitcoind backend. Fallible so the caller can retry on a fresh
 /// ZMQ port: a released free-port pick can be sniped before bitcoind binds it.
 pub(crate) fn init_bitcoind(
@@ -211,6 +218,7 @@ pub(crate) fn init_bitcoind(
                                   // electrs 0.9.11 (used in the electrum-only test) still expects a string and falls over.
                                   // The deprecation flag restores the legacy single-string format.
     conf.args.push("-deprecatedrpc=warnings");
+    conf.args.extend_from_slice(RPC_BIND_ARGS);
     let raw_tx = format!("-zmqpubrawtx={}", zmq_addr);
     conf.args.push(&raw_tx);
     let block_hash = format!("-zmqpubrawblock={}", zmq_addr);
