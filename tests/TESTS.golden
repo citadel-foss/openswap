@@ -298,6 +298,10 @@ openswap taker::lightning_swap::tests::offer_sent_slowly_fails_within_the_assemb
 openswap taker::lightning_swap::tests::one_failing_record_does_not_stop_the_others
 openswap taker::lightning_swap::tests::oversized_amounts_are_rejected_not_wrapped
 openswap taker::lightning_swap::tests::preimage_matters_only_while_our_payment_can_still_settle
+openswap taker::lightning_swap::tests::routed_auto_pick_checks_the_first_hop_against_the_second_makers_fee
+openswap taker::lightning_swap::tests::routed_auto_pick_leaves_the_only_swap_in_maker_for_the_first_hop
+openswap taker::lightning_swap::tests::routed_auto_pick_skips_the_caller_chosen_maker
+openswap taker::lightning_swap::tests::routed_auto_pick_uses_two_distinct_dual_direction_makers
 openswap taker::offers::tests::a_ban_is_never_pruned_or_polled
 openswap taker::offers::tests::a_ban_is_terminal_and_persists
 openswap taker::offers::tests::a_ban_is_visible_by_address_wherever_it_sits
