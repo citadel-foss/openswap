@@ -4218,6 +4218,15 @@ impl Taker {
         self.offerbook.set_tweakable_point(address, point)
     }
 
+    /// Test hook: ban `address` in the offerbook for a proven violation.
+    #[cfg(feature = "integration-test")]
+    pub fn test_ban_maker(&self, address: &str) -> Result<(), TakerError> {
+        let address = MakerAddress::try_from(address.to_string())
+            .map_err(|e| TakerError::General(e.to_string()))?;
+        self.offerbook
+            .record_proven_violation(&address, super::offers::BanReason::ProvenViolation)
+    }
+
     /// Triggers a manual offerbook sync and blocks until it completes.
     pub fn sync_offerbook_and_wait(&self) -> Result<(), TakerError> {
         self.offer_sync_handle.sync_and_wait()

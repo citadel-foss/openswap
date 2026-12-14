@@ -228,6 +228,63 @@ fn lightning_swap_in_refuses_a_maker_that_signs_its_session_with_another_key(
     assert!(taker.recover_lightning_swaps().unwrap().is_empty());
 }
 
+/// A banned maker's stored key still binds its address. With the key on
+/// record, a swap-in to it by explicit address completes; once the record
+/// names another key, whoever answers there is refused before any Lightning
+/// request, as it would be for a maker in good standing.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [maker_ln.clone()],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_in_checks_the_stored_key_of_a_banned_maker(
+    world: &mut World,
+    maker_ln: Arc<MockLightningBackend>,
+) {
+    let maker = world.makers()[0].inner().clone();
+    let maker_address = world.makers()[0].address();
+    let params = || LnSwapParams {
+        amount: Amount::from_sat(50_000),
+        maker_address: Some(maker_address.clone()),
+        locktime: None,
+        min_confirmations: 1,
+    };
+    let taker = world.taker_mut().inner_mut();
+    taker.test_ban_maker(&maker_address).unwrap();
+    taker
+        .lightning_swap_in(params())
+        .expect("a banned maker presenting its stored key passes the key check");
+
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let other_key = bitcoin::secp256k1::SecretKey::from_slice(&[9; 32]).unwrap();
+    let other_point = bitcoin::PublicKey::new(other_key.public_key(&secp));
+    assert!(taker
+        .test_set_offerbook_tweakable_point(&maker_address, other_point)
+        .unwrap());
+    let swaps_before = maker.ln_swaps.lock().unwrap().len();
+    let paid_before = maker_ln.last_pay_cltv_bound();
+    let result = taker.lightning_swap_in(params());
+    assert!(
+        matches!(&result, Err(TakerError::General(msg)) if msg.contains("differs from the offerbook")),
+        "expected the stored key to be enforced, got {:?}",
+        result
+    );
+    assert_eq!(
+        maker.ln_swaps.lock().unwrap().len(),
+        swaps_before,
+        "the maker received a Lightning swap request"
+    );
+    assert_eq!(maker_ln.last_pay_cltv_bound(), paid_before);
+}
+
 /// A taker that requires BIP324 runs a Lightning swap-in with a maker that
 /// serves it: the encrypted session meets the requirement.
 #[world_test(

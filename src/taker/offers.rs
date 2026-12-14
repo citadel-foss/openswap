@@ -2275,7 +2275,14 @@ impl MakerAddress {
                 .into());
             }
         };
-        // Whoever answered must hold the key the offer advertises.
+        // Whoever answered must hold the key the offer advertises, and a
+        // refresh must come from the key on record: a bond check alone cannot
+        // tell the maker from whoever owns another bond claimed for it.
+        if identity.is_some_and(|known| known != &router_offer.tweakable_point) {
+            return Err(TakerError::General(
+                "maker's offer key differs from the one on record".into(),
+            ));
+        }
         socket.authenticate(&router_offer.tweakable_point)?;
 
         // Convert router offer to legacy Offer format for storage
@@ -2780,6 +2787,70 @@ pub(crate) mod tests {
             name: "maker".to_string(),
             lightning: None,
         }
+    }
+
+    /// Fetches an offer, with `identity` on record, from a maker on loopback
+    /// that holds the key of [`dummy_offer`] and serves that offer over BIP324.
+    #[cfg(feature = "integration-test")]
+    fn fetch_from_dummy_maker(
+        identity: Option<&bitcoin::PublicKey>,
+    ) -> Result<(Offer, MakerProtocol, Vec<String>), TakerError> {
+        use crate::{
+            bip324_stream::{sign_session_id, Bip324Stream},
+            protocol::common_messages::Hello,
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = MakerAddress(listener.local_addr().unwrap().to_string());
+        let offer = dummy_offer(&address.to_string());
+        let maker_key = SecretKey::from_slice(&[1; 32]).unwrap();
+        let maker = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut stream =
+                Bip324Stream::new(socket, Network::Regtest, bip324::Role::Responder, None).unwrap();
+            let _: RouterTakerToMakerMessage = stream.read_message().unwrap();
+            let hello = Hello {
+                features: vec![BIP324.to_string()],
+                session_id_sig: Some(sign_session_id(stream.session_id(), &maker_key)),
+            };
+            stream
+                .send_message(&RouterMakerToTakerMessage::Hello(hello))
+                .unwrap();
+            if let Ok(RouterTakerToMakerMessage::GetOffer(_)) = stream.read_message() {
+                let _ = stream.send_message(&RouterMakerToTakerMessage::Offer(Box::new(offer)));
+            }
+        });
+        let dir = tempdir().unwrap();
+        let transports =
+            Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
+        let fetched = address.fetch_offer(0, Network::Regtest, &transports, identity);
+        maker.join().unwrap();
+        fetched
+    }
+
+    /// An offer refresh is accepted only from the key on record: an answer
+    /// that proves another key, its own offer's, does not replace it.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn an_offer_refresh_must_come_from_the_key_on_record() {
+        let secp = Secp256k1::new();
+        let own = dummy_offer("unused").tweakable_point;
+        let other =
+            bitcoin::PublicKey::new(SecretKey::from_slice(&[9; 32]).unwrap().public_key(&secp));
+
+        let error = fetch_from_dummy_maker(Some(&other)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("differs from the one on record"),
+            "{:?}",
+            error
+        );
+        assert_eq!(
+            fetch_from_dummy_maker(Some(&own))
+                .unwrap()
+                .0
+                .tweakable_point,
+            own
+        );
+        assert_eq!(fetch_from_dummy_maker(None).unwrap().0.tweakable_point, own);
     }
 
     #[test]
