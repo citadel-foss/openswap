@@ -2330,13 +2330,26 @@ fn watchdog_resolve_swap_out(
             // the block that confirmed the funding on the active chain. The
             // stored height is not trusted for this: a swap-out is stored
             // with the tip at broadcast, and a reorg can move the funding to
-            // another block or out of the chain. Unconfirmed funding or a
-            // failed lookup waits, with the swap kept.
-            let Some(funded_at) =
-                recover_funding_height(maker, swap_id, swap, LnMakerPhase::OutFunded)?
-            else {
-                return Ok(());
-            };
+            // another block or out of the chain. Unconfirmed funding waits,
+            // with the swap kept. A backend that cannot look the height up
+            // (Core without the transaction index) times it from the stored
+            // height instead; `refund_can_be_valid` below still reads the
+            // output's own confirmations before anything is recorded.
+            let funded_at =
+                match recover_funding_height(maker, swap_id, swap, LnMakerPhase::OutFunded) {
+                    Ok(Some(height)) => height,
+                    Ok(None) => return Ok(()),
+                    Err(e) => match swap.funding_height {
+                        Some(stored) => {
+                            log::warn!(
+                                "Swap-out {swap_id}: funding height lookup failed ({e:?}); \
+                                 timing the refund from the stored height {stored}"
+                            );
+                            stored
+                        }
+                        None => return Err(e),
+                    },
+                };
             let current = maker.get_current_height()?;
             let refundable = current >= funded_at.saturating_add(swap.locktime as u32);
             let unspent_on_chain = || {
