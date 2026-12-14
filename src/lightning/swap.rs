@@ -114,31 +114,46 @@ pub fn htlc_spend_feerate<B: Blockchain + ?Sized>(chain: &B) -> f64 {
     spend_feerate_from(chain.estimate_feerate(FeePriority::High))
 }
 
-/// The spend of an HTLC holding `value` that `build` makes at `feerate`, or
-/// at [`SPEND_FEE_RATE`] when `feerate` gives none that leaves a relayable
-/// output and pays at most `max_fee`. An estimate is a backend's word, so a
-/// rate the HTLC cannot pay falls back to the fixed rate instead of failing
-/// the spend on every rebuild while the other branch's timelock runs.
+/// The spend of an HTLC holding `value` that `build` makes at `feerate`, with
+/// the rate it pays. Past `max_fee`, the spend is built at the highest rate
+/// whose fee stays within it, and at [`SPEND_FEE_RATE`] when that leaves no
+/// relayable output or `feerate` already does. An estimate is a backend's
+/// word, so a rate the HTLC cannot pay is lowered instead of failing the
+/// spend on every rebuild while the other branch's timelock runs.
 pub(crate) fn spend_at_estimate<E>(
     feerate: f64,
     value: Amount,
     max_fee: Amount,
     build: impl Fn(f64) -> Result<Transaction, E>,
-) -> Result<Transaction, E> {
-    match build(feerate) {
-        Ok(tx)
-            if tx
-                .output
-                .iter()
-                .all(|out| out.value >= out.script_pubkey.minimal_non_dust())
-                && value
-                    .checked_sub(tx.output.iter().map(|out| out.value).sum())
-                    .is_some_and(|fee| fee <= max_fee) =>
-        {
-            Ok(tx)
+) -> Result<(Transaction, f64), E> {
+    let fee = |tx: &Transaction| value.checked_sub(tx.output.iter().map(|out| out.value).sum());
+    let fits = |tx: &Transaction| {
+        tx.output
+            .iter()
+            .all(|out| out.value >= out.script_pubkey.minimal_non_dust())
+            && fee(tx).is_some_and(|fee| fee <= max_fee)
+    };
+    if let Ok(tx) = build(feerate) {
+        if fits(&tx) {
+            return Ok((tx, feerate));
         }
-        _ => build(SPEND_FEE_RATE),
     }
+    let fixed = build(SPEND_FEE_RATE)?;
+    // Fees scale with the rate at a fixed size, so the fixed rate's fee
+    // gives the highest rate within `max_fee`, rounded down to 0.1 sat/vB.
+    if let Some(fixed_fee) = fee(&fixed) {
+        let capped = (SPEND_FEE_RATE * max_fee.to_sat() as f64 / fixed_fee.to_sat() as f64 * 10.0)
+            .floor()
+            / 10.0;
+        if capped > SPEND_FEE_RATE && capped < feerate {
+            if let Ok(tx) = build(capped) {
+                if fits(&tx) {
+                    return Ok((tx, capped));
+                }
+            }
+        }
+    }
+    Ok((fixed, SPEND_FEE_RATE))
 }
 
 /// The transaction spending `outpoint`, which a new spend of it would
@@ -1344,7 +1359,7 @@ mod tests {
             )
         };
         for (feerate, fee) in [(2.5, 375), (6.0, 300), (1e9, 300), (f64::NAN, 300)] {
-            let claim = spend_at_estimate(feerate, input, input, build).unwrap();
+            let (claim, _) = spend_at_estimate(feerate, input, input, build).unwrap();
             assert_eq!(
                 claim.output[0].value,
                 input - Amount::from_sat(fee),
@@ -1355,35 +1370,41 @@ mod tests {
     }
 
     /// A rate whose fee would pass the cap, half the HTLC as the estimate's
-    /// callers pass it, falls back to the fixed rate: at 664 sat/vB a
-    /// 100,000 sat HTLC would pay 99,600 sat.
+    /// callers pass it, is lowered to the highest rate within the cap, not
+    /// dropped to the fixed one: at 134 sat/vB a 40,000 sat HTLC would pay
+    /// 20,100 sat, and at 664 sat/vB a 100,000 sat one 99,600 sat.
     #[test]
-    fn estimate_spend_falls_back_to_the_fixed_rate_past_half_the_htlc() {
+    fn estimate_spend_past_half_the_htlc_pays_the_highest_rate_within_it() {
         let (htlc, preimage, ..) = test_htlc();
         let (_, privkey) = generate_keypair();
         let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
-        let input = Amount::from_sat(100_000);
-        let build = |rate| {
-            htlc.create_hashlock_spend_at(
-                OutPoint::default(),
-                input,
-                &privkey,
-                &preimage,
-                p2wpkh.clone(),
-                rate,
-            )
+        let spend = |input, feerate, max_fee| {
+            let (claim, rate) = spend_at_estimate(feerate, input, max_fee, |rate| {
+                htlc.create_hashlock_spend_at(
+                    OutPoint::default(),
+                    input,
+                    &privkey,
+                    &preimage,
+                    p2wpkh.clone(),
+                    rate,
+                )
+            })
+            .unwrap();
+            ((input - claim.output[0].value).to_sat(), rate)
         };
-        for (feerate, fee) in [(333.0, 49_950), (334.0, 300), (664.0, 300)] {
-            let claim = spend_at_estimate(feerate, input, input / 2, build).unwrap();
-            assert_eq!(
-                claim.output[0].value,
-                input - Amount::from_sat(fee),
-                "{}",
-                feerate
-            );
+        let small = Amount::from_sat(40_000);
+        assert_eq!(spend(small, 133.0, small / 2), (19_950, 133.0));
+        assert_eq!(spend(small, 134.0, small / 2), (19_995, 133.3));
+        assert_eq!(spend(small, 300.0, small / 2), (19_995, 133.3));
+        let input = Amount::from_sat(100_000);
+        for (feerate, paid) in [
+            (333.0, (49_950, 333.0)),
+            (334.0, (49_995, 333.3)),
+            (664.0, (49_995, 333.3)),
+        ] {
+            assert_eq!(spend(input, feerate, input / 2), paid, "{}", feerate);
         }
-        let uncapped = spend_at_estimate(664.0, input, input, build).unwrap();
-        assert_eq!(uncapped.output[0].value, Amount::from_sat(400));
+        assert_eq!(spend(input, 664.0, input), (99_600, 664.0));
     }
 
     /// The estimate asked for is the high-priority one, about an hour.

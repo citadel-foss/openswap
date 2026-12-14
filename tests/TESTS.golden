@@ -48,8 +48,8 @@ openswap lightning::mock::tests::preimage_payment_hash_is_sha256
 openswap lightning::mock::tests::regular_invoice_round_trip
 openswap lightning::mock::tests::shared_across_threads_as_trait_object
 openswap lightning::swap::tests::authorized_hashlock_spend_publishes_both_secrets
-openswap lightning::swap::tests::estimate_spend_falls_back_to_the_fixed_rate_past_half_the_htlc
 openswap lightning::swap::tests::estimate_spend_falls_back_to_the_fixed_rate_when_the_rate_leaves_dust
+openswap lightning::swap::tests::estimate_spend_past_half_the_htlc_pays_the_highest_rate_within_it
 openswap lightning::swap::tests::extract_preimage_from_hashlock_spend
 openswap lightning::swap::tests::extract_preimage_reads_both_witness_layouts
 openswap lightning::swap::tests::funding_feerate_follows_the_estimate_but_not_below_the_relay_floor
@@ -125,9 +125,10 @@ openswap maker::legacy_verification::tests::locktime_that_overflows_the_refund_s
 openswap maker::legacy_verification::tests::normal_locktime_is_accepted
 openswap maker::lightning_handlers::tests::a_bid_on_an_unread_family_is_recorded_before_it_is_sent
 openswap maker::lightning_handlers::tests::a_bump_paying_less_per_vbyte_than_the_pending_spend_is_not_sent
+openswap maker::lightning_handlers::tests::a_bump_tying_the_pending_spend_in_sat_per_kvb_is_not_sent
 openswap maker::lightning_handlers::tests::a_draining_maker_refuses_new_lightning_swaps
 openswap maker::lightning_handlers::tests::a_fallback_spend_records_the_floor_it_pays
-openswap maker::lightning_handlers::tests::a_first_sweep_over_half_the_htlc_goes_out_at_the_fixed_rate
+openswap maker::lightning_handlers::tests::a_first_sweep_over_half_the_htlc_goes_out_within_half
 openswap maker::lightning_handlers::tests::a_held_sweep_that_replaces_the_refund_is_kept
 openswap maker::lightning_handlers::tests::a_pending_spend_is_bumped_past_the_step_while_its_output_is_unspent
 openswap maker::lightning_handlers::tests::a_pending_spend_is_read_by_its_fee_not_by_the_record
@@ -903,6 +904,7 @@ openswap::integration lightning::draining_maker::a_lightning_swap_in_progress_do
 openswap::integration lightning::e2e::lightning_submarine_swaps_e2e
 openswap::integration lightning::e2e::lightning_swap_in_funds_at_the_estimate_within_half_the_htlc
 openswap::integration lightning::e2e::lightning_swap_in_recovery_leaves_a_pending_sweep_alone
+openswap::integration lightning::e2e::lightning_swap_in_recovery_refund_stays_within_half_the_htlc
 openswap::integration lightning::e2e::lightning_swap_in_recovery_sends_nothing_while_the_spend_is_unknown
 openswap::integration lightning::e2e::lightning_swap_in_refuses_announced_value_mismatch
 openswap::integration lightning::e2e::lightning_swap_in_refuses_blocklisted_funding

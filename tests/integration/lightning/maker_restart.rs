@@ -5577,8 +5577,8 @@ fn watchdog_contests_a_taker_refund_whose_family_it_cannot_read(
     let recorded = maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate;
     let refund = broadcast_taker_refund(bitcoind, &swap, funding);
     let value = swap.amount + swap.fee;
-    // The 300 sat refund is 128 vB, so its feerate plus the 1 sat/vB step
-    // sets the rate: 3.34375 sat/vB, 502 sat for 150 vB.
+    // Observed on CI: the sweep that replaces the 300 sat refund pays 502 sat
+    // and is recorded at 3.34375 sat/vB.
     let fee = Amount::from_sat(502);
 
     {
@@ -5644,9 +5644,8 @@ fn watchdog_contests_a_taker_refund_of_a_swept_swap_in(
         Amount::from_sat(300)
     );
 
-    // The refund is 128 vB, smaller than the 150 vB the sweep is priced
-    // for, so its own feerate, plus the 1 sat/vB step, sets the rate:
-    // 3.34375 sat/vB, 502 sat for 150 vB.
+    // Observed on CI: the sweep that replaces the 300 sat refund pays 502 sat
+    // and is recorded at 3.34375 sat/vB.
     let fee = Amount::from_sat(502);
 
     ln_watchdog_tick_now(&maker);
@@ -5886,7 +5885,7 @@ fn a_taker_refund_is_outbid_by_the_sweep_a_swap_holds(
     finish(&framework, &maker);
 }
 
-/// When the market rate would leave the HTLC dust, the sweep replaces the
+/// When the recorded rate would leave the HTLC dust, the sweep replaces the
 /// taker's refund at the least rate that does, below the rate it was
 /// recorded at. That rate is recorded too, so a rebuild after an eviction
 /// gives the sweep whose output the wallet read in.
@@ -5901,22 +5900,21 @@ fn a_sweep_below_its_recorded_rate_is_recorded(world: &mut World, ln: Arc<MockLi
     let _ = &ln;
     let (framework, maker) = paused_maker(world);
     let bitcoind = &framework.bitcoind;
-    let market = SpendFeerate::set(SPEND_FEE_RATE);
+    let _market = SpendFeerate::set(SPEND_FEE_RATE);
 
     let preimage = Preimage([0xb9; 32]);
     let id = preimage.payment_hash().to_string();
     let (swap, funding) = swept_past_its_refund_window(bitcoind, &maker, &preimage);
     let value = swap.amount + swap.fee;
+    // 300 sat/vB over 150 vB would take all of the 40,500 sat HTLC.
     let mut swept = maker.get_ln_swap(&id).unwrap().unwrap();
-    swept.sweep_feerate = Some(40.0);
+    swept.sweep_feerate = Some(300.0);
     maker.store_ln_swap(&id, swept).unwrap();
     let refund = broadcast_taker_refund(bitcoind, &swap, funding);
     let refund_vsize = bitcoind.client.get_mempool_entry(&refund).unwrap().vsize;
     let rate = (300.0 / refund_vsize as f64 + 1.0).max(3.0);
     let fee = Amount::from_sat((rate * 150.0).ceil() as u64);
 
-    // 300 sat/vB over 150 vB would take all of the 40,500 sat HTLC.
-    market.set_rate(300.0);
     ln_watchdog_tick_now(&maker);
     assert_eq!(
         mempool_spend_fee(bitcoind, funding, value),
@@ -6298,7 +6296,7 @@ fn run_watchdog_outbids_a_wide_taker_refund(world: &mut World, ln: Arc<MockLight
     let preimage = Preimage([0xb6; 32]);
     let (swap, funding) = swept_past_its_refund_window(bitcoind, &maker, &preimage);
     let value = swap.amount + swap.fee;
-    // 1,647 vB paying 4,941 sat.
+    // Observed on CI: 1,647 vB paying 4,941 sat.
     let refund = broadcast_wide_taker_refund(bitcoind, &swap, funding, 50);
     // A child of one output, so only a read of the whole family prices the
     // sweep high enough: bidding against the refund alone would be refused.
@@ -6317,8 +6315,7 @@ fn run_watchdog_outbids_a_wide_taker_refund(world: &mut World, ln: Arc<MockLight
     assert_eq!(
         mempool_spend_fee(bitcoind, funding, value),
         Amount::from_sat(5_391),
-        "the sweep must pay the refund's 4,941 sat and the child's 300 plus the 1 sat/vB step, \
-         35.94 sat/vB for 150 vB"
+        "the sweep must outbid the wide refund and its child (5,391 sat observed on CI)"
     );
 
     finish(&framework, &maker);

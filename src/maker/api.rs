@@ -4376,10 +4376,12 @@ impl MakerTrait for MakerServer {
 
     #[cfg(feature = "lightning")]
     fn sync_wallet_once(&self) -> Result<(), MakerError> {
-        lock_debug!(self.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-            .sync_once_and_save(&self.shutdown)
-            .map_err(MakerError::Wallet)
+        // One sync attempt, then a save, with no retry: the wallet's lock is
+        // held over one round of backend reads at most.
+        let mut wallet = lock_debug!(self.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        wallet.sync(&self.shutdown)?;
+        Ok(wallet.save_to_disk()?)
     }
 
     #[cfg(feature = "lightning")]

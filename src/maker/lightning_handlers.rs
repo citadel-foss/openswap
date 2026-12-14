@@ -1107,22 +1107,22 @@ fn sweep_swap_in<M: Maker>(
             script
         }
     };
-    let feerate = maker.htlc_spend_feerate();
-    let claim_tx = spend_at_estimate(feerate, value, value / 2, |rate| {
-        swap.htlc.create_hashlock_spend_at(
-            outpoint,
-            value,
-            &swap.privkey,
-            preimage,
-            destination.clone(),
-            rate,
-        )
-    })
-    .map_err(|e| {
-        log::warn!("lightning: claim build failed: {e}");
-        MakerError::General("claim build failed")
-    })?;
-    swap.sweep_feerate = Some(rate_paid(&claim_tx, value, feerate));
+    let (claim_tx, rate) =
+        spend_at_estimate(maker.htlc_spend_feerate(), value, value / 2, |rate| {
+            swap.htlc.create_hashlock_spend_at(
+                outpoint,
+                value,
+                &swap.privkey,
+                preimage,
+                destination.clone(),
+                rate,
+            )
+        })
+        .map_err(|e| {
+            log::warn!("lightning: claim build failed: {e}");
+            MakerError::General("claim build failed")
+        })?;
+    swap.sweep_feerate = Some(rate);
     // Record the preimage and the swept phase before broadcasting: the
     // record is what lets the watchdog rebuild this sweep if the broadcast
     // is evicted, and it must not be dropped until the sweep confirms.
@@ -1200,15 +1200,15 @@ fn watchdog_finish_sweep<M: Maker>(
     };
     // Up to the whole HTLC: a contest outbids the taker's refund whatever it
     // pays, and the recorded sweep can be one such bid.
-    let build = |rate| spend_at_estimate(rate, value, value, sweep).map_err(rebuild_failed);
+    let build = |rate| {
+        spend_at_estimate(rate, value, value, sweep)
+            .map(|(tx, _)| tx)
+            .map_err(rebuild_failed)
+    };
     // The market rate while a sweep at it pays at most half the HTLC, as
-    // the first sweep; past that, the fixed rate.
-    let market = maker.htlc_spend_feerate();
-    let market = rate_paid(
-        &spend_at_estimate(market, value, value / 2, sweep).map_err(rebuild_failed)?,
-        value,
-        market,
-    );
+    // the first sweep; past that, the highest rate within half.
+    let (_, market) = spend_at_estimate(maker.htlc_spend_feerate(), value, value / 2, sweep)
+        .map_err(rebuild_failed)?;
     // Only the maker signs the hashlock branch, so a spend revealing the
     // preimage is our sweep.
     let pending = maker.htlc_pending_spend(&outpoint, &spk);
@@ -3371,13 +3371,11 @@ fn plan_spend(
         return Ok(PlannedSpend::Resend(pending));
     }
     let tx = build(market)?;
-    // The node takes the bump only if it pays the pending fee plus the step
-    // for its own size, and more per vbyte than the pending spend: a longer
-    // signature can leave a higher fee at a lower feerate.
-    let fee = fee_paid(&tx, value).to_sat() as f64;
-    if fee < paid.to_sat() as f64 + increment * tx.vsize() as f64
-        || fee / tx.vsize() as f64 <= paid.to_sat() as f64 / pending.vsize() as f64
-    {
+    // The node takes the bump only if it pays more per vbyte than the
+    // pending spend, in sat/kvB rounded down as the node compares them: a
+    // longer signature can leave a higher fee at a lower feerate.
+    let sat_per_kvb = |fee: Amount, vsize: usize| fee.to_sat() * 1000 / vsize as u64;
+    if sat_per_kvb(fee_paid(&tx, value), tx.vsize()) <= sat_per_kvb(paid, pending.vsize()) {
         return Ok(PlannedSpend::Resend(pending));
     }
     let rate = rate_paid(&tx, value, market);
@@ -4237,6 +4235,7 @@ mod tests {
                 .create_timelock_spend_at(outpoint, value, &swap.privkey, p2wpkh.clone(), rate)
         })
         .unwrap()
+        .0
     }
 
     #[test]
@@ -4606,6 +4605,48 @@ mod tests {
         );
     }
 
+    /// The node compares feerates in sat/kvB rounded down, so a bump paying
+    /// a hair more per vbyte than the pending sweep, 19,163 sat for 137 vB
+    /// against 19,023 sat for 136 vB, ties it at 139,875 sat/kvB and would be
+    /// rejected.
+    #[test]
+    fn a_bump_tying_the_pending_spend_in_sat_per_kvb_is_not_sent() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let mut swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let branch = SecretKey::from_slice(&[0x21; 32]).unwrap();
+        let other = SecretKey::from_slice(&[0x22; 32]).unwrap();
+        swap.locktime = 144;
+        swap.htlc = SwapHtlc::new(
+            &bitcoin::PublicKey::new(branch.public_key(&secp)),
+            &bitcoin::PublicKey::new(other.public_key(&secp)),
+            &swap.payment_hash,
+            144,
+        );
+        swap.privkey = branch;
+        let value = Amount::from_sat(40_000);
+        let paying = |rate, fee| {
+            let mut tx = sweep_at(&swap, value, rate);
+            tx.output[0].value = value - Amount::from_sat(fee);
+            tx
+        };
+        let pending = paying(199.0, 19_023);
+        let bump = paying(200.0, 19_163);
+        assert_eq!((pending.vsize(), bump.vsize()), (136, 137));
+        assert_eq!(
+            plan_spend(
+                |_| Ok::<_, MakerError>(bump.clone()),
+                value,
+                199.0,
+                200.0,
+                1.0,
+                Some(pending.clone()),
+                |_, _| true
+            )
+            .unwrap(),
+            PlannedSpend::Resend(pending)
+        );
+    }
+
     fn sweep_at(swap: &LnMakerSwap, value: Amount, rate: f64) -> bitcoin::Transaction {
         let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
         sweep_to(swap, value, p2wpkh, rate)
@@ -4631,6 +4672,7 @@ mod tests {
             )
         })
         .unwrap()
+        .0
     }
 
     /// The node takes a replacement only if it pays the fees it evicts plus
@@ -5049,10 +5091,10 @@ mod tests {
     }
 
     /// A first sweep at an estimate whose fee would pass half the HTLC goes
-    /// out at the fixed rate, which is recorded: at 664 sat/vB a 100,000 sat
-    /// HTLC would pay 99,600 sat.
+    /// out at the highest rate within half, which is recorded: at 664 sat/vB
+    /// a 100,000 sat HTLC would pay 99,600 sat.
     #[test]
-    fn a_first_sweep_over_half_the_htlc_goes_out_at_the_fixed_rate() {
+    fn a_first_sweep_over_half_the_htlc_goes_out_within_half() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let (maker, swap, sent) = swap_in_at_market(dir.path(), LnMakerPhase::InPaid, None, 664.0);
         let id = swap.payment_hash.to_string();
@@ -5067,18 +5109,19 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(
             fee_paid(&sent[0], Amount::from_sat(100_000)),
-            Amount::from_sat(300)
+            Amount::from_sat(49_995)
         );
         assert_eq!(
             maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
-            Some(SPEND_FEE_RATE)
+            Some(333.3)
         );
         maker.watch_service.shutdown();
     }
 
     /// An unconfirmed sweep is not bumped to an estimate whose fee would pass
-    /// half the HTLC: the recorded 5 sat/vB sweep goes out again, not one
-    /// paying 99,600 of the 100,000 sat at 664 sat/vB.
+    /// half the HTLC: the recorded 5 sat/vB sweep is replaced by one at the
+    /// highest rate within half, 333.3 sat/vB, not one paying 99,600 of the
+    /// 100,000 sat at 664 sat/vB.
     #[test]
     fn a_sweep_is_not_bumped_past_half_the_htlc() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
@@ -5096,11 +5139,11 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(
             fee_paid(&sent[0], Amount::from_sat(100_000)),
-            Amount::from_sat(750)
+            Amount::from_sat(49_995)
         );
         assert_eq!(
             maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
-            Some(5.0)
+            Some(333.3)
         );
         maker.watch_service.shutdown();
     }

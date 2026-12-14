@@ -232,11 +232,13 @@ resolved. A maker restarting mid-swap recovers the same way: its records are
 restored into the live swap map on startup so it can still sweep or refund.
 
 Swap-in sweeps, a taker's HTLC funding, first swap-out claims and swap-in
-recovery refunds are priced at the node's fee estimate. One whose fee at the
-estimate would pass half the HTLC value goes out at the fixed 2 sat/vB
-instead (a funding at the relay floor), and a first claim asks at most
-500 sat/vB. A maker's sweep outbidding a taker's refund that races it is not
-held to half.
+recovery refunds are priced at the node's fee estimate. A spend whose fee at
+the estimate would pass half the HTLC value goes out at the highest rate
+that stays within half, or at the fixed 2 sat/vB when that would leave a
+dust output, and a first claim asks at most 500 sat/vB. A taker refuses a
+swap-in whose funding fee at the estimate would pass half the HTLC value,
+before it records the swap or moves any coin. A maker's sweep outbidding a
+taker's refund that races it is not held to half.
 
 ## Upgrading and downgrading
 

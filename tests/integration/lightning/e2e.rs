@@ -778,9 +778,9 @@ fn lightning_taker_first_claim_is_priced_at_the_estimate(world: &mut World) {
 }
 
 /// A first claim never asks more than the 500 sat/vB a replacement stops
-/// at, and an estimate whose fee would pass half the HTLC falls back to the
-/// fixed rate: at 200 sat/vB a 40,000 sat HTLC's claim would pay about
-/// 30,000 sat, which no replacement could then bump.
+/// at, and an estimate whose fee would pass half the HTLC is lowered to the
+/// highest rate within half: at 200 sat/vB a 40,000 sat HTLC's claim would
+/// pay 30,000 sat, and goes out at 133.3 sat/vB.
 #[world_test(
     backend = BitcoindBackend,
     maker_behaviors = [Normal],
@@ -788,7 +788,6 @@ fn lightning_taker_first_claim_is_priced_at_the_estimate(world: &mut World) {
 )]
 fn lightning_taker_first_claim_stays_under_the_replacement_caps(world: &mut World) {
     use super::maker_restart::SpendFeerate;
-    use openswap::lightning::swap::SPEND_FEE_RATE;
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     framework.set_block_gen_paused(true);
@@ -820,14 +819,18 @@ fn lightning_taker_first_claim_stays_under_the_replacement_caps(world: &mut Worl
     plant_authorized_swap_out(bitcoind, taker, "half", 100, Amount::from_sat(40_000));
     taker.recover_lightning_swaps().unwrap();
     let claim = record(taker, "half").claim.expect("the claim is on record");
-    assert_eq!(claim.fee_rate, SPEND_FEE_RATE);
+    assert_eq!(claim.fee_rate, 133.3);
     assert_eq!(
         claim.tx,
         authorized_claim_at(
             &record(taker, "half"),
             claim.tx.output[0].script_pubkey.clone(),
-            SPEND_FEE_RATE
+            133.3
         )
+    );
+    assert_eq!(
+        Amount::from_sat(40_000) - claim.tx.output[0].value,
+        Amount::from_sat(19_995)
     );
     framework.set_block_gen_paused(false);
 }
@@ -889,13 +892,15 @@ fn plant_funded_swap_in(
 
 /// Swap-in recovery leaves a spend the node already holds alone: priced at
 /// a newer rate, a refund could replace the maker's sweep. Here the
-/// maker's sweep is pending, so nothing is sent and the record stays.
+/// maker's sweep is pending past the 10-block refund, where a refund would
+/// be valid, and still nothing is sent and the record stays.
 #[world_test(
     backend = BitcoindBackend,
     maker_behaviors = [Normal],
     takers = [Normal],
 )]
 fn lightning_swap_in_recovery_leaves_a_pending_sweep_alone(world: &mut World) {
+    use super::maker_restart::mine_empty_blocks;
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     framework.set_block_gen_paused(true);
@@ -917,6 +922,7 @@ fn lightning_swap_in_recovery_leaves_a_pending_sweep_alone(world: &mut World) {
         )
         .unwrap();
     let sweep_txid = bitcoind.client.send_raw_transaction(&sweep).unwrap();
+    mine_empty_blocks(bitcoind, 10);
 
     let outcomes = taker.recover_lightning_swaps().unwrap();
     assert!(
@@ -967,9 +973,54 @@ fn lightning_swap_in_recovery_sends_nothing_while_the_spend_is_unknown(world: &m
     framework.set_block_gen_paused(false);
 }
 
-/// A taker funds its swap-in HTLC at the backend's estimate, and at the
-/// relay floor when that estimate would put more than half the HTLC into
-/// the funding's fee.
+/// A mature swap-in refund priced at an estimate whose fee would pass half
+/// the HTLC goes out at the highest rate within half: at 700 sat/vB the
+/// 50,000 sat HTLC's refund would pay 105,000 sat, and pays 24,990 at
+/// 166.6 sat/vB.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_swap_in_recovery_refund_stays_within_half_the_htlc(world: &mut World) {
+    use super::maker_restart::{mine_empty_blocks, SpendFeerate};
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    framework.set_block_gen_paused(true);
+    let _market = SpendFeerate::set(700.0);
+    let taker = world.taker_mut().inner_mut();
+    let (_, outpoint, ..) = plant_funded_swap_in(bitcoind, taker, "refund-cap");
+    mine_empty_blocks(bitcoind, 10);
+
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("broadcast"),
+        "{:?}",
+        outcomes
+    );
+    assert_eq!(taker.ln_recovery_submissions(), 1);
+    let refund = bitcoind
+        .client
+        .get_raw_mempool()
+        .unwrap()
+        .into_iter()
+        .map(|txid| raw_tx_with_retry(bitcoind, &txid))
+        .find(|tx| {
+            tx.input
+                .iter()
+                .any(|input| input.previous_output == outpoint)
+        })
+        .expect("the refund is in the mempool");
+    assert_eq!(
+        Amount::from_sat(50_000) - refund.output[0].value,
+        Amount::from_sat(24_990)
+    );
+    framework.set_block_gen_paused(false);
+}
+
+/// A taker funds its swap-in HTLC at the backend's estimate, and refuses a
+/// swap-in whose funding fee at the estimate would pass half the HTLC
+/// before it records the swap or moves a coin.
 #[world_test(
     backend = BitcoindBackend,
     bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
@@ -1014,12 +1065,57 @@ fn lightning_swap_in_funds_at_the_estimate_within_half_the_htlc(world: &mut Worl
 
     let market = SpendFeerate::set(25.0);
     let (fee, vsize) = funded(taker);
-    assert!(fee >= 25 * vsize, "{} sat for {} vB", fee, vsize);
+    assert!(
+        25 * vsize <= fee && fee < 26 * vsize,
+        "{} sat for {} vB",
+        fee,
+        vsize
+    );
 
     // 5,000 sat/vB would put over 25,000 sat into the funding.
     market.set_rate(5_000.0);
-    let (fee, vsize) = funded(taker);
-    assert!(fee < 2 * vsize, "{} sat for {} vB", fee, vsize);
+    let coins: Vec<_> = taker
+        .get_wallet()
+        .read()
+        .unwrap()
+        .list_descriptor_utxo_spend_info()
+        .into_iter()
+        .map(|(utxo, _)| (utxo.txid, utxo.vout))
+        .filter(|(txid, vout)| {
+            bitcoind
+                .client
+                .get_tx_out(txid, *vout, Some(true))
+                .unwrap()
+                .is_some()
+        })
+        .collect();
+    assert!(!coins.is_empty());
+    let refused = taker
+        .lightning_swap_in(LnSwapParams {
+            amount: Amount::from_sat(50_000),
+            maker_address: Some(maker_address.clone()),
+            locktime: None,
+            min_confirmations: 1,
+        })
+        .expect_err("the swap-in must be refused");
+    assert!(
+        format!("{refused:?}").contains("refusing the swap-in"),
+        "{:?}",
+        refused
+    );
+    assert!(taker.list_lightning_swaps().unwrap().is_empty());
+    for (txid, vout) in coins {
+        assert!(
+            bitcoind
+                .client
+                .get_tx_out(&txid, vout, Some(true))
+                .unwrap()
+                .is_some(),
+            "{}:{} was spent",
+            txid,
+            vout
+        );
+    }
 }
 
 /// A broadcast claim is not a resolved swap-out: evicted, it would leave the
