@@ -4615,6 +4615,12 @@ impl MakerTrait for MakerServer {
                 }
             }
         };
+        // Coin selection reads a cache that a pending scan has not filled
+        // yet, so refuse here, under the guard that selects and allocates,
+        // rather than fail later for want of the coins the scan will find.
+        wallet
+            .check_core_scan_before_allocation()
+            .map_err(MakerError::Wallet)?;
         // One split, one destination, no taker-reimbursed input budget.
         let plan = wallet
             .plan_funding(

@@ -54,7 +54,7 @@ use crate::{
         Hash160,
     },
     utill::{generate_keypair, MIN_RELAY_FEE_RATE},
-    wallet::{FeePriority, LnMakerSwapRecord, LnRefundBroadcast},
+    wallet::{FeePriority, LnMakerSwapRecord, LnRefundBroadcast, WalletError},
     watch_tower::watcher::WatcherEvent,
 };
 
@@ -1325,9 +1325,15 @@ fn handle_swap_out_paid<M: Maker>(
 
     // Funding fails during a wallet scan, so wait for a pending one, but only
     // once the payment is held and its window checked: a peer that has not
-    // paid must not be able to make us wait on, or start, a sync.
+    // paid must not be able to make us wait on, or start, a sync. The funding
+    // call checks for the scan itself, under the guard it selects coins and
+    // allocates change in, so no scan can start between check and funding.
+    let htlc_spk = swap.htlc.script_pubkey().map_err(|e| {
+        log::warn!("lightning: htlc script build failed: {e}");
+        MakerError::General("htlc script build failed")
+    })?;
     let mut waited_for_scan = false;
-    loop {
+    let funding_tx = loop {
         // This is a liveness check, not the safety boundary. The claim branch
         // also needs our authorization secret, which we publish only once
         // funding has confirmed and a claim can still be settled in time (see
@@ -1390,10 +1396,21 @@ fn handle_swap_out_paid<M: Maker>(
                 ));
             }
         }
-        if waited_for_scan || !maker.wait_out_core_scan()? {
-            break;
+        // Fund the HTLC from the wallet with exactly `amount` (the fee is
+        // collected on the Lightning side).
+        let address = swap.htlc.address(maker.network()).map_err(|e| {
+            log::warn!("lightning: htlc address build failed: {e}");
+            MakerError::General("htlc address build failed")
+        })?;
+        match maker.fund_htlc(swap_id, swap.amount, address) {
+            Ok((funding_tx, _)) => break funding_tx,
+            Err(MakerError::Wallet(WalletError::CoreScanPending)) if !waited_for_scan => {}
+            Err(e) => return Err(cancel_hold_after_scan_error(ctx, &swap, e)),
         }
         waited_for_scan = true;
+        maker
+            .wait_out_core_scan()
+            .map_err(|e| cancel_hold_after_scan_error(ctx, &swap, e))?;
         // The watchdog can drop the swap during the wait, and the tip moves
         // on, so read the swap again and recheck the window.
         swap = match maker.get_ln_swap(swap_id)? {
@@ -1401,19 +1418,7 @@ fn handle_swap_out_paid<M: Maker>(
             Some(_) => return Err(MakerError::General("swap-out not awaiting payment")),
             None => return Ok(reject(swap_id, "unknown swap")),
         };
-    }
-
-    // Fund the HTLC from the wallet with exactly `amount` (the fee is
-    // collected on the Lightning side).
-    let address = swap.htlc.address(maker.network()).map_err(|e| {
-        log::warn!("lightning: htlc address build failed: {e}");
-        MakerError::General("htlc address build failed")
-    })?;
-    let htlc_spk = swap.htlc.script_pubkey().map_err(|e| {
-        log::warn!("lightning: htlc script build failed: {e}");
-        MakerError::General("htlc script build failed")
-    })?;
-    let (funding_tx, _) = maker.fund_htlc(swap_id, swap.amount, address)?;
+    };
     // By script, never by position: a positional fallback can land on the
     // change output, which our HTLC keys cannot spend.
     let vout = funding_tx
@@ -1486,6 +1491,20 @@ fn handle_swap_out_paid<M: Maker>(
             value,
         }),
     ))))
+}
+
+/// A paid swap-out that cannot wait out a wallet scan stays unfunded, and its
+/// `PaymentClaimable` is already consumed, so a repeated `SwapOutPaid` cannot
+/// fund it either. Cancel the hold now instead of at the watchdog's expiry.
+/// The record stays, so the watchdog still cancels it if this call fails.
+fn cancel_hold_after_scan_error(ctx: &LnContext, swap: &LnMakerSwap, e: MakerError) -> MakerError {
+    if matches!(
+        e,
+        MakerError::Wallet(WalletError::CoreScanPending | WalletError::CoreScanTimeout)
+    ) {
+        let _ = ctx.ln.fail_held_payment(swap.payment_hash);
+    }
+    e
 }
 
 /// How many times [`swap_out_chain_snapshot`] reads the chain before giving
@@ -4128,6 +4147,9 @@ mod tests {
 
     /// A paid swap-out lets a pending Core scan finish before it funds. The
     /// swap is read after that: one dropped during the scan is never funded.
+    /// The scan is found by the funding call itself, under the guard it
+    /// selects coins and allocates change in, so a scan that starts after an
+    /// earlier check cannot slip in between and fail the funding.
     #[test]
     fn paid_swap_out_waits_out_a_pending_core_scan() {
         use crate::{
@@ -4160,37 +4182,50 @@ mod tests {
             let ctx = LnContext { ln, router };
 
             let sent = Arc::new(Mutex::new(Vec::<bitcoin::Transaction>::new()));
+            let calls = Arc::new(Mutex::new(Vec::<String>::new()));
             let coin = {
                 let mut wallet = maker.wallet.write().unwrap();
                 let (tx, utxo) = core_seed_utxo(&wallet, 0);
                 let coin = OutPoint::new(tx.compute_txid(), 0);
                 let sent = sent.clone();
+                let calls = calls.clone();
                 let weak = Arc::downgrade(&maker);
                 let id = id.clone();
-                pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
-                    "importdescriptors" => {
-                        if dropped {
-                            let maker = weak.upgrade().unwrap();
-                            maker.ln_swaps.lock().unwrap().remove(&id);
+                pend_core_import_with_rpc(&mut wallet, move |method, params| {
+                    calls.lock().unwrap().push(method.to_string());
+                    match method {
+                        "importdescriptors" => {
+                            if dropped {
+                                let maker = weak.upgrade().unwrap();
+                                maker.ln_swaps.lock().unwrap().remove(&id);
+                            }
+                            None
                         }
-                        None
+                        "listunspent" => Some(json!([utxo])),
+                        "getrawtransaction" => Some(json!(serialize_hex(&tx))),
+                        "estimatesmartfee" => Some(json!({ "feerate": 0.00001, "blocks": 2 })),
+                        "sendrawtransaction" => {
+                            let tx: bitcoin::Transaction =
+                                deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                            let txid = tx.compute_txid();
+                            sent.lock().unwrap().push(tx);
+                            Some(json!(txid))
+                        }
+                        _ => None,
                     }
-                    "listunspent" => Some(json!([utxo])),
-                    "getrawtransaction" => Some(json!(serialize_hex(&tx))),
-                    "estimatesmartfee" => Some(json!({ "feerate": 0.00001, "blocks": 2 })),
-                    "sendrawtransaction" => {
-                        let tx: bitcoin::Transaction =
-                            deserialize_hex(params[0].as_str().unwrap()).unwrap();
-                        let txid = tx.compute_txid();
-                        sent.lock().unwrap().push(tx);
-                        Some(json!(txid))
-                    }
-                    _ => None,
                 });
                 coin
             };
 
             let reply = handle_swap_out_paid(&maker, &ctx, &id);
+            let calls = calls.lock().unwrap();
+            let call = |name: &str| calls.iter().position(|method| method == name);
+            let funding_found_the_scan = call("estimatesmartfee") < call("importdescriptors");
+            assert!(
+                call("estimatesmartfee").is_some() && funding_found_the_scan,
+                "the funding call must find the scan, not a check before it: {:?}",
+                calls
+            );
             let sent = sent.lock().unwrap();
             let swap = maker.get_ln_swap(&id).unwrap();
             maker.watch_service.shutdown();
@@ -4226,7 +4261,7 @@ mod tests {
         claim_deadline: u32,
         rpc: impl Fn(&str, &serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'static,
     ) -> (Arc<crate::maker::api::MakerServer>, LnContext, String) {
-        use crate::lightning::{MockLightningBackend, PaymentId};
+        use crate::lightning::MockLightningBackend;
 
         let maker = compat_test_maker(dir, vec![]);
         let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutAccepted);
@@ -4238,12 +4273,11 @@ mod tests {
         let ln = Arc::new(MockLightningBackend::new());
         let router = LnEventRouter::new(ln.clone());
         router.subscribe(payment_hash);
-        ln.push_event(LnEvent::PaymentClaimable {
-            payment_id: PaymentId(id.clone()),
-            payment_hash: Some(payment_hash),
-            amount_msat: Some(40_501_000),
-            claim_deadline: Some(claim_deadline),
-        });
+        // A real hold, so a test can tell whether the handler cancelled it.
+        ln.create_hold_invoice(payment_hash, crate::lightning::InvoiceParams::default())
+            .unwrap();
+        ln.set_claim_deadline(Some(claim_deadline));
+        ln.simulate_htlc_arrival(payment_hash, 40_501_000);
         assert_eq!(router.pump_once(), 1);
         crate::wallet::pend_core_import_with_rpc(&mut maker.wallet.write().unwrap(), rpc);
         (maker, LnContext { ln, router }, id)
@@ -4284,7 +4318,9 @@ mod tests {
     }
 
     /// The wait for a scan is capped like every other maker funding wait. At
-    /// the cap the swap is left unfunded and the scan runs on.
+    /// the cap the swap is left unfunded and the scan runs on. The held
+    /// payment is cancelled then: its `PaymentClaimable` is already consumed,
+    /// so a repeated `SwapOutPaid` could not fund the swap either.
     #[test]
     fn paid_swap_out_scan_wait_is_capped() {
         use serde_json::json;
@@ -4305,6 +4341,7 @@ mod tests {
                     let count = params[0].as_array().unwrap().len();
                     Some(json!(vec![json!({ "success": true }); count]))
                 }
+                "estimatesmartfee" => Some(json!({ "feerate": 0.00001, "blocks": 2 })),
                 "sendrawtransaction" => {
                     *sent.lock().unwrap() += 1;
                     None
@@ -4313,6 +4350,8 @@ mod tests {
             });
         let start = Instant::now();
         *maker.funding_scan_clock.lock().unwrap() = Some(start);
+        let payment_hash = maker.get_ln_swap(&id).unwrap().unwrap().payment_hash;
+        let ln = ctx.ln.clone();
 
         let (finished, handled) = mpsc::channel();
         {
@@ -4342,6 +4381,15 @@ mod tests {
             outcome
         );
         assert_eq!(*broadcasts.lock().unwrap(), 0);
+        assert!(
+            matches!(
+                ln.fail_held_payment(payment_hash),
+                Err(crate::lightning::LightningError::PaymentNotFound)
+            ),
+            "the held payment was not cancelled"
+        );
+        // The record stays, so the watchdog still cancels at expiry if this
+        // cancellation failed.
         let swaps = maker.ln_swaps.lock().unwrap();
         assert_eq!(
             swaps.values().next().unwrap().phase,
