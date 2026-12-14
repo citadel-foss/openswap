@@ -44,6 +44,15 @@ jobs:
       - name: Clippy (examples with default features only)
         run: cargo +stable clippy --examples -- -D warnings
 
+      # `lightning-core` alone: a routed-only taker with no Lightning node
+      # client. Nothing else builds or tests exactly this set, and its gates
+      # differ from both `lightning` and no Lightning at all.
+      - name: Clippy (lightning-core only)
+        run: cargo +stable clippy --features lightning-core --lib --bins --tests -- -D warnings
+
+      - name: Unit tests (lightning-core only)
+        run: cargo +stable test --features lightning-core --lib --bins
+
       # - name: cargo install cargo-hack
       #   uses: taiki-e/install-action@cargo-hack
 
@@ -54,6 +63,15 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo +nightly doc --all-features --document-private-items --no-deps
+
+      # Intra-doc links to items behind a feature break only in builds
+      # without it, which the all-features run above never sees.
+      - name: Check docs (no features, and lightning-core only)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo +nightly doc --document-private-items --no-deps
+          cargo +nightly doc --features lightning-core --document-private-items --no-deps
 
       - name: Run cargo-machete
         # Pointing to release v0.9.1

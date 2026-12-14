@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         rust: [stable, nightly]
-        features: [default, integration-test]
+        features: [default, integration-test, lightning-core]
 
     steps:
       - name: Checkout

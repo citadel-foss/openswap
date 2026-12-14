@@ -38,12 +38,12 @@ use crate::{
     wallet::{
         blockchain::BackendConnector,
         funding::{fit_declared_shape, net_policy_fees, SplitPlan},
-        min_contract_value_sats,
+        is_broadcast_refusal, min_contract_value_sats,
         seed_cli::WalletInUse,
         swapcoin::{IncomingSwapCoin, OutgoingSwapCoin},
-        AddressType, AnyBlockchain, BackendConfig, Blockchain, CoreRpcConfig, FeePriority,
-        FidelityError, MakerReport, RecoveryOutcome, RestoreOptions, SwapRole, Wallet, WalletError,
-        MAX_FIDELITY_TIMELOCK, MIN_FIDELITY_BOND_AMOUNT_SATS, MIN_FIDELITY_TIMELOCK,
+        AddressType, AnyBlockchain, BackendConfig, Blockchain, BondReplacement, CoreRpcConfig,
+        FeePriority, FidelityError, MakerReport, RecoveryOutcome, RestoreOptions, SwapRole, Wallet,
+        WalletError, MAX_FIDELITY_TIMELOCK, MIN_FIDELITY_BOND_AMOUNT_SATS, MIN_FIDELITY_TIMELOCK,
     },
     watch_tower::{service::WatchService, watcher::WatcherEvent, watcher_error::WatcherError},
 };
@@ -859,6 +859,9 @@ pub struct MakerServer {
     pub shutdown: ShutdownSignal,
     /// Is setup complete flag.
     pub is_setup_complete: AtomicBool,
+    /// Set while `serve` sets up the fidelity bond at startup. The RPC server answers
+    /// then, but refuses spends: they would race the bond for the same coins.
+    pub(crate) setting_up: AtomicBool,
     /// Highest fidelity proof.
     pub highest_fidelity_proof: RwLock<Option<FidelityProof>>,
     /// Ongoing swap states by swap_id.
@@ -906,6 +909,11 @@ pub struct MakerServer {
     /// Active Lightning swaps by swap_id (hex payment hash).
     #[cfg(feature = "lightning")]
     pub ln_swaps: Mutex<HashMap<String, super::lightning_handlers::LnMakerSwap>>,
+    /// Held for the whole of a Lightning watchdog pass, so a manual
+    /// `ln-recover` and the background watchdog never act on the same swap
+    /// from two snapshots at once.
+    #[cfg(feature = "lightning")]
+    pub(crate) ln_watchdog_pass: Mutex<()>,
     /// Test-only behavior override.
     #[cfg(feature = "integration-test")]
     pub behavior: MakerBehavior,
@@ -918,21 +926,30 @@ pub struct MakerServer {
     pub reserved_rpc_listener: Mutex<Option<TcpListener>>,
 }
 
-/// How long a drain outlives the last settled swap, so a taker that lost its
-/// handover reply can retry. A taker waits its retry delay, then connects
-/// (over Tor, with a connect budget of its own), and the maker gives that
-/// connection its admission budget for the Hello and the handover, so the
-/// window covers all three with a margin. Integration tests connect directly.
-#[cfg(not(feature = "integration-test"))]
-const HANDOVER_REPLAY_GRACE: Duration = Duration::from_secs(
-    crate::taker::api::FINALIZE_RETRY_DELAY.as_secs()
-        + crate::taker::api::CONNECT_TIMEOUT_SECS
+/// Keep the replay cache available through the last handover attempt after
+/// settlement. A failed retry may never reach the cache and reset the clock,
+/// even if the taker waited its full reply deadline. The first attempt has
+/// already connected when the maker settles, so each retry budget counts the
+/// previous reply wait, the retry delay, the new connect and the new Hello.
+/// The production window also includes the maker's final admission budget.
+const HANDOVER_REPLAY_GRACE: Duration = {
+    use crate::taker::api::{
+        FINALIZE_RETRY_DELAY, HANDOVER_HELLO_TIMEOUT, HANDOVER_RESPONSE_TIMEOUT,
+        MAX_FINALIZE_ATTEMPTS,
+    };
+
+    let retries = (MAX_FINALIZE_ATTEMPTS - 1) as u64;
+    let retry = HANDOVER_RESPONSE_TIMEOUT.as_secs()
+        + FINALIZE_RETRY_DELAY.as_secs()
+        + HANDOVER_HELLO_TIMEOUT.as_secs();
+    #[cfg(not(feature = "integration-test"))]
+    let seconds = retries * (retry + crate::taker::api::CONNECT_TIMEOUT_SECS)
         + crate::maker::server::PENDING_CONNECTION_TIMEOUT.as_secs()
-        + 15,
-);
-#[cfg(feature = "integration-test")]
-const HANDOVER_REPLAY_GRACE: Duration =
-    Duration::from_secs(crate::taker::api::FINALIZE_RETRY_DELAY.as_secs() + 5);
+        + 15;
+    #[cfg(feature = "integration-test")]
+    let seconds = retries * retry + 5;
+    Duration::from_secs(seconds)
+};
 
 /// How long `maker-cli stop` waits for the swaps in progress before the maker
 /// stops anyway. A peer can keep a swap that holds no funds alive with
@@ -1060,6 +1077,10 @@ impl MakerServer {
         // long-lived server config.
         let mut wallet =
             Wallet::load_or_init_with_lock(&wallet_path, blockchain, password.take(), wallet_lock)?;
+        refuse_unserved_ln_swaps(
+            wallet.store.ln_maker_swaps.len(),
+            cfg!(feature = "lightning"),
+        )?;
         let data_dir = config.data_dir.clone();
         log::info!("Sync at:----MakerServer init----");
         wallet.sync_and_save(&shutdown)?;
@@ -1120,9 +1141,10 @@ impl MakerServer {
                 .clone()
                 .into_iter()
                 .map(|(swap_id, record)| {
+                    let refund = wallet.store.ln_maker_refunds.get(&swap_id).cloned();
                     (
                         swap_id,
-                        super::lightning_handlers::LnMakerSwap::from_record(record),
+                        super::lightning_handlers::LnMakerSwap::from_record(record, refund),
                     )
                 })
                 .collect();
@@ -1175,6 +1197,7 @@ impl MakerServer {
             backend,
             shutdown,
             is_setup_complete: AtomicBool::new(false),
+            setting_up: AtomicBool::new(false),
             highest_fidelity_proof: RwLock::new(None),
             ongoing_swaps: Mutex::new(HashMap::new()),
             drain_deadline: OnceLock::new(),
@@ -1195,6 +1218,8 @@ impl MakerServer {
             ln_offer_cache: Mutex::new(None),
             #[cfg(feature = "lightning")]
             ln_swaps: Mutex::new(restored_ln_swaps),
+            #[cfg(feature = "lightning")]
+            ln_watchdog_pass: Mutex::new(()),
             #[cfg(feature = "integration-test")]
             behavior: MakerBehavior::default(),
             #[cfg(feature = "integration-test")]
@@ -1355,15 +1380,18 @@ impl MakerServer {
     /// Waits for live but unconfirmed fidelity bonds to confirm and records
     /// their confirmation height. No-op if no such bond exists.
     ///
-    /// A bond is registered with `conf_height: None` as soon as it is
-    /// broadcast, so a maker that shut down while waiting for confirmation
-    /// restarts with a pending bond in the wallet. Such a bond fails
+    /// A bond is registered with `conf_height: None` just before it is
+    /// broadcast, so a maker that shut down while broadcasting or waiting for
+    /// confirmation restarts with a pending bond in the wallet. Such a bond fails
     /// valuation (`calculate_bond_value` needs the confirmation height) and
     /// would be silently discarded by `get_highest_fidelity_index`, making
     /// the maker create a second bond and doubly lock funds. Finalizing it
     /// here prevents that. Pending bonds are checked together, and once any
     /// bond is live the rest get one check each; the renewal loop checks again.
-    fn finalize_pending_fidelity_bonds(&self, mut live_bond: bool) -> Result<(), MakerError> {
+    ///
+    /// Returns the indices of the bonds the backend refused, which a new bond
+    /// must replace.
+    fn finalize_pending_fidelity_bonds(&self, mut live_bond: bool) -> Result<Vec<u32>, MakerError> {
         // Snapshot the pending bonds once: an unrecoverable bond stays
         // pending in the wallet, so re-finding inside the loop would spin
         // on it forever.
@@ -1385,8 +1413,9 @@ impl MakerServer {
             }
         }
 
+        let mut refused = Vec::new();
         if pending.is_empty() {
-            return Ok(());
+            return Ok(refused);
         }
         let chain = self.bond_chain()?;
         while !pending.is_empty() {
@@ -1407,17 +1436,25 @@ impl MakerServer {
                         live_bond = true;
                     }
                     Ok(None) => unconfirmed.push((index, txid)),
-                    // The bond was evicted and there is no stored transaction to
-                    // rebroadcast: it can never confirm. Losing the bond must not
-                    // take the maker down — log it and start up anyway.
+                    // The bond was evicted with no stored transaction to
+                    // rebroadcast, or the backend refuses the stored one: this
+                    // maker cannot get it confirmed. Waiting on it would hold
+                    // startup forever — log it, skip it, and fund a new bond.
+                    // A refused bond can still confirm elsewhere, so the new
+                    // bond spends its coins.
                     Err(MakerError::Wallet(WalletError::Fidelity(
-                        FidelityError::BondTransactionMissing { .. },
+                        e @ (FidelityError::BondTransactionMissing { .. }
+                        | FidelityError::BondBroadcastRefused { .. }),
                     ))) => {
+                        if matches!(e, FidelityError::BondBroadcastRefused { .. }) {
+                            refused.push(index);
+                        }
                         log::error!(
-                            "[{}] Pending fidelity bond {} was evicted and has no stored transaction; \
-                             it is unrecoverable. Skipping it and continuing startup.",
+                            "[{}] Pending fidelity bond {} cannot be broadcast: {}. \
+                             Skipping it and continuing startup.",
                             self.config.network_port,
-                            txid
+                            txid,
+                            e
                         );
                     }
                     Err(e) => return Err(e),
@@ -1438,11 +1475,36 @@ impl MakerServer {
                 return Err(MakerError::Shutdown);
             }
         }
-        Ok(())
+        Ok(refused)
     }
 
     /// Setup fidelity bond for this maker.
     pub fn setup_fidelity_bond(&self, maker_address: &str) -> Result<FidelityProof, MakerError> {
+        // One deposit and one change address for the whole setup, across
+        // every pass, so a pass that starts over doesn't burn and watch new
+        // ones.
+        let mut deposit = None;
+        let mut change = None;
+        loop {
+            if let Some(proof) =
+                self.try_setup_fidelity_bond(maker_address, &mut deposit, &mut change)?
+            {
+                return Ok(proof);
+            }
+        }
+    }
+
+    /// One pass of [`Self::setup_fidelity_bond`]. `None` means a bond the
+    /// backend refused needs another look, so setup starts over.
+    /// `deposit` is the address the funds wait asks for, and `change` the one
+    /// each bond attempt pays its change to, both allocated by the first pass
+    /// that needs them.
+    fn try_setup_fidelity_bond(
+        &self,
+        maker_address: &str,
+        deposit: &mut Option<bitcoin::Address>,
+        change: &mut Option<bitcoin::Address>,
+    ) -> Result<Option<FidelityProof>, MakerError> {
         use bitcoin::absolute::LockTime;
 
         // Adopt any bond that was broadcast but not yet confirmed (e.g. the
@@ -1457,7 +1519,7 @@ impl MakerServer {
             *lock_debug!(self.highest_fidelity_proof.write())
                 .map_err(|_| MakerError::General("Failed to lock fidelity proof"))? = None;
         }
-        self.finalize_pending_fidelity_bonds(live_bond)?;
+        let refused_bonds = self.finalize_pending_fidelity_bonds(live_bond)?;
 
         let highest_index = lock_debug!(self.wallet.read())
             .map_err(|_| MakerError::General("Failed to lock wallet"))?
@@ -1546,10 +1608,16 @@ impl MakerServer {
             // Wait for funds and create fidelity bond
             const SYNC_INTERVAL: Duration = Duration::from_secs(10);
             // One address for the whole wait, so each retry doesn't burn a new one.
-            let addr = lock_debug!(self.wallet.write())
-                .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                .get_next_external_address(AddressType::P2TR)
-                .map_err(MakerError::Wallet)?;
+            let addr = match deposit {
+                Some(addr) => addr.clone(),
+                None => {
+                    let addr = lock_debug!(self.wallet.write())
+                        .map_err(|_| MakerError::General("Failed to lock wallet"))?
+                        .get_next_external_address(AddressType::P2TR)
+                        .map_err(MakerError::Wallet)?;
+                    deposit.insert(addr).clone()
+                }
+            };
 
             while !self.shutdown.load(Ordering::Relaxed) {
                 log::info!("Sync at:----setup_fidelity_bond----");
@@ -1558,15 +1626,56 @@ impl MakerServer {
                     .sync_and_save(&self.shutdown)
                     .map_err(MakerError::Wallet)?;
 
-                let fidelity_result = lock_debug!(self.wallet.write())
+                // Re-planned after every sync: a refused bond may have reached
+                // the backend, or its coins been freed, while funds were awaited.
+                let plan = lock_debug!(self.wallet.read())
                     .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                    .create_fidelity(
-                        amount,
-                        locktime,
-                        Some(maker_address),
-                        self.config.fidelity_feerate,
-                        AddressType::P2TR,
-                    );
+                    .plan_bond_replacement(&refused_bonds);
+                let conflicts = match plan {
+                    Ok(BondReplacement::Spend(coins)) => coins,
+                    Ok(BondReplacement::Adopt(index)) => {
+                        log::info!(
+                            "[{}] Refused fidelity bond {} reached the backend; adopting it instead of creating one",
+                            self.config.network_port,
+                            index
+                        );
+                        return Ok(None);
+                    }
+                    other => {
+                        log::warn!(
+                            "[{}] Not creating a fidelity bond yet: {:?}. Next check in {} secs",
+                            self.config.network_port,
+                            other,
+                            SYNC_INTERVAL.as_secs()
+                        );
+                        if !self.wait_for_shutdown(SYNC_INTERVAL) {
+                            return Err(MakerError::Shutdown);
+                        }
+                        continue;
+                    }
+                };
+
+                let mut wallet = lock_debug!(self.wallet.write())
+                    .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+                let change_addr = match change {
+                    Some(addr) => addr.clone(),
+                    None => {
+                        let addr = wallet
+                            .get_next_internal_addresses(1, AddressType::P2TR)
+                            .map_err(MakerError::Wallet)?
+                            .remove(0);
+                        change.insert(addr).clone()
+                    }
+                };
+                let fidelity_result = wallet.create_fidelity_replacing(
+                    amount,
+                    locktime,
+                    Some(maker_address),
+                    self.config.fidelity_feerate,
+                    &change_addr,
+                    &conflicts,
+                );
+                drop(wallet);
 
                 match fidelity_result {
                     Err(e) => {
@@ -1621,6 +1730,22 @@ impl MakerServer {
                             if !self.wait_for_shutdown(SYNC_INTERVAL) {
                                 return Err(MakerError::Shutdown);
                             }
+                        } else if !refused_bonds.is_empty() && is_broadcast_refusal(&e) {
+                            // A refused bond may have confirmed after the coins
+                            // were picked, so the backend refused the
+                            // replacement as a conflict. Start over: setup
+                            // adopts the bond, or replaces the new one. Other
+                            // errors stop setup, as without refused bonds.
+                            log::warn!(
+                                "[{}] Fidelity bond creation failed: {:?}. Checking the refused bonds again in {} secs",
+                                self.config.network_port,
+                                e,
+                                SYNC_INTERVAL.as_secs()
+                            );
+                            if !self.wait_for_shutdown(SYNC_INTERVAL) {
+                                return Err(MakerError::Shutdown);
+                            }
+                            return Ok(None);
                         } else {
                             log::error!(
                                 "[{}] Fidelity Bond Creation failed: {:?}",
@@ -1636,7 +1761,25 @@ impl MakerServer {
                             self.config.network_port,
                             txid
                         );
-                        let conf_height = self.wait_for_bond_confirmation(index)?;
+                        let conf_height = match self.wait_for_bond_confirmation(index) {
+                            Ok(height) => height,
+                            // The new bond left the mempool and the backend
+                            // refuses it again: evicted, or a refused bond it
+                            // conflicts with confirmed first. Start over:
+                            // setup adopts that bond, or replaces both.
+                            Err(MakerError::Wallet(WalletError::Fidelity(
+                                e @ FidelityError::BondBroadcastRefused { .. },
+                            ))) => {
+                                log::warn!(
+                                    "[{}] New fidelity bond {} was refused while awaiting confirmation: {}. Checking the refused bonds again",
+                                    self.config.network_port,
+                                    txid,
+                                    e
+                                );
+                                return Ok(None);
+                            }
+                            Err(e) => return Err(e),
+                        };
 
                         // Re-acquire write lock briefly to finalize
                         lock_debug!(self.wallet.write())
@@ -1669,10 +1812,16 @@ impl MakerServer {
             }
         }
 
-        lock_debug!(self.highest_fidelity_proof.read())
+        let proof = lock_debug!(self.highest_fidelity_proof.read())
             .map_err(|_| MakerError::General("Failed to lock fidelity proof"))?
-            .clone()
-            .ok_or(MakerError::General("No fidelity proof after setup"))
+            .clone();
+        match proof {
+            Some(proof) => Ok(Some(proof)),
+            // A stop can land before or between the loop checks above: that is
+            // a clean stop, not a missing bond.
+            None if self.is_shutdown() => Err(MakerError::Shutdown),
+            None => Err(MakerError::General("No fidelity proof after setup")),
+        }
     }
 
     /// Check if maker has enough liquidity for swaps.
@@ -1719,6 +1868,10 @@ impl MakerServer {
             }
         }
 
+        // Stopped while waiting: not set up, so `serve` must not go on as if it were.
+        if self.is_shutdown() {
+            return Err(MakerError::Shutdown);
+        }
         Ok(())
     }
 
@@ -1909,7 +2062,8 @@ impl MakerServer {
     }
 
     /// Stops the server if a drain is running and no swap is left, or its
-    /// deadline has passed. Called by the serve loop.
+    /// deadline has passed. Called by the serve loop, and once when `maker-cli
+    /// stop` starts the drain before setup completes.
     ///
     /// Swaps in recovery and Lightning swaps are not counted: they are saved in
     /// the wallet, may wait on a timelock for hours, and the next start picks
@@ -2366,14 +2520,10 @@ impl MakerServer {
         // the sidecar each time. Capacity that goes stale within the window
         // only costs a later rejection, never safety — the funding and
         // payment steps fail closed on their own.
-        //
-        // The cache holds capacity only. Whether swap-out is admitted at all
-        // is applied on the way out, so it never waits on the cache.
-        let advertised = super::lightning_handlers::advertised_offer;
         if let Ok(cache) = lock_debug!(self.ln_offer_cache.lock()) {
             if let Some((computed_at, offer)) = cache.as_ref() {
                 if computed_at.elapsed() < LN_OFFER_TTL {
-                    return offer.and_then(advertised);
+                    return *offer;
                 }
             }
         }
@@ -2381,7 +2531,7 @@ impl MakerServer {
         if let Ok(mut cache) = lock_debug!(self.ln_offer_cache.lock()) {
             *cache = Some((Instant::now(), offer));
         }
-        offer.and_then(advertised)
+        offer
     }
 
     /// Derives the Lightning offer from live node and wallet state.
@@ -2502,6 +2652,62 @@ fn ln_swap_in_phase(
             .is_some_and(|record| record.phase == phase)
 }
 
+/// Writes a swap's refund bookkeeping beside its record, and returns what it
+/// replaced so a failed save can put it back.
+#[cfg(feature = "lightning")]
+fn store_ln_refund(
+    wallet: &mut Wallet,
+    swap_id: &str,
+    swap: &super::lightning_handlers::LnMakerSwap,
+) -> Option<crate::wallet::LnRefundBroadcast> {
+    match &swap.refund_bump {
+        Some(refund) => wallet
+            .store
+            .ln_maker_refunds
+            .insert(swap_id.to_string(), refund.clone()),
+        None => wallet.store.ln_maker_refunds.remove(swap_id),
+    }
+}
+
+/// Writes a swap, record and refund bookkeeping, to disk and then to the
+/// swap map, with both locks held by the caller. A failed save puts the old
+/// record back, so the wallet store still matches the map and the disk.
+#[cfg(feature = "lightning")]
+fn persist_ln_swap(
+    wallet: &mut Wallet,
+    swaps: &mut HashMap<String, super::lightning_handlers::LnMakerSwap>,
+    swap_id: &str,
+    swap: super::lightning_handlers::LnMakerSwap,
+) -> Result<(), MakerError> {
+    // Persist first, as store_ln_swap does: the caller's next step may be
+    // a payment, and a crash after it must still find this record.
+    let previous = wallet
+        .store
+        .ln_maker_swaps
+        .insert(swap_id.to_string(), swap.to_record());
+    let previous_refund = store_ln_refund(wallet, swap_id, &swap);
+    if let Err(e) = wallet.save_to_disk() {
+        // Put the old record back, so the swap can still be refused or
+        // expired.
+        if let Some(previous) = previous {
+            wallet
+                .store
+                .ln_maker_swaps
+                .insert(swap_id.to_string(), previous);
+        }
+        match previous_refund {
+            Some(refund) => wallet
+                .store
+                .ln_maker_refunds
+                .insert(swap_id.to_string(), refund),
+            None => wallet.store.ln_maker_refunds.remove(swap_id),
+        };
+        return Err(MakerError::Wallet(e));
+    }
+    swaps.insert(swap_id.to_string(), swap);
+    Ok(())
+}
+
 impl MakerTrait for MakerServer {
     fn network_port(&self) -> u16 {
         self.config.network_port
@@ -2521,6 +2727,10 @@ impl MakerTrait for MakerServer {
         proof
             .clone()
             .ok_or(MakerError::General("No fidelity proof available"))
+    }
+
+    fn required_hello_features(&self) -> Vec<String> {
+        self.config.require_features.clone()
     }
 
     fn get_config(&self) -> MakerConfig {
@@ -3784,6 +3994,7 @@ impl MakerTrait for MakerServer {
                 .store
                 .ln_maker_swaps
                 .insert(swap_id.to_string(), swap.to_record());
+            store_ln_refund(&mut wallet, swap_id, &swap);
             wallet.save_to_disk().map_err(MakerError::Wallet)?;
         }
         lock_debug!(self.ln_swaps.lock())
@@ -3814,7 +4025,8 @@ impl MakerTrait for MakerServer {
         // every resolution path.
         let mut wallet = lock_debug!(self.wallet.write())
             .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-        let removed = wallet.store.ln_maker_swaps.remove(swap_id).is_some();
+        let removed_refund = wallet.store.ln_maker_refunds.remove(swap_id).is_some();
+        let removed = wallet.store.ln_maker_swaps.remove(swap_id).is_some() || removed_refund;
         let released = wallet.release_swap_locks(swap_id, None);
         if removed || released {
             wallet.save_to_disk().map_err(MakerError::Wallet)?;
@@ -3838,24 +4050,43 @@ impl MakerTrait for MakerServer {
         if !ln_swap_in_phase(&wallet, &swaps, swap_id, expected) {
             return Ok(false);
         }
-        // Persist first, as store_ln_swap does: the caller's next step may be
-        // a payment, and a crash after it must still find this record.
-        let previous = wallet
-            .store
-            .ln_maker_swaps
-            .insert(swap_id.to_string(), swap.to_record());
-        if let Err(e) = wallet.save_to_disk() {
-            // Put the old record back, so the wallet store still matches the
-            // map and the disk, and the swap can still be refused or expired.
-            if let Some(previous) = previous {
-                wallet
-                    .store
-                    .ln_maker_swaps
-                    .insert(swap_id.to_string(), previous);
-            }
-            return Err(MakerError::Wallet(e));
+        persist_ln_swap(&mut wallet, &mut swaps, swap_id, swap)?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn store_ln_swap_out_refund(
+        &self,
+        swap_id: &str,
+        swap: super::lightning_handlers::LnMakerSwap,
+    ) -> Result<bool, MakerError> {
+        use super::lightning_handlers::LnMakerPhase;
+        // Same lock order as store_ln_swap_if_phase, so the check, the merge
+        // and the write are one step for every other writer.
+        let mut wallet = lock_debug!(self.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        let mut swaps = lock_debug!(self.ln_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        if !ln_swap_in_phase(&wallet, &swaps, swap_id, LnMakerPhase::OutFunded) {
+            return Ok(false);
         }
-        swaps.insert(swap_id.to_string(), swap);
+        let (Some(stored), Some(record)) =
+            (swaps.get(swap_id), wallet.store.ln_maker_swaps.get(swap_id))
+        else {
+            return Ok(false);
+        };
+        // The caller's copy is a snapshot taken before its chain reads. Only
+        // what the refund is made of comes from it; the rest, notably an
+        // authorization recorded meanwhile, is kept as stored.
+        let mut merged = stored.clone();
+        merged.authorized_height = stored.authorized_height.or(record.authorized_height);
+        merged.refund_txid = swap.refund_txid;
+        merged.refund_bump = swap.refund_bump;
+        if swap.payout_script.is_some() {
+            merged.payout_script = swap.payout_script;
+        }
+        merged.funding_height = merged.funding_height.or(swap.funding_height);
+        merged.updated_at = merged.updated_at.max(swap.updated_at);
+        persist_ln_swap(&mut wallet, &mut swaps, swap_id, merged)?;
         Ok(true)
     }
 
@@ -3880,7 +4111,8 @@ impl MakerTrait for MakerServer {
                 router.unsubscribe(&swap.payment_hash);
             }
         }
-        let removed = wallet.store.ln_maker_swaps.remove(swap_id).is_some();
+        let removed_refund = wallet.store.ln_maker_refunds.remove(swap_id).is_some();
+        let removed = wallet.store.ln_maker_swaps.remove(swap_id).is_some() || removed_refund;
         let released = wallet.release_swap_locks(swap_id, None);
         if removed || released {
             wallet.save_to_disk().map_err(MakerError::Wallet)?;
@@ -3935,6 +4167,81 @@ impl MakerTrait for MakerServer {
             swap.funding_height = Some(height);
         }
         Ok(true)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn authorize_ln_swap_out(
+        &self,
+        swap_id: &str,
+        chain: super::lightning_handlers::SwapOutChainView,
+    ) -> Result<super::lightning_handlers::SwapOutAuthorization, MakerError> {
+        use super::lightning_handlers::{LnMakerPhase, SwapOutAuthorization};
+        use crate::wallet::Blockchain;
+        // Same lock order as store_ln_swap_if_phase, so the check and the
+        // write are one step for every other writer.
+        let mut wallet = lock_debug!(self.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        // The caller's checks ran on `chain`, before this lock, which a
+        // wallet sync can hold for a long time. Read the tip and then the
+        // funding's height again (the funding last, as the snapshot does)
+        // and refuse to record anything on a chain that has moved since: a
+        // block arriving during the wait could have taken the refund's
+        // opening inside the claim budget. Comparing, rather than re-judging
+        // here, keeps the lock to these two reads; the caller's retry runs
+        // every check on a fresh snapshot. Read before the swap map is
+        // locked, so the map is never held across backend I/O.
+        let tip = wallet
+            .blockchain
+            .get_block_count()
+            .map_err(MakerError::Wallet)?;
+        let confirmed_at = wallet
+            .blockchain
+            .tx_block_height(&chain.funding_txid)
+            .map_err(MakerError::Wallet)?;
+        if tip != u64::from(chain.tip) || confirmed_at != Some(u64::from(chain.confirmed_at)) {
+            log::info!(
+                "Swap-out {swap_id}: the chain moved while the authorization waited for the \
+                 wallet (tip {} -> {tip}, funding at {} -> {confirmed_at:?}); not authorizing",
+                chain.tip,
+                chain.confirmed_at
+            );
+            return Ok(SwapOutAuthorization::ChainMoved);
+        }
+        let height = chain.tip;
+        let mut swaps = lock_debug!(self.ln_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        if !ln_swap_in_phase(&wallet, &swaps, swap_id, LnMakerPhase::OutFunded) {
+            return Ok(SwapOutAuthorization::Refused);
+        }
+        let (Some(swap), Some(record)) =
+            (swaps.get(swap_id), wallet.store.ln_maker_swaps.get(swap_id))
+        else {
+            return Ok(SwapOutAuthorization::Refused);
+        };
+        // A refund under way means the maker is reclaiming the output.
+        // Releasing the secret now would hand the taker a race against it.
+        if swap.refund_txid.is_some() || record.refund_txid.is_some() {
+            return Ok(SwapOutAuthorization::Refused);
+        }
+        if swap.authorized_height.is_some() && record.authorized_height.is_some() {
+            return Ok(SwapOutAuthorization::Authorized);
+        }
+        // Persist first, as the other stores do. Only the authorization
+        // changes, on the records already stored, so nothing newer is lost.
+        let previous = record.authorized_height;
+        if let Some(record) = wallet.store.ln_maker_swaps.get_mut(swap_id) {
+            record.authorized_height.get_or_insert(height);
+        }
+        if let Err(e) = wallet.save_to_disk() {
+            if let Some(record) = wallet.store.ln_maker_swaps.get_mut(swap_id) {
+                record.authorized_height = previous;
+            }
+            return Err(MakerError::Wallet(e));
+        }
+        if let Some(swap) = swaps.get_mut(swap_id) {
+            swap.authorized_height.get_or_insert(height);
+            swap.touch();
+        }
+        Ok(SwapOutAuthorization::Authorized)
     }
 
     #[cfg(feature = "lightning")]
@@ -4010,6 +4317,20 @@ impl MakerTrait for MakerServer {
             .blockchain
             .is_confirmed_spend(outpoint, script)
             .map_err(MakerError::Wallet)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn htlc_output_confirmations(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<u32>, MakerError> {
+        use crate::wallet::Blockchain;
+        Ok(lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .blockchain
+            .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))
+            .map_err(MakerError::Wallet)?
+            .map(|out| out.confirmations))
     }
 
     #[cfg(feature = "lightning")]
@@ -4187,10 +4508,63 @@ impl MakerRpc for MakerServer {
 
     fn start_drain(&self) {
         MakerServer::start_drain(self);
+        // Until setup completes the serve loop may not be checking the drain
+        // yet, and no swap can be in progress: check it here too. The check is
+        // safe to repeat, as a recovery-only serve loop also runs it.
+        if !self.is_setup_complete.load(Ordering::Relaxed) {
+            if let Err(e) = self.stop_if_drained() {
+                log::error!(
+                    "[{}] Failed to check the drain: {:?}",
+                    self.config.network_port,
+                    e
+                );
+            }
+        }
+    }
+
+    fn refuses_spends(&self) -> bool {
+        self.setting_up.load(Ordering::Relaxed)
     }
 
     fn rpc_client(&self) -> Option<&Mutex<Option<TcpStream>>> {
         Some(&self.thread_pool.rpc_client)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn lightning(&self) -> Option<std::sync::Arc<dyn crate::lightning::LightningBackend>> {
+        self.lightning.clone()
+    }
+
+    #[cfg(feature = "lightning")]
+    fn ln_recover(maker: &std::sync::Arc<Self>) -> usize {
+        super::lightning_handlers::ln_recover_now(maker)
+    }
+
+    #[cfg(feature = "lightning")]
+    fn ln_swap_summaries(&self) -> Result<Vec<crate::maker::rpc::LnSwapSummary>, MakerError> {
+        // A poisoned lock means a handler panicked holding it. Say so: an
+        // empty list would tell the operator nothing is in flight.
+        let swaps = self.ln_swaps.lock().map_err(|e| {
+            log::warn!("ln swap list unavailable: {e}");
+            MakerError::MutexPossion
+        })?;
+        let mut summaries: Vec<_> = swaps
+            .iter()
+            .map(|(swap_id, swap)| crate::maker::rpc::LnSwapSummary {
+                swap_id: swap_id.clone(),
+                direction: format!("{:?}", swap.direction),
+                phase: format!("{:?}", swap.phase),
+                amount_sat: swap.amount.to_sat(),
+                fee_sat: swap.fee.to_sat(),
+                locktime: swap.locktime,
+                funding_outpoint: swap.funding.map(|(outpoint, _)| outpoint.to_string()),
+                funding_height: swap.funding_height,
+                refund_txid: swap.refund_txid.map(|txid| txid.to_string()),
+            })
+            .collect();
+        // A HashMap iterates arbitrarily; sort so repeated calls agree.
+        summaries.sort_by(|a, b| a.swap_id.cmp(&b.swap_id));
+        Ok(summaries)
     }
 
     #[cfg(feature = "integration-test")]
@@ -4232,6 +4606,42 @@ fn funding_spender(
             "breach query for funding {funding_outpoint} of swap {swap_id} failed: {other:?}"
         )))),
     }
+}
+
+/// Refuses to start a maker that holds Lightning swaps it cannot serve.
+///
+/// A `lightning-core` build knows the Lightning record layouts, so it opens a
+/// wallet holding them, but only the full `lightning` build restores those
+/// swaps and runs the event pump and watchdog that settle or refund them.
+/// Started without it, a maker would leave its HTLCs unwatched: a taker
+/// holding the authorization secret could claim on-chain while nothing
+/// reads the preimage or settles the held payment before it expires, and
+/// the maker would lose the swap amount. (A build with no Lightning at all
+/// already refuses such a wallet, as it does not know the record layouts.)
+fn refuse_unserved_ln_swaps(swaps: usize, has_lightning: bool) -> Result<(), MakerError> {
+    if swaps == 0 || has_lightning {
+        return Ok(());
+    }
+    Err(WalletError::General(format!(
+        "this wallet holds {swaps} Lightning swap(s) in flight, and this makerd was built \
+         without the `lightning` feature, so it could not settle or refund them; rebuild with \
+         `--features lightning` and start again (`lightning-core` is for takers only)"
+    ))
+    .into())
+}
+
+/// A maker without the full `lightning` feature must not start with
+/// Lightning swaps in flight: it would leave their HTLCs unwatched.
+#[cfg(test)]
+#[test]
+fn a_maker_without_lightning_refuses_swaps_it_cannot_serve() {
+    assert!(refuse_unserved_ln_swaps(0, false).is_ok());
+    assert!(refuse_unserved_ln_swaps(0, true).is_ok());
+    assert!(refuse_unserved_ln_swaps(2, true).is_ok());
+    let refusal = refuse_unserved_ln_swaps(2, false)
+        .expect_err("swaps in flight without the node backend must be refused");
+    let refusal = format!("{refusal:?}");
+    assert!(refusal.contains("--features lightning"), "{}", refusal);
 }
 
 #[cfg(test)]
@@ -4447,6 +4857,49 @@ pub(crate) mod tests {
         );
     }
 
+    /// A stop during the liquidity wait is a clean stop, not a finished setup:
+    /// `serve` must not go on to "Server setup complete".
+    #[test]
+    fn stopped_liquidity_wait_is_a_clean_stop() {
+        use crate::wallet::{blockchain::mock_electrum, AnyBlockchain, Electrum, ElectrumConfig};
+        use serde_json::Value;
+        // The wait takes a fresh address first, which needs a backend.
+        let server = mock_electrum(|_, _| Ok(Value::Null));
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        maker.wallet.write().unwrap().blockchain = AnyBlockchain::Electrum(
+            Electrum::new(&ElectrumConfig {
+                url: server.url.clone(),
+                ..Default::default()
+            })
+            .expect("connect to mock electrum"),
+        );
+        maker.shutdown.store(true, Ordering::SeqCst);
+        let stopped = maker.check_swap_liquidity().unwrap_err();
+        assert!(stopped.is_shutdown(), "not a clean stop: {:?}", stopped);
+    }
+
+    /// `maker-cli stop` during setup stops the maker at once: the serve loop
+    /// that acts on a drain is not running yet.
+    #[test]
+    fn stop_during_setup_stops_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        crate::maker::rpc::server::MakerRpc::start_drain(&*maker);
+        assert!(maker.is_shutdown());
+    }
+
+    /// After setup a `stop` only starts the drain; the serve loop decides.
+    #[test]
+    fn stop_after_setup_only_starts_the_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        maker.is_setup_complete.store(true, Ordering::SeqCst);
+        crate::maker::rpc::server::MakerRpc::start_drain(&*maker);
+        assert!(maker.is_draining());
+        assert!(!maker.is_shutdown());
+    }
+
     pub(crate) fn compat_test_maker(
         path: &Path,
         require_features: Vec<String>,
@@ -4475,6 +4928,7 @@ pub(crate) mod tests {
             wallet: Arc::new(RwLock::new(wallet)),
             shutdown,
             is_setup_complete: AtomicBool::new(false),
+            setting_up: AtomicBool::new(false),
             highest_fidelity_proof: RwLock::new(None),
             ongoing_swaps: Mutex::new(HashMap::new()),
             drain_deadline: OnceLock::new(),
@@ -4496,6 +4950,8 @@ pub(crate) mod tests {
             ln_offer_cache: Mutex::new(None),
             #[cfg(feature = "lightning")]
             ln_swaps: Mutex::new(HashMap::new()),
+            #[cfg(feature = "lightning")]
+            ln_watchdog_pass: Mutex::new(()),
             #[cfg(feature = "integration-test")]
             behavior: MakerBehavior::default(),
             #[cfg(feature = "integration-test")]
@@ -4648,20 +5104,45 @@ pub(crate) mod tests {
         assert!(maker.shutdown.load(Ordering::SeqCst));
     }
 
-    /// The replay window covers a taker's retry delay, its connect budget and
-    /// the maker's admission budget for the retry.
+    /// A failed attempt before the last retry may leave the maker's
+    /// settlement timestamp untouched.
     #[test]
     fn replay_grace_covers_the_takers_retry_path() {
-        use crate::taker::api::FINALIZE_RETRY_DELAY;
+        use crate::taker::api::{
+            FINALIZE_RETRY_DELAY, HANDOVER_HELLO_TIMEOUT, HANDOVER_RESPONSE_TIMEOUT,
+            MAX_FINALIZE_ATTEMPTS,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        maker.start_drain();
+        let settled = Instant::now();
+        *maker.last_settled.lock().unwrap() = Some(settled);
+
         #[cfg(not(feature = "integration-test"))]
-        assert!(
-            super::HANDOVER_REPLAY_GRACE
-                >= FINALIZE_RETRY_DELAY
-                    + Duration::from_secs(crate::taker::api::CONNECT_TIMEOUT_SECS)
-                    + crate::maker::server::PENDING_CONNECTION_TIMEOUT
+        let (connect, admission) = (
+            Duration::from_secs(crate::taker::api::CONNECT_TIMEOUT_SECS),
+            crate::maker::server::PENDING_CONNECTION_TIMEOUT,
         );
         #[cfg(feature = "integration-test")]
-        assert!(super::HANDOVER_REPLAY_GRACE > FINALIZE_RETRY_DELAY);
+        let (connect, admission) = (Duration::ZERO, Duration::ZERO);
+
+        let reconnect = FINALIZE_RETRY_DELAY + connect + HANDOVER_HELLO_TIMEOUT;
+        // The first attempt loses its reply. Any intermediate attempt times
+        // out at Hello; it sends no handover and cannot refresh the cache.
+        let last_hello = HANDOVER_RESPONSE_TIMEOUT + reconnect * (MAX_FINALIZE_ATTEMPTS - 1);
+        maker
+            .stop_if_drained_at(settled + last_hello + admission)
+            .unwrap();
+        assert!(!maker.shutdown.load(Ordering::SeqCst));
+
+        // An intermediate stream can also lose the request after Hello,
+        // costing the full reply wait without reaching the replay cache.
+        let missed_replies = HANDOVER_RESPONSE_TIMEOUT * (MAX_FINALIZE_ATTEMPTS - 2);
+        maker
+            .stop_if_drained_at(settled + last_hello + missed_replies + admission)
+            .unwrap();
+        assert!(!maker.shutdown.load(Ordering::SeqCst));
     }
 
     /// Serving a replay keeps the drain up for a further retry.

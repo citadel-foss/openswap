@@ -432,6 +432,113 @@ pub fn read_message(reader: &mut TcpStream) -> Result<Vec<u8>, NetError> {
     Ok(buffer)
 }
 
+/// Longest a peer gets to finish a message once its first byte arrives.
+/// The stream's read timeout bounds each read, not the message, so without
+/// this a peer sending a started message a byte at a time could hold the
+/// read open for as long as it liked. Same limit as the maker's.
+pub(crate) const MESSAGE_ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+enum FrameLimit {
+    AfterFirstByte(Duration),
+    Until(Instant),
+}
+
+/// Like [`read_message`], but the rest of a message must arrive within
+/// `assembly` of its first byte. The first byte still waits the stream's
+/// own read timeout, which is back in place when this returns.
+pub(crate) fn read_message_assembled_within(
+    stream: &mut TcpStream,
+    assembly: Duration,
+) -> Result<Vec<u8>, NetError> {
+    read_frame(stream, FrameLimit::AfterFirstByte(assembly))
+}
+
+/// Reads a whole frame, including its first byte, by the given deadline.
+pub(crate) fn read_message_until(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<Vec<u8>, NetError> {
+    read_frame(stream, FrameLimit::Until(deadline))
+}
+
+fn read_frame(stream: &mut TcpStream, limit: FrameLimit) -> Result<Vec<u8>, NetError> {
+    let timeout = stream.read_timeout()?;
+    let message = read_assembled(stream, timeout, limit);
+    let restored = stream.set_read_timeout(timeout);
+    let message = message?;
+    restored?;
+    Ok(message)
+}
+
+fn read_assembled(
+    stream: &mut TcpStream,
+    timeout: Option<Duration>,
+    limit: FrameLimit,
+) -> Result<Vec<u8>, NetError> {
+    let mut length = [0u8; 4];
+    let (deadline, prefix_read, timeout) = match limit {
+        FrameLimit::AfterFirstByte(assembly) => {
+            read_exact_by(stream, &mut length[..1], None, timeout)?;
+            (Instant::now() + assembly, 1, timeout)
+        }
+        FrameLimit::Until(deadline) => (deadline, 0, None),
+    };
+    read_exact_by(stream, &mut length[prefix_read..], Some(deadline), timeout)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length > MAX_RPC_MESSAGE_SIZE {
+        return Err(NetError::MessageTooLarge);
+    }
+    let mut message = vec![0; length];
+    read_exact_by(stream, &mut message, Some(deadline), timeout)?;
+    if matches!(limit, FrameLimit::Until(_)) && Instant::now() >= deadline {
+        return Err(io::Error::from(ErrorKind::TimedOut).into());
+    }
+    Ok(message)
+}
+
+/// Fills `buf`. Before a `deadline`, each read waits at most the time left,
+/// and never longer than the stream's `timeout`. Reaching the deadline is a
+/// `TimedOut` error.
+fn read_exact_by(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Option<Instant>,
+    timeout: Option<Duration>,
+) -> Result<(), NetError> {
+    let expired = || {
+        NetError::IO(io::Error::new(
+            ErrorKind::TimedOut,
+            "message not finished within its assembly limit",
+        ))
+    };
+    while !buf.is_empty() {
+        let mut capped = false;
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(expired());
+            }
+            capped = timeout.is_none_or(|timeout| left <= timeout);
+            let wait = if capped {
+                left
+            } else {
+                timeout.unwrap_or(left)
+            };
+            stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        }
+        match stream.read(buf) {
+            Ok(0) => return Err(NetError::ReachedEOF),
+            Ok(read) => buf = &mut buf[read..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if capped && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(expired())
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Generate The Maker's Multisig and HashLock keys and respective nonce values.
 /// Nonce values are random integers and resulting Pubkeys are derived by tweaking
 ///
@@ -1015,9 +1122,58 @@ pub fn check_tor_status(control_port: u16, password: &str) -> Result<(), TorErro
     Ok(())
 }
 
+/// Limits the next read or write on `socket` to what is left of `deadline`.
+#[cfg(not(feature = "integration-test"))]
+fn limit_to_deadline(socket: &TcpStream, deadline: Instant) -> io::Result<()> {
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| io::Error::new(ErrorKind::TimedOut, "socks5 handshake timed out"))?;
+    socket.set_read_timeout(Some(left))?;
+    socket.set_write_timeout(Some(left))
+}
+
+/// `read_exact` that works out the time left before every read. `read_exact`
+/// alone would give each partial read the whole remaining time again, so a
+/// proxy that sends a reply a byte at a time could outlast the deadline.
+#[cfg(not(feature = "integration-test"))]
+fn read_socks_bytes_by(
+    socket: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        limit_to_deadline(socket, deadline)?;
+        match socket.read(buf) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// `write_all` with the same per-write deadline as [`read_socks_bytes_by`].
+#[cfg(not(feature = "integration-test"))]
+fn write_all_by(socket: &mut TcpStream, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        limit_to_deadline(socket, deadline)?;
+        match socket.write(buf) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Connect to `target_host:target_port` through the local Tor SOCKS5 proxy,
-/// with connect and handshake bounded by `timeout`. The `socks` crate does an
-/// un-timed connect, so a wedged proxy would hang shutdown joins forever.
+/// with connect and handshake bounded by `timeout` in total: every step gets
+/// only what is left of it, so a proxy that stalls a little at each step
+/// cannot add up to more. The `socks` crate does an un-timed connect, so a
+/// wedged proxy would hang shutdown joins forever.
 #[cfg(not(feature = "integration-test"))]
 pub(crate) fn socks5_connect(
     socks_port: u16,
@@ -1026,10 +1182,10 @@ pub(crate) fn socks5_connect(
     auth: Option<(&str, &str)>,
     timeout: Duration,
 ) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+
     let proxy = std::net::SocketAddr::from(([127, 0, 0, 1], socks_port));
     let mut socket = TcpStream::connect_timeout(&proxy, timeout)?;
-    socket.set_read_timeout(Some(timeout))?;
-    socket.set_write_timeout(Some(timeout))?;
 
     // Greeting: always offer no-auth, plus password when credentials exist.
     let mut greeting = vec![5u8];
@@ -1037,10 +1193,10 @@ pub(crate) fn socks5_connect(
         Some(_) => greeting.extend_from_slice(&[2, 0, 2]),
         None => greeting.extend_from_slice(&[1, 0]),
     }
-    socket.write_all(&greeting)?;
+    write_all_by(&mut socket, &greeting, deadline)?;
 
     let mut choice = [0u8; 2];
-    socket.read_exact(&mut choice)?;
+    read_socks_bytes_by(&mut socket, &mut choice, deadline)?;
     if choice[0] != 5 {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -1063,9 +1219,9 @@ pub(crate) fn socks5_connect(
             req.extend_from_slice(username.as_bytes());
             req.push(password.len() as u8);
             req.extend_from_slice(password.as_bytes());
-            socket.write_all(&req)?;
+            write_all_by(&mut socket, &req, deadline)?;
             let mut status = [0u8; 2];
-            socket.read_exact(&mut status)?;
+            read_socks_bytes_by(&mut socket, &mut status, deadline)?;
             if status[1] != 0 {
                 return Err(io::Error::new(
                     ErrorKind::PermissionDenied,
@@ -1091,10 +1247,10 @@ pub(crate) fn socks5_connect(
     let mut req = vec![5u8, 1, 0, 3, host.len() as u8];
     req.extend_from_slice(host);
     req.extend_from_slice(&target_port.to_be_bytes());
-    socket.write_all(&req)?;
+    write_all_by(&mut socket, &req, deadline)?;
 
     let mut head = [0u8; 4];
-    socket.read_exact(&mut head)?;
+    read_socks_bytes_by(&mut socket, &mut head, deadline)?;
     if head[0] != 5 || head[1] != 0 {
         return Err(io::Error::other(format!(
             "socks connect failed, reply code {}",
@@ -1103,15 +1259,19 @@ pub(crate) fn socks5_connect(
     }
     // Drain the bound address; its length depends on the address type.
     match head[3] {
-        1 => socket.read_exact(&mut [0u8; 6])?,
+        1 => read_socks_bytes_by(&mut socket, &mut [0u8; 6], deadline)?,
         3 => {
             let mut len = [0u8; 1];
-            socket.read_exact(&mut len)?;
-            socket.read_exact(&mut vec![0u8; len[0] as usize + 2])?;
+            read_socks_bytes_by(&mut socket, &mut len, deadline)?;
+            read_socks_bytes_by(&mut socket, &mut vec![0u8; len[0] as usize + 2], deadline)?;
         }
-        4 => socket.read_exact(&mut [0u8; 18])?,
+        4 => read_socks_bytes_by(&mut socket, &mut [0u8; 18], deadline)?,
         t => return Err(io::Error::other(format!("unknown socks address type: {t}"))),
     }
+    // The deadline only bounded the handshake. Callers get the socket with the
+    // timeouts they asked for, as before.
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
     Ok(socket)
 }
 
@@ -1646,6 +1806,105 @@ pub fn interactive_select(
 
 #[cfg(test)]
 mod tests {
+    /// A SOCKS5 proxy on a free local port that answers each step of the
+    /// handshake after `step`. Returns the port and the proxy thread.
+    #[cfg(not(feature = "integration-test"))]
+    fn slow_socks_proxy(step: Duration) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Greeting, then CONNECT for the 4 byte host "abcd".
+            let mut greeting = [0u8; 3];
+            let mut request = [0u8; 5 + 4 + 2];
+            let _ = stream.read_exact(&mut greeting);
+            std::thread::sleep(step);
+            let _ = stream.write_all(&[5, 0]);
+            let _ = stream.read_exact(&mut request);
+            std::thread::sleep(step);
+            let _ = stream.write_all(&[5, 0, 0, 1]);
+            std::thread::sleep(step);
+            let _ = stream.write_all(&[0u8; 6]);
+        });
+        (port, proxy)
+    }
+
+    /// Each step of the handshake fits the timeout, but together they do not.
+    /// The timeout is for the whole connect, so it must fail.
+    #[test]
+    #[cfg(not(feature = "integration-test"))]
+    fn socks5_connect_bounds_the_whole_handshake() {
+        let (port, proxy) = slow_socks_proxy(Duration::from_millis(300));
+        let started = Instant::now();
+        let error = socks5_connect(port, "abcd", 6102, None, Duration::from_millis(500))
+            .expect_err("three 300 ms steps do not fit in 500 ms");
+        assert!(
+            matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock),
+            "unexpected error: {}",
+            error
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "took {:?}",
+            started.elapsed()
+        );
+        proxy.join().unwrap();
+    }
+
+    /// A proxy that answers a multi-byte reply one byte at a time, each byte
+    /// well inside the timeout, still has to finish inside it in total.
+    #[test]
+    #[cfg(not(feature = "integration-test"))]
+    fn socks5_connect_bounds_a_reply_that_trickles_in() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            let mut request = [0u8; 5 + 4 + 2];
+            let _ = stream.read_exact(&mut greeting);
+            let _ = stream.write_all(&[5, 0]);
+            let _ = stream.read_exact(&mut request);
+            // The 4 byte reply head: 200 ms apart, 800 ms in all.
+            for byte in [5u8, 0, 0, 1] {
+                std::thread::sleep(Duration::from_millis(200));
+                if stream.write_all(&[byte]).is_err() {
+                    return;
+                }
+            }
+            let _ = stream.write_all(&[0u8; 6]);
+        });
+        let started = Instant::now();
+        let error = socks5_connect(port, "abcd", 6102, None, Duration::from_millis(500))
+            .expect_err("an 800 ms reply does not fit in 500 ms");
+        assert!(
+            matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock),
+            "unexpected error: {}",
+            error
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "the timeout was not applied to the whole reply: {:?}",
+            started.elapsed()
+        );
+        proxy.join().unwrap();
+    }
+
+    /// A proxy that is quick enough is not affected by the deadline, and the
+    /// caller gets the socket with its own `timeout`.
+    #[test]
+    #[cfg(not(feature = "integration-test"))]
+    fn socks5_connect_keeps_the_callers_timeout_after_the_handshake() {
+        let (port, proxy) = slow_socks_proxy(Duration::from_millis(10));
+        let timeout = Duration::from_secs(5);
+        let socket = socks5_connect(port, "abcd", 6102, None, timeout).expect("fast proxy");
+        assert_eq!(socket.read_timeout().unwrap(), Some(timeout));
+        assert_eq!(socket.write_timeout().unwrap(), Some(timeout));
+        proxy.join().unwrap();
+    }
+
     use std::{
         net::TcpListener,
         os::unix::fs::{symlink, PermissionsExt},
@@ -1804,6 +2063,111 @@ mod tests {
 
         assert!(matches!(error, NetError::MessageTooLarge));
         sender.join().unwrap();
+    }
+
+    /// `body` behind its 4-byte length, as `send_message` frames it.
+    fn frame(body: &[u8]) -> Vec<u8> {
+        [&(body.len() as u32).to_be_bytes()[..], body].concat()
+    }
+
+    /// A peer that waits `first`, then writes `bytes`: all at once for a zero
+    /// `gap`, otherwise one byte every `gap`. It stops once the reader hangs
+    /// up.
+    fn slow_peer(
+        bytes: Vec<u8>,
+        first: Duration,
+        gap: Duration,
+    ) -> (TcpStream, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let peer = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            thread::sleep(first);
+            if gap.is_zero() {
+                let _ = socket.write_all(&bytes);
+                return;
+            }
+            for (i, byte) in bytes.iter().enumerate() {
+                if i > 0 {
+                    thread::sleep(gap);
+                }
+                if socket.write_all(&[*byte]).is_err() {
+                    return;
+                }
+            }
+        });
+        (stream, peer)
+    }
+
+    /// Each read gets the stream's timeout afresh, so a peer sending a
+    /// started message one byte at a time, each inside that timeout, could
+    /// hold the read open for as long as it liked.
+    #[test]
+    fn assembled_read_stops_a_peer_sending_a_message_slowly() {
+        let (mut stream, peer) =
+            slow_peer(frame(&[7; 16]), Duration::ZERO, Duration::from_millis(600));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let start = Instant::now();
+        let read = read_message_assembled_within(&mut stream, Duration::from_secs(2));
+        let took = start.elapsed();
+        drop(stream);
+        peer.join().unwrap();
+        assert!(
+            matches!(&read, Err(NetError::IO(e)) if e.kind() == ErrorKind::TimedOut),
+            "{:?}",
+            read
+        );
+        assert!(
+            took >= Duration::from_secs(2) && took < Duration::from_secs(4),
+            "took {:?}",
+            took
+        );
+    }
+
+    /// Only a started message is capped: the first byte still waits the
+    /// stream's own timeout, as a maker may take minutes to answer.
+    #[test]
+    fn assembled_read_waits_the_stream_timeout_for_the_first_byte() {
+        let (mut stream, peer) = slow_peer(frame(&[7; 16]), Duration::from_secs(2), Duration::ZERO);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let read = read_message_assembled_within(&mut stream, Duration::from_secs(1));
+        peer.join().unwrap();
+        assert_eq!(read.unwrap(), vec![7; 16]);
+    }
+
+    /// The caller's read timeout is back after each message, read or not, so
+    /// the next reply's first byte gets the full wait.
+    #[test]
+    fn assembled_read_restores_the_stream_timeout() {
+        let timeout = Some(Duration::from_secs(1));
+        let (mut stream, peer) = slow_peer(frame(&[7; 16]), Duration::ZERO, Duration::ZERO);
+        stream.set_read_timeout(timeout).unwrap();
+        let read = read_message_assembled_within(&mut stream, Duration::from_secs(2));
+        assert_eq!(read.unwrap(), vec![7; 16]);
+        assert_eq!(stream.read_timeout().unwrap(), timeout);
+        peer.join().unwrap();
+
+        let (mut stream, peer) =
+            slow_peer(frame(&[7; 16]), Duration::ZERO, Duration::from_millis(600));
+        stream.set_read_timeout(timeout).unwrap();
+        let read = read_message_assembled_within(&mut stream, Duration::from_secs(2));
+        assert!(read.is_err(), "{:?}", read);
+        assert_eq!(stream.read_timeout().unwrap(), timeout);
+        drop(stream);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn assembled_read_rejects_an_oversized_length() {
+        let length = (MAX_RPC_MESSAGE_SIZE as u32 + 1).to_be_bytes().to_vec();
+        let (mut stream, peer) = slow_peer(length, Duration::ZERO, Duration::ZERO);
+        let read = read_message_assembled_within(&mut stream, Duration::from_secs(1));
+        assert!(matches!(read, Err(NetError::MessageTooLarge)), "{:?}", read);
+        peer.join().unwrap();
     }
 
     /// A fake Tor control port. Answers each command it reads with the next

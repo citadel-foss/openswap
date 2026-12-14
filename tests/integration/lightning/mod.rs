@@ -3,6 +3,7 @@
 
 mod draining_maker;
 mod e2e;
+mod live_ldk;
 mod maker_restart;
 mod offer_limits;
 mod routed;

@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     convert::TryFrom,
     fs,
-    net::TcpStream,
+    net::{SocketAddr, TcpStream},
     path::PathBuf,
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread,
@@ -35,8 +35,9 @@ use crate::{
         features::{choose_pins, supported, unmet_for_flow, KNOWN},
     },
     utill::{
-        funding_fee_policy_sats, generate_maker_keys, get_taker_dir, read_message, send_message,
-        set_config_key, sweep_fee_policy_sats, MAX_TX_COUNT, MIN_RELAY_FEE_RATE,
+        funding_fee_policy_sats, generate_maker_keys, get_taker_dir, read_message,
+        read_message_assembled_within, read_message_until, send_message, set_config_key,
+        sweep_fee_policy_sats, MAX_TX_COUNT, MESSAGE_ASSEMBLY_TIMEOUT, MIN_RELAY_FEE_RATE,
     },
     wallet::{
         blockchain::BackendConnector,
@@ -98,6 +99,26 @@ const MAKER_RESPONSE_TIMEOUT_SECS: u64 = 1800;
 #[cfg(feature = "integration-test")]
 const MAKER_RESPONSE_TIMEOUT_SECS: u64 = 180;
 
+/// How long the taker waits for the handover reply on a handover connection. A maker answers a handover without waiting
+/// on the chain. It checks the keys, saves them and replies before it sweeps.
+/// A stalled Tor stream delivers neither the reply nor the close, and a
+/// draining maker keeps its replay cache only for
+/// `maker::api::HANDOVER_REPLAY_GRACE`, which counts this wait. So the taker
+/// must give up and retry well before [`MAKER_RESPONSE_TIMEOUT_SECS`].
+#[cfg(not(feature = "integration-test"))]
+pub(crate) const HANDOVER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(feature = "integration-test")]
+pub(crate) const HANDOVER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the taker waits for the maker's Hello reply on a handover
+/// connection. A maker answers a Hello at once, so a silent one means a stalled
+/// stream. A retry that waited as long as [`HANDOVER_RESPONSE_TIMEOUT`] here
+/// could outlast the draining maker's replay window, which counts this wait.
+#[cfg(not(feature = "integration-test"))]
+pub(crate) const HANDOVER_HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "integration-test")]
+pub(crate) const HANDOVER_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long the taker waits for a maker's funding to show on-chain before
 /// declaring the swap failed. A live maker broadcasts right after processing;
 /// if nothing appears, the maker is gone and waiting longer helps no one.
@@ -133,11 +154,11 @@ pub(crate) const REFUND_LOCKTIME_STEP: u16 = 75;
 /// taker's own funding-transaction mining fees.
 pub(super) const FUNDING_FEE_BUFFER: Amount = Amount::from_sat(10_000);
 
-/// Maximum number of finalization retry attempts before triggering recovery.
+/// Maximum number of finalization attempts before triggering recovery.
 #[cfg(not(feature = "integration-test"))]
-const MAX_FINALIZE_RETRIES: u32 = 3;
+pub(crate) const MAX_FINALIZE_ATTEMPTS: u32 = 3;
 #[cfg(feature = "integration-test")]
-const MAX_FINALIZE_RETRIES: u32 = 2;
+pub(crate) const MAX_FINALIZE_ATTEMPTS: u32 = 2;
 
 /// Delay between finalization retry attempts.
 #[cfg(not(feature = "integration-test"))]
@@ -619,6 +640,10 @@ pub struct Taker {
     /// Test behavior.
     #[cfg(feature = "integration-test")]
     pub behavior: TakerBehavior,
+    /// Lightning recovery spends handed to the wallet backend, accepted or
+    /// not, so a test can check none was sent without reading logs.
+    #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
+    pub(crate) ln_recovery_submissions: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for Taker {
@@ -800,7 +825,18 @@ impl Taker {
             lightning: None,
             #[cfg(feature = "integration-test")]
             behavior: TakerBehavior::Normal,
+            #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
+            ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
         };
+        // A build without the node backend (`lightning-core`, or none) cannot
+        // use a sidecar; say so rather than ignore the setting silently.
+        #[cfg(not(feature = "lightning"))]
+        if taker.config.ldk_server_url.is_some() {
+            log::warn!(
+                "ldk_server_url is set but this taker was built without the `lightning` \
+                 feature, so it is ignored: only routed Lightning swaps (or none) are available"
+            );
+        }
         #[cfg(feature = "lightning")]
         {
             let network = taker
@@ -816,6 +852,11 @@ impl Taker {
             log::error!("Startup: could not release orphan funding claims: {:?}", e);
         }
         taker.init_recover_wallet();
+        // Lightning records are resolved by nothing else: a claim left
+        // unconfirmed, or a refund that matured while we were down, would
+        // wait for a manual `ln-recover`.
+        #[cfg(feature = "lightning-core")]
+        taker.run_ln_recovery("startup");
         Ok(taker)
     }
 
@@ -1604,6 +1645,20 @@ impl Taker {
             .map(|swapcoin| swapcoin.contract_tx.compute_txid())
             .collect();
         let expected_incoming_swapcoins = incoming_contract_txids.len();
+        #[cfg(feature = "integration-test")]
+        let incoming_contract_txids = {
+            let mut txids = incoming_contract_txids;
+            if matches!(
+                self.behavior,
+                TakerBehavior::DeferLastIncomingSweep | TakerBehavior::FailSaveAfterPartialSweep
+            ) {
+                if let Some(last) = self.swap_state()?.incoming_swapcoins.last() {
+                    log::warn!("Test behavior: leaving the last incoming swapcoin to recovery");
+                    txids.remove(&last.contract_tx.compute_txid());
+                }
+            }
+            txids
+        };
         let chain = self.backend.connect()?;
         let swept = Wallet::sweep_incoming_swapcoins(
             &self.wallet,
@@ -1612,6 +1667,45 @@ impl Taker {
             Some(&incoming_contract_txids),
         )?;
         log::info!("Swept {} incoming swapcoins", swept.resolved.len());
+        let result = self.finish_swept_swap(
+            &initial_utxos,
+            swap_start_time,
+            &swept,
+            expected_incoming_swapcoins,
+        );
+        if result.is_err() {
+            // On any error the swap goes to recovery, which re-adds its coins
+            // from memory. A swept coin left the wallet once its sweep
+            // confirmed; brought back, a Legacy one waits on a contract output
+            // that is never spent.
+            let resolved: HashSet<_> = swept.resolved.iter().map(|(txid, _)| *txid).collect();
+            if let Ok(swap) = self.swap_state_mut() {
+                swap.incoming_swapcoins
+                    .retain(|coin| !resolved.contains(&coin.contract_tx.compute_txid()));
+            }
+        }
+        result
+    }
+
+    /// Everything after the finalization sweep: save, fail a partial sweep,
+    /// then report and clean up. Split out so `start_swap_inner` can drop the
+    /// swept coins from the swap on any error here.
+    fn finish_swept_swap(
+        &mut self,
+        initial_utxos: &[ListUnspentResultEntry],
+        swap_start_time: Instant,
+        swept: &RecoveryOutcome,
+        expected_incoming_swapcoins: usize,
+    ) -> Result<TakerReport, TakerError> {
+        #[cfg(feature = "integration-test")]
+        if matches!(
+            self.behavior,
+            TakerBehavior::FailSaveAfterSweep | TakerBehavior::FailSaveAfterPartialSweep
+        ) {
+            return Err(TakerError::General(
+                "Test behavior: failing the save after the finalization sweep".to_string(),
+            ));
+        }
         self.write_wallet()?
             .sync_and_save(&crate::utill::NO_SHUTDOWN)?;
         if expected_incoming_swapcoins == 0 || swept.resolved.len() < expected_incoming_swapcoins {
@@ -1620,17 +1714,17 @@ impl Taker {
                 swept.resolved.len(),
                 expected_incoming_swapcoins
             ));
-            self.emit_failure_report(&initial_utxos, swap_start_time, &err);
+            self.emit_failure_report(initial_utxos, swap_start_time, &err);
             return Err(err);
         }
 
         // Generate, save, and return the SwapReport
         let report = self.generate_swap_report(
-            &initial_utxos,
+            initial_utxos,
             swap_start_time,
             SwapStatus::Success,
             None,
-            Some(&swept),
+            Some(swept),
         )?;
 
         {
@@ -2820,6 +2914,18 @@ impl Taker {
     /// Connect to a maker on the live swap and exchange Hellos. The maker must
     /// still list this hop's pins.
     pub(crate) fn net_connect(&self, address: &str) -> Result<TcpStream, TakerError> {
+        let timeout = Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS);
+        self.net_connect_within(address, None, timeout)
+    }
+
+    /// [`net_connect`](Self::net_connect), waiting at most `hello_timeout` for
+    /// the entire Hello when given, and `read_timeout` for each later read.
+    fn net_connect_within(
+        &self,
+        address: &str,
+        hello_timeout: Option<Duration>,
+        read_timeout: Duration,
+    ) -> Result<TcpStream, TakerError> {
         let swap = self.swap_state()?;
         let needed = match swap
             .makers
@@ -2829,7 +2935,9 @@ impl Taker {
             Some(maker) => maker.needed(),
             None => vec![swap.params.protocol.feature_name().to_string()],
         };
-        Ok(self.net_connect_with(address, &needed)?.0)
+        Ok(self
+            .connect_and_greet(address, &needed, hello_timeout, read_timeout)?
+            .0)
     }
 
     /// Connect to a maker directly or through Tor and exchange Hellos. The
@@ -2839,14 +2947,49 @@ impl Taker {
         address: &str,
         needed: &[String],
     ) -> Result<(TcpStream, Vec<String>), TakerError> {
-        let mut stream = connect_to_maker(
+        let timeout = Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS);
+        self.connect_and_greet(address, needed, None, timeout)
+    }
+
+    // Only the Lightning swap-out's authorization exchange bounds its
+    // reconnect this way.
+    #[cfg(feature = "lightning-core")]
+    /// [`net_connect_with`](Self::net_connect_with), finished by `deadline`:
+    /// the connect gets what is left of it (at most `CONNECT_TIMEOUT_SECS`)
+    /// and the whole Hello reply, first byte included, what is left after
+    /// that. Later reads keep the ordinary per-read timeout.
+    pub(crate) fn net_connect_with_within(
+        &self,
+        address: &str,
+        needed: &[String],
+        deadline: Instant,
+    ) -> Result<(TcpStream, Vec<String>), TakerError> {
+        greet_maker_by(
             address,
             self.config.connection_type,
             self.config.socks_port,
+            needed,
             Duration::from_secs(MAKER_RESPONSE_TIMEOUT_SECS),
-        )?;
-        let features = handshake_with_maker(&mut stream, needed)?;
-        Ok((stream, features))
+            deadline,
+        )
+    }
+
+    /// Connect and exchange Hellos, optionally with a whole-frame timeout.
+    fn connect_and_greet(
+        &self,
+        address: &str,
+        needed: &[String],
+        hello_timeout: Option<Duration>,
+        read_timeout: Duration,
+    ) -> Result<(TcpStream, Vec<String>), TakerError> {
+        greet_maker(
+            address,
+            self.config.connection_type,
+            self.config.socks_port,
+            needed,
+            hello_timeout,
+            read_timeout,
+        )
     }
 }
 
@@ -2857,12 +3000,25 @@ pub(crate) fn handshake_with_maker(
     stream: &mut TcpStream,
     needed: &[String],
 ) -> Result<Vec<String>, TakerError> {
+    handshake_with_maker_within(stream, needed, None)
+}
+
+/// Exchange Hellos, optionally bounding the entire reply including its first byte.
+fn handshake_with_maker_within(
+    stream: &mut TcpStream,
+    needed: &[String],
+    hello_timeout: Option<Duration>,
+) -> Result<Vec<String>, TakerError> {
     let hello = Hello {
         features: supported().into_iter().map(String::from).collect(),
     };
     send_message(stream, &TakerToMakerMessage::Hello(hello))?;
 
-    let msg: MakerToTakerMessage = serde_cbor::from_slice(&read_message(stream)?)?;
+    let reply = match hello_timeout {
+        Some(timeout) => read_message_until(stream, Instant::now() + timeout)?,
+        None => read_message_assembled_within(stream, MESSAGE_ASSEMBLY_TIMEOUT)?,
+    };
+    let msg: MakerToTakerMessage = serde_cbor::from_slice(&reply)?;
     let features = match msg {
         MakerToTakerMessage::Hello(hello) => hello.features,
         MakerToTakerMessage::Unsupported(refusal) => {
@@ -2892,6 +3048,78 @@ pub(crate) fn handshake_with_maker(
     Ok(features)
 }
 
+/// Connect to a maker and exchange Hellos. If supplied, `hello_timeout`
+/// covers the whole reply. Otherwise `read_timeout` bounds the first byte
+/// and the normal assembly limit applies. Later reads use `read_timeout`.
+fn greet_maker(
+    address: &str,
+    connection_type: ConnectionType,
+    socks_port: u16,
+    needed: &[String],
+    hello_timeout: Option<Duration>,
+    read_timeout: Duration,
+) -> Result<(TcpStream, Vec<String>), TakerError> {
+    let mut stream = connect_to_maker(
+        address,
+        connection_type,
+        socks_port,
+        hello_timeout.unwrap_or(read_timeout),
+    )?;
+    let features = handshake_with_maker_within(&mut stream, needed, hello_timeout)?;
+    stream
+        .set_read_timeout(Some(read_timeout))
+        .map_err(|e| TakerError::General(format!("Failed to set socket timeout: {}", e)))?;
+    Ok((stream, features))
+}
+
+/// [`greet_maker`] with the connect and the whole Hello exchange finished by
+/// `deadline`, so a slow connect cannot add its own timeout on top.
+#[cfg(feature = "lightning-core")]
+fn greet_maker_by(
+    address: &str,
+    connection_type: ConnectionType,
+    socks_port: u16,
+    needed: &[String],
+    read_timeout: Duration,
+    deadline: Instant,
+) -> Result<(TcpStream, Vec<String>), TakerError> {
+    let left = |what: &str| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(TakerError::General(format!(
+                "no time left to {what} maker {address}"
+            )))
+        } else {
+            Ok(left)
+        }
+    };
+    let connect_timeout = left("connect to")?.min(Duration::from_secs(CONNECT_TIMEOUT_SECS));
+    let mut stream = connect_to_maker_within(
+        address,
+        connection_type,
+        socks_port,
+        read_timeout,
+        connect_timeout,
+    )?;
+    let hello_timeout = left("greet")?;
+    let features = handshake_with_maker_within(&mut stream, needed, Some(hello_timeout))?;
+    stream
+        .set_read_timeout(Some(read_timeout))
+        .map_err(|e| TakerError::General(format!("Failed to set socket timeout: {}", e)))?;
+    Ok((stream, features))
+}
+
+/// Dial a direct maker endpoint within the same TCP budget as Tor.
+fn connect_to_clearnet_maker(address: &str, timeout: Duration) -> Result<TcpStream, TakerError> {
+    // Clearnet endpoints use IP:port. Parsing also keeps DNS resolution
+    // outside the handover retry path.
+    let endpoint: SocketAddr = address.parse().map_err(|err| {
+        TakerError::General(format!("Invalid clearnet maker address {address}: {err}"))
+    })?;
+    TcpStream::connect_timeout(&endpoint, timeout)
+        .map_err(|err| TakerError::General(format!("Failed to connect to {address}: {err}")))
+}
+
 /// Connect to a maker directly or through Tor. Free of `Taker` so background
 /// threads can reconnect on their own.
 // The integration-test build connects directly and reads neither knob.
@@ -2902,19 +3130,33 @@ pub(crate) fn connect_to_maker(
     socks_port: u16,
     read_timeout: Duration,
 ) -> Result<TcpStream, TakerError> {
+    connect_to_maker_within(
+        address,
+        connection_type,
+        socks_port,
+        read_timeout,
+        Duration::from_secs(CONNECT_TIMEOUT_SECS),
+    )
+}
+
+/// [`connect_to_maker`] with the connect bounded by `timeout`.
+#[cfg_attr(feature = "integration-test", allow(unused_variables))]
+fn connect_to_maker_within(
+    address: &str,
+    connection_type: ConnectionType,
+    socks_port: u16,
+    read_timeout: Duration,
+    timeout: Duration,
+) -> Result<TcpStream, TakerError> {
     {
         log::debug!("Connecting to maker at {}", address);
-        let timeout = Duration::from_secs(CONNECT_TIMEOUT_SECS);
 
         #[cfg(feature = "integration-test")]
-        let socket = TcpStream::connect(address)
-            .map_err(|e| TakerError::General(format!("Failed to connect to {}: {}", address, e)))?;
+        let socket = connect_to_clearnet_maker(address, timeout)?;
 
         #[cfg(not(feature = "integration-test"))]
         let socket = match connection_type {
-            ConnectionType::Clearnet => TcpStream::connect(address).map_err(|e| {
-                TakerError::General(format!("Failed to connect to {}: {}", address, e))
-            })?,
+            ConnectionType::Clearnet => connect_to_clearnet_maker(address, timeout)?,
             ConnectionType::Tor => {
                 use crate::protocol::common_messages::OPENSWAP_PORT;
 
@@ -3011,7 +3253,11 @@ impl Taker {
                 loop {
                     let result = (|| -> Result<Vec<SecretKey>, TakerError> {
                         let maker_address = self.swap_state()?.makers[i].address.to_string();
-                        let mut stream = self.net_connect(&maker_address)?;
+                        let mut stream = self.net_connect_within(
+                            &maker_address,
+                            Some(HANDOVER_HELLO_TIMEOUT),
+                            HANDOVER_RESPONSE_TIMEOUT,
+                        )?;
 
                         log::info!("Sending privkey to maker {} and awaiting response", i);
 
@@ -3019,7 +3265,10 @@ impl Taker {
                             Self::msg_build_handover(protocol, swap_id.clone(), &current_privkeys);
                         send_message(&mut stream, &msg)?;
 
-                        let msg_bytes = read_message(&mut stream)?;
+                        let msg_bytes = read_message_until(
+                            &mut stream,
+                            Instant::now() + HANDOVER_RESPONSE_TIMEOUT,
+                        )?;
                         let msg: MakerToTakerMessage = serde_cbor::from_slice(&msg_bytes)?;
 
                         match msg {
@@ -3048,7 +3297,7 @@ impl Taker {
                                 "Finalization with maker {} attempt {}/{} failed: {:?}",
                                 i,
                                 attempt,
-                                MAX_FINALIZE_RETRIES,
+                                MAX_FINALIZE_ATTEMPTS,
                                 e
                             );
                             if self
@@ -3063,7 +3312,7 @@ impl Taker {
                                     "Contract broadcast detected during finalization".to_string(),
                                 ));
                             }
-                            if attempt >= MAX_FINALIZE_RETRIES {
+                            if attempt >= MAX_FINALIZE_ATTEMPTS {
                                 return Err(e);
                             }
                             log::info!("Retrying maker {} in {:?}...", i, FINALIZE_RETRY_DELAY);
@@ -4019,6 +4268,17 @@ pub enum TakerBehavior {
     /// idle timeout. The route heartbeat must keep that last maker live after
     /// the earlier makers have completed.
     StallBeforeLastHandover,
+    /// Leave the last incoming coin out of the post-finalization sweep, as a
+    /// contract a reorg put back in the mempool would be: the swap fails with
+    /// the other coins swept, and recovery must claim the last one.
+    DeferLastIncomingSweep,
+    /// Fail the save that follows the finalization sweep, so the swap goes to
+    /// recovery with its incoming coins already swept.
+    FailSaveAfterSweep,
+    /// [`Self::DeferLastIncomingSweep`] and [`Self::FailSaveAfterSweep`]
+    /// together: the save fails after a partial sweep, before the swap's
+    /// partial-sweep failure branch runs.
+    FailSaveAfterPartialSweep,
     /// Skew one funding split a sat below the contract floor while keeping the
     /// count and total exact (maker per-contract floor rejection tests).
     SkewSplitBelowFloor,
@@ -4033,6 +4293,162 @@ pub enum TakerBehavior {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clearnet_connect_enforces_the_supplied_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        assert!(connect_to_clearnet_maker(&address, Duration::ZERO).is_err());
+        let stream = connect_to_clearnet_maker(&address, Duration::from_secs(1)).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+    }
+
+    /// The swap-out authorization's reconnect is bounded by one deadline:
+    /// against a maker that accepts and never answers, it fails by the
+    /// deadline, not a fresh Hello timeout after the connect; and once the
+    /// deadline has passed it does not connect at all.
+    #[cfg(feature = "lightning-core")]
+    #[test]
+    fn a_greeting_by_a_deadline_ends_by_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+
+        let expired = std::time::Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        let result = greet_maker_by(
+            &address,
+            ConnectionType::Clearnet,
+            9050,
+            &[],
+            Duration::from_secs(60),
+            expired,
+        );
+        assert!(result.is_err(), "a passed deadline is an error");
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            listener.accept().is_err(),
+            "a passed deadline must not open a connection"
+        );
+        listener.set_nonblocking(false).unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = greet_maker_by(
+                &address,
+                ConnectionType::Clearnet,
+                9050,
+                &[],
+                Duration::from_secs(60),
+                started + Duration::from_millis(400),
+            );
+            let _ = sender.send((result.is_err(), started.elapsed()));
+        });
+        let (_silent_maker, _) = listener.accept().unwrap();
+        let (failed, took) = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the greeting outlived its deadline");
+        assert!(failed, "an unanswered Hello is an error");
+        assert!(took < Duration::from_secs(2), "took {:?}", took);
+    }
+
+    /// A maker that accepts the connection and never answers the Hello. The
+    /// Hello reply is read with the Hello timeout the caller gave, not the
+    /// long read timeout, so a stalled handover retry gives up in time.
+    #[test]
+    fn a_hello_that_is_never_answered_times_out_at_the_given_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // The call runs in a thread: a Hello that waits the full response
+        // timeout must fail this test fast, not hang it for half an hour.
+        thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = greet_maker(
+                &address,
+                ConnectionType::Clearnet,
+                9050,
+                &[],
+                Some(Duration::from_millis(300)),
+                Duration::from_secs(60),
+            );
+            let _ = sender.send((result.is_err(), started.elapsed()));
+        });
+        let (_silent_maker, _) = listener.accept().unwrap();
+        let (failed, took) = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the Hello read did not use the given timeout");
+        assert!(failed, "an unanswered Hello is an error");
+        assert!(
+            took >= Duration::from_millis(300),
+            "gave up early: {:?}",
+            took
+        );
+    }
+
+    /// The Hello deadline covers bytes received before the body stalls.
+    #[test]
+    fn handover_hello_deadline_includes_a_partial_reply() {
+        use std::io::Write;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let maker = thread::spawn(move || {
+            read_message(&mut server).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            server.write_all(&1u32.to_be_bytes()).unwrap();
+            let _ = finished.recv();
+        });
+
+        let started = Instant::now();
+        let result =
+            handshake_with_maker_within(&mut client, &[], Some(Duration::from_millis(400)));
+        let took = started.elapsed();
+        assert!(matches!(
+            result,
+            Err(TakerError::Net(crate::error::NetError::IO(e)))
+                if e.kind() == std::io::ErrorKind::TimedOut
+        ));
+        assert!(took >= Duration::from_millis(400) && took < Duration::from_secs(2));
+        assert_eq!(client.read_timeout().unwrap(), Some(Duration::from_secs(3)));
+        done.send(()).unwrap();
+        maker.join().unwrap();
+    }
+
+    /// Once the Hello is answered, later reads get their own, longer timeout.
+    #[test]
+    fn the_read_timeout_applies_after_the_hello() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let maker = thread::spawn(move || {
+            let (mut server, _) = listener.accept().unwrap();
+            let _hello = read_message(&mut server).unwrap();
+            let reply = MakerToTakerMessage::Hello(Hello {
+                features: supported().into_iter().map(String::from).collect(),
+            });
+            send_message(&mut server, &reply).unwrap();
+            server
+        });
+        let (stream, _) = greet_maker(
+            &address,
+            ConnectionType::Clearnet,
+            9050,
+            &[],
+            Some(Duration::from_millis(300)),
+            Duration::from_secs(60),
+        )
+        .expect("a maker that answers the Hello");
+        assert_eq!(
+            stream.read_timeout().unwrap(),
+            Some(Duration::from_secs(60))
+        );
+        drop(maker.join().unwrap());
+    }
+
     use super::*;
     use serde_cbor::{value::to_value, Value};
     use std::{collections::BTreeMap, net::TcpListener, thread};
@@ -4100,6 +4516,48 @@ mod tests {
         assert_eq!(
             compat_hello_reply(reply, &[]).unwrap(),
             KNOWN.iter().map(|f| f.name).collect::<Vec<_>>()
+        );
+    }
+
+    /// A maker sending its Hello one byte every 3 s, inside the 5 s read
+    /// timeout, is given up on once the message assembly limit passes, not
+    /// when it chooses to finish. Takes about a minute.
+    #[test]
+    fn hello_sent_slowly_fails_within_the_assembly_limit() {
+        use std::io::Write as _;
+        let assembly = MESSAGE_ASSEMBLY_TIMEOUT;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let hello = MakerToTakerMessage::Hello(Hello {
+            features: vec!["x".repeat(40)],
+        });
+        let body = serde_cbor::to_vec(&hello).unwrap();
+        let frame = [&(body.len() as u32).to_be_bytes()[..], &body].concat();
+        let peer = thread::spawn(move || {
+            let (mut server, _) = listener.accept().unwrap();
+            read_message(&mut server).unwrap();
+            for (i, byte) in frame.iter().enumerate() {
+                if i > 0 {
+                    thread::sleep(Duration::from_secs(3));
+                }
+                if server.write_all(&[*byte]).is_err() {
+                    return;
+                }
+            }
+        });
+        let start = Instant::now();
+        let result = handshake_with_maker(&mut client, &[]);
+        let took = start.elapsed();
+        drop(client);
+        peer.join().unwrap();
+        assert!(result.is_err(), "{:?}", result);
+        assert!(
+            took >= assembly && took < assembly + Duration::from_secs(10),
+            "took {:?}",
+            took
         );
     }
 

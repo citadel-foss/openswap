@@ -36,8 +36,6 @@ mod timing;
 mod wait;
 mod world;
 
-#[cfg(feature = "lightning")]
-pub(crate) use self::lightning::*;
 pub use self::{
     actors::*,
     backend::*,
@@ -52,4 +50,6 @@ pub use self::{
     wait::*,
     world::*,
 };
+#[cfg(feature = "lightning")]
+pub(crate) use self::{lightning::*, procs::ldk_server::*};
 pub(crate) use self::{logs::*, procs::bitcoind::*, timing::*};

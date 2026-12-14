@@ -387,10 +387,58 @@ impl CoreRPC {
         &self,
         outpoint: &OutPoint,
     ) -> Result<Option<Transaction>, WalletError> {
-        let spends: Vec<SpendingPrevout> = self.rpc.call(
+        let spends: Vec<SpendingPrevout> = match self.rpc.call(
             "gettxspendingprevout",
             &[json!([{ "txid": outpoint.txid, "vout": outpoint.vout }])],
-        )?;
+        ) {
+            // Core 22/23 predate this RPC. Preserve their recovery support
+            // using the existing UTXO and mempool queries. Other RPC errors
+            // remain errors, never an assertion that the output is unspent.
+            Err(CoreRpcError::JsonRpc(jsonrpc::Error::Rpc(ref e))) if e.code == -32601 => {
+                if self
+                    .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                // Do not scan unrelated mempool entries for an output spent
+                // on chain. Both callers follow None with the mined lookup.
+                if self.is_confirmed_spend(outpoint, Script::new())? {
+                    return Ok(None);
+                }
+                // Only an output in the mempool or the confirmed UTXO set can
+                // have a mempool spender. Look the funding up first: a block
+                // mining it in between moves it into the UTXO set, where an
+                // index lagging that block cannot hide it.
+                if self.tx_confirmations(&outpoint.txid)?.is_none()
+                    && self
+                        .get_tx_out(&outpoint.txid, outpoint.vout, Some(false))?
+                        .is_none()
+                {
+                    return Ok(None);
+                }
+                for txid in self.rpc.get_raw_mempool()? {
+                    let tx = match self.get_raw_transaction(&txid, None) {
+                        Ok(tx) => tx,
+                        // The mempool snapshot can outlive an entry. Keep
+                        // searching; the caller also checks mined spends.
+                        Err(WalletError::Rpc(CoreRpcError::JsonRpc(jsonrpc::Error::Rpc(
+                            ref e,
+                        )))) if e.code == -5 => continue,
+                        Err(e) => return Err(e),
+                    };
+                    if tx
+                        .input
+                        .iter()
+                        .any(|input| input.previous_output == *outpoint)
+                    {
+                        return Ok(Some(tx));
+                    }
+                }
+                return Ok(None);
+            }
+            result => result?,
+        };
         match spends.first().and_then(|spend| spend.spendingtxid) {
             Some(txid) => self.get_raw_transaction(&txid, None).map(Some),
             None => Ok(None),
@@ -541,6 +589,59 @@ impl CoreRPC {
     }
 }
 
+impl CoreRPC {
+    /// [`Blockchain::is_spend_buried`] against the chain whose tip is `best`.
+    /// The caller checks the tip did not move while this answered.
+    fn spend_buried_at(
+        &self,
+        outpoint: &OutPoint,
+        script: &Script,
+        depth: u64,
+        best: BlockHash,
+    ) -> Result<bool, WalletError> {
+        // The funding tx must be `depth` deep on the active chain, or no spend
+        // of it can be. A tx whose block was reorged out keeps that block's
+        // hash in the txindex, but has no confirmations.
+        let confirmations = match self.rpc.get_raw_transaction_info(&outpoint.txid, None) {
+            Ok(info) => info.confirmations.unwrap_or(0),
+            Err(CoreRpcError::JsonRpc(jsonrpc::Error::Rpc(ref e))) if e.code == -5 => {
+                return Ok(false)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if u64::from(confirmations) < depth || !self.is_confirmed_spend(outpoint, script)? {
+            return Ok(false);
+        }
+        // Core keeps no spend index: the spend is buried unless one of the
+        // `depth - 1` blocks from `best` down holds it.
+        let mut hash = best;
+        for _ in 1..depth {
+            let block = self.rpc.get_block(&hash)?;
+            if block
+                .txdata
+                .iter()
+                .any(|tx| tx.input.iter().any(|i| i.previous_output == *outpoint))
+            {
+                return Ok(false);
+            }
+            hash = block.header.prev_blockhash;
+        }
+        Ok(true)
+    }
+}
+
+/// Core 32 returns `bip125-replaceable` only with `-deprecatedrpc=bip125`,
+/// but the client's `listtransactions` result requires it. Fill a missing
+/// one with "unknown", a value Core itself uses.
+fn with_bip125_field(mut entry: Value) -> Value {
+    if let Some(fields) = entry.as_object_mut() {
+        fields
+            .entry("bip125-replaceable")
+            .or_insert_with(|| json!("unknown"));
+    }
+    entry
+}
+
 impl Blockchain for CoreRPC {
     fn get_blockchain_info(&self) -> Result<GetBlockchainInfoResult, WalletError> {
         Ok(self.rpc.get_blockchain_info()?)
@@ -574,7 +675,13 @@ impl Blockchain for CoreRPC {
             Err(e) => return Err(e.into()),
         };
         match info.blockhash {
-            Some(hash) => Ok(Some(self.rpc.get_block_header_info(&hash)?.height as u64)),
+            Some(hash) => {
+                // The txindex keeps the entry of a tx whose block a reorg
+                // orphaned, so the hash alone does not make it mined: only a
+                // block in the active chain does (its header has confirmations).
+                let header = self.rpc.get_block_header_info(&hash)?;
+                Ok((header.confirmations > 0).then_some(header.height as u64))
+            }
             None => Ok(None),
         }
     }
@@ -592,6 +699,18 @@ impl Blockchain for CoreRPC {
                 .is_none())
     }
 
+    fn is_spend_buried(
+        &self,
+        outpoint: &OutPoint,
+        script: &Script,
+        depth: u64,
+    ) -> Result<bool, WalletError> {
+        on_one_tip(
+            || Ok(self.rpc.get_best_block_hash()?),
+            |best| self.spend_buried_at(outpoint, script, depth, best),
+        )
+    }
+
     fn get_raw_transaction(
         &self,
         txid: &Txid,
@@ -606,6 +725,18 @@ impl Blockchain for CoreRPC {
         block_hash: Option<&BlockHash>,
     ) -> Result<GetRawTransactionResult, WalletError> {
         Ok(self.rpc.get_raw_transaction_info(txid, block_hash)?)
+    }
+
+    fn abandon_transaction(&self, txid: &Txid) -> Result<(), WalletError> {
+        match self
+            .rpc
+            .call::<Value>("abandontransaction", &[json!(txid.to_string())])
+        {
+            Ok(_) => Ok(()),
+            // -5: not a wallet tx, or not eligible (in the mempool or a block).
+            Err(CoreRpcError::JsonRpc(jsonrpc::Error::Rpc(ref e))) if e.code == -5 => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn is_tx_unknown(&self, txid: &Txid) -> Result<bool, WalletError> {
@@ -626,7 +757,9 @@ impl Blockchain for CoreRPC {
         // transactions that were evicted from the mempool; those must count
         // as unknown so callers rebroadcast them. A live mempool entry is the
         // only proof of "known" here.
-        match self.rpc.get_mempool_entry(txid) {
+        // Read as raw JSON: only the entry's presence matters, and the typed
+        // result needs `bip125-replaceable`, which Core 32 dropped.
+        match self.rpc.call::<Value>("getmempoolentry", &[json!(txid)]) {
             Ok(_) => Ok(false),
             Err(CoreRpcError::JsonRpc(jsonrpc::Error::Rpc(ref e))) if e.code == -5 => Ok(true),
             Err(e) => Err(e.into()),
@@ -669,9 +802,20 @@ impl Blockchain for CoreRPC {
         skip: Option<usize>,
         include_watchonly: Option<bool>,
     ) -> Result<Vec<ListTransactionResult>, WalletError> {
-        Ok(self
-            .rpc
-            .list_transactions(label, count, skip, include_watchonly)?)
+        // Same defaults as the client's own `list_transactions`.
+        let mut args = vec![
+            json!(label.unwrap_or("*")),
+            json!(count.unwrap_or(10)),
+            json!(skip.unwrap_or(0)),
+        ];
+        if let Some(include_watchonly) = include_watchonly {
+            args.push(json!(include_watchonly));
+        }
+        let entries: Vec<Value> = self.rpc.call("listtransactions", &args)?;
+        entries
+            .into_iter()
+            .map(|entry| Ok(serde_json::from_value(with_bip125_field(entry))?))
+            .collect()
     }
 
     fn script_has_history(&self, script: &Script, network: Network) -> Result<bool, WalletError> {
@@ -883,6 +1027,24 @@ fn list_wallet_dir(client: &Client) -> Result<Vec<String>, WalletError> {
     Ok(result.wallets.into_iter().map(|n| n.name).collect())
 }
 
+/// Runs `check` against the tip `best` reports, and keeps its answer only if
+/// the tip is unchanged afterwards: a block connected or disconnected between
+/// the queries could move a spend. Retried a few times, then reported
+/// unproven (false).
+fn on_one_tip(
+    mut best: impl FnMut() -> Result<BlockHash, WalletError>,
+    mut check: impl FnMut(BlockHash) -> Result<bool, WalletError>,
+) -> Result<bool, WalletError> {
+    for _ in 0..3 {
+        let tip = best()?;
+        let answer = check(tip)?;
+        if best()? == tip {
+            return Ok(answer);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{
@@ -903,6 +1065,227 @@ pub(crate) mod tests {
         wallet::{api::test_support::test_wallet, AnyBlockchain, BackendConfig, Wallet},
     };
     use zeroize::Zeroizing;
+
+    #[test]
+    fn legacy_mempool_spend_lookup_preserves_errors_and_finds_claims() {
+        use crate::watch_tower::watcher::tests::mock_core_rpc;
+        use bitcoin::{consensus::encode::serialize_hex, hashes::Hash, TxIn};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let outpoint = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: outpoint,
+                ..Default::default()
+            }],
+            output: Vec::new(),
+        };
+        let mut unrelated = tx.clone();
+        unrelated.input[0].previous_output.vout += 1;
+        let missing = Txid::from_byte_array([10; 32]);
+        let state = Arc::new(AtomicUsize::new(0));
+        let (url, _) = mock_core_rpc({
+            let state = state.clone();
+            let tx = tx.clone();
+            let unrelated = unrelated.clone();
+            move |method, params| match method {
+                "gettxspendingprevout" if state.load(Ordering::SeqCst) == 2 => {
+                    Err(json!({"code": -28, "message": "warming up"}))
+                }
+                "gettxspendingprevout" => {
+                    Err(json!({"code": -32601, "message": "Method not found"}))
+                }
+                "gettxout" if state.load(Ordering::SeqCst) == 0 => Ok(json!({
+                    "bestblock": "00".repeat(32), "confirmations": 100, "value": 0.0004,
+                    "scriptPubKey": {"asm": "", "hex": "", "type": "nonstandard"}, "coinbase": false
+                })),
+                // The funding is unknown to getrawtransaction, as when a block
+                // mines it mid-lookup, yet its output is in the confirmed UTXO
+                // set, so the mempool must still be searched.
+                "gettxout" if params[2] == json!(false) => Ok(json!({
+                    "bestblock": "00".repeat(32), "confirmations": 1, "value": 0.0004,
+                    "scriptPubKey": {"asm": "", "hex": "", "type": "nonstandard"}, "coinbase": false
+                })),
+                "gettxout" => Ok(Value::Null),
+                "getrawmempool" if state.load(Ordering::SeqCst) == 3 => {
+                    Err(json!({"code": -28, "message": "mempool unavailable"}))
+                }
+                "getrawmempool" if state.load(Ordering::SeqCst) == 4 => Ok(json!([
+                    missing,
+                    unrelated.compute_txid(),
+                    tx.compute_txid()
+                ])),
+                "getrawmempool" if state.load(Ordering::SeqCst) == 5 => {
+                    Ok(json!([unrelated.compute_txid()]))
+                }
+                "getrawmempool" if state.load(Ordering::SeqCst) == 6 => Ok(json!([])),
+                "getrawmempool" => Ok(json!([unrelated.compute_txid(), tx.compute_txid()])),
+                "getrawtransaction"
+                    if params[0] == json!(outpoint.txid) || params[0] == json!(missing) =>
+                {
+                    Err(json!({"code": -5, "message": "transaction disappeared"}))
+                }
+                "getrawtransaction" if state.load(Ordering::SeqCst) == 7 => {
+                    Err(json!({"code": -28, "message": "transaction lookup failed"}))
+                }
+                "getrawtransaction" if params[0] == json!(unrelated.compute_txid()) => {
+                    Ok(json!(serialize_hex(&unrelated)))
+                }
+                "getrawtransaction" if params[0] == json!(tx.compute_txid()) => {
+                    Ok(json!(serialize_hex(&tx)))
+                }
+                other => panic!("unexpected RPC {}", other),
+            }
+        });
+        let core = CoreRPC::new(&CoreRpcConfig {
+            url,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(core
+            .mempool_spending_transaction(&outpoint)
+            .unwrap()
+            .is_none());
+        for mode in [1, 4] {
+            state.store(mode, Ordering::SeqCst);
+            assert_eq!(
+                core.mempool_spending_transaction(&outpoint).unwrap(),
+                Some(tx.clone())
+            );
+        }
+        for mode in [5, 6] {
+            state.store(mode, Ordering::SeqCst);
+            assert_eq!(core.mempool_spending_transaction(&outpoint).unwrap(), None);
+        }
+        for mode in [2, 3, 7] {
+            state.store(mode, Ordering::SeqCst);
+            assert!(core.mempool_spending_transaction(&outpoint).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_spend_lookup_skips_the_mempool_for_an_unknown_funding_tx() {
+        use crate::watch_tower::watcher::tests::mock_core_rpc;
+        use bitcoin::{consensus::encode::serialize_hex, hashes::Hash, TxIn};
+        // A contract never broadcast: its output is in neither the mempool
+        // nor the UTXO set, so nothing can spend it and no mempool entry is
+        // fetched.
+        let outpoint = OutPoint::new(Txid::from_byte_array([11; 32]), 0);
+        let unrelated = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([12; 32]), 0),
+                ..Default::default()
+            }],
+            output: Vec::new(),
+        };
+        let (url, calls) = mock_core_rpc({
+            let unrelated = unrelated.clone();
+            move |method, params| match method {
+                "gettxspendingprevout" => {
+                    Err(json!({"code": -32601, "message": "Method not found"}))
+                }
+                "gettxout" => Ok(Value::Null),
+                "getrawtransaction" if params[0] == json!(outpoint.txid) => {
+                    Err(json!({"code": -5, "message": "No such transaction"}))
+                }
+                "getrawmempool" => Ok(json!([unrelated.compute_txid()])),
+                "getrawtransaction" => Ok(json!(serialize_hex(&unrelated))),
+                other => panic!("unexpected RPC {}", other),
+            }
+        });
+        let core = CoreRPC::new(&CoreRpcConfig {
+            url,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(core.spending_transaction(&outpoint).unwrap(), None);
+        let calls = calls.lock().unwrap();
+        assert!(
+            !calls.iter().any(|call| call == "getrawmempool"),
+            "{:?}",
+            calls
+        );
+    }
+
+    /// Core's txindex keeps the entry of a tx whose block a reorg orphaned, and
+    /// `getrawtransaction` still names that block. Only a block in the active
+    /// chain makes the tx mined, or a spend of its output confirmed.
+    #[test]
+    fn tx_in_an_orphaned_block_is_not_mined() {
+        use crate::watch_tower::watcher::tests::mock_core_rpc;
+        use bitcoin::{consensus::encode::serialize_hex, hashes::Hash, TxIn};
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: Vec::new(),
+        };
+        let block = BlockHash::from_byte_array([7; 32]);
+        // (header confirmations, getrawtransaction confirmations, expected)
+        for (in_chain, tx_confirmations, expected) in [(-1, 0, None), (1, 1, Some(102))] {
+            let raw = tx.clone();
+            let (url, _) = mock_core_rpc(move |method, _| match method {
+                "getrawtransaction" => Ok(json!({
+                    "hex": serialize_hex(&raw),
+                    "txid": raw.compute_txid(),
+                    "hash": raw.compute_wtxid(),
+                    "size": raw.total_size(),
+                    "vsize": raw.vsize(),
+                    "version": 2,
+                    "locktime": 0,
+                    "vin": [{ "txid": raw.input[0].previous_output.txid, "vout": 0, "sequence": raw.input[0].sequence.0 }],
+                    "vout": [],
+                    "blockhash": block,
+                    "confirmations": tx_confirmations,
+                })),
+                "getblockheader" => Ok(json!({
+                    "hash": block,
+                    "confirmations": in_chain,
+                    "height": 102,
+                    "version": 0x2000_0000,
+                    "merkleroot": raw.compute_txid(),
+                    "time": 0,
+                    "mediantime": 0,
+                    "nonce": 0,
+                    "bits": "207fffff",
+                    "difficulty": 1.0,
+                    "chainwork": "00",
+                    "nTx": 1,
+                })),
+                // The output is in no UTXO set: spent, or its tx was orphaned.
+                "gettxout" => Ok(Value::Null),
+                other => Err(json!({ "code": -32601, "message": format!("unexpected {other}") })),
+            });
+            let core = CoreRPC::new(&CoreRpcConfig {
+                url,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                core.tx_block_height(&tx.compute_txid()).unwrap(),
+                expected,
+                "header confirmations {in_chain}"
+            );
+            let outpoint = OutPoint::new(tx.compute_txid(), 0);
+            assert_eq!(
+                core.is_confirmed_spend(&outpoint, &bitcoin::ScriptBuf::new())
+                    .unwrap(),
+                expected.is_some(),
+                "header confirmations {in_chain}"
+            );
+            if expected.is_none() {
+                // Any block scan starts with `getblockcount`, which the mock
+                // refuses, so this also proves none is attempted.
+                assert_eq!(core.mined_spending_transaction(&outpoint).unwrap(), None);
+            }
+        }
+    }
 
     /// Reads one HTTP JSON-RPC request; `None` once the client hangs up.
     fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Value> {
@@ -1641,5 +2024,167 @@ pub(crate) mod tests {
         );
         assert!(err.contains("Insufficient data"), "{}", err);
         server.join().unwrap();
+    }
+
+    /// A tip that moves during the check discards its answer: the check is
+    /// retried on the new tip, and a tip that keeps moving reads unproven.
+    #[test]
+    fn a_spend_is_proven_buried_only_on_one_tip() {
+        use bitcoin::hashes::Hash;
+        let hash = |n: u8| BlockHash::from_byte_array([n; 32]);
+        let run = |tips: &[u8]| {
+            let mut tips = tips.iter().map(|n| hash(*n));
+            let mut checked = Vec::new();
+            let answer = on_one_tip(
+                || Ok(tips.next().unwrap()),
+                |tip| {
+                    checked.push(tip);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            (answer, checked)
+        };
+        assert_eq!(run(&[1, 1]), (true, vec![hash(1)]));
+        // A reorg during the first check: the answer comes from the new tip.
+        assert_eq!(run(&[1, 2, 2, 2]), (true, vec![hash(1), hash(2)]));
+        assert_eq!(
+            run(&[1, 2, 3, 4, 5, 6]),
+            (false, vec![hash(1), hash(3), hash(5)])
+        );
+    }
+
+    /// A `getmempoolentry` reply from Core 32.1, which has no
+    /// `bip125-replaceable` unless started with `-deprecatedrpc=bip125`.
+    fn core_32_mempool_entry() -> Value {
+        json!({
+            "vsize_adjusted": 141,
+            "vsize": 141,
+            "vsize_bip141": 141,
+            "weight": 561,
+            "time": 1796490054,
+            "height": 101,
+            "descendantcount": 1,
+            "descendantsize": 141,
+            "ancestorcount": 1,
+            "ancestorsize": 141,
+            "wtxid": "9886510a1b64a6000f7e502516c247fba5d1f028c4901f062fc35d2dae064dbd",
+            "chunkweight": 561,
+            "fees": {
+                "base": 0.0000141,
+                "modified": 0.0000141,
+                "ancestor": 0.0000141,
+                "descendant": 0.0000141,
+                "chunk": 0.0000141
+            },
+            "depends": [],
+            "spentby": [],
+            "unbroadcast": true
+        })
+    }
+
+    /// One `listtransactions` entry from Core 32.1, again without
+    /// `bip125-replaceable`.
+    fn core_32_send_entry() -> Value {
+        json!({
+            "address": "bcrt1q4xyzjpe7f5wlvw2ye8eu4kqydd9lpp5q0xcx8s",
+            "category": "send",
+            "amount": -1.0,
+            "label": "",
+            "vout": 0,
+            "fee": -0.0000141,
+            "confirmations": 0,
+            "trusted": true,
+            "txid": "4eeb7c42e84bd51a7814b1cee71e880f2203068a7923786a2f433d344ac44870",
+            "wtxid": "9886510a1b64a6000f7e502516c247fba5d1f028c4901f062fc35d2dae064dbd",
+            "alternate_wtxids": [],
+            "walletconflicts": [],
+            "mempoolconflicts": [],
+            "time": 1796490054,
+            "timereceived": 1796490054,
+            "abandoned": false
+        })
+    }
+
+    /// An unconfirmed tx in Core 32's mempool is known, not an error.
+    #[test]
+    fn a_core_32_mempool_entry_counts_as_known() {
+        use crate::watch_tower::watcher::tests::mock_core_rpc;
+        use bitcoin::{consensus::encode::serialize_hex, TxIn};
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: Vec::new(),
+        };
+        let txid = tx.compute_txid();
+        let (url, calls) = mock_core_rpc(move |method, _| match method {
+            // No blockhash: the tx is unconfirmed.
+            "getrawtransaction" => Ok(json!({
+                "hex": serialize_hex(&tx),
+                "txid": tx.compute_txid(),
+                "hash": tx.compute_wtxid(),
+                "size": tx.total_size(),
+                "vsize": tx.vsize(),
+                "version": 2,
+                "locktime": 0,
+                "vin": [{ "txid": tx.input[0].previous_output.txid, "vout": 0, "sequence": tx.input[0].sequence.0 }],
+                "vout": [],
+            })),
+            "getmempoolentry" => Ok(core_32_mempool_entry()),
+            other => Err(json!({ "code": -32601, "message": format!("unexpected {other}") })),
+        });
+        let core = CoreRPC::new(&CoreRpcConfig {
+            url,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!core.is_tx_unknown(&txid).unwrap());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["getrawtransaction", "getmempoolentry"]
+        );
+    }
+
+    /// Core 32's `listtransactions` entries parse, with the missing
+    /// `bip125-replaceable` read as "unknown"; an older Core's value is kept.
+    #[test]
+    fn core_32_listtransactions_entries_parse() {
+        use crate::watch_tower::watcher::tests::mock_core_rpc;
+        use bitcoind::bitcoincore_rpc::json::{
+            Bip125Replaceable, GetTransactionResultDetailCategory,
+        };
+        let params = Arc::new(Mutex::new(Value::Null));
+        let seen = params.clone();
+        let (url, _) = mock_core_rpc(move |method, args| match method {
+            "listtransactions" => {
+                *seen.lock().unwrap() = args.clone();
+                let mut core_28 = core_32_send_entry();
+                core_28["bip125-replaceable"] = json!("yes");
+                Ok(json!([core_32_send_entry(), core_28]))
+            }
+            other => Err(json!({ "code": -32601, "message": format!("unexpected {other}") })),
+        });
+        let core = CoreRPC::new(&CoreRpcConfig {
+            url,
+            ..Default::default()
+        })
+        .unwrap();
+        let entries = core
+            .list_transactions(None, Some(1000), None, Some(true))
+            .unwrap();
+        assert_eq!(*params.lock().unwrap(), json!(["*", 1000, 0, true]));
+        let replaceable: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.info.bip125_replaceable)
+            .collect();
+        assert_eq!(
+            replaceable,
+            [Bip125Replaceable::Unknown, Bip125Replaceable::Yes]
+        );
+        assert!(matches!(
+            entries[0].detail.category,
+            GetTransactionResultDetailCategory::Send
+        ));
     }
 }
