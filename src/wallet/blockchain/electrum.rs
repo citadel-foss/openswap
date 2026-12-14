@@ -1822,12 +1822,23 @@ impl Blockchain for Electrum {
         let sent = self.call(BROADCAST, |c| c.transaction_broadcast(tx));
         // The spend changes the history of every script it touches, so no
         // script answer from before it can be reused.
-        let mut cache = self.cache();
-        cache.forget_scripts();
-        if let Ok(txid) = &sent {
-            if *txid == tx.compute_txid() {
-                cache.insert_tx(*txid, tx.clone());
+        {
+            let mut cache = self.cache();
+            cache.forget_scripts();
+            if let Ok(txid) = &sent {
+                if *txid == tx.compute_txid() {
+                    cache.insert_tx(*txid, tx.clone());
+                }
             }
+        }
+        // A recovery sync can start before the notification reaches us.
+        // Keep the subscriptions armed and refresh their answers on demand.
+        let mut state = lock_debug!(self.notifier.lock()).unwrap_or_else(|e| {
+            log::warn!("electrum notifier lock poisoned; recovering");
+            e.into_inner()
+        });
+        for answer in state.wallet_scripts.values_mut() {
+            *answer = None;
         }
         sent
     }
@@ -2942,6 +2953,48 @@ pub(crate) mod tests {
     /// A transaction paying the test script, made distinct by `n`.
     fn deposit(n: u8) -> Transaction {
         spend_of(OutPoint::new(Txid::from_byte_array([n; 32]), 0))
+    }
+
+    #[test]
+    fn refreshes_unspents_after_a_broadcast_error_before_the_notification() {
+        let funding = deposit(1);
+        let script = &funding.output[0].script_pubkey;
+        let outpoint = OutPoint::new(funding.compute_txid(), 0);
+        let mut spend = spend_of(outpoint);
+        spend.output[0].value = Amount::from_sat(900);
+        let sent = AtomicBool::new(false);
+        let server = mock_electrum(move |method, _| match method {
+            SUBSCRIBE => Ok(json!("00".repeat(32))),
+            LIST_UNSPENT if sent.load(Ordering::SeqCst) => Ok(json!([])),
+            LIST_UNSPENT => Ok(json!([{
+                "tx_hash": outpoint.txid, "tx_pos": 0, "value": 1_000, "height": 1,
+            }])),
+            BROADCAST => {
+                sent.store(true, Ordering::SeqCst);
+                Err(json!({ "code": 1, "message": "broadcast result unavailable" }))
+            }
+            method => panic!("unexpected Electrum request: {}", method),
+        });
+        let backend = Electrum::new(&ElectrumConfig {
+            url: server.url.clone(),
+            max_retries: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        backend.watch_script(script, None);
+        let before = backend.list_unspent(None, None).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].txid, outpoint.txid);
+        assert!(backend.send_raw_transaction(&spend).is_err());
+        assert!(backend.list_unspent(None, None).unwrap().is_empty());
+
+        server.notify(SUBSCRIBE, json!([scripthash(script), "11".repeat(32)]));
+        backend.call(PING, |c| c.ping()).unwrap();
+        assert!(backend.list_unspent(None, None).unwrap().is_empty());
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|m| *m == SUBSCRIBE).count(), 1);
+        assert_eq!(calls.iter().filter(|m| *m == LIST_UNSPENT).count(), 3);
+        assert_eq!(backend.reconnect_count(), 0);
     }
 
     /// A block reorged out must stop being reported at once, even while the
