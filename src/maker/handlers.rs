@@ -1787,4 +1787,196 @@ mod tests {
             u32::MAX
         ));
     }
+
+    /// An implementor written against the trait before
+    /// `contract_output_confirmations` existed: it provides only the methods
+    /// that were required then. If a method added since loses its default,
+    /// this stops compiling.
+    ///
+    /// The baseline is the trait on master before #1281, not v0.2.3: #1116 and
+    /// #1137 already changed the required set after that release.
+    struct OldMaker;
+
+    impl Maker for OldMaker {
+        fn network_port(&self) -> u16 {
+            unimplemented!()
+        }
+        fn network(&self) -> bitcoin::Network {
+            unimplemented!()
+        }
+        fn is_watchtower_alive(&self) -> bool {
+            unimplemented!()
+        }
+        fn get_tweakable_keypair(
+            &self,
+        ) -> Result<(bitcoin::secp256k1::SecretKey, PublicKey, ChainCode), MakerError> {
+            unimplemented!()
+        }
+        fn get_fidelity_proof(&self) -> Result<FidelityProof, MakerError> {
+            unimplemented!()
+        }
+        fn get_config(&self) -> MakerConfig {
+            unimplemented!()
+        }
+        fn lightning_offer(&self) -> Option<crate::protocol::lightning_messages::LightningOffer> {
+            unimplemented!()
+        }
+        fn validate_swap_parameters(&self, _: &SwapDetails) -> Result<u16, MakerError> {
+            unimplemented!()
+        }
+        fn calculate_swap_fee(&self, _: Amount, _: u32) -> Amount {
+            unimplemented!()
+        }
+        fn create_funding_transactions(
+            &self,
+            _: &str,
+            _: Amount,
+            _: &[bitcoin::Address],
+            _: f64,
+        ) -> Result<(Vec<Transaction>, Vec<u32>), MakerError> {
+            unimplemented!()
+        }
+        fn begin_funding(&self, _: &str) -> Result<FundingGuard<'_>, MakerError> {
+            unimplemented!()
+        }
+        fn broadcast_transaction(&self, _: &Transaction) -> Result<Txid, MakerError> {
+            unimplemented!()
+        }
+        fn screen_funding_tx(&self, _: &Transaction) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn is_transaction_known(&self, _: &Txid) -> Result<bool, MakerError> {
+            unimplemented!()
+        }
+        fn record_funding_broadcast(&self, _: &str, _: &Txid) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn contract_output_unspent(&self, _: &OutPoint) -> Result<bool, MakerError> {
+            Ok(true)
+        }
+        fn contract_txid_seen(&self, _: &Txid, _: &str) -> Result<bool, MakerError> {
+            unimplemented!()
+        }
+        fn claim_incoming_contract_txids(&self, _: &str, _: &[Txid]) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn save_incoming_swapcoin(&self, _: &IncomingSwapCoin) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn save_outgoing_swapcoin(&self, _: &OutgoingSwapCoin) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn save_funding_batch(
+            &self,
+            _: &[IncomingSwapCoin],
+            _: &[OutgoingSwapCoin],
+        ) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn restart_funding_grace(&self, _: &str) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn register_watch_outpoint(
+            &self,
+            _: OutPoint,
+            _: bitcoin::ScriptBuf,
+        ) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn unwatch_outpoint(&self, _: OutPoint, _: bitcoin::ScriptBuf) {
+            unimplemented!()
+        }
+        fn sync_and_save_wallet(&self) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn get_raw_transaction(&self, _: &Txid) -> Result<Transaction, MakerError> {
+            unimplemented!()
+        }
+        fn sweep_incoming_swapcoins(
+            &self,
+            _: &[IncomingSwapCoin],
+        ) -> Result<RecoveryOutcome, MakerError> {
+            unimplemented!()
+        }
+        fn finalize_successful_swap(&self, _: &str, _: usize) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn store_connection_state(
+            &self,
+            _: &str,
+            _: &ConnectionState,
+            _: bool,
+        ) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn get_connection_state(&self, _: &str) -> Result<Option<ConnectionState>, MakerError> {
+            unimplemented!()
+        }
+        fn touch_connection_state(&self, _: &str) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn remove_connection_state(&self, _: &str) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn save_report(&self, _: &MakerReport) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn get_current_height(&self) -> Result<u32, MakerError> {
+            unimplemented!()
+        }
+        fn swap_past_refund_deadline(&self, _: &str) -> Result<bool, MakerError> {
+            unimplemented!()
+        }
+        fn claimed_funding_unseen(&self, _: &str) -> Result<bool, MakerError> {
+            unimplemented!()
+        }
+        fn incoming_contract_breached(&self, _: &str) -> Result<Option<Txid>, MakerError> {
+            unimplemented!()
+        }
+        fn wait_for_txs_on_chain(&self, _: &str, _: &[Txid], _: u32) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn verify_and_sign_sender_contract_txs(
+            &self,
+            _: &[crate::protocol::legacy_messages::ContractTxInfoForSender],
+            _: &crate::protocol::Hash160,
+            _: u16,
+        ) -> Result<Vec<bitcoin::ecdsa::Signature>, MakerError> {
+            unimplemented!()
+        }
+        fn verify_proof_of_funding(
+            &self,
+            _: &crate::protocol::legacy_messages::ProofOfFunding,
+        ) -> Result<crate::protocol::Hash160, MakerError> {
+            unimplemented!()
+        }
+        fn initialize_swap(
+            &self,
+            _: &str,
+            _: Amount,
+            _: &[PublicKey],
+            _: &[PublicKey],
+            _: crate::protocol::Hash160,
+            _: u16,
+            _: f64,
+        ) -> Result<(Vec<Transaction>, Vec<OutgoingSwapCoin>, Amount), MakerError> {
+            unimplemented!()
+        }
+        fn find_outgoing_swapcoin(&self, _: &bitcoin::ScriptBuf) -> Option<OutgoingSwapCoin> {
+            unimplemented!()
+        }
+        #[cfg(feature = "integration-test")]
+        fn behavior(&self) -> MakerBehavior {
+            unimplemented!()
+        }
+    }
+
+    /// An old implementor keeps its own `contract_output_unspent`, and the
+    /// confirmation lookup it never provided errs instead of reporting a depth.
+    #[test]
+    fn maker_without_confirmation_lookup_fails_closed() {
+        let outpoint = OutPoint::null();
+        assert!(OldMaker.contract_output_unspent(&outpoint).unwrap());
+        assert!(OldMaker.contract_output_confirmations(&outpoint).is_err());
+    }
 }
