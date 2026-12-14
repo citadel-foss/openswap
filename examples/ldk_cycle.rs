@@ -167,6 +167,7 @@ fn main() {
             amount_msat: Some(50_000_000),
             description: "cycle regular".to_string(),
             expiry_secs: 600,
+            min_final_cltv_expiry_delta: None,
         })
         .expect("create_invoice");
     let payment_id = node1
@@ -220,6 +221,7 @@ fn main() {
                 amount_msat: Some(25_000_000),
                 description: "cycle hold".to_string(),
                 expiry_secs: 600,
+                min_final_cltv_expiry_delta: None,
             },
         )
         .expect("create_hold_invoice");

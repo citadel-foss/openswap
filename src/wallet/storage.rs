@@ -7,6 +7,10 @@
 //! [`WalletStore::sealed_mnemonic`].
 
 use crate::{
+    protocol::{
+        contract::ln_swapout_claim_needs_auth,
+        features::{LN_SWAP_OUT_AUTH, LN_SWAP_OUT_CLAIM},
+    },
     security::{
         decrypt_struct, decrypt_with_password, encrypt_struct, encrypt_struct_v2,
         is_versioned_container, load_sensitive_struct_from_slice, EncryptedData, EncryptedDataV2,
@@ -326,6 +330,17 @@ pub(crate) struct WalletStore {
     #[serde(default)]
     pub(crate) ln_maker_swaps: HashMap<String, LnMakerSwapRecord>,
 
+    /// Fee-bumping state of the swap-out refunds in `ln_maker_swaps`, by the
+    /// same swap id: which refunds were sent and at what feerate.
+    ///
+    /// Kept beside the records rather than in them. An older build drops a
+    /// record field it does not know on its next save, but carries a
+    /// top-level store field it does not know through `extra`, so a
+    /// downgrade keeps the list of replaced refunds the maker must still
+    /// recognise as its own.
+    #[serde(default)]
+    pub(crate) ln_maker_refunds: HashMap<String, LnRefundBroadcast>,
+
     /// The seed phrase as [`SecretEntropy`], sealed under its own key from the
     /// wallet password. Load, save, sync and signing never open it.
     #[serde(default)]
@@ -369,6 +384,9 @@ impl Requires for WalletStore {
             swap_locks,
             ln_pending_swaps,
             ln_maker_swaps,
+            // Fee bookkeeping only. An older build that drops it still knows
+            // the latest refund from the record.
+            ln_maker_refunds: _,
             // The V2 container guards these; no separate seed feature name.
             sealed_mnemonic: _,
             seed_backed_up: _,
@@ -483,10 +501,85 @@ pub struct LnMakerSwapRecord {
     /// taker's CSV refund window starts. Swap-out: the chain tip when the
     /// maker broadcast its funding.
     pub funding_height: Option<u32>,
-    /// Hold-invoice claim deadline, retained for recovery warnings after restart.
-    /// Older records lack it. This field does not authorize financial actions.
+    /// Swap-out only: the block height by which the held Lightning payment
+    /// must be settled, as the node reported when the payment arrived.
+    ///
+    /// It decides whether the authorization secret may be released, and
+    /// drives the recovery warnings after a restart. Persisted because it is
+    /// delivered once, in an at-most-once event: a maker that restarted
+    /// between funding and authorizing would otherwise have no way to tell
+    /// whether releasing the secret is still safe. Older records lack it; a
+    /// swap-out without it is never authorized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_deadline: Option<u32>,
+    /// Swap-out only: the authorization secret committed in the HTLC's claim
+    /// branch.
+    ///
+    /// Persisted before the funding is broadcast. It is the only copy: the
+    /// taker cannot claim without it, so losing it would strand the swap
+    /// until the refund matures, and a restart must be able to answer a
+    /// reconnecting taker's authorization request with the *same* secret the
+    /// script commits to.
+    #[serde(default)]
+    pub auth_secret: Option<[u8; 32]>,
+    /// Swap-out only: the height at which the authorization secret was
+    /// released, if it has been.
+    ///
+    /// Once released the taker can claim at any time, so the refund path
+    /// must not assume the output is still exclusively the maker's.
+    #[serde(default)]
+    pub authorized_height: Option<u32>,
+}
+
+/// The refunds a swap-out maker has built for one HTLC, so it can fee-bump
+/// the current one and still recognise an earlier one if that confirms.
+///
+/// Every refund spends the same output, so at most one of them confirms, but
+/// until one does any of them may: a replacement is not guaranteed to reach
+/// every miner, and an earlier refund can come back after a reorg.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LnRefundBroadcast {
+    /// The current refund. Matches the record's `refund_txid`; when it does
+    /// not (an older build rebuilt the refund), this entry is out of date
+    /// and its refund counts as replaced.
+    pub txid: bitcoin::Txid,
+    /// Feerate the current refund pays, in sat/vB of the assumed spend size.
+    pub feerate: f64,
+    /// Chain tip when the current refund was built, and again when its
+    /// broadcast was first tried (the tip read before that attempt). It is
+    /// replaced only after a block past this height leaves it unconfirmed.
+    pub height: u32,
+    /// Whether the current refund has been accepted for broadcast.
+    #[serde(default)]
+    pub sent: bool,
+    /// Whether a broadcast of the current refund has been tried and refused,
+    /// for example because its fee is below the node's mempool floor. A
+    /// refused refund has missed its block as surely as a sent one that did
+    /// not confirm, so it is replaced at a higher feerate after the next
+    /// block rather than rebuilt at the same one forever. One that was
+    /// recorded but never tried (a crash in between) has missed no block: it
+    /// is sent as it is first.
+    #[serde(default)]
+    pub refused: bool,
+    /// Height the confirmation budget runs from: where the refund branch
+    /// opened, or, if that was unknown, the tip when the first refund was
+    /// built. The fee schedule escalates against it.
+    pub budget_start: u32,
+    /// Earlier refunds the current one replaced, oldest first.
+    #[serde(default)]
+    pub replaced: Vec<bitcoin::Txid>,
+}
+
+impl LnRefundBroadcast {
+    /// Whether the current refund has had a block to confirm in and missed
+    /// it, so it is due a replacement. A refund the node refused counts too,
+    /// the first one or a replacement, so a refused refund is followed by a
+    /// higher one rather than retried at the same feerate forever. A refund
+    /// recorded but never tried (a crash before its broadcast) has missed
+    /// nothing: it is sent as it is first.
+    pub fn missed_a_block(&self, tip: u32) -> bool {
+        tip > self.height && (self.sent || self.refused)
+    }
 }
 
 /// Redacted like [`LnPendingSwap`]: `Wallet` formats its store.
@@ -533,6 +626,80 @@ pub struct LnPendingSwap {
     pub outpoint: Option<OutPoint>,
     /// The HTLC funding value, once known.
     pub value: Option<bitcoin::Amount>,
+    /// Swap-out only: the maker's authorization secret, once it has been
+    /// released.
+    ///
+    /// The claim branch needs it alongside the preimage, so recovery cannot
+    /// rebuild a claim without it. `None` means the maker has not authorized
+    /// the claim yet. For a script that commits to the secret, the swap can
+    /// then only end in the maker's refund; an older preimage-only script
+    /// can still be claimed without it.
+    #[serde(default)]
+    pub auth_secret: Option<[u8; 32]>,
+    /// Swap-out only: the claim last broadcast for this HTLC, kept until a
+    /// claim confirms.
+    ///
+    /// Stored before it is broadcast. Once set, the preimage must be taken
+    /// as public, so recovery keeps this claim alive (rebroadcasting it, and
+    /// replacing it at a higher fee when it lingers) rather than judging
+    /// afresh whether to claim at all. A record holding one requires
+    /// [`LN_SWAP_OUT_CLAIM`], so a build that would drop it refuses the
+    /// wallet instead.
+    #[serde(default)]
+    pub claim: Option<LnClaimBroadcast>,
+}
+
+/// A swap-out claim the taker has broadcast and must see confirmed.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct LnClaimBroadcast {
+    /// The signed claim. Its witness carries the preimage.
+    pub tx: bitcoin::Transaction,
+    /// Feerate it was built at, sat/vB. A replacement pays more.
+    pub fee_rate: f64,
+    /// Chain tip when it was built. Recovery replaces it once it has stayed
+    /// unconfirmed for a few blocks past this.
+    pub broadcast_height: u64,
+    /// Earlier claims this one replaced, oldest first, and replacements the
+    /// node refused (a send that errored may still have reached the
+    /// network). Any of them may still confirm instead, and one that does is
+    /// our claim confirming, not the maker's refund.
+    #[serde(default)]
+    pub replaced: Vec<bitcoin::Txid>,
+    /// The last replacement tried and not accepted: its feerate, and the tip
+    /// it was tried at. Kept apart from `fee_rate`, which is what the claim
+    /// on record (`tx`, still the one rebroadcast) pays, so a refused
+    /// replacement is followed by a higher one on a later block, instead of
+    /// the same one on every pass. Cleared once a replacement is accepted.
+    #[serde(default)]
+    pub attempted: Option<(f64, u64)>,
+    /// The tip at which the HTLC was first seen spent by a transaction none
+    /// of this record's claims match. Bitcoin Core's UTXO set can show the
+    /// spend before its transaction index shows our claim, so that alone does
+    /// not prove the maker's refund won: recovery calls it lost only at a
+    /// later block, after the index has had time to catch up.
+    #[serde(default)]
+    pub unrecognized_spend_at: Option<u64>,
+}
+
+impl LnClaimBroadcast {
+    /// Every claim of ours this record knows: the current one, then the
+    /// ones it replaced, newest first.
+    pub fn txids(&self) -> impl Iterator<Item = bitcoin::Txid> + '_ {
+        std::iter::once(self.tx.compute_txid()).chain(self.replaced.iter().rev().copied())
+    }
+}
+
+/// Redacted: the claim's witness carries the preimage.
+impl std::fmt::Debug for LnClaimBroadcast {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LnClaimBroadcast")
+            .field("txid", &self.tx.compute_txid())
+            .field("fee_rate", &self.fee_rate)
+            .field("broadcast_height", &self.broadcast_height)
+            .field("replaced", &self.replaced)
+            .field("attempted", &self.attempted)
+            .finish()
+    }
 }
 
 /// Redacted: the preimage is the secret the whole swap turns on, and
@@ -545,6 +712,7 @@ impl std::fmt::Debug for LnPendingSwap {
             .field("locktime", &self.locktime)
             .field("outpoint", &self.outpoint)
             .field("value", &self.value)
+            .field("claim", &self.claim)
             .finish_non_exhaustive()
     }
 }
@@ -559,7 +727,7 @@ impl Requires for LnMakerSwapRecord {
             fee: _,
             locktime: _,
             min_confirmations: _,
-            redeemscript: _,
+            redeemscript,
             privkey: _,
             invoice: _,
             preimage: _,
@@ -570,11 +738,25 @@ impl Requires for LnMakerSwapRecord {
             funding_value: _,
             funding_height: _,
             claim_deadline: _,
+            // `serde(default)` lets this build read records written before
+            // the secret existed; it does not stop an older build reading
+            // ours. That build would ignore these three fields and drop them
+            // on its next save, losing the only copy of the secret the
+            // funded script commits to, so a record holding one requires a
+            // name the older build refuses. So does one whose script needs
+            // the secret, held or not: see `LnPendingSwap`.
+            auth_secret,
+            authorized_height: _,
         } = self;
         out.insert(match direction {
             LnMakerDirection::SwapIn => "ln-swap-in",
             LnMakerDirection::SwapOut => "ln-swap-out",
         });
+        if *direction == LnMakerDirection::SwapOut
+            && (auth_secret.is_some() || ln_swapout_claim_needs_auth(redeemscript))
+        {
+            out.insert(LN_SWAP_OUT_AUTH);
+        }
         match phase {
             LnMakerPhase::InAccepted
             | LnMakerPhase::InPaid
@@ -590,17 +772,38 @@ impl Requires for LnPendingSwap {
         let Self {
             is_swap_in,
             preimage: _,
-            redeemscript: _,
+            redeemscript,
             locktime: _,
             privkey: _,
             outpoint: _,
             value: _,
+            // An older build would drop the secret this taker needs to
+            // claim. Before the secret arrives it would do worse: it knows
+            // only the preimage-only claim, and would send `P` to its backend
+            // in a spend this script rejects, on every recovery run. So the
+            // script, not just a held secret, decides the requirement.
+            auth_secret,
+            // A broadcast claim marks the preimage as public. An older build
+            // drops it on its next save, and after an upgrade the record
+            // reads as never claimed, so the refund-proximity rule could
+            // withhold a claim whose preimage the maker already has. A
+            // record holding an authorized claim already needs a name the
+            // older build lacks, but a preimage-only one does not; so a
+            // claim requires its own name, whatever the script. A record
+            // without one opens in older builds as before.
+            claim,
         } = self;
         out.insert(if *is_swap_in {
             "ln-swap-in"
         } else {
             "ln-swap-out"
         });
+        if !*is_swap_in && (auth_secret.is_some() || ln_swapout_claim_needs_auth(redeemscript)) {
+            out.insert(LN_SWAP_OUT_AUTH);
+        }
+        if claim.is_some() {
+            out.insert(LN_SWAP_OUT_CLAIM);
+        }
     }
 }
 
@@ -668,6 +871,7 @@ impl WalletStore {
             swap_locks: HashMap::new(),
             ln_pending_swaps: HashMap::new(),
             ln_maker_swaps: HashMap::new(),
+            ln_maker_refunds: HashMap::new(),
             sealed_mnemonic: None,
             seed_backed_up: false,
             reports: BTreeMap::new(),
@@ -1189,6 +1393,8 @@ pub(crate) mod compat_support {
                     privkey: mine,
                     outpoint: Some(point),
                     value: Some(Amount::from_sat(100_000)),
+                    auth_secret: None,
+                    claim: None,
                 },
             );
         }
@@ -1220,6 +1426,8 @@ pub(crate) mod compat_support {
                     funding_value: Some(Amount::from_sat(101_000)),
                     funding_height: Some(125),
                     claim_deadline: None,
+                    auth_secret: None,
+                    authorized_height: None,
                 },
             );
         }
@@ -1344,7 +1552,7 @@ pub(crate) mod compat_support {
             &release.join("wallet-file.cbor"),
             Some("fixture-password".into()),
         );
-        if !cfg!(feature = "lightning") {
+        if !cfg!(feature = "lightning-core") {
             assert!(
                 matches!(loaded, Err(SecurityError::NeedsUpgrade(names)) if names == ["ln-swap-in", "ln-swap-out"])
             );
@@ -1809,7 +2017,7 @@ mod tests {
                     WalletStore::read_without_upgrade(&path, password).map(|_| ()),
                 ] {
                     let error = result.unwrap_err();
-                    if name == "ln-swap-in" && cfg!(feature = "lightning") {
+                    if name == "ln-swap-in" && cfg!(feature = "lightning-core") {
                         assert!(!matches!(error, WalletError::NeedsUpgrade(_)));
                     } else {
                         assert!(
@@ -1994,6 +2202,8 @@ mod tests {
                     funding_value: Some(Amount::from_sat(50_000)),
                     funding_height: Some(43),
                     claim_deadline: None,
+                    auth_secret: None,
+                    authorized_height: None,
                 };
                 let mut names = BTreeSet::new();
                 record.requires(&mut names);
@@ -2007,6 +2217,8 @@ mod tests {
                     privkey: SecretKey::from_slice(&[9; 32]).unwrap(),
                     outpoint: Some(cache_entry(0).0),
                     value: Some(Amount::from_sat(50_000)),
+                    auth_secret: None,
+                    claim: None,
                 };
                 let mut pending_names = BTreeSet::new();
                 pending.requires(&mut pending_names);
@@ -2017,7 +2229,7 @@ mod tests {
                 let file: EncryptedDataV2 = serde_cbor::from_slice(&bytes).unwrap();
                 assert_eq!(file.requires, [name, WALLET_STORE_FORMAT]);
                 let read = WalletStore::read_from_disk(&path, Some(PASSWORD.into()));
-                if cfg!(feature = "lightning") {
+                if cfg!(feature = "lightning-core") {
                     assert_eq!(read.unwrap().0, store);
                 } else {
                     assert!(
@@ -2040,6 +2252,205 @@ mod tests {
         store.write_to_disk(&path, &material).unwrap();
         let file: EncryptedDataV2 = serde_cbor::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(file.requires, [WALLET_STORE_FORMAT]);
+    }
+
+    /// A broadcast claim marks the preimage as public. A build that predates
+    /// the field would drop it on its next save, and once upgraded again the
+    /// taker could withhold a claim the maker already holds the preimage
+    /// of. So a record with a claim, preimage-only script included, must keep
+    /// that build out; one without a claim must still open in it.
+    #[test]
+    fn swap_out_records_with_a_claim_refuse_builds_without_the_field() {
+        let dir = tempdir().unwrap();
+        let (path, mut store, material) = stored_wallet(dir.path());
+        let claim = LnClaimBroadcast {
+            tx: bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: Vec::new(),
+                output: Vec::new(),
+            },
+            fee_rate: 2.0,
+            broadcast_height: 100,
+            replaced: Vec::new(),
+            attempted: None,
+            unrecognized_spend_at: None,
+        };
+        // A preimage-only script, which needs no authorization name.
+        let legacy = LnPendingSwap {
+            is_swap_in: false,
+            preimage: Some([8; 32]),
+            redeemscript: ScriptBuf::from_bytes(vec![0x51]),
+            locktime: 60,
+            privkey: SecretKey::from_slice(&[9; 32]).unwrap(),
+            outpoint: Some(cache_entry(0).0),
+            value: Some(Amount::from_sat(50_000)),
+            auth_secret: None,
+            claim: None,
+        };
+        // Every name this build knows but the claim's, as a build from
+        // before the claim field (which also predates the secret) would.
+        let older: Vec<&str> = crate::protocol::features::supported()
+            .into_iter()
+            .filter(|n| *n != LN_SWAP_OUT_CLAIM && *n != LN_SWAP_OUT_AUTH)
+            .chain(["ln-swap-in", "ln-swap-out"])
+            .collect();
+        for (claim, refused) in [(None, false), (Some(claim), true)] {
+            let record = LnPendingSwap {
+                claim,
+                ..legacy.clone()
+            };
+            let mut names = BTreeSet::new();
+            record.requires(&mut names);
+            assert_eq!(names.contains(LN_SWAP_OUT_CLAIM), refused);
+            assert!(!names.contains(LN_SWAP_OUT_AUTH));
+
+            store.ln_pending_swaps.clear();
+            store.ln_pending_swaps.insert("taker".into(), record);
+            store.write_to_disk(&path, &material).unwrap();
+            let file: EncryptedDataV2 =
+                serde_cbor::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                crate::protocol::features::check_requires(&file.requires, &older),
+                if refused {
+                    Err(vec![LN_SWAP_OUT_CLAIM.to_string()])
+                } else {
+                    Ok(())
+                },
+                "claim on record: {refused}"
+            );
+            let read = WalletStore::read_from_disk(&path, Some(PASSWORD.into()));
+            if cfg!(feature = "lightning-core") {
+                assert_eq!(read.unwrap().0, store, "this build must keep the claim");
+            } else {
+                assert!(matches!(read, Err(WalletError::NeedsUpgrade(_))));
+            }
+        }
+    }
+
+    /// A swap-out record holding an authorization secret must keep a build
+    /// that predates the secret out of the wallet: that build reads the
+    /// record, ignores the secret, and would drop it on its next save.
+    #[test]
+    fn authorized_swap_out_records_refuse_builds_without_the_secret() {
+        let dir = tempdir().unwrap();
+        let (path, mut store, material) = stored_wallet(dir.path());
+        let maker = LnMakerSwapRecord {
+            direction: LnMakerDirection::SwapOut,
+            phase: LnMakerPhase::OutFunded,
+            payment_hash: sha256::Hash::hash(b"authorized-payment"),
+            amount: Amount::from_sat(50_000),
+            fee: Amount::from_sat(500),
+            locktime: 60,
+            min_confirmations: 2,
+            redeemscript: ScriptBuf::from_bytes(vec![0x51]),
+            privkey: SecretKey::from_slice(&[9; 32]).unwrap(),
+            invoice: "invoice".into(),
+            preimage: None,
+            refund_txid: None,
+            accepted_height: Some(42),
+            payout_script: None,
+            funding_outpoint: Some(cache_entry(0).0),
+            funding_value: Some(Amount::from_sat(50_000)),
+            funding_height: Some(43),
+            auth_secret: Some([7; 32]),
+            authorized_height: Some(44),
+            claim_deadline: Some(300),
+        };
+        let taker = LnPendingSwap {
+            is_swap_in: false,
+            preimage: Some([8; 32]),
+            redeemscript: ScriptBuf::from_bytes(vec![0x51]),
+            locktime: 60,
+            privkey: SecretKey::from_slice(&[9; 32]).unwrap(),
+            outpoint: Some(cache_entry(0).0),
+            value: Some(Amount::from_sat(50_000)),
+            auth_secret: Some([7; 32]),
+            claim: None,
+        };
+        let expected = BTreeSet::from(["ln-swap-out", LN_SWAP_OUT_AUTH]);
+        let mut names = BTreeSet::new();
+        maker.requires(&mut names);
+        assert_eq!(names, expected);
+        let mut names = BTreeSet::new();
+        taker.requires(&mut names);
+        assert_eq!(names, expected);
+
+        // Before the maker releases its secret the record holds none, but
+        // its script still needs one: an older build must stay out, or it
+        // would claim with the preimage alone and hand `P` to its backend.
+        let gated = bitcoin::script::Builder::new()
+            .push_opcode(bitcoin::opcodes::all::OP_HASH160)
+            .push_slice([0x11; 20])
+            .push_opcode(bitcoin::opcodes::all::OP_EQUAL)
+            .into_script();
+        for (script, needs_auth) in [(gated, true), (ScriptBuf::from_bytes(vec![0x51]), false)] {
+            let unauthorized_taker = LnPendingSwap {
+                redeemscript: script.clone(),
+                auth_secret: None,
+                claim: None,
+                ..taker.clone()
+            };
+            let unauthorized_maker = LnMakerSwapRecord {
+                redeemscript: script,
+                auth_secret: None,
+                authorized_height: None,
+                ..maker.clone()
+            };
+            for (who, names) in [
+                ("taker", {
+                    let mut names = BTreeSet::new();
+                    unauthorized_taker.requires(&mut names);
+                    names
+                }),
+                ("maker", {
+                    let mut names = BTreeSet::new();
+                    unauthorized_maker.requires(&mut names);
+                    names
+                }),
+            ] {
+                assert_eq!(
+                    names.contains(LN_SWAP_OUT_AUTH),
+                    needs_auth,
+                    "{who} record, script needs auth: {needs_auth}"
+                );
+            }
+        }
+
+        for (maker, taker) in [(Some(maker), None), (None, Some(taker))] {
+            store.ln_maker_swaps.clear();
+            store.ln_pending_swaps.clear();
+            store
+                .ln_maker_swaps
+                .extend(maker.map(|r| ("maker".to_string(), r)));
+            store
+                .ln_pending_swaps
+                .extend(taker.map(|r| ("taker".to_string(), r)));
+            store.write_to_disk(&path, &material).unwrap();
+            let file: EncryptedDataV2 =
+                serde_cbor::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                file.requires,
+                ["ln-swap-out", LN_SWAP_OUT_AUTH, WALLET_STORE_FORMAT]
+            );
+            // An older Lightning build knows `ln-swap-out` but not the
+            // secret, so it must find the requirement unmet.
+            let older: Vec<&str> = crate::protocol::features::supported()
+                .into_iter()
+                .filter(|n| *n != LN_SWAP_OUT_AUTH)
+                .chain(["ln-swap-in", "ln-swap-out"])
+                .collect();
+            assert_eq!(
+                crate::protocol::features::check_requires(&file.requires, &older),
+                Err(vec![LN_SWAP_OUT_AUTH.to_string()])
+            );
+            let read = WalletStore::read_from_disk(&path, Some(PASSWORD.into()));
+            if cfg!(feature = "lightning-core") {
+                assert_eq!(read.unwrap().0, store, "this build must keep the secret");
+            } else {
+                assert!(matches!(read, Err(WalletError::NeedsUpgrade(_))));
+            }
+        }
     }
 
     #[test]
@@ -2748,6 +3159,8 @@ mod tests {
             funding_value: None,
             funding_height: None,
             claim_deadline: None,
+            auth_secret: None,
+            authorized_height: None,
         };
         let debug = format!("{record:?}");
         assert!(debug.contains("preimage: Some(\"<redacted>\")"));

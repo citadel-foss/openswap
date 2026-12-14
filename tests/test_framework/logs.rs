@@ -111,6 +111,15 @@ fn in_github_actions() -> bool {
     env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true")
 }
 
+/// Whether `expected` has appeared in the log yet.
+///
+/// For waits that must *drive* something between checks rather than only
+/// poll, where [`wait_for_log`]'s own loop would leave no room to act.
+#[allow(dead_code)]
+pub(crate) fn log_contains(log_path: &str, expected: &str) -> bool {
+    fs::read_to_string(log_path).is_ok_and(|contents| contents.contains(expected))
+}
+
 /// Poll a log file until `expected` appears; panics after `timeout`.
 #[allow(dead_code)]
 #[track_caller]
