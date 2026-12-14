@@ -1405,12 +1405,15 @@ fn handle_swap_out_paid<M: Maker>(
         match maker.fund_htlc(swap_id, swap.amount, address) {
             Ok((funding_tx, _)) => break funding_tx,
             Err(MakerError::Wallet(WalletError::CoreScanPending)) if !waited_for_scan => {}
-            Err(e) => return Err(cancel_hold_after_scan_error(ctx, &swap, e)),
+            Err(
+                e @ MakerError::Wallet(WalletError::CoreScanPending | WalletError::CoreScanTimeout),
+            ) => return Err(cancel_hold_after_scan(ctx, &swap, e)),
+            Err(e) => return Err(e),
         }
         waited_for_scan = true;
         maker
             .wait_out_core_scan()
-            .map_err(|e| cancel_hold_after_scan_error(ctx, &swap, e))?;
+            .map_err(|e| cancel_hold_after_scan(ctx, &swap, e))?;
         // The watchdog can drop the swap during the wait, and the tip moves
         // on, so read the swap again and recheck the window.
         swap = match maker.get_ln_swap(swap_id)? {
@@ -1493,17 +1496,12 @@ fn handle_swap_out_paid<M: Maker>(
     ))))
 }
 
-/// A paid swap-out that cannot wait out a wallet scan stays unfunded, and its
+/// A paid swap-out that cannot get past a wallet scan stays unfunded. Its
 /// `PaymentClaimable` is already consumed, so a repeated `SwapOutPaid` cannot
 /// fund it either. Cancel the hold now instead of at the watchdog's expiry.
 /// The record stays, so the watchdog still cancels it if this call fails.
-fn cancel_hold_after_scan_error(ctx: &LnContext, swap: &LnMakerSwap, e: MakerError) -> MakerError {
-    if matches!(
-        e,
-        MakerError::Wallet(WalletError::CoreScanPending | WalletError::CoreScanTimeout)
-    ) {
-        let _ = ctx.ln.fail_held_payment(swap.payment_hash);
-    }
+fn cancel_hold_after_scan(ctx: &LnContext, swap: &LnMakerSwap, e: MakerError) -> MakerError {
+    let _ = ctx.ln.fail_held_payment(swap.payment_hash);
     e
 }
 
@@ -4394,6 +4392,53 @@ mod tests {
         assert_eq!(
             swaps.values().next().unwrap().phase,
             LnMakerPhase::OutAccepted
+        );
+    }
+
+    /// A scan wait that fails because the shared sync failed leaves the swap
+    /// unfunded too, so the held payment is cancelled then as well.
+    #[test]
+    fn paid_swap_out_cancels_the_hold_when_the_scan_sync_fails() {
+        use serde_json::json;
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let broadcasts = Arc::new(Mutex::new(0));
+        let sent = broadcasts.clone();
+        let (maker, ctx, id) =
+            paid_swap_out_during_a_scan(dir.path(), 10_000, move |method, _| match method {
+                "estimatesmartfee" => Some(json!({ "feerate": 0.00001, "blocks": 2 })),
+                "sendrawtransaction" => {
+                    *sent.lock().unwrap() += 1;
+                    None
+                }
+                _ => None,
+            });
+        let payment_hash = maker.get_ln_swap(&id).unwrap().unwrap().payment_hash;
+        let ln = ctx.ln.clone();
+        // The sync cannot save the wallet, so it fails.
+        let path = maker.wallet.read().unwrap().wallet_file_path.clone();
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(&path).unwrap();
+
+        let outcome = handle_swap_out_paid(&maker, &ctx, &id);
+        maker.thread_pool.join_all_threads().unwrap();
+        maker.watch_service.shutdown();
+
+        assert!(
+            matches!(
+                outcome,
+                Err(MakerError::Wallet(crate::wallet::WalletError::General(_)))
+            ),
+            "{:?}",
+            outcome
+        );
+        assert_eq!(*broadcasts.lock().unwrap(), 0);
+        assert!(
+            matches!(
+                ln.fail_held_payment(payment_hash),
+                Err(crate::lightning::LightningError::PaymentNotFound)
+            ),
+            "the held payment was not cancelled"
         );
     }
 
