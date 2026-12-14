@@ -812,9 +812,10 @@ start_makerd() {
         print_info "Creating maker wallet..."
         docker compose run --rm --no-deps \
             -e MAKER_INIT_ONLY=1 "$service" || { print_error "Wallet creation failed"; exit 1; }
-        print_warning "Seed not backed up yet. To show it and confirm your backup, run:"
+        print_warning "Once the maker RPC socket is listening, show the seed and confirm your backup:"
         print_warning "  ./docker-setup show-seed"
-        print_warning "It stops makerd for a moment. To only view the words while makerd runs:"
+        print_warning "You can do this before funding the wallet. It stops makerd for a moment."
+        print_warning "To only view the words while makerd runs:"
         print_warning "  docker exec -it openswap-makerd makerd -w ${BITCOIN_WALLET_NAME:-openswap-maker} show-seed"
     fi
     
