@@ -1988,8 +1988,8 @@ fn watchdog_finish_swap_in(
     let funded_at = match swap.funding_height {
         Some(height) => height,
         None => match recover_funding_height(maker, swap_id, swap, LnMakerPhase::InPaid)? {
-            Some(height) => height,
-            None => return Ok(()),
+            FundingHeight::Confirmed(height) => height,
+            FundingHeight::NotFound | FundingHeight::Changed => return Ok(()),
         },
     };
     if let Ok(tip) = maker.get_current_height() {
@@ -2066,37 +2066,31 @@ fn swap_in_htlc_refunded(maker: &Arc<MakerServer>, swap: &LnMakerSwap) -> Result
 /// as a handler whose height lookup failed stores it, or a wrong one, such
 /// as the tip a swap-out is stored with at broadcast or a block a reorg has
 /// since replaced. The write lands only while the stored swap still has the
-/// phase, funding and height `swap` was read with. Returns the height once
-/// it is the stored one; `None` leaves the swap for a later pass, because
-/// the funding has no confirmation height on the active chain or the swap
-/// has changed since `swap` was read. A failed lookup is an error, and the
-/// swap is kept.
+/// phase, funding and height `swap` was read with. A failed lookup is an
+/// error, and the swap is kept.
 fn recover_funding_height(
     maker: &Arc<MakerServer>,
     swap_id: &str,
     swap: &LnMakerSwap,
     phase: LnMakerPhase,
-) -> Result<Option<u32>, MakerError> {
+) -> Result<FundingHeight, MakerError> {
     let Some((outpoint, _)) = swap.funding else {
-        return Ok(None);
+        return Ok(FundingHeight::NotFound);
     };
     let Some(height) = maker.tx_confirmation_height(&outpoint.txid)? else {
         match swap.funding_height {
-            None => log::warn!(
-                "Swap {swap_id}: funding {outpoint} has no confirmation height; keeping the \
-                 swap until it does"
-            ),
+            None => log::warn!("Swap {swap_id}: funding {outpoint} has no confirmation height"),
             Some(stored) => log::info!(
-                "Swap {swap_id}: funding {outpoint} is not confirmed on the active chain \
-                 (stored height {stored}); keeping the swap until it is"
+                "Swap {swap_id}: funding {outpoint} has no confirmation height on the active \
+                 chain (stored height {stored})"
             ),
         }
-        return Ok(None);
+        return Ok(FundingHeight::NotFound);
     };
     // Checked even when the snapshot already holds this height: another
     // writer may have stored a different one since.
     if !maker.fill_ln_funding_height(swap_id, phase, outpoint, swap.funding_height, height)? {
-        return Ok(None);
+        return Ok(FundingHeight::Changed);
     }
     match swap.funding_height {
         Some(stored) if stored == height => {}
@@ -2106,7 +2100,21 @@ fn recover_funding_height(
              corrected"
         ),
     }
-    Ok(Some(height))
+    Ok(FundingHeight::Confirmed(height))
+}
+
+/// What [`recover_funding_height`] found.
+#[derive(Debug)]
+enum FundingHeight {
+    /// The block that confirmed the funding on the active chain, now the
+    /// stored height.
+    Confirmed(u32),
+    /// No confirmation height: the funding is unconfirmed or not on the
+    /// active chain, or Core's transaction index has not reached it yet.
+    NotFound,
+    /// The stored swap has changed since it was read, so nothing was
+    /// written and the snapshot must not be acted on.
+    Changed,
 }
 
 /// Runs the watchdog's pass over an InPaid swap-in on a snapshot the test
@@ -2330,25 +2338,27 @@ fn watchdog_resolve_swap_out(
             // the block that confirmed the funding on the active chain. The
             // stored height is not trusted for this: a swap-out is stored
             // with the tip at broadcast, and a reorg can move the funding to
-            // another block or out of the chain. Unconfirmed funding waits,
-            // with the swap kept. If the height lookup fails, the refund is
-            // timed from the stored height instead; `refund_can_be_valid`
+            // another block or out of the chain. If the chain gives no
+            // height, because the lookup fails or finds none (Core's
+            // transaction index can still be catching up), the refund is
+            // timed from the stored height instead. `refund_can_be_valid`
             // below still reads the output's own confirmations before
-            // anything is recorded.
+            // anything is recorded, so unconfirmed funding still waits. A
+            // swap that changed since it was read is left for the next pass.
             let funded_at =
                 match recover_funding_height(maker, swap_id, swap, LnMakerPhase::OutFunded) {
-                    Ok(Some(height)) => height,
-                    Ok(None) => return Ok(()),
-                    Err(e) => match swap.funding_height {
-                        Some(stored) => {
-                            log::warn!(
-                                "Swap-out {swap_id}: funding height lookup failed ({e:?}); \
-                                 timing the refund from the stored height {stored}"
-                            );
-                            stored
-                        }
-                        None => return Err(e),
-                    },
+                    Ok(FundingHeight::Confirmed(height)) => height,
+                    Ok(FundingHeight::Changed) => return Ok(()),
+                    other => {
+                        let Some(stored) = swap.funding_height else {
+                            return other.map(|_| ());
+                        };
+                        log::warn!(
+                            "Swap-out {swap_id}: no funding height from the chain ({other:?}); \
+                             timing the refund from the stored height {stored}"
+                        );
+                        stored
+                    }
                 };
             let current = maker.get_current_height()?;
             let refundable = current >= funded_at.saturating_add(swap.locktime as u32);
@@ -4385,6 +4395,23 @@ mod tests {
         LnContext,
         Arc<std::sync::atomic::AtomicBool>,
     ) {
+        let confirmations = Arc::new(std::sync::atomic::AtomicU32::new(1));
+        csv_gate_maker_with_output(dir, swap, node, fail_lookup, confirmations)
+    }
+
+    /// [`csv_gate_maker`] with the HTLC output's confirmation count, as
+    /// `gettxout` reports it, read from `confirmations`.
+    fn csv_gate_maker_with_output(
+        dir: &std::path::Path,
+        swap: &LnMakerSwap,
+        node: Arc<Mutex<ChainNode>>,
+        fail_lookup: Arc<std::sync::atomic::AtomicBool>,
+        confirmations: Arc<std::sync::atomic::AtomicU32>,
+    ) -> (
+        Arc<MakerServer>,
+        LnContext,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
         use crate::{
             lightning::MockLightningBackend,
             wallet::{blockchain::BackendConnector, BackendConfig, CoreRpcConfig},
@@ -4399,7 +4426,8 @@ mod tests {
                 "getrawtransaction" if fail_lookup.load(Ordering::SeqCst) => {
                     Err(json!({"code": -28, "message": "lookup unavailable"}))
                 }
-                "gettxout" => Ok(json!({"bestblock": "00".repeat(32), "confirmations": 1,
+                "gettxout" => Ok(json!({"bestblock": "00".repeat(32),
+                    "confirmations": confirmations.load(Ordering::SeqCst),
                     "value": 0.0004, "scriptPubKey": {"asm": "", "hex": "", "type": "nonstandard"},
                     "coinbase": false})),
                 "sendrawtransaction" => {
@@ -4510,6 +4538,45 @@ mod tests {
             assert_eq!(record_height, expected, "{case}: height saved");
             maker.watch_service.shutdown();
         }
+    }
+
+    /// A funding Core cannot find yet, as while its transaction index is
+    /// still catching up, gives no height to time the refund from. The
+    /// stored height is used instead, and the output's own confirmation
+    /// count decides: one short of the 60-block CSV nothing is refunded, at
+    /// 60 the refund goes ahead. The stored height is kept throughout.
+    #[test]
+    fn swap_out_refund_uses_the_output_while_the_funding_is_not_found() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (swap, _) = funded_swap_out(Some(9));
+        let id = swap.payment_hash.to_string();
+        let node = Arc::new(Mutex::new(chain_with(None, 100)));
+        let confirmations = Arc::new(AtomicU32::new(59));
+        let (maker, ctx, broadcast) = csv_gate_maker_with_output(
+            dir.path(),
+            &swap,
+            node,
+            Default::default(),
+            confirmations.clone(),
+        );
+
+        watchdog_resolve_swap_out(&maker, &ctx, &id, &swap).unwrap();
+        assert!(!broadcast.load(Ordering::SeqCst));
+        assert_eq!(
+            stored_height_and_refund(&maker, &id),
+            (Some(9), None, Some(9), None)
+        );
+
+        confirmations.store(60, Ordering::SeqCst);
+        watchdog_resolve_swap_out(&maker, &ctx, &id, &swap).unwrap();
+        assert!(broadcast.load(Ordering::SeqCst), "not refunded at 60");
+        let (height, refund_txid, record_height, record_refund) =
+            stored_height_and_refund(&maker, &id);
+        assert_eq!((height, record_height), (Some(9), Some(9)));
+        assert!(refund_txid.is_some() && record_refund == refund_txid);
+        maker.watch_service.shutdown();
     }
 
     /// A corrected height is saved to the wallet file and survives a restart.
