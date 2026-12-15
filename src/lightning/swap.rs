@@ -142,12 +142,11 @@ pub(crate) fn spend_at_estimate<E>(
     // Fees scale with the rate at a fixed size, so the fixed rate's fee
     // gives the highest rate within `max_fee`, rounded down to 0.1 sat/vB.
     if let Some(fixed_fee) = fee(&fixed) {
-        let capped = (SPEND_FEE_RATE * max_fee.to_sat() as f64 / fixed_fee.to_sat() as f64 * 10.0)
-            .floor()
-            / 10.0;
+        let tenths =
+            (SPEND_FEE_RATE * max_fee.to_sat() as f64 / fixed_fee.to_sat() as f64 * 10.0).floor();
         // A float product can round the fee one sat over, so one step lower
         // is tried too.
-        for rate in [capped, capped - 0.1] {
+        for rate in [tenths, tenths - 1.0].map(|tenths| tenths / 10.0) {
             if rate > SPEND_FEE_RATE && rate < feerate {
                 if let Ok(tx) = build(rate) {
                     if fits(&tx) {
@@ -1409,6 +1408,28 @@ mod tests {
             assert_eq!(spend(input, feerate, input / 2), paid, "{}", feerate);
         }
         assert_eq!(spend(input, 664.0, input), (99_600, 664.0));
+    }
+
+    /// A 165 vB spend capped at 363 sat gets 2.2 sat/vB, whose float fee
+    /// rounds up to 364, so it pays 2.1 rather than the fixed rate.
+    #[test]
+    fn estimate_spend_one_sat_over_the_cap_pays_one_step_lower() {
+        let input = Amount::from_sat(10_000);
+        let build = |rate: f64| {
+            let fee = fee_at_rate_sats(165, rate).unwrap();
+            Ok::<_, ()>(Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![],
+                output: vec![TxOut {
+                    value: input - Amount::from_sat(fee),
+                    script_pubkey: ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat()),
+                }],
+            })
+        };
+        let (tx, rate) = spend_at_estimate(50.0, input, Amount::from_sat(363), build).unwrap();
+        assert_eq!((input - tx.output[0].value).to_sat(), 347);
+        assert_eq!(rate, 2.1);
     }
 
     /// The estimate asked for is the high-priority one, about an hour.

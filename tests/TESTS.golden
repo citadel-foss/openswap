@@ -49,6 +49,7 @@ openswap lightning::mock::tests::regular_invoice_round_trip
 openswap lightning::mock::tests::shared_across_threads_as_trait_object
 openswap lightning::swap::tests::authorized_hashlock_spend_publishes_both_secrets
 openswap lightning::swap::tests::estimate_spend_falls_back_to_the_fixed_rate_when_the_rate_leaves_dust
+openswap lightning::swap::tests::estimate_spend_one_sat_over_the_cap_pays_one_step_lower
 openswap lightning::swap::tests::estimate_spend_past_half_the_htlc_pays_the_highest_rate_within_it
 openswap lightning::swap::tests::extract_preimage_from_hashlock_spend
 openswap lightning::swap::tests::extract_preimage_reads_both_witness_layouts
