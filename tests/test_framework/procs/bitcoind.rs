@@ -230,6 +230,22 @@ pub(crate) fn init_bitcoind(
     log::info!("bitcoind datadir: {:?}", conf.staticdir.as_ref().unwrap());
     log::info!("bitcoind configuration: {:?}", conf.args);
 
+    let exe_path = bitcoind_exe();
+
+    log::info!("Executable path: {exe_path:?}");
+
+    let bitcoind = BitcoinD::with_conf(exe_path, &conf)?;
+
+    // Generate initial 101 blocks
+    generate_blocks(&bitcoind, 101);
+    log::info!("bitcoind initiated!!");
+
+    Ok(bitcoind)
+}
+
+/// The pinned bitcoind binary, installed on first use, also exported as
+/// `BITCOIND_EXE` for the `bitcoind` crate.
+fn bitcoind_exe() -> String {
     let os = env::consts::OS;
     let arch = env::consts::ARCH;
     let current_dir: PathBuf = std::env::current_dir().expect("failed to read current dir");
@@ -245,17 +261,7 @@ pub(crate) fn init_bitcoind(
 
     env::set_var("BITCOIND_EXE", bitcoin_exe_home.join("bitcoind"));
 
-    let exe_path = bitcoind::exe_path().unwrap();
-
-    log::info!("Executable path: {exe_path:?}");
-
-    let bitcoind = BitcoinD::with_conf(exe_path, &conf)?;
-
-    // Generate initial 101 blocks
-    generate_blocks(&bitcoind, 101);
-    log::info!("bitcoind initiated!!");
-
-    Ok(bitcoind)
+    bitcoind::exe_path().unwrap()
 }
 
 /// Generate Blocks in regtest node.
@@ -384,5 +390,77 @@ fn kill_bitcoind(pid_file: &Path, waited: std::time::Duration) {
         }
         Ok(status) => log::warn!("killing bitcoind (pid {pid}) failed: {status}"),
         Err(e) => log::warn!("could not kill bitcoind (pid {pid}): {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        net::TcpListener,
+        process::{Child, Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::{bitcoind_exe, RPC_BIND_ARGS};
+
+    /// Kills the node if the test fails before it exits on its own.
+    struct KillOnDrop(Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Another process holds the RPC port on 127.0.0.1 when bitcoind starts, as
+    /// can happen between the `bitcoind` crate's free-port pick and the bind.
+    /// With `RPC_BIND_ARGS` bitcoind must exit so the crate retries on a fresh
+    /// port. Without them it keeps running with RPC on ::1 only, where the
+    /// crate never looks, and this test fails at the deadline.
+    #[test]
+    fn bitcoind_exits_when_its_rpc_port_is_taken() {
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc_port = held.local_addr().unwrap().port();
+        let datadir = bitcoind::tempfile::tempdir().unwrap();
+
+        let mut node = KillOnDrop(
+            Command::new(bitcoind_exe())
+                .arg("-regtest")
+                .arg(format!("-datadir={}", datadir.path().display()))
+                .arg(format!("-rpcport={rpc_port}"))
+                // No P2P listener, so only the RPC bind can fail.
+                .arg("-listen=0")
+                .args(RPC_BIND_ARGS)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = node.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "bitcoind kept running with its RPC port taken"
+            );
+            thread::sleep(Duration::from_millis(100));
+        };
+        drop(held);
+
+        assert!(!status.success(), "bitcoind exited cleanly: {}", status);
+        let log = fs::read_to_string(datadir.path().join("regtest").join("debug.log")).unwrap();
+        assert!(
+            log.contains(&format!(
+                "Binding RPC on address 127.0.0.1 port {rpc_port} failed"
+            )),
+            "bitcoind exited for another reason:\n{}",
+            log
+        );
     }
 }

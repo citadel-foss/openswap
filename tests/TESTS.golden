@@ -1146,6 +1146,7 @@ openswap::integration test_framework::logs::check_tests::passing_checks_report_n
 openswap::integration test_framework::logs::tests::each_fixture_gets_its_own_log
 openswap::integration test_framework::logs::tests::lock_level_does_not_follow_the_stdout_level
 openswap::integration test_framework::logs::tests::stdout_level_leaves_debug_log_at_debug
+openswap::integration test_framework::procs::bitcoind::tests::bitcoind_exits_when_its_rpc_port_is_taken
 openswap::integration test_framework::procs::ldk_server::tests::a_sidecar_path_naming_a_directory_fails_loudly
 openswap::integration test_framework::procs::ldk_server::tests::a_sidecar_path_naming_a_file_is_used
 openswap::integration test_framework::procs::ldk_server::tests::a_sidecar_path_naming_nothing_fails_loudly
