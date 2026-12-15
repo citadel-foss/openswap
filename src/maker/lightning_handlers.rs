@@ -4464,6 +4464,97 @@ mod tests {
         );
     }
 
+    /// The hold window is checked again on the tip after a scan wait. The
+    /// deadline here is exactly what the tip before the scan allows: with the
+    /// tip unchanged the swap is funded, and one block mined during the scan
+    /// makes it a rejection with the hold cancelled and nothing broadcast.
+    #[test]
+    fn paid_swap_out_rechecks_the_hold_window_after_a_scan() {
+        use crate::wallet::core_seed_utxo;
+        use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+        use serde_json::json;
+        use std::sync::{
+            atomic::{AtomicU32, Ordering},
+            OnceLock,
+        };
+
+        const TIP: u32 = 1;
+        let locktime = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutAccepted).locktime;
+        let claim_window_ends = TIP + FUNDING_CONF_BUDGET + locktime as u32;
+        let required = (claim_window_ends + SETTLE_MARGIN)
+            .max(claim_window_ends + REFUND_MINING_BUDGET + REFUND_FINALITY_DEPTH);
+
+        for mined_during_scan in [false, true] {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let tip = Arc::new(AtomicU32::new(TIP));
+            let coin = Arc::new(OnceLock::<(serde_json::Value, String)>::new());
+            let broadcasts = Arc::new(Mutex::new(0));
+            let (maker, ctx, id) =
+                {
+                    let (tip, coin, sent) = (tip.clone(), coin.clone(), broadcasts.clone());
+                    paid_swap_out_during_a_scan(dir.path(), required, move |method, params| {
+                        match method {
+                            "getblockcount" => Some(json!(tip.load(Ordering::SeqCst))),
+                            "importdescriptors" => {
+                                if mined_during_scan {
+                                    tip.store(TIP + 1, Ordering::SeqCst);
+                                }
+                                None
+                            }
+                            "listunspent" => Some(json!([coin.get().unwrap().0])),
+                            "getrawtransaction" => Some(json!(coin.get().unwrap().1)),
+                            "estimatesmartfee" => Some(json!({ "feerate": 0.00001, "blocks": 2 })),
+                            "sendrawtransaction" => {
+                                *sent.lock().unwrap() += 1;
+                                let tx: bitcoin::Transaction =
+                                    deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                                Some(json!(tx.compute_txid()))
+                            }
+                            _ => None,
+                        }
+                    })
+                };
+            {
+                let wallet = maker.wallet.read().unwrap();
+                let (tx, utxo) = core_seed_utxo(&wallet, 0);
+                coin.set((json!(utxo), serialize_hex(&tx))).unwrap();
+            }
+            let payment_hash = maker.get_ln_swap(&id).unwrap().unwrap().payment_hash;
+            let ln = ctx.ln.clone();
+
+            let reply = handle_swap_out_paid(&maker, &ctx, &id);
+            maker.thread_pool.join_all_threads().unwrap();
+            maker.watch_service.shutdown();
+            let reply = match reply.unwrap() {
+                Some(MakerToTakerMessage::Lightning(reply)) => *reply,
+                other => panic!("expected a Lightning reply, got {:?}", other),
+            };
+            let phase = maker.get_ln_swap(&id).unwrap().unwrap().phase;
+            let cancelled = matches!(
+                ln.fail_held_payment(payment_hash),
+                Err(crate::lightning::LightningError::PaymentNotFound)
+            );
+            if mined_during_scan {
+                assert!(
+                    matches!(reply, LightningMakerMessage::Reject(_)),
+                    "the window closed during the scan, got {}",
+                    reply
+                );
+                assert_eq!(*broadcasts.lock().unwrap(), 0);
+                assert!(cancelled, "the held payment was not cancelled");
+                assert_eq!(phase, LnMakerPhase::OutAccepted);
+            } else {
+                assert!(
+                    matches!(reply, LightningMakerMessage::SwapOutFunded(_)),
+                    "expected the funding, got {}",
+                    reply
+                );
+                assert_eq!(*broadcasts.lock().unwrap(), 1);
+                assert_eq!(phase, LnMakerPhase::OutFunded);
+            }
+        }
+    }
+
     /// An error after a successful scan wait leaves the swap unfunded as
     /// well, so it cancels the held payment. Here the scan finds no coins and
     /// the second funding attempt fails for want of funds.
