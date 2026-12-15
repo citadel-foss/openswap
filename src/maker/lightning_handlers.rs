@@ -1347,7 +1347,9 @@ fn handle_swap_out_paid<M: Maker>(
         // blocks after the funding confirms, and the funding cannot confirm
         // before the next block. A deadline short of that would fail
         // authorization for certain.
-        let tip = maker.get_current_height()?;
+        let tip = maker
+            .get_current_height()
+            .map_err(|e| cancel_hold_if_waited(waited_for_scan, ctx, &swap, e))?;
         // Worst case: our funding takes the whole confirmation budget, so the
         // CSV clock starts that late and the taker can claim until then plus
         // the locktime.
@@ -1400,7 +1402,8 @@ fn handle_swap_out_paid<M: Maker>(
         // collected on the Lightning side).
         let address = swap.htlc.address(maker.network()).map_err(|e| {
             log::warn!("lightning: htlc address build failed: {e}");
-            MakerError::General("htlc address build failed")
+            let e = MakerError::General("htlc address build failed");
+            cancel_hold_if_waited(waited_for_scan, ctx, &swap, e)
         })?;
         match maker.fund_htlc(swap_id, swap.amount, address) {
             Ok((funding_tx, _)) => break funding_tx,
@@ -1408,7 +1411,7 @@ fn handle_swap_out_paid<M: Maker>(
             Err(
                 e @ MakerError::Wallet(WalletError::CoreScanPending | WalletError::CoreScanTimeout),
             ) => return Err(cancel_hold_after_scan(ctx, &swap, e)),
-            Err(e) => return Err(e),
+            Err(e) => return Err(cancel_hold_if_waited(waited_for_scan, ctx, &swap, e)),
         }
         waited_for_scan = true;
         maker
@@ -1416,7 +1419,10 @@ fn handle_swap_out_paid<M: Maker>(
             .map_err(|e| cancel_hold_after_scan(ctx, &swap, e))?;
         // The watchdog can drop the swap during the wait, and the tip moves
         // on, so read the swap again and recheck the window.
-        swap = match maker.get_ln_swap(swap_id)? {
+        swap = match maker
+            .get_ln_swap(swap_id)
+            .map_err(|e| cancel_hold_after_scan(ctx, &swap, e))?
+        {
             Some(swap) if swap.phase == LnMakerPhase::OutAccepted => swap,
             Some(_) => return Err(MakerError::General("swap-out not awaiting payment")),
             None => return Ok(reject(swap_id, "unknown swap")),
@@ -1503,6 +1509,22 @@ fn handle_swap_out_paid<M: Maker>(
 fn cancel_hold_after_scan(ctx: &LnContext, swap: &LnMakerSwap, e: MakerError) -> MakerError {
     let _ = ctx.ln.fail_held_payment(swap.payment_hash);
     e
+}
+
+/// Any error after a scan wait leaves the swap unfunded for the same reason,
+/// so it cancels the hold too. Nothing has been funded at any of these
+/// points: `fund_htlc` broadcasts nothing when it fails.
+fn cancel_hold_if_waited(
+    waited_for_scan: bool,
+    ctx: &LnContext,
+    swap: &LnMakerSwap,
+    e: MakerError,
+) -> MakerError {
+    if waited_for_scan {
+        cancel_hold_after_scan(ctx, swap, e)
+    } else {
+        e
+    }
 }
 
 /// How many times [`swap_out_chain_snapshot`] reads the chain before giving
@@ -4439,6 +4461,57 @@ mod tests {
                 Err(crate::lightning::LightningError::PaymentNotFound)
             ),
             "the held payment was not cancelled"
+        );
+    }
+
+    /// An error after a successful scan wait leaves the swap unfunded as
+    /// well, so it cancels the held payment. Here the scan finds no coins and
+    /// the second funding attempt fails for want of funds.
+    #[test]
+    fn paid_swap_out_cancels_the_hold_when_funding_fails_after_the_scan() {
+        use serde_json::json;
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let broadcasts = Arc::new(Mutex::new(0));
+        let sent = broadcasts.clone();
+        let (maker, ctx, id) =
+            paid_swap_out_during_a_scan(dir.path(), 10_000, move |method, _| match method {
+                "estimatesmartfee" => Some(json!({ "feerate": 0.00001, "blocks": 2 })),
+                "sendrawtransaction" => {
+                    *sent.lock().unwrap() += 1;
+                    None
+                }
+                _ => None,
+            });
+        let payment_hash = maker.get_ln_swap(&id).unwrap().unwrap().payment_hash;
+        let ln = ctx.ln.clone();
+
+        let outcome = handle_swap_out_paid(&maker, &ctx, &id);
+        maker.thread_pool.join_all_threads().unwrap();
+        maker.watch_service.shutdown();
+
+        assert!(
+            matches!(
+                outcome,
+                Err(MakerError::Wallet(ref e)) if !matches!(
+                    e,
+                    WalletError::CoreScanPending | WalletError::CoreScanTimeout
+                )
+            ),
+            "{:?}",
+            outcome
+        );
+        assert_eq!(*broadcasts.lock().unwrap(), 0);
+        assert!(
+            matches!(
+                ln.fail_held_payment(payment_hash),
+                Err(crate::lightning::LightningError::PaymentNotFound)
+            ),
+            "the held payment was not cancelled"
+        );
+        assert_eq!(
+            maker.get_ln_swap(&id).unwrap().unwrap().phase,
+            LnMakerPhase::OutAccepted
         );
     }
 
