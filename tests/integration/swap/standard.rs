@@ -7,13 +7,13 @@ use bitcoind::bitcoincore_rpc::{json::ListUnspentResultEntry, RpcApi};
 use openswap::{
     protocol::common_messages::ProtocolVersion,
     taker::{error::TakerError, SwapParams},
-    wallet::UTXOSpendInfo,
+    wallet::{BackendConfig, UTXOSpendInfo},
 };
 
 use crate::test_framework::*;
 
 use log::info;
-use std::{collections::HashSet, thread, time::Duration};
+use std::{collections::HashSet, fs, process::Command, thread, time::Duration};
 
 /// This test demonstrates a standard openswap round between a Taker and 2 Makers. Nothing goes wrong
 /// and the openswap completes successfully.
@@ -224,54 +224,96 @@ fn send_max_never_mixes_regular_and_swap_coins(world: &mut World) {
     };
     assert!(!regular.is_empty(), "the taker keeps regular change");
     assert!(!swept.is_empty(), "the swap leaves swept coins");
+    // Release the daemon's wallet lock before opening the same file with the CLI.
+    drop(world.take_taker());
 
     let bitcoind = world.bitcoind();
-    let fresh = || {
-        bitcoind
+    let BackendConfig::CoreRpc(backend) = &world.makers()[0].inner().config.backend else {
+        panic!("expected a Bitcoin Core test backend");
+    };
+    let auth = fs::read_to_string(&bitcoind.params.cookie_file).unwrap();
+    let run_taker = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_taker"))
+            .arg("--data-directory")
+            .arg(world.temp_dir().join("taker1"))
+            .args(["--ADDRESS:PORT", &bitcoind.params.rpc_socket.to_string()])
+            .args([
+                "--USER:PASSWORD",
+                auth.trim_end(),
+                "--ZMQ",
+                &backend.zmq_addr,
+            ])
+            .args(["--WALLET", "taker1", "--PASSWORD", "integration-test"])
+            .args(args)
+            .output()
+            .expect("run the taker CLI");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let sweep = || {
+        let destination = bitcoind
             .client
             .get_new_address(None, None)
             .unwrap()
-            .assume_checked()
-    };
-    let spent_by = |txid: &Txid| -> HashSet<OutPoint> {
-        bitcoind
+            .assume_checked();
+        let output = run_taker(&[
+            "send-to-address",
+            "--max",
+            "-t",
+            &destination.to_string(),
+            "-f",
+            "2",
+        ]);
+        let txid: Txid = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let spent: HashSet<_> = bitcoind
             .client
-            .get_raw_transaction(txid, None)
+            .get_raw_transaction(&txid, None)
             .unwrap()
             .input
             .iter()
             .map(|input| input.previous_output)
-            .collect()
+            .collect();
+        (spent, String::from_utf8(output.stderr).unwrap())
+    };
+    let balances = || {
+        serde_json::from_slice::<serde_json::Value>(&run_taker(&["get-balances"]).stdout).unwrap()
     };
 
-    // First send: the regular pool only, and it says what it left.
-    let first = wallet
-        .write()
-        .unwrap()
-        .sweep_to_address(fresh().to_string(), Some(2.0))
-        .expect("send the regular coins");
-    assert_eq!(first.inputs, regular.len());
-    assert_eq!(first.left_behind, swept.len());
-    assert_eq!(spent_by(&first.txid), regular, "no swap coin in the send");
+    // First send: the regular pool only, and the CLI reports the swap coins it left.
+    let (spent, stderr) = sweep();
+    assert_eq!(spent, regular, "no swap coin in the send");
+    assert!(
+        stderr.contains(&format!("{} swap coin(s) remain.", swept.len())),
+        "{}",
+        stderr
+    );
+    assert!(
+        stderr.contains("Use a fresh address for the swap coins"),
+        "{}",
+        stderr
+    );
     world.mine(1);
-    world.taker().sync();
-    let balances = wallet.read().unwrap().get_balances().unwrap();
-    assert_eq!(balances.regular, Amount::ZERO);
-    assert!(balances.swap > Amount::ZERO, "the swap coins are untouched");
+    let remaining = balances();
+    assert_eq!(remaining["regular"], 0);
+    assert!(
+        remaining["swap"].as_u64().unwrap() > 0,
+        "the swap coins are untouched"
+    );
 
-    // Second send: nothing but the swap coins remain, and they go.
-    let second = wallet
-        .write()
-        .unwrap()
-        .sweep_to_address(fresh().to_string(), Some(2.0))
-        .expect("send the swap coins");
-    assert_eq!(second.inputs, swept.len());
-    assert_eq!(second.left_behind, 0);
-    assert_eq!(spent_by(&second.txid), swept);
+    // Second send: only swap coins remain.
+    let (spent, stderr) = sweep();
+    assert_eq!(spent, swept);
+    assert!(!stderr.contains("swap coin(s) remain."), "{}", stderr);
     world.mine(1);
-    world.taker().sync();
-    let balances = wallet.read().unwrap().get_balances().unwrap();
-    assert_eq!(balances.spendable, Amount::ZERO);
+    assert_eq!(balances()["spendable"], 0);
 }
 
 /// A maker blocked in its contract-confirmation wait refreshes the swap's

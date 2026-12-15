@@ -3193,7 +3193,9 @@ impl Wallet {
             (KeychainKind::External, self.store.external_index),
             (KeychainKind::Internal, self.store.internal_index),
         ] {
-            let end = next.saturating_add(gap).min(MAX_WATCH_WINDOW + 1);
+            // The restore cap bounds discovery. For ownership, search all
+            // issued addresses, with lookahead up to the first hardened index.
+            let end = next.saturating_add(gap).min(1 << 31);
             for index in (0..end).rev() {
                 if derive_child_script(&account, address_type, keychain, index)?.as_script()
                     == script
@@ -5640,7 +5642,7 @@ mod spendable_pool_tests {
                     sent.push(tx);
                     match sent.len() {
                         2 => Err(serde_json::json!({"code": -32603, "message": "reply lost"})),
-                        4 => {
+                        6 => {
                             Err(serde_json::json!({"code": -26, "message": "transaction refused"}))
                         }
                         _ => Ok(serde_json::json!(txid)),
@@ -5770,7 +5772,28 @@ mod spendable_pool_tests {
         assert!(wallet.store.utxo_cache.contains_key(&regular));
         assert!(!wallet.store.utxo_cache.contains_key(&recovered));
 
-        let refused_destination = address_at(5);
+        // Both addresses were already issued, even though one is past the
+        // seed restore watch-window cap.
+        wallet.store.external_index = MAX_WATCH_WINDOW + 2;
+        for index in [MAX_WATCH_WINDOW, MAX_WATCH_WINDOW + 1] {
+            let destination = address_at(index);
+            let sweep = wallet
+                .sweep_to_address(destination.to_string(), Some(20.0))
+                .unwrap();
+            let (regular_pool, swap_pool) = wallet.spendable_pools(&HashSet::new());
+            assert_eq!(outpoints(&regular_pool), HashSet::from([regular]));
+            assert_eq!(
+                outpoints(&swap_pool),
+                HashSet::from([OutPoint::new(sweep.txid, 0)])
+            );
+            let (saved, _) =
+                WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
+            assert!(saved
+                .swept_incoming_swapcoins
+                .contains(&destination.script_pubkey()));
+        }
+
+        let refused_destination = address_at(MAX_WATCH_WINDOW + 2);
         let error = wallet
             .sweep_to_address(refused_destination.to_string(), Some(20.0))
             .unwrap_err();
