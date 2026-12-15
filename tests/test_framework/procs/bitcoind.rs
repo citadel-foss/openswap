@@ -206,23 +206,30 @@ fn install_bitcoind(bitcoin_bin_dir: &Path, os: &str, arch: &str) {
 /// and the crate and `init_bitcoind`'s callers retry on fresh ports.
 pub(crate) const RPC_BIND_ARGS: &[&str] = &["-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1"];
 
+/// The arguments `init_bitcoind` adds to the `bitcoind` crate defaults.
+pub(crate) fn init_args(zmq_addr: &str) -> Vec<String> {
+    let mut args = vec![
+        "-txindex=1".to_string(), // txindex is must, or else wallet sync won't work.
+        // Bitcoin Core 28 changed `getblockchaininfo`'s `warnings` field to an array of strings;
+        // electrs 0.9.11 (used in the electrum-only test) still expects a string and falls over.
+        // The deprecation flag restores the legacy single-string format.
+        "-deprecatedrpc=warnings".to_string(),
+    ];
+    args.extend(RPC_BIND_ARGS.iter().map(|arg| arg.to_string()));
+    args.push(format!("-zmqpubrawtx={}", zmq_addr));
+    args.push(format!("-zmqpubrawblock={}", zmq_addr));
+    args
+}
+
 /// Initiate the bitcoind backend. Fallible so the caller can retry on a fresh
 /// ZMQ port: a released free-port pick can be sniped before bitcoind binds it.
 pub(crate) fn init_bitcoind(
     datadir: &std::path::Path,
     zmq_addr: String,
 ) -> Result<BitcoinD, bitcoind::anyhow::Error> {
+    let args = init_args(&zmq_addr);
     let mut conf = bitcoind::Conf::default();
-    conf.args.push("-txindex=1"); //txindex is must, or else wallet sync won't work.
-                                  // Bitcoin Core 28 changed `getblockchaininfo`'s `warnings` field to an array of strings;
-                                  // electrs 0.9.11 (used in the electrum-only test) still expects a string and falls over.
-                                  // The deprecation flag restores the legacy single-string format.
-    conf.args.push("-deprecatedrpc=warnings");
-    conf.args.extend_from_slice(RPC_BIND_ARGS);
-    let raw_tx = format!("-zmqpubrawtx={}", zmq_addr);
-    conf.args.push(&raw_tx);
-    let block_hash = format!("-zmqpubrawblock={}", zmq_addr);
-    conf.args.push(&block_hash);
+    conf.args.extend(args.iter().map(String::as_str));
     // P2P always enabled — needed so electrs can attach via `--daemon-p2p-addr` in
     // electrum-only tests; harmless for tests that don't use electrs.
     conf.p2p = bitcoind::P2P::Yes;
@@ -393,19 +400,21 @@ fn kill_bitcoind(pid_file: &Path, waited: std::time::Duration) {
     }
 }
 
+/// Starts bitcoind with `args` while the test holds its RPC port on
+/// 127.0.0.1, as another process can between the `bitcoind` crate's free-port
+/// pick and the bind, and checks that it exits on the failed RPC bind so the
+/// crate retries on a fresh port. With the default binds it keeps running with
+/// RPC on ::1 only, where the crate never looks, and this fails at the deadline.
 #[cfg(test)]
-mod tests {
+pub(crate) fn assert_exits_when_rpc_port_taken(args: &[String]) {
     use std::{
-        fs,
         net::TcpListener,
         process::{Child, Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
 
-    use super::{bitcoind_exe, RPC_BIND_ARGS};
-
-    /// Kills the node if the test fails before it exits on its own.
+    /// Kills the node if the check fails before it exits on its own.
     struct KillOnDrop(Child);
 
     impl Drop for KillOnDrop {
@@ -415,52 +424,63 @@ mod tests {
         }
     }
 
-    /// Another process holds the RPC port on 127.0.0.1 when bitcoind starts, as
-    /// can happen between the `bitcoind` crate's free-port pick and the bind.
-    /// With `RPC_BIND_ARGS` bitcoind must exit so the crate retries on a fresh
-    /// port. Without them it keeps running with RPC on ::1 only, where the
-    /// crate never looks, and this test fails at the deadline.
-    #[test]
-    fn bitcoind_exits_when_its_rpc_port_is_taken() {
-        let held = TcpListener::bind("127.0.0.1:0").unwrap();
-        let rpc_port = held.local_addr().unwrap().port();
-        let datadir = bitcoind::tempfile::tempdir().unwrap();
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_port = held.local_addr().unwrap().port();
+    let datadir = bitcoind::tempfile::tempdir().unwrap();
 
-        let mut node = KillOnDrop(
-            Command::new(bitcoind_exe())
-                .arg("-regtest")
-                .arg(format!("-datadir={}", datadir.path().display()))
-                .arg(format!("-rpcport={rpc_port}"))
-                // No P2P listener, so only the RPC bind can fail.
-                .arg("-listen=0")
-                .args(RPC_BIND_ARGS)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+    let mut node = KillOnDrop(
+        Command::new(bitcoind_exe())
+            // The crate's defaults (-regtest, -fallbackfee), as the helpers add to them.
+            .args(bitcoind::Conf::default().args)
+            .arg(format!("-datadir={}", datadir.path().display()))
+            .arg(format!("-rpcport={rpc_port}"))
+            // No P2P listener, so only the RPC bind can fail.
+            .arg("-listen=0")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
 
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let status = loop {
-            if let Some(status) = node.0.try_wait().unwrap() {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "bitcoind kept running with its RPC port taken"
-            );
-            thread::sleep(Duration::from_millis(100));
-        };
-        drop(held);
-
-        assert!(!status.success(), "bitcoind exited cleanly: {}", status);
-        let log = fs::read_to_string(datadir.path().join("regtest").join("debug.log")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = node.0.try_wait().unwrap() {
+            break status;
+        }
         assert!(
-            log.contains(&format!(
-                "Binding RPC on address 127.0.0.1 port {rpc_port} failed"
-            )),
-            "bitcoind exited for another reason:\n{}",
-            log
+            Instant::now() < deadline,
+            "bitcoind kept running with its RPC port taken"
         );
+        thread::sleep(Duration::from_millis(100));
+    };
+    drop(held);
+
+    assert!(!status.success(), "bitcoind exited cleanly: {}", status);
+    let log = fs::read_to_string(datadir.path().join("regtest").join("debug.log")).unwrap();
+    assert!(
+        log.contains(&format!(
+            "Binding RPC on address 127.0.0.1 port {rpc_port} failed"
+        )),
+        "bitcoind exited for another reason:\n{}",
+        log
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::{assert_exits_when_rpc_port_taken, init_args};
+
+    #[test]
+    fn init_bitcoind_exits_when_its_rpc_port_is_taken() {
+        // A free port for ZMQ, so only the RPC bind can fail.
+        let zmq_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert_exits_when_rpc_port_taken(&init_args(&format!("tcp://127.0.0.1:{zmq_port}")));
     }
 }
