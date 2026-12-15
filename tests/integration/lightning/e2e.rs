@@ -257,8 +257,22 @@ fn lightning_swap_in_checks_the_stored_key_of_a_banned_maker(
         locktime: None,
         min_confirmations: 1,
     };
+    world
+        .taker()
+        .wait_for_good_makers(1, Duration::from_secs(120));
     let taker = world.taker_mut().inner_mut();
     taker.test_ban_maker(&maker_address).unwrap();
+    let banned = taker
+        .fetch_offers()
+        .unwrap()
+        .all_makers()
+        .into_iter()
+        .find(|m| m.address.to_string() == maker_address)
+        .expect("the banned maker is in the offerbook");
+    assert!(
+        banned.offer.is_some(),
+        "the banned maker's offer key is on record"
+    );
     taker
         .lightning_swap_in(params())
         .expect("a banned maker presenting its stored key passes the key check");
