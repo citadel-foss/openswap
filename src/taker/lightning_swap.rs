@@ -664,6 +664,33 @@ fn update_pending_swap(
     Ok(())
 }
 
+/// Applies `change` to the recovery record stored under `swap_id` and saves
+/// the wallet, keeping the change in memory even when the save fails, and
+/// returning the error.
+///
+/// The mirror of [`update_pending_swap`], for the one direction where
+/// forgetting is the greater risk: something the network has already
+/// decided. A claim the backend accepted is public whatever the disk says,
+/// and a pass that read `sent: false` would judge it as a first claim again
+/// and withhold it near the maker's refund -- the moment it most needs its
+/// fee raised. Any later save writes the whole store, so the disk catches
+/// up; a restart in between loses the mark, and recovery earns it back by
+/// finding the claim on the node and adopting it.
+fn update_pending_swap_keeping_change(
+    wallet: &mut crate::wallet::Wallet,
+    swap_id: &str,
+    change: impl FnOnce(&mut LnPendingSwap),
+) -> Result<(), TakerError> {
+    let record = wallet
+        .store
+        .ln_pending_swaps
+        .get_mut(swap_id)
+        .ok_or_else(|| general(format!("no recovery record for {swap_id}")))?;
+    change(record);
+    wallet.save_to_disk()?;
+    Ok(())
+}
+
 /// Whether the HTLC at `outpoint` (paying `script`) has a confirmed spend,
 /// and if so where its record stands: `None` while it has none.
 ///
@@ -1597,7 +1624,10 @@ impl Taker {
             .write_wallet()
             .map_err(|e| format!("{e:?}"))
             .and_then(|mut wallet| {
-                update_pending_swap(&mut wallet, swap_id, |record| {
+                // The backend has accepted it: the mark stays in memory even
+                // if the save fails, or the next pass would withhold a claim
+                // whose preimage is already out.
+                update_pending_swap_keeping_change(&mut wallet, swap_id, |record| {
                     if let Some(claim) = &mut record.claim {
                         if claim.tx.compute_txid() == txid {
                             claim.sent = true;
@@ -1607,7 +1637,11 @@ impl Taker {
                 .map_err(|e| format!("{e:?}"))
             });
         if let Err(e) = marked {
-            log::warn!("{swap_id}: claim {txid} accepted, but marking it sent failed: {e}");
+            log::warn!(
+                "{swap_id}: claim {txid} accepted and marked sent in memory, but saving that \
+                 failed: {e}; a later save persists it, and a restart before one recovers the \
+                 mark by adoption"
+            );
         }
     }
 
@@ -3404,6 +3438,41 @@ mod tests {
         let record = &wallet.store.ln_pending_swaps["s"];
         assert!(record.claim.is_none(), "an unsaved claim stayed in memory");
         assert_eq!(record.locktime, 31, "the saved change must stay");
+    }
+
+    /// A claim the backend accepted is public whatever the disk says, so the
+    /// sent mark stays in memory when the save fails -- the opposite of a
+    /// claim recorded before it is sent, which is rolled back. Forgetting it
+    /// would judge an already-public claim as a first claim again and
+    /// withhold it near the maker's refund.
+    #[test]
+    fn an_accepted_claims_mark_survives_a_failed_save() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let path = dir.path().join("w");
+        let mut wallet = crate::wallet::test_wallet(&path);
+        let mut record = sample_swap_out();
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        claim.sent = false;
+        record.claim = Some(claim);
+        wallet.store.ln_pending_swaps.insert("s".into(), record);
+
+        // A directory where the wallet file was, so the next save fails.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("occupied")).unwrap();
+        let marked = update_pending_swap_keeping_change(&mut wallet, "s", |r| {
+            if let Some(claim) = &mut r.claim {
+                claim.sent = true;
+            }
+        });
+        assert!(marked.is_err(), "the failed save must still be reported");
+        assert!(
+            wallet.store.ln_pending_swaps["s"]
+                .claim
+                .as_ref()
+                .expect("the claim stays on record")
+                .sent,
+            "an accepted claim's mark must outlive a failed save"
+        );
     }
 
     /// One record's failure must not cost the others their pass: each still
