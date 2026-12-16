@@ -787,6 +787,7 @@ openswap wallet::storage::tests::sealed_master_key_survives_encrypted_store_roun
 openswap wallet::storage::tests::sealed_mnemonic_survives_save_and_load_unopened
 openswap wallet::storage::tests::secret_entropy_roundtrips_every_phrase_length
 openswap wallet::storage::tests::swap_out_records_with_a_claim_refuse_builds_without_the_field
+openswap wallet::storage::tests::swap_out_records_with_an_unsent_claim_refuse_builds_without_the_mark
 openswap wallet::storage::tests::test_write_and_read_wallet_to_disk
 openswap wallet::storage::tests::unknown_fields_survive_and_unreadable_cache_entries_drop
 openswap wallet::storage::tests::unserved_names_refuse_untouched_and_stripped_names_fail_decryption
