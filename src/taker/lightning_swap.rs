@@ -1599,9 +1599,13 @@ impl Taker {
                 }
                 RecordedClaimStep::SendFirst => {
                     let tip = chain.get_block_count()?;
-                    SpendStep::Sent(self.send_first_claim_raising(
+                    self.send_first_claim_raising(
                         chain, swap_id, record, claim, &preimage, funding, htlc, tip,
-                    ))
+                    )
+                    // Reading the chain or recording the raise can fail; to
+                    // the caller that is this pass's send failing, exactly
+                    // as a refused broadcast is.
+                    .unwrap_or_else(|e| SpendStep::Sent(Err(e)))
                 }
             });
         }
@@ -1651,21 +1655,36 @@ impl Taker {
                 sent: false,
             },
         )?;
-        // The gate above read its tip before the claim was derived and
-        // recorded, and both take the wallet lock. A block mined in that
-        // interval can have closed the window, and sending then publishes
-        // `P` at or past the cutoff, where the maker can still settle our
-        // payment and refund the HTLC. The claim stays on record, unsent,
-        // for the next pass to judge again.
-        //
-        // This narrows the window to one backend read; it cannot close it,
-        // since the node accepts a claim at whatever height it arrives.
-        let (_, withheld) = self.claim_withheld_reason(chain, record, &funding.0)?;
-        if let Some(reason) = withheld {
-            log::warn!("{swap_id}: claim recorded but withheld, {reason}");
+        if let Some(reason) = self.withheld_after_recording(chain, swap_id, record, &funding.0)? {
             return Ok(SpendStep::Withheld(reason));
         }
         Ok(SpendStep::Sent(self.send_first_claim(chain, swap_id, &tx)))
+    }
+
+    /// Why the first claim just recorded under `swap_id` must wait after
+    /// all, or `None` to send it.
+    ///
+    /// The gate that allowed the claim read its tip before the claim was
+    /// derived and recorded, and both take the wallet lock. A block mined in
+    /// that interval can have closed the window, and sending then publishes
+    /// `P` at or past the cutoff, where the maker can still settle our
+    /// payment and refund the HTLC. The claim stays on record, unsent, for
+    /// the next pass to judge again.
+    ///
+    /// This narrows the window to one backend read; it cannot close it,
+    /// since the node accepts a claim at whatever height it arrives.
+    fn withheld_after_recording(
+        &self,
+        chain: &AnyBlockchain,
+        swap_id: &str,
+        record: &LnPendingSwap,
+        funding: &OutPoint,
+    ) -> Result<Option<String>, TakerError> {
+        let (_, withheld) = self.claim_withheld_reason(chain, record, funding)?;
+        if let Some(reason) = &withheld {
+            log::warn!("{swap_id}: claim recorded but withheld, {reason}");
+        }
+        Ok(withheld)
     }
 
     /// Sends the recorded first claim, raising its fee first if the backend
@@ -1675,7 +1694,13 @@ impl Taker {
     /// resent unchanged on every pass: it never becomes `sent`, so it never
     /// reaches [`Self::keep_claim_alive`] and its fee never rises, and once
     /// the cutoff closes the rule withholds it for good. The raise is a
-    /// first claim too, so it stays unsent and is judged by that rule again.
+    /// first claim too, so it stays unsent and is judged by that rule again
+    /// — including once more after it is recorded, since recording it takes
+    /// the wallet lock and a block mined meanwhile can close the window; see
+    /// [`Self::withheld_after_recording`].
+    ///
+    /// An error on the way is the send's: the caller reports it as a claim
+    /// the backend did not take, which leaves it recorded and unsent.
     #[allow(clippy::too_many_arguments)]
     fn send_first_claim_raising(
         &self,
@@ -1687,7 +1712,7 @@ impl Taker {
         funding: (OutPoint, Amount),
         htlc: &SwapHtlc,
         tip: u64,
-    ) -> Result<Txid, TakerError> {
+    ) -> Result<SpendStep, TakerError> {
         let current = claim.tx.compute_txid();
         let lingering = tip >= claim.broadcast_height.saturating_add(CLAIM_BUMP_INTERVAL)
             && chain.tx_block_height(&current)?.is_none();
@@ -1715,7 +1740,12 @@ impl Taker {
                     // that reaches the network unrecorded would read as the
                     // maker's refund.
                     self.store_claim(swap_id, raised_first_claim(claim, tx.clone(), rate, tip))?;
-                    return self.send_first_claim(chain, swap_id, &tx);
+                    if let Some(reason) =
+                        self.withheld_after_recording(chain, swap_id, record, &funding.0)?
+                    {
+                        return Ok(SpendStep::Withheld(reason));
+                    }
+                    return Ok(SpendStep::Sent(self.send_first_claim(chain, swap_id, &tx)));
                 }
                 Ok(None) => log::warn!(
                     "{swap_id}: first claim {current} is unaccepted at {} sat/vB, and no raise \
@@ -1725,7 +1755,9 @@ impl Taker {
                 Err(e) => log::warn!("{swap_id}: could not raise the first claim: {e:?}"),
             }
         }
-        self.send_first_claim(chain, swap_id, &claim.tx)
+        Ok(SpendStep::Sent(
+            self.send_first_claim(chain, swap_id, &claim.tx),
+        ))
     }
 
     /// Sends `tx`, the first claim recorded under `swap_id`, and marks it
