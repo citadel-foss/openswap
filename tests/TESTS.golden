@@ -180,6 +180,7 @@ openswap maker::server::tests::maker_hello_checks_features_while_wallet_is_write
 openswap maker::server::tests::pending_connections_are_bounded
 openswap maker::server::tests::pending_deadline_stops_slow_reads
 openswap maker::server::tests::preimage_check_stops_on_an_unknown_answer
+openswap maker::server::tests::serve_refuses_lightning_swaps_in_flight_without_a_backend
 openswap maker::server::tests::token_bucket_limits_connection_burst
 openswap maker::taproot_verification::tests::rejects_amount_that_does_not_match_contract_output
 openswap maker::taproot_verification::tests::rejects_duplicate_contract_outpoints

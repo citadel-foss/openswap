@@ -2942,7 +2942,7 @@ impl HtlcWatch {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::maker::api::tests::compat_test_maker;
     use bitcoin::ScriptBuf;
@@ -3779,7 +3779,7 @@ mod tests {
         maker.watch_service.shutdown();
     }
 
-    fn sample_swap(direction: LnDirection, phase: LnMakerPhase) -> LnMakerSwap {
+    pub(crate) fn sample_swap(direction: LnDirection, phase: LnMakerPhase) -> LnMakerSwap {
         let preimage = Preimage([0x33; 32]);
         let (branch_pubkey, branch_privkey) = generate_keypair();
         let (other_pubkey, _) = generate_keypair();
