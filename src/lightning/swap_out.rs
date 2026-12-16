@@ -119,9 +119,11 @@ pub const FUNDING_CONF_BUDGET: u32 = 24;
 /// so that its real feerate stays under the 10,000 sat/vB `maxfeerate`
 /// bitcoind relays by default. For a 0.1 BTC HTLC, half the value would
 /// allow far more, so 8,500 sat/vB is the ceiling the replacements climb
-/// towards. It is a cap, not the rate the refund is built at: the first
-/// refund pays the market estimate, and only one that stays unmined to the
-/// end of the budget is priced at the ceiling.
+/// towards. It is a cap, not the rate the refund is built at: a refund pays
+/// the higher of the market estimate and the budget's ramp, held to the cap.
+/// A first refund can already be priced at it, with no replacement at all:
+/// when the estimate stands above the cap, or when the budget is nearly
+/// spent by the time the refund is built and the ramp has reached it.
 ///
 /// What remains is a fee spike beyond that cap, or a miner ignoring the
 /// refund, holding it out for the whole budget; like `REFUND_MINING_BUDGET`
