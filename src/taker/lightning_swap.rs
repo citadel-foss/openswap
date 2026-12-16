@@ -119,6 +119,12 @@ const AUTH_RETRY_WINDOW: Duration = Duration::from_secs(120);
 /// Pause between authorization requests after a retryable refusal.
 const AUTH_RETRY_PAUSE: Duration = Duration::from_secs(2);
 
+/// How long to wait for a maker's closing `SwapOutComplete` after our claim
+/// is broadcast. The acknowledgment is a courtesy: the claim's outcome is
+/// settled on-chain, and waiting on a maker that never answers would hold
+/// back the monitoring that rebroadcasts and fee-bumps the claim.
+const CLOSING_NOTICE_WAIT: Duration = Duration::from_secs(30);
+
 /// Hard ceiling on a maker's fee, as a percentage of the swap amount.
 ///
 /// `advertised_fee` alone is no protection: its inputs come from the
@@ -2314,14 +2320,19 @@ impl Taker {
             swap_id: swap_id.clone(),
             claim_txid,
         }));
-        match conn.read_ln() {
+        match conn.read_ln_reply_until(Instant::now() + CLOSING_NOTICE_WAIT) {
             Ok(LightningMakerMessage::SwapOutComplete(_)) => {}
             Ok(other) => log::warn!("unexpected closing message: {other}"),
             Err(e) => log::debug!("no completion message from maker: {e:?}"),
         }
 
+        // The record stays until the claim confirms; see `LnPendingSwap::claim`.
+        let waited = self.await_swap_out_claim(&swap_id)?;
         // Our Lightning payment settles when the maker uses the on-chain
-        // preimage; informational for the report.
+        // preimage; informational for the report, so it is observed only
+        // once the claim is resolved. Waiting on it first would hold the
+        // claim's own monitoring -- the rebroadcasts and fee bumps that run
+        // off each new block -- behind a settlement that may never come.
         if let Err(e) = self.wait_ln_event(
             &ln,
             &payment_hash,
@@ -2330,9 +2341,6 @@ impl Taker {
         ) {
             log::warn!("swap-out {swap_id}: settlement not observed: {e:?}");
         }
-
-        // The record stays until the claim confirms; see `LnPendingSwap::claim`.
-        let waited = self.await_swap_out_claim(&swap_id)?;
         self.run_ln_recovery("after a swap-out claim");
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
         let claim_txid = match waited {
@@ -2626,7 +2634,7 @@ impl Taker {
             swap_id: swap_id.clone(),
             claim_txid,
         }));
-        match conn2.read_ln() {
+        match conn2.read_ln_reply_until(Instant::now() + CLOSING_NOTICE_WAIT) {
             Ok(LightningMakerMessage::SwapOutComplete(_)) => {}
             Ok(other) => log::warn!("unexpected closing message: {other}"),
             Err(e) => log::debug!("no completion message from second maker: {e:?}"),
