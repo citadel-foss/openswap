@@ -9,7 +9,7 @@
 use crate::{
     protocol::{
         contract::ln_swapout_claim_needs_auth,
-        features::{LN_SWAP_OUT_AUTH, LN_SWAP_OUT_CLAIM},
+        features::{LN_SWAP_OUT_AUTH, LN_SWAP_OUT_CLAIM, LN_SWAP_OUT_CLAIM_UNSENT},
     },
     security::{
         decrypt_struct, decrypt_with_password, encrypt_struct, encrypt_struct_v2,
@@ -694,7 +694,9 @@ pub struct LnClaimBroadcast {
     /// a claim that did reach the network: such a claim is only withheld
     /// from rebroadcast, never forgotten, and still counts as ours if it
     /// confirms. Records from before this field were possibly broadcast, so
-    /// they read as true.
+    /// they read as true. A record holding a claim that is not sent requires
+    /// [`LN_SWAP_OUT_CLAIM_UNSENT`], so a build that would read it as
+    /// broadcast refuses the wallet.
     #[serde(default = "claim_possibly_sent")]
     pub sent: bool,
 }
@@ -814,8 +816,11 @@ impl Requires for LnPendingSwap {
             // withhold a claim whose preimage the maker already has. A
             // record holding an authorized claim already needs a name the
             // older build lacks, but a preimage-only one does not; so a
-            // claim requires its own name, whatever the script. A record
-            // without one opens in older builds as before.
+            // claim requires its own name, whatever the script, and a claim
+            // the backend never accepted requires
+            // [`LN_SWAP_OUT_CLAIM_UNSENT`] besides: a build that reads it as
+            // broadcast would send a claim this one is holding back. A
+            // record without a claim opens in older builds as before.
             claim,
         } = self;
         out.insert(if *is_swap_in {
@@ -826,8 +831,11 @@ impl Requires for LnPendingSwap {
         if !*is_swap_in && (auth_secret.is_some() || ln_swapout_claim_needs_auth(redeemscript)) {
             out.insert(LN_SWAP_OUT_AUTH);
         }
-        if claim.is_some() {
+        if let Some(claim) = claim {
             out.insert(LN_SWAP_OUT_CLAIM);
+            if !claim.sent {
+                out.insert(LN_SWAP_OUT_CLAIM_UNSENT);
+            }
         }
     }
 }
@@ -2318,7 +2326,9 @@ mod tests {
         // before the claim field (which also predates the secret) would.
         let older: Vec<&str> = crate::protocol::features::supported()
             .into_iter()
-            .filter(|n| *n != LN_SWAP_OUT_CLAIM && *n != LN_SWAP_OUT_AUTH)
+            .filter(|n| {
+                *n != LN_SWAP_OUT_CLAIM && *n != LN_SWAP_OUT_CLAIM_UNSENT && *n != LN_SWAP_OUT_AUTH
+            })
             .chain(["ln-swap-in", "ln-swap-out"])
             .collect();
         for (claim, refused) in [(None, false), (Some(claim), true)] {
@@ -2351,6 +2361,75 @@ mod tests {
             } else {
                 assert!(matches!(read, Err(WalletError::NeedsUpgrade(_))));
             }
+        }
+    }
+
+    /// A claim the backend never accepted may still be withheld near the
+    /// maker's refund; a build that reads every recorded claim as broadcast
+    /// would send it instead, publishing the preimage inside the refund
+    /// headroom. So a record holding an unsent claim must keep that build
+    /// out, even though it knows the claim field itself; once the claim is
+    /// sent, that build is safe again and the record opens in it.
+    #[test]
+    fn swap_out_records_with_an_unsent_claim_refuse_builds_without_the_mark() {
+        let dir = tempdir().unwrap();
+        let (path, mut store, material) = stored_wallet(dir.path());
+        let claim = LnClaimBroadcast {
+            tx: bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: Vec::new(),
+                output: Vec::new(),
+            },
+            fee_rate: 2.0,
+            broadcast_height: 100,
+            replaced: Vec::new(),
+            attempted: None,
+            unrecognized_spend_at: None,
+            sent: false,
+        };
+        // A build that knows every name this one does, the claim field
+        // included, but not the sent mark.
+        let older: Vec<&str> = crate::protocol::features::supported()
+            .into_iter()
+            .filter(|n| *n != LN_SWAP_OUT_CLAIM_UNSENT)
+            .chain(["ln-swap-in", "ln-swap-out", LN_SWAP_OUT_CLAIM])
+            .collect();
+        for sent in [false, true] {
+            let record = LnPendingSwap {
+                is_swap_in: false,
+                preimage: Some([8; 32]),
+                redeemscript: ScriptBuf::from_bytes(vec![0x51]),
+                locktime: 60,
+                privkey: SecretKey::from_slice(&[9; 32]).unwrap(),
+                outpoint: Some(cache_entry(0).0),
+                value: Some(Amount::from_sat(50_000)),
+                auth_secret: None,
+                claim: Some(LnClaimBroadcast {
+                    sent,
+                    ..claim.clone()
+                }),
+            };
+            let mut names = BTreeSet::new();
+            record.requires(&mut names);
+            assert!(names.contains(LN_SWAP_OUT_CLAIM), "sent: {}", sent);
+            assert_eq!(names.contains(LN_SWAP_OUT_CLAIM_UNSENT), !sent);
+
+            store.ln_pending_swaps.clear();
+            store.ln_pending_swaps.insert("taker".into(), record);
+            store.write_to_disk(&path, &material).unwrap();
+            let file: EncryptedDataV2 =
+                serde_cbor::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                crate::protocol::features::check_requires(&file.requires, &older),
+                if sent {
+                    Ok(())
+                } else {
+                    Err(vec![LN_SWAP_OUT_CLAIM_UNSENT.to_string()])
+                },
+                "claim sent: {}",
+                sent
+            );
         }
     }
 
