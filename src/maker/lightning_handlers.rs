@@ -63,6 +63,8 @@ use super::{
     error::MakerError,
     handlers::{ConnectionState, Maker, SwapPhase},
 };
+#[cfg(feature = "integration-test")]
+use crate::maker::MakerBehavior;
 
 /// How long a message handler waits for a Lightning event before giving up
 /// and leaving the swap to the watchdog.
@@ -477,6 +479,49 @@ fn ln_context<M: Maker>(maker: &Arc<M>) -> Option<LnContext> {
         ln: maker.lightning()?,
         router: maker.ln_router()?,
     })
+}
+
+/// Swap-out authorization requests seen per swap id, so a test can tell a
+/// repeated ask from the first one.
+#[cfg(feature = "integration-test")]
+static SWAP_OUT_AUTH_REQUESTS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+/// How many swap-out authorization requests `swap_id` has made.
+#[cfg(feature = "integration-test")]
+pub fn swap_out_auth_requests(swap_id: &str) -> usize {
+    SWAP_OUT_AUTH_REQUESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|seen| seen.get(swap_id).copied())
+        .unwrap_or(0)
+}
+
+/// Counts this authorization request and, under
+/// [`MakerBehavior::RefuseFirstSwapOutAuth`], answers the first one for a
+/// swap with the retryable refusal. Later requests take the ordinary path,
+/// so the test exercises the real handler authorizing a repeat ask.
+#[cfg(feature = "integration-test")]
+fn refuse_first_swap_out_auth<M: Maker>(
+    maker: &Arc<M>,
+    swap_id: &str,
+) -> Option<MakerToTakerMessage> {
+    let seen = {
+        let mut requests = SWAP_OUT_AUTH_REQUESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counter = requests
+            .get_or_insert_with(Default::default)
+            .entry(swap_id.to_string())
+            .or_insert(0);
+        *counter += 1;
+        *counter
+    };
+    if seen == 1 && maker.behavior() == MakerBehavior::RefuseFirstSwapOutAuth {
+        log::warn!("Test behavior: refusing the first authorization request, asking to retry");
+        return reject(swap_id, SWAP_OUT_AUTH_RETRY_REASON);
+    }
+    None
 }
 
 fn reject(swap_id: &str, reason: impl Into<String>) -> Option<MakerToTakerMessage> {
@@ -1596,6 +1641,10 @@ fn handle_swap_out_auth_request<M: Maker>(
     maker: &Arc<M>,
     swap_id: &str,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
+    #[cfg(feature = "integration-test")]
+    if let Some(refusal) = refuse_first_swap_out_auth(maker, swap_id) {
+        return Ok(Some(refusal));
+    }
     // A snapshot for the checks below. The authorization itself is written
     // through `authorize_ln_swap_out`, never by storing this copy back: the
     // chain calls below leave the watchdog time to record a refund, which a

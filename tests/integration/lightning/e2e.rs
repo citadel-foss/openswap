@@ -1007,12 +1007,13 @@ fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
 
 /// A maker whose chain view moved while it checked the funding refuses the
 /// authorization with "ask again". The taker must repeat the request on the
-/// same swap rather than abandon a funded swap-out; here the relay answers
-/// the first request with that refusal, and the maker authorizes the next.
+/// same swap rather than abandon a funded swap-out; here the maker refuses
+/// its first request that way and authorizes the next, so the handler's own
+/// path through a repeated ask is what the test exercises.
 #[world_test(
     backend = BitcoindBackend,
     bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
-    maker_behaviors = [Normal],
+    maker_behaviors = [RefuseFirstSwapOutAuth],
     takers = [Normal],
     maker_lightning = [maker_ln],
     taker_lightning = [taker_ln],
@@ -1023,24 +1024,22 @@ fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
     ],
 )]
 fn lightning_swap_out_retries_an_ask_again_refusal(world: &mut World) {
-    use openswap::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
-    let proxy = LnAuthProxy::start(
-        world.makers()[0].address(),
-        AuthProxyRule::RefuseFirstRequest(SWAP_OUT_AUTH_RETRY_REASON.to_string()),
-    );
+    use openswap::maker::lightning_handlers::swap_out_auth_requests;
+    let maker_address = world.makers()[0].address();
     let taker = world.taker_mut().inner_mut();
     let report = taker
         .lightning_swap_out(LnSwapParams {
             amount: Amount::from_sat(40_000),
-            maker_address: Some(proxy.address.clone()),
+            maker_address: Some(maker_address),
             locktime: Some(60),
             min_confirmations: 1,
         })
         .expect("the swap-out must complete after a retryable refusal");
     assert!(report.claim_txid.is_some(), "{:?}", report);
     assert!(
-        proxy.auth_requests.load(Relaxed) >= 2,
-        "the taker never asked again"
+        swap_out_auth_requests(&report.swap_id) >= 2,
+        "the taker never asked again: the maker saw {} request(s)",
+        swap_out_auth_requests(&report.swap_id)
     );
     assert!(taker.list_lightning_swaps().unwrap().is_empty());
 }

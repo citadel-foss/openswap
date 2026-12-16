@@ -134,9 +134,6 @@ pub(crate) fn recover_all_lightning_swaps(taker: &mut Taker, timeout: Duration) 
 
 /// What [`LnAuthProxy`] does to a swap-out's authorization exchange.
 pub(crate) enum AuthProxyRule {
-    /// Answers the first `SwapOutAuthRequest` itself with a refusal carrying
-    /// this reason, instead of passing it to the maker.
-    RefuseFirstRequest(String),
     /// Runs this before passing the maker's `SwapOutAuthorized` to the
     /// taker, as a maker that released its secret late would.
     BeforeAuthorized(Box<dyn Fn() + Send + Sync>),
@@ -153,18 +150,15 @@ pub(crate) struct LnAuthProxy {
 
 impl LnAuthProxy {
     pub(crate) fn start(maker_address: String, rule: AuthProxyRule) -> Self {
-        use openswap::{
-            protocol::{
-                common_messages::{MakerToTakerMessage, TakerToMakerMessage},
-                lightning_messages::{LightningMakerMessage, LightningTakerMessage, LnReject},
-            },
-            utill::send_message,
+        use openswap::protocol::{
+            common_messages::{MakerToTakerMessage, TakerToMakerMessage},
+            lightning_messages::{LightningMakerMessage, LightningTakerMessage},
         };
         use std::{
             io::{Read as _, Write as _},
             net::{Shutdown, TcpListener, TcpStream},
             sync::{
-                atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+                atomic::{AtomicUsize, Ordering::SeqCst},
                 Arc, Mutex,
             },
         };
@@ -188,7 +182,6 @@ impl LnAuthProxy {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the relay");
         let address = listener.local_addr().unwrap().to_string();
         let rule = Arc::new(rule);
-        let refused = Arc::new(AtomicBool::new(false));
         let auth_requests = Arc::new(AtomicUsize::new(0));
         let requests = auth_requests.clone();
         thread::spawn(move || {
@@ -201,9 +194,7 @@ impl LnAuthProxy {
                     (taker.try_clone().unwrap(), maker.try_clone().unwrap());
                 let taker_tx = Arc::new(Mutex::new(taker));
                 let maker_tx = Arc::new(Mutex::new(maker));
-                let (to_taker_rule, refused, requests) =
-                    (rule.clone(), refused.clone(), requests.clone());
-                let to_taker = taker_tx.clone();
+                let requests = requests.clone();
                 let to_maker = maker_tx.clone();
                 // Taker -> maker.
                 thread::spawn(move || {
@@ -211,24 +202,8 @@ impl LnAuthProxy {
                         if let Ok(TakerToMakerMessage::Lightning(msg)) =
                             serde_cbor::from_slice::<TakerToMakerMessage>(&frame)
                         {
-                            if let LightningTakerMessage::SwapOutAuthRequest(req) = *msg {
+                            if let LightningTakerMessage::SwapOutAuthRequest(_) = *msg {
                                 requests.fetch_add(1, SeqCst);
-                                if let AuthProxyRule::RefuseFirstRequest(reason) = &*to_taker_rule {
-                                    if !refused.swap(true, SeqCst) {
-                                        let reject = MakerToTakerMessage::Lightning(Box::new(
-                                            LightningMakerMessage::Reject(LnReject {
-                                                swap_id: req.swap_id,
-                                                reason: reason.clone(),
-                                            }),
-                                        ));
-                                        if send_message(&mut to_taker.lock().unwrap(), &reject)
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                }
                             }
                         }
                         if forward(&to_maker, &frame).is_err() {
