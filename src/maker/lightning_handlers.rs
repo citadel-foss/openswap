@@ -479,6 +479,77 @@ fn ln_context<M: Maker>(maker: &Arc<M>) -> Option<LnContext> {
     })
 }
 
+/// Swap-out authorization requests seen per swap id, so a test can tell a
+/// repeated ask from the first one.
+#[cfg(feature = "integration-test")]
+static SWAP_OUT_AUTH_REQUESTS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+/// How many swap-out authorization requests `swap_id` has made.
+#[cfg(feature = "integration-test")]
+pub fn swap_out_auth_requests(swap_id: &str) -> usize {
+    SWAP_OUT_AUTH_REQUESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|seen| seen.get(swap_id).copied())
+        .unwrap_or(0)
+}
+
+/// Counts this swap's authorization request, so a test can prove the taker
+/// asked once and no more.
+#[cfg(feature = "integration-test")]
+fn count_swap_out_auth_request(swap_id: &str) {
+    *SWAP_OUT_AUTH_REQUESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(Default::default)
+        .entry(swap_id.to_string())
+        .or_insert(0) += 1;
+}
+
+/// The swap-out whose authorization reply the maker is holding under
+/// `MakerBehavior::DelaySwapOutAuthorization`. Set once the handler has
+/// reached the hold, so a test can wait for it rather than guess.
+#[cfg(feature = "integration-test")]
+static HELD_SWAP_OUT_AUTH: Mutex<Option<String>> = Mutex::new(None);
+
+/// The swap-out whose authorization reply is held right now, if any.
+#[cfg(feature = "integration-test")]
+pub fn held_swap_out_auth() -> Option<String> {
+    HELD_SWAP_OUT_AUTH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Lets a held authorization reply go.
+#[cfg(feature = "integration-test")]
+pub fn release_swap_out_auth() {
+    *HELD_SWAP_OUT_AUTH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Under `MakerBehavior::DelaySwapOutAuthorization`, publishes `swap_id`
+/// as held and waits for a test to release it, bounded so a test that never
+/// does cannot wedge the maker. The authorization itself is already
+/// recorded: only the reply waits, which is what a maker answering late
+/// leaves the taker with.
+#[cfg(feature = "integration-test")]
+fn hold_swap_out_auth<M: Maker>(maker: &Arc<M>, swap_id: &str) {
+    if maker.behavior() != super::handlers::MakerBehavior::DelaySwapOutAuthorization {
+        return;
+    }
+    log::warn!("Test behavior: holding swap-out {swap_id}'s authorization reply");
+    *HELD_SWAP_OUT_AUTH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(swap_id.to_string());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while held_swap_out_auth().is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn reject(swap_id: &str, reason: impl Into<String>) -> Option<MakerToTakerMessage> {
     Some(MakerToTakerMessage::Lightning(Box::new(
         LightningMakerMessage::Reject(LnReject {
@@ -1597,6 +1668,8 @@ fn handle_swap_out_auth_request<M: Maker>(
     swap_id: &str,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
     #[cfg(feature = "integration-test")]
+    count_swap_out_auth_request(swap_id);
+    #[cfg(feature = "integration-test")]
     if maker.behavior() == super::handlers::MakerBehavior::AskAgainOnFirstSwapOutAuth
         && !ASKED_AGAIN.is_on_for(swap_id)
     {
@@ -1739,6 +1812,8 @@ fn handle_swap_out_auth_request<M: Maker>(
             deadline
         );
     }
+    #[cfg(feature = "integration-test")]
+    hold_swap_out_auth(maker, swap_id);
     Ok(Some(MakerToTakerMessage::Lightning(Box::new(
         LightningMakerMessage::SwapOutAuthorized(LnSwapOutAuthorized {
             swap_id: swap_id.to_string(),

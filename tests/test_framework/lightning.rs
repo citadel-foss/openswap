@@ -132,14 +132,13 @@ pub(crate) fn recover_all_lightning_swaps(taker: &mut Taker, timeout: Duration) 
     history
 }
 
-/// What [`LnAuthProxy`] does to a swap-out's authorization exchange.
+/// What [`LnAuthProxy`] does to a swap-out's authorization exchange. The
+/// maker drives every other test hook itself; only a refusal the maker never
+/// sees still needs a relay.
 pub(crate) enum AuthProxyRule {
     /// Answers the first `SwapOutAuthRequest` itself with a refusal carrying
     /// this reason, instead of passing it to the maker.
     RefuseFirstRequest(String),
-    /// Runs this before passing the maker's `SwapOutAuthorized` to the
-    /// taker, as a maker that released its secret late would.
-    BeforeAuthorized(Box<dyn Fn() + Send + Sync>),
 }
 
 /// A relay between a taker and one maker that passes every message through
@@ -216,21 +215,19 @@ impl LnAuthProxy {
                         {
                             if let LightningTakerMessage::SwapOutAuthRequest(req) = *msg {
                                 requests.fetch_add(1, SeqCst);
-                                if let AuthProxyRule::RefuseFirstRequest(reason) = &*to_taker_rule {
-                                    if !refused.swap(true, SeqCst) {
-                                        let reject = MakerToTakerMessage::Lightning(Box::new(
-                                            LightningMakerMessage::Reject(LnReject {
-                                                swap_id: req.swap_id,
-                                                reason: reason.clone(),
-                                            }),
-                                        ));
-                                        if send_message(&mut to_taker.lock().unwrap(), &reject)
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                        continue;
+                                let AuthProxyRule::RefuseFirstRequest(reason) = &*to_taker_rule;
+                                if !refused.swap(true, SeqCst) {
+                                    let reject = MakerToTakerMessage::Lightning(Box::new(
+                                        LightningMakerMessage::Reject(LnReject {
+                                            swap_id: req.swap_id,
+                                            reason: reason.clone(),
+                                        }),
+                                    ));
+                                    if send_message(&mut to_taker.lock().unwrap(), &reject).is_err()
+                                    {
+                                        break;
                                     }
+                                    continue;
                                 }
                             }
                         }
@@ -241,20 +238,8 @@ impl LnAuthProxy {
                     let _ = to_maker.lock().unwrap().shutdown(Shutdown::Both);
                 });
                 // Maker -> taker.
-                let rule = rule.clone();
                 thread::spawn(move || {
                     while let Ok(frame) = read_frame(&mut maker_rx) {
-                        if let (
-                            AuthProxyRule::BeforeAuthorized(hook),
-                            Ok(MakerToTakerMessage::Lightning(msg)),
-                        ) = (
-                            &*rule,
-                            serde_cbor::from_slice::<MakerToTakerMessage>(&frame),
-                        ) {
-                            if matches!(*msg, LightningMakerMessage::SwapOutAuthorized(_)) {
-                                hook();
-                            }
-                        }
                         if forward(&taker_tx, &frame).is_err() {
                             break;
                         }

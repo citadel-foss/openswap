@@ -1159,8 +1159,8 @@ fn lightning_taker_recovery_withholds_an_unsent_claim_near_the_refund(world: &mu
 #[world_test(
     backend = BitcoindBackend,
     bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
-    maker_behaviors = [Normal],
-    takers = [PlaintextOnly],
+    maker_behaviors = [DelaySwapOutAuthorization],
+    takers = [Normal],
     maker_lightning = [maker_ln],
     taker_lightning = [taker_ln],
     setup = [
@@ -1170,17 +1170,41 @@ fn lightning_taker_recovery_withholds_an_unsent_claim_near_the_refund(world: &mu
     ],
 )]
 fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
+    use openswap::maker::lightning_handlers::{
+        held_swap_out_auth, release_swap_out_auth, swap_out_auth_requests,
+    };
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let miner = framework.clone();
+    let maker_address = world.makers()[0].address();
     // Locktime 60: the maker authorizes while the refund opens more than
     // 12 blocks out, and the request comes at about 6 to 12 blocks deep.
     // Forty more blocks leave the refund within the taker's 18-block
     // headroom, but not yet open.
-    let proxy = LnAuthProxy::start(
-        world.makers()[0].address(),
-        AuthProxyRule::BeforeAuthorized(Box::new(move || generate_blocks(&miner.bitcoind, 40))),
-    );
+    //
+    // The maker records the authorization, then holds the reply while those
+    // blocks are mined here, so the secret reaches the taker only once its
+    // own cutoff has closed. Mining from this side keeps the count exact
+    // rather than leaving it to how long a wait happens to take.
+    let moved_chain = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            if held_swap_out_auth().is_some() {
+                // Stop the framework's own mining before moving the chain.
+                // The scenario leaves one block between the taker's closed
+                // window and the refund opening (funding at F, locktime 60,
+                // so the refund opens at F+60 and these forty land at F+59),
+                // and a block mined alongside them would open the refund and
+                // test a different thing.
+                miner.set_block_gen_paused(true);
+                generate_blocks(&miner.bitcoind, 40);
+                release_swap_out_auth();
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    });
     let taker = world.taker_mut().inner_mut();
     // A backend can refuse a spend after it has seen the witness, so an
     // unspent HTLC alone does not show the preimage stayed home: nothing may
@@ -1189,17 +1213,20 @@ fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
     let err = taker
         .lightning_swap_out(LnSwapParams {
             amount: Amount::from_sat(40_000),
-            maker_address: Some(proxy.address.clone()),
+            maker_address: Some(maker_address),
             locktime: Some(60),
             min_confirmations: 1,
         })
         .expect_err("a claim authorized this late must be withheld");
+    assert!(
+        moved_chain.join().unwrap(),
+        "the maker never held its authorization reply, so the chain never moved"
+    );
     assert_eq!(
         taker.ln_recovery_submissions(),
         submitted_before,
         "the live swap handed a claim to the backend"
     );
-    assert_eq!(proxy.auth_requests.load(Relaxed), 1);
     assert!(
         format!("{err:?}").contains("refusing to claim"),
         "{:?}",
@@ -1208,6 +1235,11 @@ fn lightning_swap_out_withholds_a_claim_authorized_too_late(world: &mut World) {
 
     let swaps = taker.list_lightning_swaps().unwrap();
     assert_eq!(swaps.len(), 1, "{:?}", swaps);
+    assert_eq!(
+        swap_out_auth_requests(&swaps[0].swap_id),
+        1,
+        "the taker asked for authorization more than once"
+    );
     let record = taker
         .pending_swap_record(&swaps[0].swap_id)
         .unwrap()
