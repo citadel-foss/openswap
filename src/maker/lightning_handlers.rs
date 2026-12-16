@@ -3673,6 +3673,58 @@ mod tests {
         }
     }
 
+    /// A refund recorded above the fee cap -- by an older build that priced
+    /// it without the broadcast ceiling -- is one a node at its default
+    /// `maxfeerate` refuses on every pass. The next block must rebuild it at
+    /// the cap rather than send the same thing again, keeping the refused
+    /// txid as ours in case it reached the network after all.
+    #[test]
+    fn a_refund_recorded_above_the_cap_is_rebuilt_at_it() {
+        use std::sync::atomic::Ordering;
+        let (_dir, maker, rpc, id) = refund_rpc_maker(false, 100);
+        let sends = rpc.sends.clone();
+        let (outpoint, value) = maker.get_ln_swap(&id).unwrap().unwrap().funding.unwrap();
+        let stored = |maker: &Arc<MakerServer>| maker.get_ln_swap(&id).unwrap().unwrap();
+
+        // Tip 100: a first refund, which also fixes the payout script the
+        // cap is measured against.
+        send_swap_out_refund(&maker, &id, stored(&maker), outpoint, value, 100).unwrap();
+        let first = stored(&maker).refund_bump.unwrap();
+        let destination = stored(&maker)
+            .payout_script
+            .clone()
+            .expect("the payout script is on record");
+        let cap = refund_feerate_cap(value, &destination);
+        assert!(first.feerate <= cap, "{:?} is already above {}", first, cap);
+
+        // Put the record above the cap, as a build without the ceiling left
+        // it, and let a block pass with it refused.
+        let mut above = stored(&maker);
+        if let Some(bump) = above.refund_bump.as_mut() {
+            bump.feerate = cap + 1_000.0;
+        }
+        maker.store_ln_swap(&id, above).unwrap();
+        let before = sends.load(Ordering::SeqCst);
+
+        // Tip 101: rebuilt, and at the cap.
+        send_swap_out_refund(&maker, &id, stored(&maker), outpoint, value, 101).unwrap();
+        let swap = stored(&maker);
+        let rebuilt = swap.refund_bump.clone().unwrap();
+        assert_eq!(
+            rebuilt.feerate, cap,
+            "an above-cap refund was kept at {} instead of the {} cap",
+            rebuilt.feerate, cap
+        );
+        assert_eq!(swap.refund_txid, Some(rebuilt.txid));
+        assert!(
+            rebuilt.replaced.contains(&first.txid),
+            "the refused txid must stay known: {:?}",
+            rebuilt
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), before + 1);
+        maker.watch_service.shutdown();
+    }
+
     /// A first refund the node refuses (its fee below the mempool floor,
     /// say) is replaced at a higher feerate once a block has passed, rather
     /// than rebuilt at the same feerate and refused again every block. A
