@@ -762,6 +762,21 @@ fn claim_after_refusal(claim: &LnClaimBroadcast, refused: Txid) -> LnClaimBroadc
     restored
 }
 
+/// `claim` once a pass has found the node holding it and marked the record
+/// sent: the snapshot carried on from there has to say so too.
+///
+/// Left `false`, a replacement the node refuses restores the claim with that
+/// stale value ([`claim_after_refusal`] keeps the rest of the snapshot), and
+/// the next pass judges a claim whose preimage is already public under the
+/// first-claim rule again. Near the maker's refund that rule withholds it,
+/// which is exactly when it most needs its fee raised.
+fn adopted_claim(claim: &LnClaimBroadcast) -> LnClaimBroadcast {
+    LnClaimBroadcast {
+        sent: true,
+        ..claim.clone()
+    }
+}
+
 /// What to make of a confirmed HTLC spend that none of our claims match,
 /// at `tip`. With no claim on record it is the maker's refund. With one, the
 /// node's transaction index may simply not show our claim yet, so the first
@@ -1424,14 +1439,19 @@ impl Taker {
                 || Ok(self.claim_withheld_reason(chain, record, &funding.0)?.1),
                 || Ok(!chain.is_tx_unknown(&claim.tx.compute_txid())?),
             )?;
-            if step == RecordedClaimStep::AdoptAsSent {
+            // The adopted snapshot replaces `claim` below: the record is
+            // sent-marked from here on, and a refused replacement must not
+            // put `sent: false` back on it.
+            let adopted = (step == RecordedClaimStep::AdoptAsSent).then(|| {
                 let txid = claim.tx.compute_txid();
                 log::warn!(
                     "{swap_id}: claim {txid} was never marked accepted, but the node holds it; \
                      the preimage is out, so keeping it alive"
                 );
                 self.mark_claim_sent(swap_id, txid);
-            }
+                adopted_claim(claim)
+            });
+            let claim = adopted.as_ref().unwrap_or(claim);
             return Ok(match step {
                 RecordedClaimStep::KeepAlive | RecordedClaimStep::AdoptAsSent => {
                     let tip = chain.get_block_count()?;
@@ -2965,6 +2985,29 @@ mod tests {
         assert!(replaced.sent);
         let restored = claim_after_refusal(&claim, replaced.tx.compute_txid());
         assert!(restored.sent);
+    }
+
+    /// Adoption marks the wallet, and the snapshot carried on from it: a
+    /// replacement the node refuses restores the claim through
+    /// `claim_after_refusal`, and a stale `sent: false` there would put a
+    /// claim whose preimage is already public back under the first-claim
+    /// rule, which withholds it exactly when the maker's refund is near.
+    #[test]
+    fn an_adopted_claim_stays_sent_through_a_refused_replacement() {
+        let near_refund = || Ok(Some("the maker's refund opens too soon".to_string()));
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        claim.sent = false;
+        let adopted = adopted_claim(&claim);
+        assert!(adopted.sent);
+        // The rest of the snapshot is the claim's own.
+        assert_eq!(adopted.broadcast_height, claim.broadcast_height);
+        assert_eq!(adopted.tx.compute_txid(), claim.tx.compute_txid());
+        let restored = claim_after_refusal(&adopted, Txid::all_zeros());
+        assert!(restored.sent);
+        assert_eq!(
+            recorded_claim_step(&restored, near_refund, || Ok(false)).unwrap(),
+            RecordedClaimStep::KeepAlive
+        );
     }
 
     /// A Core backend over a mock RPC served by `answer`.
