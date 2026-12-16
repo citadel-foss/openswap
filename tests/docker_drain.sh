@@ -233,6 +233,12 @@ expect_output() {
     grep -Fq "$1" "$fixture_dir/output" || fail "missing message: $1"
 }
 
+expect_timeout() {
+    local count="$1" seconds="$2" command_pattern="$3"
+    # GNU timeout versions report either a timeout (124) or SIGKILL (137).
+    expect_calls "$count" "^timeout-result (124|137) --foreground -s KILL $seconds docker $command_pattern"
+}
+
 check_stop() {
     local scenario="$1" status="$2" inspects="$3" stops="$4" down="$5"
     shift 5
@@ -248,19 +254,19 @@ check_stop() {
             ;;
         no_timeout) expect_output 'Graceful stop needs timeout' ;;
         initial_inspection_timeout|post_drain_inspection_timeout)
-            expect_calls 5 '^timeout-result 137 --foreground -s KILL 5 docker container inspect '
+            expect_timeout 5 5 'container inspect '
             expect_output "Cannot confirm makerd's state. Leaving the stack running."
             ;;
         listing_timeout)
-            expect_calls 5 '^timeout-result 137 --foreground -s KILL 5 docker container ls '
+            expect_timeout 5 5 'container ls '
             expect_output "Cannot confirm makerd's state. Leaving the stack running."
             ;;
         lookup_timeout)
-            expect_calls 1 '^timeout-result 137 --foreground -s KILL 5 docker exec openswap-makerd sed '
+            expect_timeout 1 5 'exec openswap-makerd sed '
             expect_output "Cannot confirm makerd's RPC port. Leaving the stack running."
             ;;
         stop_timeout)
-            expect_calls 1 '^timeout-result 137 --foreground -s KILL 45 docker exec openswap-makerd maker-cli '
+            expect_timeout 1 45 'exec openswap-makerd maker-cli '
             expect_output 'Could not confirm makerd accepted the drain. Leaving the stack running.'
             ;;
     esac
