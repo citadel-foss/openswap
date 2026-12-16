@@ -285,6 +285,7 @@ openswap taker::lightning_swap::tests::a_replacement_claim_is_ours_whether_or_no
 openswap taker::lightning_swap::tests::a_settlement_with_the_wrong_preimage_does_not_lift_the_rule
 openswap taker::lightning_swap::tests::a_spend_check_across_a_reorg_does_not_count
 openswap taker::lightning_swap::tests::a_spend_txid_the_backend_did_not_sign_is_not_a_success
+openswap taker::lightning_swap::tests::an_accepted_claims_mark_survives_a_failed_save
 openswap taker::lightning_swap::tests::an_adopted_claim_stays_sent_through_a_refused_replacement
 openswap taker::lightning_swap::tests::an_unmarked_claim_the_node_holds_is_kept_alive
 openswap taker::lightning_swap::tests::an_unmatched_spend_is_called_a_refund_only_a_block_later
