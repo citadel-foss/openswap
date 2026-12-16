@@ -114,11 +114,14 @@ pub const FUNDING_CONF_BUDGET: u32 = 24;
 /// would pass it.
 ///
 /// That cap is half the HTLC value, never a dust output, and never above
-/// 8,500 sat/vB. The last of those usually binds: it is the rate the refund
-/// is *priced* at, against an upper bound on its size, so that its real
-/// feerate stays under the 10,000 sat/vB `maxfeerate` bitcoind relays by
-/// default. For a 0.1 BTC HTLC, half the value would allow far more, and
-/// 8,500 sat/vB is what the refund is actually built at.
+/// 8,500 sat/vB. The last of those usually binds: it is the rate a refund is
+/// *priced* at once it reaches the cap, against an upper bound on its size,
+/// so that its real feerate stays under the 10,000 sat/vB `maxfeerate`
+/// bitcoind relays by default. For a 0.1 BTC HTLC, half the value would
+/// allow far more, so 8,500 sat/vB is the ceiling the replacements climb
+/// towards. It is a cap, not the rate the refund is built at: the first
+/// refund pays the market estimate, and only one that stays unmined to the
+/// end of the budget is priced at the ceiling.
 ///
 /// What remains is a fee spike beyond that cap, or a miner ignoring the
 /// refund, holding it out for the whole budget; like `REFUND_MINING_BUDGET`
