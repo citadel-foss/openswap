@@ -1543,6 +1543,20 @@ impl Taker {
                 sent: false,
             },
         )?;
+        // The gate above read its tip before the claim was derived and
+        // recorded, and both take the wallet lock. A block mined in that
+        // interval can have closed the window, and sending then publishes
+        // `P` at or past the cutoff, where the maker can still settle our
+        // payment and refund the HTLC. The claim stays on record, unsent,
+        // for the next pass to judge again.
+        //
+        // This narrows the window to one backend read; it cannot close it,
+        // since the node accepts a claim at whatever height it arrives.
+        let (_, withheld) = self.claim_withheld_reason(chain, record, &funding.0)?;
+        if let Some(reason) = withheld {
+            log::warn!("{swap_id}: claim recorded but withheld, {reason}");
+            return Ok(SpendStep::Withheld(reason));
+        }
         Ok(SpendStep::Sent(self.send_first_claim(chain, swap_id, &tx)))
     }
 
