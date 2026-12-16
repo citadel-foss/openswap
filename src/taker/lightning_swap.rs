@@ -793,6 +793,28 @@ fn recorded_claim_step(
     })
 }
 
+/// Whether the node holds any claim this record knows, `unknown` answering
+/// for one txid at a time.
+///
+/// A raise keeps the claim it replaced on record and stays unsent itself
+/// (see [`raised_first_claim`]), so the transaction the node took can be an
+/// earlier txid. The preimage is out whichever of them reached the network,
+/// and reading the current txid alone would withhold the claim with an
+/// earlier one sitting in the mempool: never rebroadcast, never raised,
+/// while the maker's refund nears. Newest first, and the first one known
+/// settles it; a failed lookup is an error, never an answer either way.
+fn claim_known_to_node(
+    claim: &LnClaimBroadcast,
+    mut unknown: impl FnMut(&Txid) -> Result<bool, TakerError>,
+) -> Result<bool, TakerError> {
+    for txid in claim.txids() {
+        if !unknown(&txid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `claim` back on record after the node refused its replacement `refused`:
 /// `claim` stays the one rebroadcast, and `refused` stays known, since a send
 /// that errored may still have reached the network.
@@ -1469,7 +1491,7 @@ impl Taker {
             let step = recorded_claim_step(
                 claim,
                 || Ok(self.claim_withheld_reason(chain, record, &funding.0)?.1),
-                || Ok(!chain.is_tx_unknown(&claim.tx.compute_txid())?),
+                || claim_known_to_node(claim, |txid| Ok(chain.is_tx_unknown(txid)?)),
             )?;
             // The adopted snapshot replaces `claim` below: the record is
             // sent-marked from here on, and a refused replacement must not
@@ -1477,8 +1499,8 @@ impl Taker {
             let adopted = (step == RecordedClaimStep::AdoptAsSent).then(|| {
                 let txid = claim.tx.compute_txid();
                 log::warn!(
-                    "{swap_id}: claim {txid} was never marked accepted, but the node holds it; \
-                     the preimage is out, so keeping it alive"
+                    "{swap_id}: claim {txid} was never marked accepted, but the node holds one \
+                     of the transactions on record; the preimage is out, so keeping it alive"
                 );
                 self.mark_claim_sent(swap_id, txid);
                 adopted_claim(claim)
@@ -3041,6 +3063,37 @@ mod tests {
             recorded_claim_step(&restored, near_refund, || Ok(false)).unwrap(),
             RecordedClaimStep::KeepAlive
         );
+    }
+
+    /// A raise keeps the claim it replaced on record and stays unsent
+    /// itself, so the transaction the node took can be an earlier txid.
+    /// Judging adoption on the current one alone would withhold a claim
+    /// whose preimage is already public, leaving it unbumped and
+    /// unrebroadcast while the maker's refund nears.
+    #[test]
+    fn a_claim_the_node_holds_under_a_replaced_txid_is_adopted() {
+        let near_refund = || Ok(Some("the maker's refund opens too soon".to_string()));
+        let earlier = Txid::all_zeros();
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        claim.sent = false;
+        claim.replaced = vec![earlier];
+        // The node holds the claim this one replaced, not this one.
+        assert_eq!(
+            recorded_claim_step(&claim, near_refund, || claim_known_to_node(
+                &claim,
+                |txid| Ok(*txid != earlier)
+            ))
+            .unwrap(),
+            RecordedClaimStep::AdoptAsSent
+        );
+        // Nothing on record reached the node: the rule still withholds it.
+        assert!(matches!(
+            recorded_claim_step(&claim, near_refund, || claim_known_to_node(&claim, |_| Ok(
+                true
+            )))
+            .unwrap(),
+            RecordedClaimStep::Withhold(_)
+        ));
     }
 
     /// A Core backend over a mock RPC served by `answer`.
