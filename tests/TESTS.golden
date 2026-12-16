@@ -150,6 +150,7 @@ openswap maker::lightning_handlers::tests::swap_out_authorization_stops_at_the_t
 openswap maker::lightning_handlers::tests::swap_out_authorization_waits_for_the_agreed_confirmations
 openswap maker::lightning_handlers::tests::swap_out_limit_leaves_inbound_room_for_the_fee
 openswap maker::lightning_handlers::tests::swap_out_refund_follows_a_reorg_after_restart
+openswap maker::lightning_handlers::tests::swap_out_refund_goes_ahead_after_a_failed_height_save
 openswap maker::lightning_handlers::tests::swap_out_refund_is_replaceable_and_priced_on_an_upper_bound_size
 openswap maker::lightning_handlers::tests::swap_out_refund_is_timed_from_the_active_chain_funding_height
 openswap maker::lightning_handlers::tests::swap_out_refund_uses_the_output_while_the_funding_is_not_found

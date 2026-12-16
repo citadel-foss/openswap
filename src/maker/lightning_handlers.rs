@@ -176,9 +176,11 @@ pub struct LnMakerSwap {
     pub funding: Option<(OutPoint, Amount)>,
     /// Refund timing. Swap-in: the block that confirmed the funding, where the
     /// taker's CSV refund window starts. Swap-out: the chain tip when the
-    /// maker broadcast its funding, or, if that read failed, nothing. The
-    /// watchdog replaces it with the block that confirmed the funding on the
-    /// active chain before it times the refund.
+    /// maker broadcast its funding, or, if that read failed, nothing. Before
+    /// it times the refund, the watchdog replaces it with the block that
+    /// confirmed the funding on the active chain. If it cannot read or save
+    /// that height, it times the refund from the stored one. Either way, no
+    /// refund is recorded until the funding has enough confirmations.
     pub funding_height: Option<u32>,
     /// Swap-out only: the height by which the held payment must be settled,
     /// as the node reported it. Gates the release of `auth_secret`.
@@ -4395,18 +4397,17 @@ mod tests {
         LnContext,
         Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let confirmations = Arc::new(std::sync::atomic::AtomicU32::new(1));
-        csv_gate_maker_with_output(dir, swap, node, fail_lookup, confirmations)
+        csv_gate_maker_with_output(dir, swap, node, fail_lookup, || 1)
     }
 
     /// [`csv_gate_maker`] with the HTLC output's confirmation count, as
-    /// `gettxout` reports it, read from `confirmations`.
+    /// `gettxout` reports it, read from `confirmations` on every call.
     fn csv_gate_maker_with_output(
         dir: &std::path::Path,
         swap: &LnMakerSwap,
         node: Arc<Mutex<ChainNode>>,
         fail_lookup: Arc<std::sync::atomic::AtomicBool>,
-        confirmations: Arc<std::sync::atomic::AtomicU32>,
+        confirmations: impl Fn() -> u32 + Send + Sync + 'static,
     ) -> (
         Arc<MakerServer>,
         LnContext,
@@ -4427,7 +4428,7 @@ mod tests {
                     Err(json!({"code": -28, "message": "lookup unavailable"}))
                 }
                 "gettxout" => Ok(json!({"bestblock": "00".repeat(32),
-                    "confirmations": confirmations.load(Ordering::SeqCst),
+                    "confirmations": confirmations(),
                     "value": 0.0004, "scriptPubKey": {"asm": "", "hex": "", "type": "nonstandard"},
                     "coinbase": false})),
                 "sendrawtransaction" => {
@@ -4554,13 +4555,11 @@ mod tests {
         let id = swap.payment_hash.to_string();
         let node = Arc::new(Mutex::new(chain_with(None, 100)));
         let confirmations = Arc::new(AtomicU32::new(59));
-        let (maker, ctx, broadcast) = csv_gate_maker_with_output(
-            dir.path(),
-            &swap,
-            node,
-            Default::default(),
-            confirmations.clone(),
-        );
+        let (maker, ctx, broadcast) =
+            csv_gate_maker_with_output(dir.path(), &swap, node, Default::default(), {
+                let confirmations = confirmations.clone();
+                move || confirmations.load(Ordering::SeqCst)
+            });
 
         watchdog_resolve_swap_out(&maker, &ctx, &id, &swap).unwrap();
         assert!(!broadcast.load(Ordering::SeqCst));
@@ -4824,6 +4823,59 @@ mod tests {
         assert_eq!(
             stored_height_and_refund(&maker, &id),
             (Some(10), None, Some(10), None)
+        );
+        maker.watch_service.shutdown();
+    }
+
+    /// A failed save of the corrected height does not hold back a mature
+    /// refund: the same pass times it from the stored height and records it.
+    /// The next pass saves the corrected height and keeps the refund.
+    #[test]
+    fn swap_out_refund_goes_ahead_after_a_failed_height_save() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (swap, funding) = funded_swap_out(Some(9));
+        let id = swap.payment_hash.to_string();
+        let node = Arc::new(Mutex::new(chain_with(Some((&funding, 10)), 100)));
+        let path = dir.path().join("wallet");
+        let saved = path.with_extension("saved");
+        // The pass reads the output once to look for a spend, then saves the
+        // height, then reads the output again. The second read makes saves
+        // work again, so only the height save fails.
+        let output_reads = AtomicU32::new(0);
+        let (maker, ctx, broadcast) =
+            csv_gate_maker_with_output(dir.path(), &swap, node, Default::default(), {
+                let (path, saved) = (path.clone(), saved.clone());
+                move || {
+                    if output_reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                        std::fs::remove_dir(&path).unwrap();
+                        std::fs::rename(&saved, &path).unwrap();
+                    }
+                    91
+                }
+            });
+        assert_eq!(maker.wallet.read().unwrap().wallet_file_path, path);
+        // A directory where the wallet file was makes every save fail.
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        watchdog_resolve_swap_out(&maker, &ctx, &id, &swap).unwrap();
+        assert!(broadcast.load(Ordering::SeqCst), "not refunded");
+        let (height, refund_txid, record_height, record_refund) =
+            stored_height_and_refund(&maker, &id);
+        assert_eq!(
+            (height, record_height),
+            (Some(9), Some(9)),
+            "the height save did not fail"
+        );
+        assert!(refund_txid.is_some() && record_refund == refund_txid);
+
+        let current = maker.get_ln_swap(&id).unwrap().unwrap();
+        watchdog_resolve_swap_out(&maker, &ctx, &id, &current).unwrap();
+        assert_eq!(
+            stored_height_and_refund(&maker, &id),
+            (Some(10), refund_txid, Some(10), refund_txid)
         );
         maker.watch_service.shutdown();
     }

@@ -500,7 +500,8 @@ pub struct LnMakerSwapRecord {
     /// Refund timing. Swap-in: the block that confirmed the funding, where the
     /// taker's CSV refund window starts. Swap-out: the chain tip when the
     /// maker broadcast its funding, which the watchdog replaces with the block
-    /// that confirmed the funding on the active chain.
+    /// that confirmed the funding on the active chain once it can read and
+    /// save that height.
     pub funding_height: Option<u32>,
     /// Swap-out only: the block height by which the held Lightning payment
     /// must be settled, as the node reported when the payment arrived.
