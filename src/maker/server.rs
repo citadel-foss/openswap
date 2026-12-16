@@ -2155,6 +2155,36 @@ mod tests {
     use serde_cbor::{value::to_value, Value};
     use std::{collections::BTreeMap, net::Shutdown};
 
+    /// `serve` refuses before it starts anything when Lightning swaps are in
+    /// flight and no backend can settle or refund them: their HTLCs would go
+    /// unwatched. The refusal tests elsewhere call the helper or the method,
+    /// and the restart harness attaches a backend before serving, so this is
+    /// the only cover for the call at the top of `serve`.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn serve_refuses_lightning_swaps_in_flight_without_a_backend() {
+        use crate::{
+            maker::lightning_handlers::{tests::sample_swap, LnDirection},
+            wallet::LnMakerPhase,
+        };
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        assert!(maker.lightning.is_none(), "the test maker has no backend");
+        let swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        let id = swap.payment_hash.to_string();
+        maker.store_ln_swap(&id, swap).unwrap();
+
+        let refused = serve(Arc::clone(&maker)).expect_err("serve must refuse to start");
+        let shown = format!("{:?}", refused);
+        assert!(shown.contains("Lightning"), "{}", shown);
+        assert!(
+            !maker.is_setup_complete.load(Relaxed),
+            "serve must refuse before it sets anything up"
+        );
+        maker.watch_service.shutdown();
+    }
+
     // The handshake variants and fields from v0.2.3 stay independent of
     // the new enums so removing the deliberate refusal breaks this test.
     #[derive(Debug, Serialize, Deserialize)]
