@@ -743,6 +743,56 @@ fn replacement_claim(
     }
 }
 
+/// Like [`replacement_claim`], for a claim the backend never accepted: the
+/// raise is a first claim too, so it stays unsent and faces the first-claim
+/// rule again. The refused txid is kept all the same, since a send that
+/// errored may still have reached the network.
+fn raised_first_claim(
+    claim: &LnClaimBroadcast,
+    tx: bitcoin::Transaction,
+    rate: f64,
+    tip: u64,
+) -> LnClaimBroadcast {
+    LnClaimBroadcast {
+        sent: false,
+        ..replacement_claim(claim, tx, rate, tip)
+    }
+}
+
+/// The transaction replacing `claim` at `rate`, and the rate it pays.
+///
+/// Never more than half the HTLC in fees: past that the claim's output nears
+/// dust. A step that would cross that is clamped to the highest rate under
+/// it rather than dropped, so a claim one doubling short of the cap still
+/// gets every rate the cap allows. `None` when no rate under the ceiling is
+/// a BIP 125 step above `claim`.
+fn capped_claim_replacement(
+    record: &LnPendingSwap,
+    claim: &LnClaimBroadcast,
+    preimage: &Preimage,
+    funding: (OutPoint, Amount),
+    htlc: &SwapHtlc,
+    destination: bitcoin::ScriptBuf,
+    rate: f64,
+) -> Result<Option<(bitcoin::Transaction, f64)>, TakerError> {
+    let value = funding.1;
+    let build = |rate: f64| {
+        build_swap_out_claim(htlc, record, preimage, funding, destination.clone(), rate)
+    };
+    let fee_of = |tx: &bitcoin::Transaction| (value - tx.output[0].value).to_sat();
+    let tx = build(rate)?;
+    if fee_of(&tx) <= value.to_sat() / 2 {
+        return Ok(Some((tx, rate)));
+    }
+    match capped_claim_rate(rate, fee_of(&tx), value.to_sat() / 2, claim.fee_rate) {
+        Some(clamped) => {
+            let tx = build(clamped)?;
+            Ok((fee_of(&tx) <= value.to_sat() / 2).then_some((tx, clamped)))
+        }
+        None => Ok(None),
+    }
+}
+
 /// What a recovery pass does with the swap-out claim already on record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RecordedClaimStep {
@@ -1526,7 +1576,10 @@ impl Taker {
                     SpendStep::Withheld(reason)
                 }
                 RecordedClaimStep::SendFirst => {
-                    SpendStep::Sent(self.send_first_claim(chain, swap_id, &claim.tx))
+                    let tip = chain.get_block_count()?;
+                    SpendStep::Sent(self.send_first_claim_raising(
+                        chain, swap_id, record, claim, &preimage, funding, htlc, tip,
+                    ))
                 }
             });
         }
@@ -1591,6 +1644,66 @@ impl Taker {
             return Ok(SpendStep::Withheld(reason));
         }
         Ok(SpendStep::Sent(self.send_first_claim(chain, swap_id, &tx)))
+    }
+
+    /// Sends the recorded first claim, raising its fee first if the backend
+    /// never accepted it and it has lingered [`CLAIM_BUMP_INTERVAL`] blocks.
+    ///
+    /// A claim the node refused for paying too little would otherwise be
+    /// resent unchanged on every pass: it never becomes `sent`, so it never
+    /// reaches [`Self::keep_claim_alive`] and its fee never rises, and once
+    /// the cutoff closes the rule withholds it for good. The raise is a
+    /// first claim too, so it stays unsent and is judged by that rule again.
+    #[allow(clippy::too_many_arguments)]
+    fn send_first_claim_raising(
+        &self,
+        chain: &AnyBlockchain,
+        swap_id: &str,
+        record: &LnPendingSwap,
+        claim: &LnClaimBroadcast,
+        preimage: &Preimage,
+        funding: (OutPoint, Amount),
+        htlc: &SwapHtlc,
+        tip: u64,
+    ) -> Result<Txid, TakerError> {
+        let current = claim.tx.compute_txid();
+        let lingering = tip >= claim.broadcast_height.saturating_add(CLAIM_BUMP_INTERVAL)
+            && chain.tx_block_height(&current)?.is_none();
+        let destination = claim.tx.output.first().map(|out| out.script_pubkey.clone());
+        if let (true, Some(rate), Some(destination)) =
+            (lingering, replacement_fee_rate(claim, tip), destination)
+        {
+            match capped_claim_replacement(
+                record,
+                claim,
+                preimage,
+                funding,
+                htlc,
+                destination,
+                rate,
+            ) {
+                Ok(Some((tx, rate))) => {
+                    log::info!(
+                        "{swap_id}: first claim {current} was never accepted and is {} blocks \
+                         old; trying {} at {rate} sat/vB",
+                        tip.saturating_sub(claim.broadcast_height),
+                        tx.compute_txid()
+                    );
+                    // Recorded before it is sent, as the first claim was: one
+                    // that reaches the network unrecorded would read as the
+                    // maker's refund.
+                    self.store_claim(swap_id, raised_first_claim(claim, tx.clone(), rate, tip))?;
+                    return self.send_first_claim(chain, swap_id, &tx);
+                }
+                Ok(None) => log::warn!(
+                    "{swap_id}: first claim {current} is unaccepted at {} sat/vB, and no raise \
+                     a BIP 125 step above it stays under half the HTLC in fees; sending it as is",
+                    claim.fee_rate
+                ),
+                Err(e) => log::warn!("{swap_id}: could not raise the first claim: {e:?}"),
+            }
+        }
+        self.send_first_claim(chain, swap_id, &claim.tx)
     }
 
     /// Sends `tx`, the first claim recorded under `swap_id`, and marks it
@@ -1673,27 +1786,8 @@ impl Taker {
         if let (true, Some(rate), Some(destination)) =
             (lingering, replacement_fee_rate(claim, tip), destination)
         {
-            let value = funding.1;
-            // Never more than half the HTLC in fees: past that the claim's
-            // output nears dust. A step that would cross that is clamped to
-            // the highest rate under it rather than dropped, so a claim one
-            // doubling short of the cap still gets every rate the cap allows.
-            let build = |rate: f64| {
-                build_swap_out_claim(htlc, record, preimage, funding, destination.clone(), rate)
-            };
-            let fee_of = |tx: &bitcoin::Transaction| (value - tx.output[0].value).to_sat();
-            let capped = build(rate).and_then(|tx| {
-                if fee_of(&tx) <= value.to_sat() / 2 {
-                    return Ok(Some((tx, rate)));
-                }
-                match capped_claim_rate(rate, fee_of(&tx), value.to_sat() / 2, claim.fee_rate) {
-                    Some(clamped) => {
-                        let tx = build(clamped)?;
-                        Ok((fee_of(&tx) <= value.to_sat() / 2).then_some((tx, clamped)))
-                    }
-                    None => Ok(None),
-                }
-            });
+            let capped =
+                capped_claim_replacement(record, claim, preimage, funding, htlc, destination, rate);
             match capped {
                 Ok(None) => log::warn!(
                     "{swap_id}: claim {current} is unconfirmed at {} sat/vB, and no replacement \
@@ -3066,6 +3160,30 @@ mod tests {
         assert!(replaced.sent);
         let restored = claim_after_refusal(&claim, replaced.tx.compute_txid());
         assert!(restored.sent);
+    }
+
+    /// A first claim the backend never accepted is raised as a first claim:
+    /// still unsent, so the refund-proximity rule judges it again, and the
+    /// refused txid is kept in case that send reached the network after all.
+    /// Without the raise such a claim is resent at the same rate for ever.
+    #[test]
+    fn a_raised_first_claim_stays_unsent_and_keeps_the_refused_txid() {
+        let near_refund = || Ok(Some("the maker's refund opens too soon".to_string()));
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        claim.sent = false;
+        let refused = claim.tx.compute_txid();
+        let raised = raised_first_claim(&claim, claim.tx.clone(), 4.0, 103);
+        assert!(!raised.sent, "a claim never accepted must stay unsent");
+        assert!(
+            raised.replaced.contains(&refused),
+            "the refused txid must stay known"
+        );
+        assert_eq!(raised.fee_rate, 4.0);
+        assert_eq!(raised.broadcast_height, 103);
+        assert_eq!(
+            recorded_claim_step(&raised, near_refund, || Ok(false)).unwrap(),
+            RecordedClaimStep::Withhold("the maker's refund opens too soon".to_string())
+        );
     }
 
     /// A backend's answer is checked against the spend we signed. A txid we
