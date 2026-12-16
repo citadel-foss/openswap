@@ -22,12 +22,19 @@ cat > "$fixture_dir/docker" <<'DOCKER'
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Return a successful Docker answer eventually. Disconnect sleep's streams
+# so they cannot keep a killed mock command's output pipe open.
+stall() {
+    /bin/sleep 2 </dev/null >/dev/null 2>&1
+}
+
 printf '%s\n' "$*" >> "$DRAIN_FIXTURE/calls"
 case "$1:${2:-}" in
     info:) ;;
     container:inspect)
         case "$DRAIN_CASE" in
-            initial_inspection_failed|absent) exit 1 ;;
+            initial_inspection_failed|absent|listing_timeout) exit 1 ;;
+            initial_inspection_timeout) stall; echo 'false|original-start'; exit 0 ;;
             stopped) echo 'false|original-start'; exit 0 ;;
             transient) [[ -f "$DRAIN_FIXTURE/listed" ]] || exit 1 ;;
         esac
@@ -40,7 +47,8 @@ case "$1:${2:-}" in
             printf '%s\n' "$polls" > "$DRAIN_FIXTURE/polls"
             case "$DRAIN_CASE" in
                 post_drain_inspection_failed) exit 1 ;;
-                accepted_exit|seed_graceful) echo 'false|original-start'; exit 0 ;;
+                post_drain_inspection_timeout) stall; echo 'false|original-start'; exit 0 ;;
+                accepted_exit|seed_graceful|lookup_timeout|stop_timeout) echo 'false|original-start'; exit 0 ;;
                 accepted_restart) echo 'true|new-start'; exit 0 ;;
                 deadline)
                     # All 65 minutes elapse inside an inspect, before any sleep.
@@ -70,6 +78,8 @@ case "$1:${2:-}" in
     container:ls)
         case "$DRAIN_CASE" in
             absent) ;;
+            initial_inspection_timeout) echo 'maker-container-id' ;;
+            listing_timeout) stall ;;
             transient) touch "$DRAIN_FIXTURE/listed"; echo 'maker-container-id' ;;
             *) exit 1 ;;
         esac
@@ -78,12 +88,14 @@ case "$1:${2:-}" in
         case "$3" in
             sed)
                 [[ "$#" == 6 && "$6" == /home/openswap/.openswap/maker/config.toml ]]
+                if [[ "$DRAIN_CASE" == lookup_timeout ]]; then stall; fi
                 sed "$4" "$5" "$DRAIN_FIXTURE/config.toml"
                 ;;
             maker-cli)
                 [[ "$*" == 'exec openswap-makerd maker-cli -p 127.0.0.1:6203 stop' ]]
+                if [[ "$DRAIN_CASE" == stop_timeout ]]; then stall; fi
                 case "$DRAIN_CASE" in
-                    post_drain_inspection_failed|accepted_*|deadline|transient|seed_graceful|seed_cancel_drain)
+                    post_drain_inspection_failed|post_drain_inspection_timeout|lookup_timeout|stop_timeout|accepted_*|deadline|transient|seed_graceful|seed_cancel_drain)
                         touch "$DRAIN_FIXTURE/drained"
                         echo 'drain accepted'
                         ;;
@@ -139,6 +151,20 @@ for cmd in bash dirname grep; do
 done
 ln -s ../docker ../sleep "$fixture_dir/no-timeout/"
 
+# Run real GNU timeout with shorter test waits. Record its exit status and
+# the original arguments so the checks still enforce the production limits.
+real_timeout="$(command -v timeout || command -v gtimeout)"
+mkdir "$fixture_dir/short-timeouts"
+cat > "$fixture_dir/short-timeouts/timeout" <<'TIMEOUT'
+#!/usr/bin/env bash
+set -euo pipefail
+status=0
+"$DRAIN_REAL_TIMEOUT" "$1" "$2" "$3" 0.5 "${@:5}" || status=$?
+printf 'timeout-result %s %s\n' "$status" "$*" >> "$DRAIN_FIXTURE/calls"
+exit "$status"
+TIMEOUT
+chmod +x "$fixture_dir/short-timeouts/timeout"
+
 # Seed commands require a terminal even with a configured fixture passphrase.
 cat > "$fixture_dir/run-in-terminal.py" <<'PYTHON'
 import errno
@@ -180,12 +206,13 @@ run_case() {
         lookup_empty) printf 'network_port = 6102\n' > "$fixture_dir/config.toml" ;;
         lookup_invalid) printf 'rpc_port = 65536\n' > "$fixture_dir/config.toml" ;;
         no_timeout) commands="$fixture_dir/no-timeout" ;;
+        *_timeout) commands="$fixture_dir/short-timeouts:$commands" ;;
     esac
     local -a runner=()
     if [[ "$1" == show-seed || "$1" == attach-seed ]]; then
         runner=(python3 "$fixture_dir/run-in-terminal.py")
     fi
-    PATH="$commands" DRAIN_FIXTURE="$fixture_dir" DRAIN_CASE="$scenario" \
+    PATH="$commands" DRAIN_FIXTURE="$fixture_dir" DRAIN_CASE="$scenario" DRAIN_REAL_TIMEOUT="$real_timeout" \
         "${runner[@]}" bash "$fixture_dir/docker-setup" "$@" > "$fixture_dir/output" 2>&1 || status=$?
     [[ "$status" == "$expected" ]] || fail "$scenario returned $status, expected $expected"
 }
@@ -220,6 +247,22 @@ check_stop() {
             expect_output 'makerd is still running after 65 minutes.'
             ;;
         no_timeout) expect_output 'Graceful stop needs timeout' ;;
+        initial_inspection_timeout|post_drain_inspection_timeout)
+            expect_calls 5 '^timeout-result 137 --foreground -s KILL 5 docker container inspect '
+            expect_output "Cannot confirm makerd's state. Leaving the stack running."
+            ;;
+        listing_timeout)
+            expect_calls 5 '^timeout-result 137 --foreground -s KILL 5 docker container ls '
+            expect_output "Cannot confirm makerd's state. Leaving the stack running."
+            ;;
+        lookup_timeout)
+            expect_calls 1 '^timeout-result 137 --foreground -s KILL 5 docker exec openswap-makerd sed '
+            expect_output "Cannot confirm makerd's RPC port. Leaving the stack running."
+            ;;
+        stop_timeout)
+            expect_calls 1 '^timeout-result 137 --foreground -s KILL 45 docker exec openswap-makerd maker-cli '
+            expect_output 'Could not confirm makerd accepted the drain. Leaving the stack running.'
+            ;;
     esac
     printf 'PASS %s\n' "$scenario"
 }
@@ -240,6 +283,11 @@ check_stop immediate 0 0 0 1 --now
 check_stop deadline 0 2 1 1
 check_stop transient 0 12 1 1
 check_stop no_timeout 1 1 0 0
+check_stop initial_inspection_timeout 1 5 0 0
+check_stop listing_timeout 1 5 0 0
+check_stop lookup_timeout 1 1 0 0
+check_stop stop_timeout 1 1 1 0
+check_stop post_drain_inspection_timeout 1 6 1 0
 
 run_case restart_immediate 0 restart --now
 expect_calls 0 '^container inspect |^exec openswap-makerd maker-cli '
