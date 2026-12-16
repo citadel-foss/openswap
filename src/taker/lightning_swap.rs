@@ -719,6 +719,28 @@ fn claim_after_refusal(claim: &LnClaimBroadcast, refused: Txid) -> LnClaimBroadc
     restored
 }
 
+/// The txid of a spend we signed as `expected` and the backend answered for
+/// with `reported`.
+///
+/// A backend's reply is not evidence of what it accepted: a txid other than
+/// ours matches no transaction we hold, so reporting it as a success leaves
+/// `mark_claim_sent` unable to match the record (the claim stays unsent) and
+/// tells the maker the wrong txid to watch for.
+///
+/// The mismatch is treated as an ambiguous send, not a failure: `expected`
+/// may well be on the node all the same. The claim stays recorded and
+/// unsent, so the next pass asks the node and adopts it if it is there,
+/// exactly as for a send that timed out.
+fn verified_spend_txid(expected: Txid, reported: Txid) -> Result<Txid, TakerError> {
+    if reported != expected {
+        return Err(general(format!(
+            "backend answered for the spend we signed as {expected} with {reported}; \
+             treating the send as ambiguous"
+        )));
+    }
+    Ok(expected)
+}
+
 /// `claim` once a pass has found the node holding it and marked the record
 /// sent: the snapshot carried on from there has to say so too.
 ///
@@ -1269,7 +1291,9 @@ impl Taker {
         Ok(self.backend.connect()?)
     }
 
-    /// Hands a Lightning HTLC spend to the backend, over `chain`.
+    /// Hands a Lightning HTLC spend to the backend, over `chain`, and
+    /// returns its txid once the backend's answer is checked against the
+    /// transaction we signed; see [`verified_spend_txid`].
     fn submit_ln_spend(
         &self,
         chain: &AnyBlockchain,
@@ -1278,7 +1302,8 @@ impl Taker {
         #[cfg(feature = "integration-test")]
         self.ln_recovery_submissions
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(chain.send_raw_transaction(tx)?)
+        let reported = chain.send_raw_transaction(tx)?;
+        verified_spend_txid(tx.compute_txid(), reported)
     }
 
     /// Broadcasts the claim of the swap-out recorded under `swap_id`, after
@@ -2806,6 +2831,19 @@ mod tests {
         assert!(replaced.sent);
         let restored = claim_after_refusal(&claim, replaced.tx.compute_txid());
         assert!(restored.sent);
+    }
+
+    /// A backend's answer is checked against the spend we signed. A txid we
+    /// do not recognize matches no transaction we hold, so it cannot stand
+    /// as a success: the send is ambiguous, leaving the claim recorded and
+    /// unsent for the next pass to adopt if the node turns out to hold it.
+    #[test]
+    fn a_spend_txid_the_backend_did_not_sign_is_not_a_success() {
+        let signed = Txid::from_byte_array([9; 32]);
+        assert_eq!(verified_spend_txid(signed, signed).unwrap(), signed);
+        let err = verified_spend_txid(signed, Txid::all_zeros()).unwrap_err();
+        let shown = format!("{:?}", err);
+        assert!(shown.contains("ambiguous"), "{}", shown);
     }
 
     /// Adoption marks the wallet, and the snapshot carried on from it: a
