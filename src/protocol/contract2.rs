@@ -38,7 +38,10 @@ pub(crate) fn create_hashlock_script(hash: &[u8; 32], pubkey: &XOnlyPublicKey) -
 
 /// The hashlock leaf earlier releases built, without the size check. Only
 /// read, for contracts already on chain or stored; never offered or accepted.
-fn create_unsized_hashlock_script(hash: &[u8; 32], pubkey: &XOnlyPublicKey) -> ScriptBuf {
+pub(crate) fn create_unsized_hashlock_script(
+    hash: &[u8; 32],
+    pubkey: &XOnlyPublicKey,
+) -> ScriptBuf {
     script::Builder::new()
         .push_opcode(OP_SHA256)
         .push_slice(hash)

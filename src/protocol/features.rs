@@ -61,6 +61,10 @@ pub const KNOWN: &[Feature] = &[
 /// lets a taker claim a maker's outgoing coin with a preimage the maker
 /// cannot store or claim with. A maker can't accept that leaf safely, and a
 /// peer without this name offers or expects only that leaf.
+///
+/// A stored swapcoin on the sized leaf requires it too: an older build reads
+/// the hash at the unsized leaf's offset, so it would miss the preimage a
+/// downstream claim reveals and let the sender refund the incoming coin.
 pub const TAPROOT_SIZED_HASHLOCK: &str = "taproot-sized-hashlock";
 
 /// Requirements every swap of their flow has, on top of any configured.
