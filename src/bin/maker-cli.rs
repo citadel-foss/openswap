@@ -4,6 +4,7 @@ use clap::Parser;
 use openswap::{
     blocklist::BlocklistEntry,
     maker::{AuthenticatedRpcRequest, MakerError, RpcMsgReq, RpcMsgResp},
+    protocol::common_messages::ProtocolVersion,
     utill::{get_maker_dir, is_unusable_fee_rate, read_message, send_message, MIN_RELAY_FEE_RATE},
 };
 
@@ -142,6 +143,47 @@ enum Commands {
         /// Announce the channel to the network.
         #[arg(long)]
         announce: bool,
+    },
+    /// Swap the maker's own coins to the Lightning node, then open a channel
+    /// with what the swap delivers.
+    ///
+    /// A maker's coins are known to whoever it swapped them with, so opening
+    /// a channel straight from them ties the channel to that swap. This
+    /// swaps first and has the swap pay the node directly, so the output the
+    /// channel is funded from is the swap's own.
+    ///
+    /// The command answers as soon as the swap is on its way; the channel
+    /// opens minutes later, once the payment confirms at the node. Watch the
+    /// maker's log, or `ln-node`, for the balance arriving.
+    LnFundChannel {
+        /// The peer's node id.
+        node_id: String,
+        /// The peer's network address as `host:port`.
+        peer_address: String,
+        /// Channel capacity in satoshis.
+        #[arg(long, short = 'a')]
+        capacity: u64,
+        /// Satoshis to swap on top of the capacity, for the funding
+        /// transaction and the node's anchor reserve. What is left over stays
+        /// in the node's on-chain wallet.
+        #[arg(long, default_value_t = 10_000)]
+        headroom: u64,
+        /// A maker to swap through, repeated once per hop, in route order.
+        /// The maker discovers none of its own.
+        #[arg(long = "maker", required = true)]
+        makers: Vec<String>,
+        /// Millisatoshis to push to the peer at open time.
+        #[arg(long, short = 'p')]
+        push_msat: Option<u64>,
+        /// Announce the channel to the network.
+        #[arg(long)]
+        announce: bool,
+        /// Swap over the Legacy protocol rather than Taproot.
+        #[arg(long)]
+        legacy: bool,
+        /// Reach the makers over Tor.
+        #[arg(long)]
+        tor: bool,
     },
     /// Close one of the Lightning node's channels.
     LnCloseChannel {
@@ -317,6 +359,37 @@ fn main() -> Result<(), MakerError> {
                     amount,
                     push_msat,
                     announce,
+                },
+            )?;
+        }
+        Commands::LnFundChannel {
+            node_id,
+            peer_address,
+            capacity,
+            headroom,
+            makers,
+            push_msat,
+            announce,
+            legacy,
+            tor,
+        } => {
+            send_rpc_req(
+                stream,
+                &rpc_cookie,
+                RpcMsgReq::LnFundChannel {
+                    node_id,
+                    peer_address,
+                    capacity,
+                    headroom,
+                    makers,
+                    push_msat,
+                    announce,
+                    protocol: if legacy {
+                        ProtocolVersion::Legacy
+                    } else {
+                        ProtocolVersion::Taproot
+                    },
+                    tor,
                 },
             )?;
         }
