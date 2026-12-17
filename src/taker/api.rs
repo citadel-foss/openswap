@@ -617,6 +617,37 @@ impl Taker {
     }
 }
 
+/// The long-lived pieces a swap needs, which a daemon normally builds for
+/// itself in [`Taker::init`].
+///
+/// A process that already owns a wallet and a backend — the maker, when it
+/// swaps to fund a channel — hands them over instead, so the swap runs on
+/// the coins that process holds rather than on a second wallet.
+pub(crate) struct TakerParts {
+    /// Wallet the swap spends from and records itself in.
+    pub(crate) wallet: Arc<RwLock<Wallet>>,
+    /// That wallet's network, which also sets the BIP324 network magic.
+    pub(crate) network: bitcoin::Network,
+    /// Opens backend connections without taking the wallet lock.
+    pub(crate) backend: BackendConnector,
+    /// Stops the swap and every backend connection it owns. A host that keeps
+    /// running past the swap passes a flag of its own, not the one its other
+    /// work depends on: dropping the [`Taker`] trips it.
+    pub(crate) shutdown: Arc<AtomicBool>,
+    /// Watches the swap's contracts.
+    pub(crate) watch_service: WatchService,
+    /// Offers to choose makers from. A swap with `preferred_makers` set never
+    /// reads it, so a host that names its makers can pass an empty book.
+    pub(crate) offerbook: OfferBookHandle,
+    /// Keeps the offer book current. `None` for a client whose makers are
+    /// named for it: there is nothing to discover, and a host that has no
+    /// discovery of its own cannot start the service.
+    pub(crate) offer_sync_handle: Option<OfferSyncHandle>,
+    /// Lightning backend for submarine swaps, when configured.
+    #[cfg(feature = "lightning")]
+    pub(crate) lightning: Option<Arc<dyn crate::lightning::LightningBackend>>,
+}
+
 /// Taker client.
 pub struct Taker {
     /// Configuration.
@@ -635,8 +666,9 @@ pub struct Taker {
     pub(crate) offerbook: OfferBookHandle,
     /// Watch service for transaction monitoring.
     pub(crate) watch_service: WatchService,
-    /// Handle for offer sync background service.
-    offer_sync_handle: OfferSyncHandle,
+    /// Handle for offer sync background service, absent when the client's
+    /// makers are named rather than discovered.
+    offer_sync_handle: Option<OfferSyncHandle>,
     /// Ongoing swap state (`None` when no swap is active).
     pub(crate) ongoing_swap: Option<OngoingSwapState>,
     /// Excludes the active swap from wallet recovery.
@@ -673,7 +705,9 @@ impl Drop for Taker {
             detector.stop();
         }
         log::info!("Shutting down offer sync background job");
-        self.offer_sync_handle.shutdown();
+        if let Some(offer_sync) = self.offer_sync_handle.as_mut() {
+            offer_sync.shutdown();
+        }
         log::info!("Shutting down watch service background job");
         self.watch_service.shutdown();
         log::info!(
@@ -826,44 +860,33 @@ impl Taker {
             shutdown.clone(),
         )?;
 
-        let mut taker = Taker {
-            config,
-            require_features,
-            wallet: Arc::new(RwLock::new(wallet)),
-            network,
-            backend: connector,
-            shutdown,
-            offerbook,
-            watch_service,
-            offer_sync_handle,
-            ongoing_swap: None,
-            live_swap: Arc::new(Mutex::new(None)),
-            recovery_loop: None,
-            breach_detector: None,
-            #[cfg(feature = "lightning")]
-            lightning: None,
-            #[cfg(feature = "integration-test")]
-            behavior: TakerBehavior::Normal,
-            #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
-            ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
-        };
         // A build without the node backend (`lightning-core`, or none) cannot
         // use a sidecar; say so rather than ignore the setting silently.
         #[cfg(not(feature = "lightning"))]
-        if taker.config.ldk_server_url.is_some() {
+        if config.ldk_server_url.is_some() {
             log::warn!(
                 "ldk_server_url is set but this taker was built without the `lightning` \
                  feature, so it is ignored: only routed Lightning swaps (or none) are available"
             );
         }
         #[cfg(feature = "lightning")]
-        {
-            let network = taker
-                .read_wallet()
-                .map(|wallet| wallet.store.network)
-                .unwrap_or(bitcoin::Network::Bitcoin);
-            taker.lightning = super::lightning_swap::init_lightning_backend(&taker.config, network);
-        }
+        let lightning =
+            super::lightning_swap::init_lightning_backend(&config, wallet.store.network);
+        let mut taker = Taker::from_parts(
+            config,
+            require_features,
+            TakerParts {
+                wallet: Arc::new(RwLock::new(wallet)),
+                network,
+                backend: connector,
+                shutdown,
+                watch_service,
+                offerbook,
+                offer_sync_handle: Some(offer_sync_handle),
+                #[cfg(feature = "lightning")]
+                lightning,
+            },
+        );
 
         // Freeing coins must never block recovery of funds already on-chain:
         // a failed sweep leaves the claims for the next start.
@@ -877,6 +900,46 @@ impl Taker {
         #[cfg(feature = "lightning-core")]
         taker.run_ln_recovery("startup");
         Ok(taker)
+    }
+
+    /// A swap client over parts the caller owns, with no startup recovery and
+    /// nothing of its own on disk.
+    ///
+    /// [`Self::init`] is this plus the parts: it builds the wallet, takes the
+    /// daemon lock on it, starts the services, and then runs the recovery a
+    /// restart owes its records. A host that is already running — the maker,
+    /// swapping to fund a channel — has those parts and its own recovery, so
+    /// it must not get a second set of either.
+    ///
+    /// Dropping the result saves the wallet, persists the offer book, and
+    /// trips the shutdown flag the parts carried, which closes every backend
+    /// connection built from it.
+    pub(crate) fn from_parts(
+        config: TakerInitConfig,
+        require_features: Vec<String>,
+        parts: TakerParts,
+    ) -> Self {
+        Taker {
+            config,
+            require_features,
+            wallet: parts.wallet,
+            network: parts.network,
+            backend: parts.backend,
+            shutdown: parts.shutdown,
+            offerbook: parts.offerbook,
+            watch_service: parts.watch_service,
+            offer_sync_handle: parts.offer_sync_handle,
+            ongoing_swap: None,
+            live_swap: Arc::new(Mutex::new(None)),
+            recovery_loop: None,
+            breach_detector: None,
+            #[cfg(feature = "lightning")]
+            lightning: parts.lightning,
+            #[cfg(feature = "integration-test")]
+            behavior: TakerBehavior::Normal,
+            #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
+            ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     /// After a restart nothing in memory owns a funding claim. A claim is saved
@@ -4201,6 +4264,15 @@ impl Taker {
         self.offerbook.snapshot()
     }
 
+    /// The offer sync service, or an error for a client built without one.
+    fn offer_sync(&self) -> Result<&OfferSyncHandle, TakerError> {
+        self.offer_sync_handle.as_ref().ok_or_else(|| {
+            TakerError::General(
+                "this swap client discovers no makers: name the makers to swap with".to_string(),
+            )
+        })
+    }
+
     /// Test hook: insist on `required`, as `require_features` in config.toml
     /// would.
     #[cfg(feature = "integration-test")]
@@ -4219,7 +4291,7 @@ impl Taker {
         address: &str,
         point: PublicKey,
     ) -> Result<bool, TakerError> {
-        self.offer_sync_handle.stop_sync_for_test()?;
+        self.offer_sync()?.stop_sync_for_test()?;
         self.offerbook.set_tweakable_point(address, point)
     }
 
@@ -4234,15 +4306,15 @@ impl Taker {
 
     /// Triggers a manual offerbook sync and blocks until it completes.
     pub fn sync_offerbook_and_wait(&self) -> Result<(), TakerError> {
-        self.offer_sync_handle.sync_and_wait()
+        self.offer_sync()?.sync_and_wait()
     }
 
     /// Returns a clone-able client for triggering offer sync operations from
     /// other threads (e.g. background workers) without requiring access to the
     /// `Taker` itself. Useful for callers that want to run a manual sync off
     /// the main thread while leaving the `Taker` free for concurrent reads.
-    pub fn offer_sync_client(&self) -> OfferSyncClient {
-        self.offer_sync_handle.client()
+    pub fn offer_sync_client(&self) -> Result<OfferSyncClient, TakerError> {
+        Ok(self.offer_sync()?.client())
     }
 
     /// Fetches the offer from a single maker, verifies its fidelity proof, and
@@ -4252,7 +4324,7 @@ impl Taker {
     pub fn poll_maker(&self, address: String) -> Result<MakerOfferCandidate, TakerError> {
         let parsed = MakerAddress::try_from(address)
             .map_err(|e| TakerError::General(format!("Invalid maker address: {e}")))?;
-        self.offer_sync_handle.poll_maker(parsed)
+        self.offer_sync()?.poll_maker(parsed)
     }
 
     /// Removes a maker from the offerbook by address. Returns `true` if an
@@ -4260,7 +4332,7 @@ impl Taker {
     pub fn remove_maker(&self, address: String) -> Result<bool, TakerError> {
         let parsed = MakerAddress::try_from(address)
             .map_err(|e| TakerError::General(format!("Invalid maker address: {e}")))?;
-        self.offer_sync_handle.remove_maker(parsed)
+        self.offer_sync()?.remove_maker(parsed)
     }
 
     /// Add a funding-source address to the shared blocklist, or update its label.
