@@ -48,7 +48,23 @@ pub const KNOWN: &[Feature] = &[
         flows: &["ln-swap-out"],
         lightning: true,
     },
+    Feature {
+        name: TAPROOT_SIZED_HASHLOCK,
+        flows: &["taproot"],
+        lightning: false,
+    },
 ];
+
+/// Taproot hashlock leaves check the preimage size.
+///
+/// Earlier builds use a leaf any preimage hashing to the hash opens, which
+/// lets a taker claim a maker's outgoing coin with a preimage the maker
+/// cannot store or claim with. A maker can't accept that leaf safely, and a
+/// peer without this name offers or expects only that leaf.
+pub const TAPROOT_SIZED_HASHLOCK: &str = "taproot-sized-hashlock";
+
+/// Requirements every swap of their flow has, on top of any configured.
+pub const BUILT_IN_REQUIRES: &[&str] = &[TAPROOT_SIZED_HASHLOCK];
 
 /// Required by a stored swap-out record that holds an authorization secret.
 ///
@@ -198,9 +214,17 @@ pub fn unmet_at_hello(required: &[String], offered: &[String]) -> Result<(), Vec
     )
 }
 
-/// The requirements a swap on `flow` leaves unmet with these pins.
+/// The requirements a swap on `flow` leaves unmet with these pins, counting
+/// [`BUILT_IN_REQUIRES`].
 pub fn unmet_for_flow(required: &[String], pins: &[String], flow: &str) -> Result<(), Vec<String>> {
-    check_requires(required.iter().filter(|r| applies_to(r, flow)), pins)
+    check_requires(
+        required
+            .iter()
+            .map(String::as_str)
+            .chain(BUILT_IN_REQUIRES.iter().copied())
+            .filter(|r| applies_to(r, flow)),
+        pins,
+    )
 }
 
 /// Checks a peer's pins for one swap and returns its flow. Every pin must be a
@@ -386,17 +410,23 @@ mod tests {
 
     #[test]
     fn pins_take_only_mutual_names_for_the_flow() {
-        let theirs = names(&["legacy", "taproot", "future-v9"]);
-        assert_eq!(choose_pins("taproot", &theirs), ["taproot"]);
+        let theirs = names(&["legacy", "taproot", TAPROOT_SIZED_HASHLOCK, "future-v9"]);
+        assert_eq!(
+            choose_pins("taproot", &theirs),
+            ["taproot", TAPROOT_SIZED_HASHLOCK]
+        );
         assert_eq!(choose_pins("legacy", &theirs), ["legacy"]);
         assert!(choose_pins("taproot", &names(&["legacy"])).is_empty());
     }
 
     #[test]
     fn pins_are_checked_for_one_served_flow() {
-        assert_eq!(check_pins(&names(&["taproot"]), &[]), Ok("taproot"));
+        let taproot = names(&["taproot", TAPROOT_SIZED_HASHLOCK]);
+        assert_eq!(check_pins(&taproot, &[]), Ok("taproot"));
         for bad in [
             names(&[]),
+            names(&[TAPROOT_SIZED_HASHLOCK]),
+            names(&["legacy", TAPROOT_SIZED_HASHLOCK]),
             names(&["legacy", "taproot"]),
             names(&["taproot", "taproot"]),
             names(&["taproot", "future-v1"]),
@@ -407,7 +437,7 @@ mod tests {
 
     #[test]
     fn requirements_bind_only_their_own_flows_but_unknown_ones_bind_all() {
-        let taproot = names(&["taproot"]);
+        let taproot = names(&["taproot", TAPROOT_SIZED_HASHLOCK]);
         // `legacy` changes only the legacy flow, so a taproot swap meets it.
         assert_eq!(
             unmet_for_flow(&names(&["legacy"]), &taproot, "taproot"),
@@ -423,15 +453,41 @@ mod tests {
         for flow in ["legacy", "taproot", "ln-swap-in", "ln-swap-out"] {
             let pins = choose_pins(flow, &theirs);
             let served = supported().contains(&flow);
-            assert_eq!(pins, if served { names(&[flow]) } else { vec![] });
-            assert_eq!(check_pins(&names(&[flow]), &[]).is_ok(), served);
+            let full = if flow == "taproot" {
+                names(&[flow, TAPROOT_SIZED_HASHLOCK])
+            } else {
+                names(&[flow])
+            };
+            assert_eq!(pins, if served { full.clone() } else { vec![] });
+            assert_eq!(check_pins(&full, &[]).is_ok(), served);
             assert!(check_pins(&names(&[flow, flow]), &[]).is_err());
-            assert!(check_pins(&names(&[flow]), &names(&["future-v1"])).is_err());
-            assert!(check_pins(&names(&[flow]), &names(&[&format!("{flow}-v1")])).is_err());
+            assert!(check_pins(&full, &names(&["future-v1"])).is_err());
+            assert!(check_pins(&full, &names(&[&format!("{flow}-v1")])).is_err());
         }
         assert_eq!(
-            unmet_for_flow(&names(&["ln-swap-in-v1"]), &names(&["taproot"]), "taproot"),
+            unmet_for_flow(
+                &names(&["ln-swap-in-v1"]),
+                &names(&["taproot", TAPROOT_SIZED_HASHLOCK]),
+                "taproot"
+            ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn taproot_swaps_need_the_sized_hashlock_whatever_is_configured() {
+        // A peer from before the size check pins only `taproot`; its leaf lets
+        // a taker hide the preimage, so neither side may swap with it.
+        let old_peer = names(&["legacy", "taproot"]);
+        let pins = choose_pins("taproot", &old_peer);
+        assert_eq!(pins, ["taproot"]);
+        assert_eq!(
+            unmet_for_flow(&[], &pins, "taproot"),
+            Err(names(&[TAPROOT_SIZED_HASHLOCK]))
+        );
+        assert!(check_pins(&pins, &[]).is_err());
+        // Other flows with the same peer are untouched.
+        assert_eq!(unmet_for_flow(&[], &names(&["legacy"]), "legacy"), Ok(()));
+        assert_eq!(check_pins(&names(&["legacy"]), &[]), Ok("legacy"));
     }
 }

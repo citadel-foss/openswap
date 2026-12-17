@@ -19,10 +19,10 @@ use bitcoin::{
 use crate::{
     protocol::{
         contract::{
-            check_reedemscript_is_multisig, read_contract_locktime,
-            read_hashlock_pubkey_from_contract, read_hashvalue_from_contract,
-            read_pubkeys_from_multisig_redeemscript, sum_claimed_amounts, validate_contract_tx,
-            verify_contract_tx_sig,
+            check_contract_redeemscript_template, check_reedemscript_is_multisig,
+            read_contract_locktime, read_hashlock_pubkey_from_contract,
+            read_hashvalue_from_contract, read_pubkeys_from_multisig_redeemscript,
+            sum_claimed_amounts, validate_contract_tx, verify_contract_tx_sig,
         },
         legacy_messages::SenderContractTxInfo,
     },
@@ -479,6 +479,17 @@ impl Taker {
                     ))
                 },
             )?;
+
+            // The checks below read fields by position; this makes sure the
+            // script around them is the contract and not a lookalike that
+            // only the maker can spend.
+            check_contract_redeemscript_template(&info.contract_redeemscript).map_err(|e| {
+                self.note_proven_violation(maker_idx);
+                TakerError::General(format!(
+                    "Sender contract {} redeemscript is not a valid contract: {:?}",
+                    i, e
+                ))
+            })?;
 
             // Verify hash in contract redeemscript matches our preimage
             let hashvalue =

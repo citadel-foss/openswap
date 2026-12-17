@@ -1189,7 +1189,7 @@ fn refresh_fidelity_conf_heights(maker: &Arc<MakerServer>) -> Result<(), MakerEr
 const MIN_WITNESS_ITEM_FOR_HASHLOCK: usize = 2;
 
 /// Preimage length in bytes.
-const PREIMAGE_LEN: usize = 32;
+const PREIMAGE_LEN: usize = crate::protocol::contract2::PREIMAGE_LEN;
 
 /// The spend the watcher holds for `outpoint`. An answer the watcher could
 /// not give is an error, never "unspent", and so is a watch it does not
@@ -1297,17 +1297,16 @@ fn check_for_preimage(
                     .map(|h| h == hash)
                     .unwrap_or(false)
             } else {
-                // Taproot: uses OP_SHA256 with 32-byte hash
-                // Script format: OP_SHA256 OP_PUSHBYTES_32 <32-byte hash> OP_EQUALVERIFY ...
+                // Taproot: uses OP_SHA256 with 32-byte hash. Stored swaps may
+                // still carry the unsized leaf of earlier releases.
                 let sha256_hash: [u8; 32] =
                     bitcoin::hashes::sha256::Hash::hash(preimage).to_byte_array();
                 incoming
                     .hashlock_script()
-                    .map(|script| {
-                        let bytes = script.as_bytes();
-                        bytes.len() >= 34 && bytes[2..34] == sha256_hash
+                    .and_then(|script| {
+                        crate::protocol::contract2::parse_stored_hashlock_script(script).ok()
                     })
-                    .unwrap_or(false)
+                    .is_some_and(|(hash, _)| hash == sha256_hash)
             };
 
             if matches {

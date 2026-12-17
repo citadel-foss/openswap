@@ -13,6 +13,7 @@ use crate::{
         common_messages::{MakerToTakerMessage, TakerToMakerMessage},
         contract2::{
             check_taproot_hashlock_has_pubkey, create_hashlock_script, create_timelock_script,
+            parse_hashlock_script,
         },
         taproot_messages::{SerializableScalar, TaprootContractData},
     },
@@ -487,31 +488,16 @@ impl Taker {
                     } else {
                         // Last maker: hashlock pubkey should be taker's own key
                         let (expected_xonly, _) = my_pubkey.inner.x_only_public_key();
-                        let mut hl_instructions = maker_contract.hashlock_script.instructions();
-                        // Skip first 3 instructions to get to the pubkey
-                        for _ in 0..3 {
-                            hl_instructions.next();
-                        }
                         // A script without a pubkey here used to skip the check,
                         // which would accept a hashlock only the maker can claim.
-                        let Some(Ok(bitcoin::script::Instruction::PushBytes(pk_bytes))) =
-                            hl_instructions.next()
-                        else {
-                            self.note_proven_violation(i);
-                            return Err(TakerError::General(format!(
-                                "Last maker {} Taproot hashlock script carries no pubkey",
-                                i
-                            )));
-                        };
-
-                        let script_xonly = secp256k1::XOnlyPublicKey::from_slice(
-                            pk_bytes.as_bytes(),
+                        let (_, script_xonly) = parse_hashlock_script(
+                            &maker_contract.hashlock_script,
                         )
-                        .map_err(|_| {
+                        .map_err(|e| {
                             self.note_proven_violation(i);
                             TakerError::General(format!(
-                                "Last maker {} Taproot hashlock has invalid pubkey",
-                                i
+                                "Last maker {} Taproot hashlock script is invalid: {:?}",
+                                i, e
                             ))
                         })?;
                         if script_xonly != expected_xonly {

@@ -84,7 +84,8 @@ pub(crate) const RESTORE_ADDRESS_GAP: u32 = 100;
 /// higher indices must not keep the loop or the watch window growing forever.
 const MAX_SYNC_PASSES: u32 = 100;
 pub(crate) const MAX_WATCH_WINDOW: u32 = 100_000;
-/// script-path: sig+preimage+script+control_block (~154)
+/// script-path: sig+preimage+script+control_block (617 WU with the
+/// size-checked hashlock leaf)
 const TAPROOT_SCRIPTPATH_VSIZE: u64 = 155;
 /// ≈141 + 1 (growing block-height)
 const LEGACY_TIMELOCK_VSIZE: u64 = 142;
