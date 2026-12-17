@@ -1031,7 +1031,7 @@ impl Taker {
 
     /// Initialize the watch service and spawn the watcher thread.
     /// Returns the watch service, a clone of the registry, and the initial-sync-complete flag.
-    fn init_watch_service(
+    pub(crate) fn init_watch_service(
         config: &TakerInitConfig,
         backend: &BackendConfig,
         shutdown: Arc<AtomicBool>,

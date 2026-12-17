@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, to_string_pretty};
 use std::path::PathBuf;
 
-use crate::wallet::Balances;
+use crate::{protocol::common_messages::ProtocolVersion, wallet::Balances};
 
 /// An RPC request authenticated with the cookie owned by `makerd`.
 #[derive(Serialize, Deserialize, Debug)]
@@ -193,6 +193,31 @@ pub enum RpcMsgReq {
     /// A fresh on-chain address of the maker's Lightning node, for funding
     /// the node's own wallet.
     LnNewAddress,
+    /// Swap to the maker's own Lightning node and open a channel with what
+    /// the swap delivers.
+    LnFundChannel {
+        /// The peer's node id.
+        node_id: String,
+        /// The peer's network address as `host:port`.
+        peer_address: String,
+        /// Channel capacity in satoshis.
+        capacity: u64,
+        /// Satoshis swapped on top of the capacity, to cover the funding
+        /// transaction and the node's anchor reserve. What is left over stays
+        /// in the node's on-chain wallet.
+        headroom: u64,
+        /// Makers to swap through, in route order. Named rather than
+        /// discovered: the maker keeps no offer book.
+        makers: Vec<String>,
+        /// Millisatoshis to push to the peer at open time.
+        push_msat: Option<u64>,
+        /// Whether to announce the channel to the network.
+        announce: bool,
+        /// Swap protocol for the route.
+        protocol: ProtocolVersion,
+        /// Whether to reach the makers over Tor.
+        tor: bool,
+    },
     /// Run one Lightning recovery pass now, over every swap on record rather
     /// than only those the background watchdog considers idle.
     LnRecover,
@@ -273,6 +298,14 @@ pub enum RpcMsgResp {
     LnCloseChannelResp,
     /// Response with a fresh on-chain address of the Lightning node.
     LnNewAddressResp(String),
+    /// Response naming where the channel-funding swap will pay, and what it
+    /// is carrying. The swap itself runs on after this reply.
+    LnFundChannelResp {
+        /// The node's on-chain address the swap settles to.
+        funding_address: String,
+        /// Capacity plus headroom, in satoshis.
+        swap_amount: u64,
+    },
     /// Response with the number of swaps a recovery pass examined.
     LnRecoverResp(usize),
 }
@@ -347,6 +380,14 @@ impl Display for RpcMsgResp {
             Self::LnOpenChannelResp(id) => write!(f, "{id}"),
             Self::LnCloseChannelResp => write!(f, "Channel close requested"),
             Self::LnNewAddressResp(address) => write!(f, "{address}"),
+            Self::LnFundChannelResp {
+                funding_address,
+                swap_amount,
+            } => write!(
+                f,
+                "Swapping {swap_amount} sats to {funding_address}; the channel opens once that \
+                 payment confirms at the node"
+            ),
             Self::LnRecoverResp(examined) => write!(
                 f,
                 "Recovery pass examined {examined} swap{}",

@@ -185,6 +185,22 @@ pub trait MakerRpc {
     {
         0
     }
+
+    /// Starts a swap that funds a channel and reports where its payment will
+    /// land. Defaulted to an error: a maker with no node has nothing to fund.
+    ///
+    /// Takes the `Arc` because the swap outlives the call: it runs on a
+    /// worker that keeps the maker alive.
+    #[cfg(feature = "lightning")]
+    fn ln_fund_channel(
+        _maker: &Arc<Self>,
+        _request: crate::maker::fund_channel::FundChannelRequest,
+    ) -> Result<crate::maker::fund_channel::FundChannelStarted, MakerError>
+    where
+        Self: Sized,
+    {
+        Err(MakerError::General("this maker has no Lightning node"))
+    }
 }
 
 /// [`super::messages::AuthenticatedRpcRequest`] with the request left undecoded, so the token is
@@ -425,6 +441,28 @@ fn handle_request<M: MakerRpc>(
             force,
         } => ln_close_channel(maker, user_channel_id, counterparty, force),
         RpcMsgReq::LnNewAddress => ln_new_address(maker),
+        RpcMsgReq::LnFundChannel {
+            node_id,
+            peer_address,
+            capacity,
+            headroom,
+            makers,
+            push_msat,
+            announce,
+            protocol,
+            tor,
+        } => ln_fund_channel(
+            maker,
+            node_id,
+            peer_address,
+            capacity,
+            headroom,
+            makers,
+            push_msat,
+            announce,
+            protocol,
+            tor,
+        ),
         RpcMsgReq::LnRecover => ln_recover(maker),
     };
 
@@ -864,7 +902,12 @@ mod lightning_rpc {
     use super::{MakerRpc, RpcMsgResp};
     use crate::{
         lightning::{ChannelId, LightningBackend, OpenChannelRequest},
-        maker::rpc::{LnChannelSummary, LnNodeStatus},
+        maker::{
+            fund_channel::FundChannelRequest,
+            rpc::{LnChannelSummary, LnNodeStatus},
+        },
+        protocol::common_messages::ProtocolVersion,
+        taker::api::ConnectionType,
     };
 
     /// The backend, or the reply explaining why there is none.
@@ -993,6 +1036,46 @@ mod lightning_rpc {
         }
     }
 
+    /// Answers as soon as the swap is on its way; see
+    /// [`spawn_fund_channel`](crate::maker::fund_channel::spawn_fund_channel)
+    /// for what runs after the reply and what a failure leaves behind.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ln_fund_channel<M: MakerRpc>(
+        maker: &Arc<M>,
+        node_id: String,
+        peer_address: String,
+        capacity: u64,
+        headroom: u64,
+        makers: Vec<String>,
+        push_msat: Option<u64>,
+        announce: bool,
+        protocol: ProtocolVersion,
+        tor: bool,
+    ) -> RpcMsgResp {
+        let request = FundChannelRequest {
+            node_id,
+            peer_address,
+            capacity: Amount::from_sat(capacity),
+            headroom: Amount::from_sat(headroom),
+            makers,
+            push_msat,
+            announce,
+            connection_type: if tor {
+                ConnectionType::Tor
+            } else {
+                ConnectionType::Clearnet
+            },
+            protocol,
+        };
+        match M::ln_fund_channel(maker, request) {
+            Ok(started) => RpcMsgResp::LnFundChannelResp {
+                funding_address: started.funding_address,
+                swap_amount: started.swap_amount.to_sat(),
+            },
+            Err(e) => RpcMsgResp::ServerError(format!("{e:?}")),
+        }
+    }
+
     pub(super) fn ln_recover<M: MakerRpc>(maker: &Arc<M>) -> RpcMsgResp {
         // Deliberately not gated on a reachable backend: the pass itself
         // bails when there is none, and an operator running this wants to
@@ -1043,11 +1126,27 @@ mod lightning_rpc {
     pub(super) fn ln_new_address<M: MakerRpc>(_maker: &Arc<M>) -> RpcMsgResp {
         unsupported()
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ln_fund_channel<M: MakerRpc>(
+        _maker: &Arc<M>,
+        _node_id: String,
+        _peer_address: String,
+        _capacity: u64,
+        _headroom: u64,
+        _makers: Vec<String>,
+        _push_msat: Option<u64>,
+        _announce: bool,
+        _protocol: crate::protocol::common_messages::ProtocolVersion,
+        _tor: bool,
+    ) -> RpcMsgResp {
+        unsupported()
+    }
     pub(super) fn ln_recover<M: MakerRpc>(_maker: &Arc<M>) -> RpcMsgResp {
         unsupported()
     }
 }
 
 use lightning_rpc::{
-    ln_channels, ln_close_channel, ln_new_address, ln_node, ln_open_channel, ln_recover, ln_swaps,
+    ln_channels, ln_close_channel, ln_fund_channel, ln_new_address, ln_node, ln_open_channel,
+    ln_recover, ln_swaps,
 };

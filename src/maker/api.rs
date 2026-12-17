@@ -4601,6 +4601,14 @@ impl MakerRpc for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
+    fn ln_fund_channel(
+        maker: &std::sync::Arc<Self>,
+        request: crate::maker::fund_channel::FundChannelRequest,
+    ) -> Result<crate::maker::fund_channel::FundChannelStarted, MakerError> {
+        crate::maker::fund_channel::spawn_fund_channel(maker, request)
+    }
+
+    #[cfg(feature = "lightning")]
     fn ln_swap_summaries(&self) -> Result<Vec<crate::maker::rpc::LnSwapSummary>, MakerError> {
         // A poisoned lock means a handler panicked holding it. Say so: an
         // empty list would tell the operator nothing is in flight.
