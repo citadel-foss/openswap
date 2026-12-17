@@ -1,0 +1,450 @@
+//! Funding a Lightning channel with a swap of the maker's own.
+//!
+//! A maker's coins are its swap counterparties' coins too: each one knows the
+//! output it handed over. Opening a channel straight from them ties the
+//! channel to that swap for whoever was on the other side of it. So the maker
+//! swaps first, and has the swap pay the node directly.
+//!
+//! PaySwap does that in one step. A swap with a payment address settles its
+//! final incoming swapcoin to that address for an exact amount, so the address
+//! the node hands out is where the route ends: no sweep to the maker's wallet,
+//! no second transaction, and the output the channel is funded from is the
+//! swap's own. What the last maker in the route sees is a payment to an
+//! address, which it can tie to the channel once that channel opens; what it
+//! cannot see is a coin it once held.
+//!
+//! The swap runs on the maker's wallet through `Taker::from_parts`, not on a
+//! wallet of its own, since the coins have to be the maker's. Everything the
+//! swap client needs besides that wallet it gets fresh: its own watcher, its
+//! own backend connections and its own shutdown flag, because dropping it
+//! trips that flag and shuts those down, and the maker's must outlive the
+//! swap.
+
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use bitcoin::Amount;
+
+use crate::{
+    lightning::{ChannelId, OpenChannelRequest},
+    maker::{api::MakerServer, error::MakerError},
+    protocol::common_messages::ProtocolVersion,
+    taker::{
+        api::{ConnectionType, TakerParts},
+        offers::OfferBookHandle,
+        SwapParams, Taker, TakerInitConfig,
+    },
+    wallet::blockchain::BackendConnector,
+};
+
+/// A maker error whose message is built at runtime.
+///
+/// [`MakerError::General`] holds a `&'static str`, so the message is leaked,
+/// as the contract checks in `legacy_verification` already do. These are
+/// one-off operator commands, not a per-swap path.
+fn general(message: String) -> MakerError {
+    MakerError::General(message.leak())
+}
+
+/// Where the swap client keeps the little state of its own it has, under the
+/// maker's data directory: an offer book it never reads when the makers are
+/// named for it, and the taker config it derives.
+const SWAP_CLIENT_DIR: &str = "swap-client";
+
+/// How long to wait for the swap's payment to become spendable at the node
+/// before giving up on opening the channel in this pass.
+///
+/// The funds are the maker's own either way: they are in its node's on-chain
+/// wallet, and `ln-open-channel` opens the channel by hand afterwards. This
+/// bound is what stops the worker from waiting on a confirmation forever.
+const FUNDING_CONFIRM_WAIT: Duration = Duration::from_secs(1800);
+
+/// How often to ask the node whether the payment has become spendable.
+const FUNDING_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How often the bridge thread checks whether the maker is stopping.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What to swap for, and the channel to open with it.
+#[derive(Debug, Clone)]
+pub struct FundChannelRequest {
+    /// Node id of the peer to open the channel with.
+    pub node_id: String,
+    /// The peer's network address, `host:port`.
+    pub peer_address: String,
+    /// The channel's capacity.
+    pub capacity: Amount,
+    /// Swapped on top of the capacity, to pay for the funding transaction and
+    /// the node's anchor reserve. Whatever is left over stays in the node's
+    /// on-chain wallet.
+    pub headroom: Amount,
+    /// Makers to swap through, in route order. Named rather than discovered:
+    /// the maker runs no offer book of its own.
+    pub makers: Vec<String>,
+    /// Millisatoshis to push to the peer at open time.
+    pub push_msat: Option<u64>,
+    /// Whether to announce the channel.
+    pub announce: bool,
+    /// How the swap client reaches the makers.
+    pub connection_type: ConnectionType,
+    /// Swap protocol to use for the route.
+    pub protocol: ProtocolVersion,
+}
+
+impl MakerServer {
+    /// The swap client's configuration, derived from the maker's own.
+    ///
+    /// The password is left out: the wallet is already open and handed over,
+    /// so nothing here opens one. The LDK settings are left out too — the
+    /// swap funds a channel, it does not route over one.
+    pub(crate) fn swap_client_config(&self, connection_type: ConnectionType) -> TakerInitConfig {
+        TakerInitConfig {
+            data_dir: Some(self.config.data_dir.join(SWAP_CLIENT_DIR)),
+            backend: self.config.backend.clone(),
+            wallet_name: self.config.wallet_name.clone(),
+            control_port: Some(self.config.control_port),
+            tor_auth_password: Some(self.config.tor_auth_password.clone()),
+            socks_port: self.config.socks_port,
+            check_blocklist: Some(self.config.check_blocklist),
+            password: None,
+            connection_type,
+            // Nothing here opens a Tor circuit at construction; the swap's own
+            // connections fail loudly if the proxy is not there.
+            check_tor: false,
+            nostr_relays: self.config.nostr_relays.clone(),
+            ldk_server_url: None,
+            ldk_api_key_path: None,
+            ldk_tls_cert_path: None,
+        }
+    }
+
+    /// A swap client over the maker's wallet.
+    ///
+    /// Returns the client and the flag that stops it. Dropping the client
+    /// trips that flag, which closes the backend connections built from it;
+    /// the maker's own flag is never handed over, so its connections survive
+    /// the swap.
+    pub(crate) fn swap_client(
+        &self,
+        connection_type: ConnectionType,
+    ) -> Result<(Taker, Arc<AtomicBool>), MakerError> {
+        let config = self.swap_client_config(connection_type);
+        let data_dir = config
+            .data_dir
+            .clone()
+            .ok_or_else(|| MakerError::General("swap client without a data directory"))?;
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| general(format!("swap client directory: {e}")))?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        // Its own watcher: the maker's is shut down when its owner drops, and
+        // the swap client's drop must not reach it.
+        let (watch_service, _registry, _initial_sync) =
+            Taker::init_watch_service(&config, &self.config.backend, shutdown.clone())
+                .map_err(|e| general(format!("{e:?}")))?;
+        let offerbook =
+            OfferBookHandle::load_or_create(&data_dir).map_err(|e| general(format!("{e:?}")))?;
+        let client = Taker::from_parts(
+            config,
+            // The maker's `require_features` are what it demands of takers,
+            // which says nothing about what this swap must pin.
+            Vec::new(),
+            TakerParts {
+                wallet: self.wallet.clone(),
+                backend: BackendConnector::new(self.config.backend.clone(), shutdown.clone()),
+                shutdown: shutdown.clone(),
+                watch_service,
+                offerbook,
+                offer_sync_handle: None,
+                #[cfg(feature = "lightning")]
+                lightning: None,
+            },
+        );
+        Ok((client, shutdown))
+    }
+}
+
+/// What the operator is told when the swap starts: where its payment will
+/// land, and how much is on its way there.
+#[derive(Debug, Clone)]
+pub struct FundChannelStarted {
+    /// The node's on-chain address the swap pays.
+    pub funding_address: String,
+    /// Capacity plus headroom: what the route is asked to deliver.
+    pub swap_amount: Amount,
+}
+
+/// Starts the swap on a worker and answers with where its payment will land.
+///
+/// What can fail quickly fails here, so a missing backend, an unparseable
+/// node id or an unreachable wallet reaches the operator in the reply rather
+/// than only in the log. The swap, the wait for its payment to confirm and
+/// the channel open each take minutes, and the maker answers `ping` and
+/// `stop` on one RPC thread, so those run on the worker.
+///
+/// The address in the reply is also the handle for finishing the job by
+/// hand: a worker that dies after the swap settles leaves the funds in the
+/// node's on-chain wallet, where `ln-node` shows them and `ln-open-channel`
+/// spends them.
+pub fn spawn_fund_channel(
+    maker: &Arc<MakerServer>,
+    request: FundChannelRequest,
+) -> Result<FundChannelStarted, MakerError> {
+    if request.makers.is_empty() {
+        return Err(MakerError::General(
+            "name the makers to swap through: the maker discovers none of its own",
+        ));
+    }
+    let node_pubkey = request
+        .node_id
+        .parse()
+        .map_err(|_| MakerError::General("node id"))?;
+    let ln = maker
+        .lightning
+        .clone()
+        .ok_or(MakerError::General("no Lightning backend configured"))?;
+    let funding_address = ln
+        .new_onchain_address()
+        .map_err(|e| general(format!("{e:?}")))?;
+    let swap_amount = request.capacity + request.headroom;
+    let (client, client_shutdown) = maker.swap_client(request.connection_type)?;
+
+    // The client holds a shutdown flag of its own, so that dropping it closes
+    // its connections and not the maker's. Nothing propagates into it, and the
+    // swap it is running does not return to check: this hands `maker-cli stop`
+    // a way in, and retires once the worker is done either way.
+    let finished = Arc::new(AtomicBool::new(false));
+    let bridge_finished = finished.clone();
+    let bridge_maker = maker.clone();
+    std::thread::spawn(move || {
+        while !bridge_finished.load(Ordering::Relaxed) {
+            if bridge_maker.shutdown.load(Ordering::Relaxed) {
+                log::info!("fund-channel: the maker is stopping, so is the swap");
+                client_shutdown.store(true, Ordering::Relaxed);
+                return;
+            }
+            std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
+        }
+    });
+
+    let worker_maker = maker.clone();
+    let worker_address = funding_address.clone();
+    std::thread::spawn(move || {
+        let outcome = fund_channel_with_swap(
+            &worker_maker,
+            client,
+            node_pubkey,
+            &worker_address,
+            &request,
+        );
+        finished.store(true, Ordering::Relaxed);
+        match outcome {
+            Ok(channel) => log::info!(
+                "fund-channel: channel {} opening with {}",
+                channel,
+                request.node_id
+            ),
+            Err(e) => log::error!(
+                "fund-channel: {:?}; anything the swap delivered is in the node's \
+                 on-chain wallet, and ln-open-channel can still spend it",
+                e
+            ),
+        }
+    });
+
+    Ok(FundChannelStarted {
+        funding_address: funding_address.to_string(),
+        swap_amount,
+    })
+}
+
+/// Swaps to `funding_address` and opens the channel with what arrives.
+///
+/// The worker's body: minutes long from end to end.
+fn fund_channel_with_swap(
+    maker: &Arc<MakerServer>,
+    mut client: Taker,
+    node_pubkey: bitcoin::secp256k1::PublicKey,
+    funding_address: &bitcoin::Address,
+    request: &FundChannelRequest,
+) -> Result<ChannelId, MakerError> {
+    log::info!(
+        "fund-channel: swapping {} to {} for a {} channel with {}",
+        request.capacity + request.headroom,
+        funding_address,
+        request.capacity,
+        request.node_id
+    );
+    let mut params = SwapParams::new(
+        request.protocol,
+        request.capacity + request.headroom,
+        request.makers.len(),
+    );
+    params.preferred_makers = Some(request.makers.clone());
+    params.payment_address = Some(funding_address.as_unchecked().clone());
+
+    let summary = client
+        .prepare_swap(params)
+        .map_err(|e| general(format!("{e:?}")))?;
+    log::info!(
+        "fund-channel: swap {} prepared, sending {}",
+        summary.swap_id,
+        summary.send_amount
+    );
+    client
+        .start_swap(&summary.swap_id)
+        .map_err(|e| general(format!("{e:?}")))?;
+    log::info!(
+        "fund-channel: swap {} settled to {}",
+        summary.swap_id,
+        funding_address
+    );
+    // Its connections close with it, and the channel open is the node's work.
+    drop(client);
+
+    let ln = maker
+        .lightning
+        .clone()
+        .ok_or(MakerError::General("no Lightning backend configured"))?;
+    await_spendable(maker, request.capacity)?;
+    ln.open_channel(OpenChannelRequest {
+        node_pubkey,
+        address: request.peer_address.clone(),
+        channel_amount: request.capacity,
+        push_to_counterparty_msat: request.push_msat,
+        announce_channel: request.announce,
+    })
+    .map_err(|e| general(format!("{e:?}")))
+}
+
+/// Waits until the node counts `capacity` as spendable on-chain.
+///
+/// The node's own definition is what settles it: `spendable_onchain` is
+/// confirmed funds less the anchor-channel reserve, which is exactly what a
+/// channel open can draw on. Polling it needs no guess at a confirmation
+/// count, and a swap that paid too little to cover the funding fee and the
+/// new channel's reserve fails here rather than inside the sidecar.
+fn await_spendable(maker: &Arc<MakerServer>, capacity: Amount) -> Result<(), MakerError> {
+    let ln = maker
+        .lightning
+        .as_ref()
+        .ok_or(MakerError::General("no Lightning backend configured"))?;
+    let deadline = Instant::now() + FUNDING_CONFIRM_WAIT;
+    let mut last = Amount::ZERO;
+    while Instant::now() < deadline && !maker.shutdown.load(Ordering::Relaxed) {
+        let balances = ln.balances().map_err(|e| general(format!("{e:?}")))?;
+        if balances.spendable_onchain >= capacity {
+            return Ok(());
+        }
+        if balances.spendable_onchain != last {
+            log::info!(
+                "fund-channel: node holds {} spendable, waiting for {}",
+                balances.spendable_onchain,
+                capacity
+            );
+            last = balances.spendable_onchain;
+        }
+        std::thread::sleep(FUNDING_POLL_INTERVAL);
+    }
+    Err(MakerError::General(
+        "the swap's payment did not become spendable at the node in time; \
+         the funds are in its on-chain wallet and ln-open-channel can spend them",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maker::api::tests::compat_test_maker;
+
+    /// The swap runs on the maker's own wallet and backend, so its config is
+    /// the maker's. What it must not carry is the wallet password — nothing
+    /// here opens a wallet — or the LDK settings, which belong to the node
+    /// the swap pays, not to the swap.
+    #[test]
+    fn the_swap_clients_config_is_the_makers_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let config = maker.swap_client_config(ConnectionType::Tor);
+
+        assert_eq!(
+            config.data_dir,
+            Some(maker.config.data_dir.join(SWAP_CLIENT_DIR))
+        );
+        assert_eq!(config.wallet_name, maker.config.wallet_name);
+        assert_eq!(config.socks_port, maker.config.socks_port);
+        assert_eq!(config.control_port, Some(maker.config.control_port));
+        assert_eq!(
+            config.tor_auth_password,
+            Some(maker.config.tor_auth_password.clone())
+        );
+        assert_eq!(config.nostr_relays, maker.config.nostr_relays);
+        assert_eq!(config.check_blocklist, Some(maker.config.check_blocklist));
+        assert_eq!(config.connection_type, ConnectionType::Tor);
+        assert!(config.password.is_none(), "the wallet is already open");
+        assert!(
+            config.ldk_server_url.is_none(),
+            "the swap routes no payment"
+        );
+        assert!(config.ldk_api_key_path.is_none());
+        assert!(config.ldk_tls_cert_path.is_none());
+    }
+
+    /// A request that cannot be served is refused in the reply, not on the
+    /// worker where only the log would show it. The maker keeps no offer
+    /// book, so a route it was given no makers for has nowhere to go.
+    #[test]
+    fn a_request_that_cannot_be_served_is_refused_before_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let request = FundChannelRequest {
+            node_id: "02".repeat(33),
+            peer_address: "127.0.0.1:9735".to_string(),
+            capacity: Amount::from_sat(100_000),
+            headroom: Amount::from_sat(10_000),
+            makers: Vec::new(),
+            push_msat: None,
+            announce: false,
+            connection_type: ConnectionType::Clearnet,
+            protocol: ProtocolVersion::Taproot,
+        };
+
+        let no_makers = spawn_fund_channel(&maker, request.clone()).unwrap_err();
+        assert!(
+            format!("{:?}", no_makers).contains("makers"),
+            "{:?}",
+            no_makers
+        );
+
+        let bad_id = spawn_fund_channel(
+            &maker,
+            FundChannelRequest {
+                node_id: "not-a-node".to_string(),
+                makers: vec!["maker.onion:6102".to_string()],
+                ..request.clone()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{:?}", bad_id).contains("node id"), "{:?}", bad_id);
+
+        // This maker has no node, which the reply must say rather than
+        // leaving the operator to wonder where the swap went.
+        let no_node = spawn_fund_channel(
+            &maker,
+            FundChannelRequest {
+                makers: vec!["maker.onion:6102".to_string()],
+                ..request
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{:?}", no_node).contains("Lightning backend"),
+            "{:?}",
+            no_node
+        );
+    }
+}

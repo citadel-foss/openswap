@@ -106,6 +106,8 @@ openswap maker::api::tests::stop_after_setup_only_starts_the_drain
 openswap maker::api::tests::stop_during_setup_stops_at_once
 openswap maker::api::tests::stopped_liquidity_wait_is_a_clean_stop
 openswap maker::api::tests::unpriceable_fees_are_refused_before_the_bond
+openswap maker::fund_channel::tests::a_request_that_cannot_be_served_is_refused_before_the_worker
+openswap maker::fund_channel::tests::the_swap_clients_config_is_the_makers_own
 openswap maker::handlers::tests::compat_maker_rejects_invalid_pins_before_admission
 openswap maker::handlers::tests::funding_guard_admits_one_handler_per_swap
 openswap maker::handlers::tests::incoming_must_match_the_declared_swap_amount
