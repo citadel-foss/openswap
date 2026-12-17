@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use bitcoin::{
     hashes::{sha256, Hash},
-    opcodes::all::{OP_CHECKSIG, OP_CLTV, OP_DROP, OP_EQUALVERIFY, OP_SHA256},
+    opcodes::all::{OP_CHECKSIG, OP_CLTV, OP_DROP},
     script::Instruction,
     secp256k1::{Secp256k1, XOnlyPublicKey},
     OutPoint, PublicKey,
@@ -136,42 +136,8 @@ impl Taker {
             )));
         }
 
-        // QA: Count-only script checks accepted malformed Taproot leaves. Match
-        // the full templates so recovery/cooperative spends use expected paths.
-        // Verify hashlock script has expected format (5 instructions):
-        // OP_SHA256 <hash> OP_EQUALVERIFY <pubkey> OP_CHECKSIG
-        let hashlock_instruction_count = contract.hashlock_script.instructions().count();
-        if hashlock_instruction_count != 5 {
-            return Err(TakerError::General(format!(
-                "Maker {} Taproot hashlock script has {} instructions, expected 5",
-                maker_idx, hashlock_instruction_count
-            )));
-        }
-        let hashlock_instructions = contract
-            .hashlock_script
-            .instructions()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                TakerError::General(format!(
-                    "Maker {} Taproot hashlock script parse error: {:?}",
-                    maker_idx, e
-                ))
-            })?;
-        if !matches!(
-            hashlock_instructions.as_slice(),
-            [
-                Instruction::Op(OP_SHA256),
-                Instruction::PushBytes(hash),
-                Instruction::Op(OP_EQUALVERIFY),
-                Instruction::PushBytes(pubkey),
-                Instruction::Op(OP_CHECKSIG),
-            ] if hash.as_bytes() == expected_hash && pubkey.len() == 32
-        ) {
-            return Err(TakerError::General(format!(
-                "Maker {} Taproot hashlock script has invalid template",
-                maker_idx
-            )));
-        }
+        // `extract_hash_from_hashlock` already matched the full leaf template,
+        // so recovery and cooperative spends use the expected paths.
 
         // Per-contract vectors must all line up with contract_txs.
         if contract.timelock_scripts.len() != contract.contract_txs.len()

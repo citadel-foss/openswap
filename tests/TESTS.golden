@@ -181,6 +181,7 @@ openswap maker::server::tests::token_bucket_limits_connection_burst
 openswap maker::taproot_verification::tests::rejects_amount_that_does_not_match_contract_output
 openswap maker::taproot_verification::tests::rejects_duplicate_contract_outpoints
 openswap maker::taproot_verification::tests::rejects_hashlock_script_with_wrong_template
+openswap maker::taproot_verification::tests::rejects_hashlock_script_without_preimage_size_check
 openswap maker::taproot_verification::tests::rejects_self_consistent_wrong_internal_key
 openswap maker::taproot_verification::tests::rejects_tap_tweak_that_does_not_match_script_tree
 openswap maker::taproot_verification::tests::rejects_timelock_script_with_wrong_template
@@ -189,8 +190,13 @@ openswap protocol::common_messages::tests::compat_hello_frame_keeps_length_prefi
 openswap protocol::common_messages::tests::compat_swap_details_keep_bitcoin_fields_and_ignore_future_fields
 openswap protocol::common_messages::tests::hello_frame_starts_with_its_frozen_tag
 openswap protocol::common_messages::tests::undecodable_messages_are_named_by_their_tag
+openswap protocol::contract2::tests::hashlock_leaf_requires_a_32_byte_preimage
+openswap protocol::contract2::tests::hashlock_parsers_reject_other_scripts
+openswap protocol::contract2::tests::hashlock_pubkey_check_reads_the_sized_leaf
+openswap protocol::contract2::tests::unsized_hashlock_leaf_is_only_read_from_storage
 openswap protocol::contract::test::calculate_swap_fee_normal
 openswap protocol::contract::test::claimed_amounts_above_the_cap_are_rejected_before_summing
+openswap protocol::contract::test::contract_template_check_rejects_lookalike_scripts
 openswap protocol::contract::test::contract_tx_rejects_funding_below_the_fee
 openswap protocol::contract::test::hashvalue_reader_rejects_the_swapout_script
 openswap protocol::contract::test::ln_swapout_auth_scripts_are_told_apart_from_preimage_only_ones
@@ -223,6 +229,7 @@ openswap protocol::features::tests::pins_take_only_mutual_names_for_the_flow
 openswap protocol::features::tests::registry_names_are_valid_and_lightning_needs_the_cargo_feature
 openswap protocol::features::tests::require_features_fails_closed_on_bad_names
 openswap protocol::features::tests::requirements_bind_only_their_own_flows_but_unknown_ones_bind_all
+openswap protocol::features::tests::taproot_swaps_need_the_sized_hashlock_whatever_is_configured
 openswap protocol::features::tests::versions_split_only_on_a_canonical_suffix
 openswap protocol::lightning_messages::tests::compat_lightning_requests_keep_pins_and_bitcoin_fields
 openswap protocol::lightning_messages::tests::lightning_offer_field_is_forward_and_backward_compatible
@@ -723,6 +730,7 @@ openswap wallet::storage::tests::unknown_fields_survive_and_unreadable_cache_ent
 openswap wallet::storage::tests::unserved_names_refuse_untouched_and_stripped_names_fail_decryption
 openswap wallet::storage::tests::version_1_file_migrates_on_load
 openswap wallet::storage::tests::wallet_saves_v2_with_format_marker_and_refuses_pre_port_readers
+openswap wallet::swapcoin::requires_tests::sized_hashlock_swapcoins_require_its_name
 openswap wallet::swapcoin::timelock_spend_tests::legacy_hashlock_claim_is_not_ours
 openswap wallet::swapcoin::timelock_spend_tests::legacy_timelock_recovery_is_ours
 openswap wallet::swapcoin::timelock_spend_tests::taproot_hashlock_claim_is_not_ours

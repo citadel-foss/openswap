@@ -4494,8 +4494,13 @@ mod tests {
         );
         let features = compat_hello_reply(reply, &["taproot".into()]).unwrap();
         assert_eq!(features, KNOWN.iter().map(|f| f.name).collect::<Vec<_>>());
-        assert_eq!(choose_pins("taproot", &features), ["taproot"]);
-        assert!(unmet_for_flow(&["future-0-v1".into()], &["taproot".into()], "taproot").is_err());
+        let pins = choose_pins("taproot", &features);
+        assert_eq!(
+            pins,
+            ["taproot", crate::protocol::features::TAPROOT_SIZED_HASHLOCK]
+        );
+        assert_eq!(unmet_for_flow(&[], &pins, "taproot"), Ok(()));
+        assert!(unmet_for_flow(&["future-0-v1".into()], &pins, "taproot").is_err());
     }
 
     #[test]
