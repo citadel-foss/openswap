@@ -56,6 +56,21 @@ fn lightning_routed_swap_e2e(world: &mut World, ln1: Arc<MockLightningBackend>) 
     let second_maker = world.makers()[1].address();
     let taker = world.taker_mut().inner_mut();
 
+    let unreachable = "127.0.0.1:1".to_string();
+    match taker.lightning_swap_routed(LnRoutedSwapParams {
+        amount: Amount::from_sat(40_000),
+        first_maker: Some(unreachable.clone()),
+        second_maker: Some(unreachable),
+        locktime: Some(60),
+        min_confirmations: 1,
+    }) {
+        Err(TakerError::General(msg)) if msg.contains("two distinct makers") => {}
+        other => panic!(
+            "expected the same-maker refusal before any connect, got {:?}",
+            other
+        ),
+    }
+
     let report = taker
         .lightning_swap_routed(LnRoutedSwapParams {
             amount: Amount::from_sat(40_000),

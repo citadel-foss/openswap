@@ -57,7 +57,7 @@ use crate::{
     wallet::{AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap},
 };
 
-use super::{api::Taker, error::TakerError};
+use super::{api::Taker, error::TakerError, offers::OfferAndAddress};
 
 // Only the direct swaps, which run over the taker's own Lightning node, need
 // these; a `lightning-core` build (routed swaps only) has no node.
@@ -300,6 +300,54 @@ fn msat(amount: Amount) -> Result<u64, TakerError> {
         .to_sat()
         .checked_mul(1000)
         .ok_or_else(|| general(format!("{amount} is too large to express in millisatoshis")))
+}
+
+/// Whether `maker` advertises Lightning terms that serve `amount` in this
+/// direction.
+fn serves_lightning(maker: &OfferAndAddress, swap_in: bool, amount: Amount) -> bool {
+    maker.offer.lightning.is_some_and(|ln| {
+        let (served, max_size) = ln.direction_limits(swap_in);
+        served && amount.to_sat() >= ln.min_size && amount.to_sat() <= max_size
+    })
+}
+
+/// The first of `makers` that serves `amount` in this direction, skipping
+/// the maker at `exclude`.
+fn pick_lightning_maker(
+    makers: &[OfferAndAddress],
+    swap_in: bool,
+    amount: Amount,
+    exclude: Option<&str>,
+) -> Option<String> {
+    makers
+        .iter()
+        .filter(|maker| serves_lightning(maker, swap_in, amount))
+        .map(|maker| maker.address.to_string())
+        .find(|address| Some(address.as_str()) != exclude)
+}
+
+/// The first of `makers` that can take a routed swap's second hop for
+/// `amount` and leave a different maker for the first hop. With `first`
+/// given, that maker takes the first hop and is skipped here. Otherwise
+/// some other maker must serve the swap-in of `amount` plus this maker's
+/// advertised fee.
+fn pick_routed_second_maker(
+    makers: &[OfferAndAddress],
+    amount: Amount,
+    first: Option<&str>,
+) -> Option<String> {
+    makers
+        .iter()
+        .filter(|maker| serves_lightning(maker, false, amount))
+        .filter_map(|maker| Some((maker.address.to_string(), maker.offer.lightning?)))
+        .find(|(address, offer)| match first {
+            Some(first) => first != address,
+            None => amount
+                .checked_add(advertised_fee(offer, amount))
+                .and_then(|middle| pick_lightning_maker(makers, true, middle, Some(address)))
+                .is_some(),
+        })
+        .map(|(address, _)| address)
 }
 
 /// `amount + fee`, rejected rather than panicking on overflow. The fee is
@@ -915,27 +963,37 @@ impl Taker {
     }
 
     /// Picks a maker for a Lightning swap: the explicit address, or the
-    /// first good offerbook maker advertising suitable Lightning terms.
+    /// first good offerbook maker advertising suitable Lightning terms other
+    /// than `exclude`.
     fn select_lightning_maker(
         &self,
         explicit: Option<String>,
         swap_in: bool,
         amount: Amount,
+        exclude: Option<&str>,
     ) -> Result<String, TakerError> {
         if let Some(address) = explicit {
             return Ok(address);
         }
-        let makers = self.offerbook.good_makers()?;
-        makers
-            .iter()
-            .find(|m| {
-                m.offer.lightning.is_some_and(|ln| {
-                    let (served, max_size) = ln.direction_limits(swap_in);
-                    served && amount.to_sat() >= ln.min_size && amount.to_sat() <= max_size
-                })
-            })
-            .map(|m| m.address.to_string())
+        pick_lightning_maker(&self.offerbook.good_makers()?, swap_in, amount, exclude)
             .ok_or_else(|| general("no maker in the offerbook advertises suitable Lightning terms"))
+    }
+
+    /// Picks the second hop's maker for a routed swap: the explicit address,
+    /// or a good offerbook maker that leaves a distinct first-hop maker able
+    /// to forward the payout plus its advertised fee.
+    fn select_routed_second_maker(
+        &self,
+        explicit: Option<String>,
+        amount: Amount,
+        first: Option<&str>,
+    ) -> Result<String, TakerError> {
+        if let Some(address) = explicit {
+            return Ok(address);
+        }
+        pick_routed_second_maker(&self.offerbook.good_makers()?, amount, first).ok_or_else(|| {
+            general("no two distinct makers in the offerbook advertise suitable Lightning terms")
+        })
     }
 
     /// Connects, runs the hello/offer handshake and checks the maker's live
@@ -1742,7 +1800,7 @@ impl Taker {
     pub fn lightning_swap_in(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
         let ln = self.ln_backend()?;
         let address =
-            self.select_lightning_maker(params.maker_address.clone(), true, params.amount)?;
+            self.select_lightning_maker(params.maker_address.clone(), true, params.amount, None)?;
         let mut conn = self.connect_ln_maker(&address, true, params.amount)?;
         let expected_fee = advertised_fee(&conn.ln_offer, params.amount);
 
@@ -1890,7 +1948,7 @@ impl Taker {
     pub fn lightning_swap_out(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
         let ln = self.ln_backend()?;
         let address =
-            self.select_lightning_maker(params.maker_address.clone(), false, params.amount)?;
+            self.select_lightning_maker(params.maker_address.clone(), false, params.amount, None)?;
         let mut conn = self.connect_ln_maker(&address, false, params.amount)?;
         let expected_fee = advertised_fee(&conn.ln_offer, params.amount);
 
@@ -2124,9 +2182,18 @@ impl Taker {
         let (hashlock_pubkey, hashlock_privkey) = generate_keypair();
         let out_locktime = params.locktime.unwrap_or(DEFAULT_SWAP_OUT_LOCKTIME);
 
+        if params.first_maker.is_some() && params.first_maker == params.second_maker {
+            return Err(general(
+                "routed swap needs two distinct makers; one maker would see both ends",
+            ));
+        }
+
         // ---- Hop 2 first: maker 1 cannot pay an invoice that does not exist ----
-        let address2 =
-            self.select_lightning_maker(params.second_maker.clone(), false, params.amount)?;
+        let address2 = self.select_routed_second_maker(
+            params.second_maker.clone(),
+            params.amount,
+            params.first_maker.as_deref(),
+        )?;
         let mut conn2 = self.connect_ln_maker(&address2, false, params.amount)?;
         let expected_fee2 = advertised_fee(&conn2.ln_offer, params.amount);
 
@@ -2183,8 +2250,12 @@ impl Taker {
             .saturating_add(ROUTED_HOP_TIMELOCK_MARGIN);
 
         // ---- Hop 1: hand maker 2's invoice to maker 1 ----
-        let address1 =
-            self.select_lightning_maker(params.first_maker.clone(), true, middle_amount)?;
+        let address1 = self.select_lightning_maker(
+            params.first_maker.clone(),
+            true,
+            middle_amount,
+            Some(&address2),
+        )?;
         if address1 == address2 {
             return Err(general(
                 "routed swap needs two distinct makers; one maker would see both ends",
@@ -2498,6 +2569,95 @@ impl Taker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ln_maker(id: &str, swap_in: bool, swap_out: bool, max: u64) -> OfferAndAddress {
+        use crate::taker::offers::{
+            tests::{addr, dummy_offer},
+            MakerProtocol, MakerState,
+        };
+        let address = addr(id);
+        let mut offer = dummy_offer(&address.to_string());
+        offer.lightning = Some(LightningOffer {
+            swap_in,
+            swap_out,
+            base_fee: 1_000,
+            amount_relative_fee_pct: 0.0,
+            min_size: 10_000,
+            max_swap_in: max,
+            max_swap_out: max,
+        });
+        OfferAndAddress {
+            offer,
+            address,
+            state: MakerState::Good,
+            protocol: MakerProtocol::Taproot,
+            features: Vec::new(),
+        }
+    }
+
+    /// Two makers serving both directions: an auto-picked route must not
+    /// put both hops on the first one.
+    #[test]
+    fn routed_auto_pick_uses_two_distinct_dual_direction_makers() {
+        let makers = [
+            ln_maker("6102", true, true, 100_000),
+            ln_maker("16102", true, true, 100_000),
+        ];
+        let amount = Amount::from_sat(50_000);
+        let second = pick_routed_second_maker(&makers, amount, None).unwrap();
+        let middle = amount + advertised_fee(&makers[0].offer.lightning.unwrap(), amount);
+        let first = pick_lightning_maker(&makers, true, middle, Some(&second)).unwrap();
+        assert_ne!(first, second);
+    }
+
+    /// Only the first-listed maker serves swap-in, so it must take the first
+    /// hop and the other maker the second, not the first maker both.
+    #[test]
+    fn routed_auto_pick_leaves_the_only_swap_in_maker_for_the_first_hop() {
+        let makers = [
+            ln_maker("6102", true, true, 100_000),
+            ln_maker("16102", false, true, 100_000),
+        ];
+        let amount = Amount::from_sat(50_000);
+        let second = pick_routed_second_maker(&makers, amount, None).unwrap();
+        assert_eq!(second, makers[1].address.to_string());
+    }
+
+    /// The first hop forwards the payout plus the second maker's fee, so a
+    /// maker whose swap-in limit covers only the payout cannot take it.
+    #[test]
+    fn routed_auto_pick_checks_the_first_hop_against_the_second_makers_fee() {
+        let amount = Amount::from_sat(50_000);
+        let makers = [
+            ln_maker("6102", false, true, 100_000),
+            ln_maker("16102", true, false, amount.to_sat()),
+        ];
+        assert_eq!(pick_routed_second_maker(&makers, amount, None), None);
+    }
+
+    /// A caller-chosen maker for one hop is skipped when picking the other.
+    #[test]
+    fn routed_auto_pick_skips_the_caller_chosen_maker() {
+        let makers = [
+            ln_maker("6102", true, true, 100_000),
+            ln_maker("16102", true, true, 100_000),
+        ];
+        let amount = Amount::from_sat(50_000);
+        let first = makers[0].address.to_string();
+        let second = makers[1].address.to_string();
+        assert_eq!(
+            pick_routed_second_maker(&makers, amount, Some(&first)),
+            Some(second.clone())
+        );
+        assert_eq!(
+            pick_lightning_maker(&makers, true, amount, Some(&first)),
+            Some(second)
+        );
+        assert_eq!(
+            pick_routed_second_maker(&makers[..1], amount, Some(&first)),
+            None
+        );
+    }
 
     #[cfg(feature = "lightning")]
     /// The delta is a `u64` on the invoice but the wire locktime is a

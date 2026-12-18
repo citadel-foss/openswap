@@ -2427,7 +2427,7 @@ pub(crate) mod tests {
         MakerAddress(format!("{label}.onion"))
     }
 
-    fn addr(_id: &str) -> MakerAddress {
+    pub(crate) fn addr(_id: &str) -> MakerAddress {
         #[cfg(not(feature = "integration-test"))]
         return onion_addr(_id);
         #[cfg(feature = "integration-test")]
