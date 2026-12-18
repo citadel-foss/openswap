@@ -109,13 +109,26 @@ pub const FUNDING_CONF_BUDGET: u32 = 24;
 /// The maker enforces the assumption by fee-bumping: the refund signals
 /// replaceability, and each block it misses the maker replaces it at a
 /// higher feerate, at least the BIP125 increment and the market estimate,
-/// climbing towards its fee cap (half the HTLC value, never a dust output)
-/// by the end of this budget, and stopping up to one replacement increment
-/// short of it when the next valid replacement would pass it. What remains
-/// is a fee spike
-/// beyond that cap, or a miner ignoring the refund, holding it out for the
-/// whole budget; like `REFUND_MINING_BUDGET` in the maker's admission check,
-/// this is a latency the maker pays to meet, not a guarantee.
+/// climbing towards its fee cap by the end of this budget, and stopping up
+/// to one replacement increment short of it when the next valid replacement
+/// would pass it.
+///
+/// That cap is half the HTLC value, never a dust output, and never above
+/// 8,500 sat/vB. The last of those usually binds: it is the rate a refund is
+/// *priced* at once it reaches the cap, against an upper bound on its size,
+/// so that its real feerate stays under the 10,000 sat/vB `maxfeerate`
+/// bitcoind relays by default. For a 0.1 BTC HTLC, half the value would
+/// allow far more, so 8,500 sat/vB is the ceiling the replacements climb
+/// towards. It is a cap, not the rate the refund is built at: a refund pays
+/// the higher of the market estimate and the budget's ramp, held to the cap.
+/// A first refund can already be priced at it, with no replacement at all:
+/// when the estimate stands above the cap, or when the budget is nearly
+/// spent by the time the refund is built and the ramp has reached it.
+///
+/// What remains is a fee spike beyond that cap, or a miner ignoring the
+/// refund, holding it out for the whole budget; like `REFUND_MINING_BUDGET`
+/// in the maker's admission check, this is a latency the maker pays to
+/// meet, not a guarantee.
 pub const CLAIM_CONF_BUDGET: u32 = 12;
 
 /// Confirmations the maker's refund needs before the claim branch is treated

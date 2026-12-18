@@ -106,6 +106,8 @@ openswap maker::api::tests::stop_after_setup_only_starts_the_drain
 openswap maker::api::tests::stop_during_setup_stops_at_once
 openswap maker::api::tests::stopped_liquidity_wait_is_a_clean_stop
 openswap maker::api::tests::unpriceable_fees_are_refused_before_the_bond
+openswap maker::fund_channel::tests::a_request_that_cannot_be_served_is_refused_before_the_worker
+openswap maker::fund_channel::tests::the_swap_clients_config_is_the_makers_own
 openswap maker::handlers::tests::compat_maker_rejects_invalid_pins_before_admission
 openswap maker::handlers::tests::funding_guard_admits_one_handler_per_swap
 openswap maker::handlers::tests::incoming_must_match_the_declared_swap_amount
@@ -118,7 +120,9 @@ openswap maker::handlers::tests::taproot_refund_deadline_is_exact_at_the_boundar
 openswap maker::legacy_verification::tests::locktime_that_overflows_the_refund_step_is_rejected
 openswap maker::legacy_verification::tests::normal_locktime_is_accepted
 openswap maker::lightning_handlers::tests::a_draining_maker_refuses_new_lightning_swaps
+openswap maker::lightning_handlers::tests::a_maker_without_a_backend_refuses_lightning_swaps_in_flight
 openswap maker::lightning_handlers::tests::a_refund_keeps_an_authorization_recorded_meanwhile
+openswap maker::lightning_handlers::tests::a_refund_recorded_above_the_cap_is_rebuilt_at_it
 openswap maker::lightning_handlers::tests::a_refused_first_refund_is_bumped_after_the_next_block
 openswap maker::lightning_handlers::tests::a_sent_or_refused_refund_misses_a_block
 openswap maker::lightning_handlers::tests::a_sent_refund_counts_from_the_tip_before_the_send
@@ -135,6 +139,7 @@ openswap maker::lightning_handlers::tests::recorded_refund_recovery_survives_dir
 openswap maker::lightning_handlers::tests::recorded_spend_stays_spent
 openswap maker::lightning_handlers::tests::refund_bookkeeping_round_trips_and_old_stores_load
 openswap maker::lightning_handlers::tests::refund_feerate_cap_keeps_half_the_value_and_no_dust
+openswap maker::lightning_handlers::tests::refund_feerate_cap_stays_under_the_broadcast_limit
 openswap maker::lightning_handlers::tests::refund_feerate_escalates_to_the_cap_within_the_budget
 openswap maker::lightning_handlers::tests::refund_waits_for_the_chain_to_say_unspent
 openswap maker::lightning_handlers::tests::replaced_refunds_stay_ours
@@ -177,6 +182,7 @@ openswap maker::server::tests::maker_hello_checks_features_while_wallet_is_write
 openswap maker::server::tests::pending_connections_are_bounded
 openswap maker::server::tests::pending_deadline_stops_slow_reads
 openswap maker::server::tests::preimage_check_stops_on_an_unknown_answer
+openswap maker::server::tests::serve_refuses_lightning_swaps_in_flight_without_a_backend
 openswap maker::server::tests::token_bucket_limits_connection_burst
 openswap maker::taproot_verification::tests::rejects_amount_that_does_not_match_contract_output
 openswap maker::taproot_verification::tests::rejects_duplicate_contract_outpoints
@@ -283,17 +289,25 @@ openswap taker::config::tests::test_valid_config
 openswap taker::config::tests::unreadable_values_are_refused
 openswap taker::lightning_swap::tests::a_claim_step_over_the_fee_cap_is_clamped_to_it
 openswap taker::lightning_swap::tests::a_claim_that_fails_to_save_is_not_kept_in_memory
+openswap taker::lightning_swap::tests::a_claim_the_node_holds_under_a_replaced_txid_is_adopted
 openswap taker::lightning_swap::tests::a_confirmed_spend_is_ours_only_if_one_of_our_claims_is_mined
+openswap taker::lightning_swap::tests::a_raised_first_claim_stays_unsent_and_keeps_the_refused_txid
+openswap taker::lightning_swap::tests::a_recorded_claim_never_accepted_must_pass_the_first_claim_rule
 openswap taker::lightning_swap::tests::a_refused_claim_replacement_is_followed_by_a_higher_one
 openswap taker::lightning_swap::tests::a_replacement_claim_is_ours_whether_or_not_its_send_was_seen
 openswap taker::lightning_swap::tests::a_settlement_with_the_wrong_preimage_does_not_lift_the_rule
 openswap taker::lightning_swap::tests::a_spend_check_across_a_reorg_does_not_count
+openswap taker::lightning_swap::tests::a_spend_txid_the_backend_did_not_sign_is_not_a_success
+openswap taker::lightning_swap::tests::an_accepted_claims_mark_survives_a_failed_save
+openswap taker::lightning_swap::tests::an_adopted_claim_stays_sent_through_a_refused_replacement
+openswap taker::lightning_swap::tests::an_unmarked_claim_the_node_holds_is_kept_alive
 openswap taker::lightning_swap::tests::an_unmatched_spend_is_called_a_refund_only_a_block_later
 openswap taker::lightning_swap::tests::authorization_exchanges_run_within_the_window
 openswap taker::lightning_swap::tests::authorization_reply_read_stops_at_its_deadline
 openswap taker::lightning_swap::tests::authorization_retries_only_ask_again_refusals
 openswap taker::lightning_swap::tests::authorization_retries_stop_at_the_window
 openswap taker::lightning_swap::tests::claim_records_from_before_the_attempt_field_load
+openswap taker::lightning_swap::tests::claim_records_from_before_the_sent_field_load_as_sent
 openswap taker::lightning_swap::tests::claim_replacements_double_up_to_the_cap
 openswap taker::lightning_swap::tests::cltv_delta_above_u16_is_rejected_not_truncated
 openswap taker::lightning_swap::tests::early_reject_silence_and_complete_rejection
@@ -305,6 +319,7 @@ openswap taker::lightning_swap::tests::offer_sent_slowly_fails_within_the_assemb
 openswap taker::lightning_swap::tests::one_failing_record_does_not_stop_the_others
 openswap taker::lightning_swap::tests::oversized_amounts_are_rejected_not_wrapped
 openswap taker::lightning_swap::tests::preimage_matters_only_while_our_payment_can_still_settle
+openswap taker::lightning_swap::tests::replacement_claim_records_count_as_sent
 openswap taker::offers::tests::a_ban_is_never_pruned_or_polled
 openswap taker::offers::tests::a_ban_is_terminal_and_persists
 openswap taker::offers::tests::a_ban_is_visible_by_address_wherever_it_sits
@@ -725,6 +740,7 @@ openswap wallet::storage::tests::sealed_master_key_survives_encrypted_store_roun
 openswap wallet::storage::tests::sealed_mnemonic_survives_save_and_load_unopened
 openswap wallet::storage::tests::secret_entropy_roundtrips_every_phrase_length
 openswap wallet::storage::tests::swap_out_records_with_a_claim_refuse_builds_without_the_field
+openswap wallet::storage::tests::swap_out_records_with_an_unsent_claim_refuse_builds_without_the_mark
 openswap wallet::storage::tests::test_write_and_read_wallet_to_disk
 openswap wallet::storage::tests::unknown_fields_survive_and_unreadable_cache_entries_drop
 openswap wallet::storage::tests::unserved_names_refuse_untouched_and_stripped_names_fail_decryption
@@ -867,6 +883,7 @@ openswap::integration lightning::e2e::lightning_taker_keeps_a_swap_out_claim_ali
 openswap::integration lightning::e2e::lightning_taker_recovers_swaps_on_startup
 openswap::integration lightning::e2e::lightning_taker_recovery_never_claims_without_authorization
 openswap::integration lightning::e2e::lightning_taker_recovery_withholds_a_claim_near_the_refund
+openswap::integration lightning::e2e::lightning_taker_recovery_withholds_an_unsent_claim_near_the_refund
 openswap::integration lightning::live_ldk::lightning_routed_swap_against_live_ldk_servers
 openswap::integration lightning::live_ldk::maker_lightning_commands_report_a_live_node
 openswap::integration lightning::maker_restart::conditional_paid_store_refuses_stale_copy

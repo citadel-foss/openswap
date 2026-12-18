@@ -176,7 +176,11 @@ ldk_tls_cert_path = /home/you/.ldk-server/tls.crt
 As on the taker side, a misconfigured or unreachable sidecar disables Lightning
 and logs the reason instead of failing startup. Your on-chain swap business
 keeps running either way — that is deliberate, so a Lightning outage never takes
-your maker offline.
+your maker offline. The one exception is a wallet with Lightning swaps still in
+flight: their HTLCs need the node to be settled or refunded, so the maker
+refuses to start, naming what is missing (an unset `ldk_server_url` or
+`ldk_api_key_path`, an unreadable key, an unreachable sidecar), until the
+backend is back.
 
 ### What gets advertised
 
@@ -267,7 +271,9 @@ Lightning swap state lives in your wallet file. A build without Lightning refuse
   refund signals BIP125 replaceability, and each block it misses unconfirmed
   the maker replaces it at a higher feerate (at least the replacement
   increment, and the backend's urgent estimate where it has one), escalating
-  towards its cap, half the HTLC value and never a dust output, by the end
+  towards its cap, half the HTLC value, never a dust output and never
+  above the 10,000 sat/vB a node relays by default (bitcoind's
+  `maxfeerate`, which an Electrum server's bitcoind applies too), by the end
   of those 12 blocks. A replacement must pay at least one increment more
   than the refund it replaces, so when the next step would pass the cap the
   current refund is kept: the fee can stop up to one replacement increment
