@@ -848,6 +848,7 @@ openswap::integration fidelity::restart::refused_bond_confirming_after_its_repla
 openswap::integration fidelity::restart::refused_bond_confirming_before_its_replacement_is_adopted
 openswap::integration fidelity::restart::refused_bond_is_replaced_by_a_conflicting_bond
 openswap::integration fidelity::restart::refused_replacement_restarts_setup_instead_of_stopping
+openswap::integration fidelity::restart::tests::replacement_bitcoind_exits_when_its_rpc_port_is_taken
 openswap::integration fidelity::restart::unconfirmed_bond_not_duplicated
 openswap::integration fidelity::restart::unconfirmed_bond_not_duplicated_electrum
 openswap::integration fidelity::spending::bond_spending
@@ -1154,6 +1155,7 @@ openswap::integration test_framework::logs::check_tests::passing_checks_report_n
 openswap::integration test_framework::logs::tests::each_fixture_gets_its_own_log
 openswap::integration test_framework::logs::tests::lock_level_does_not_follow_the_stdout_level
 openswap::integration test_framework::logs::tests::stdout_level_leaves_debug_log_at_debug
+openswap::integration test_framework::procs::bitcoind::tests::init_bitcoind_exits_when_its_rpc_port_is_taken
 openswap::integration test_framework::procs::ldk_server::tests::a_sidecar_path_naming_a_directory_fails_loudly
 openswap::integration test_framework::procs::ldk_server::tests::a_sidecar_path_naming_a_file_is_used
 openswap::integration test_framework::procs::ldk_server::tests::a_sidecar_path_naming_nothing_fails_loudly
