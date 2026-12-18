@@ -14,7 +14,8 @@ use crate::{
     security::{
         decrypt_struct, decrypt_with_password, encrypt_struct, encrypt_struct_v2,
         is_versioned_container, load_sensitive_struct_from_slice, EncryptedData, EncryptedDataV2,
-        KeyMaterial, SealedSecret, SecurityError, SerdeCbor, FORMAT_NAMES, WALLET_STORE_FORMAT,
+        KeyMaterial, SealedSecret, SecurityError, SerdeCbor, CORE_IMPORT_RECOVERY, FORMAT_NAMES,
+        WALLET_STORE_FORMAT,
     },
     utill::deserialize_from_cbor,
     wallet::UTXOSpendInfo,
@@ -271,6 +272,13 @@ pub(crate) struct SwapReservation {
     pub(crate) reserved_at: u64,
 }
 
+/// An import whose historical scan is not yet known to have completed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct PendingCoreImport {
+    pub(super) time: u32,
+    pub(super) requests: Vec<serde_json::Value>,
+}
+
 /// Represents the internal data store for a Bitcoin wallet.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct WalletStore {
@@ -310,9 +318,13 @@ pub(crate) struct WalletStore {
     #[serde(default)]
     pub(super) pending_restore: Option<RestoreOptions>,
 
+    /// Written before sending a historical descriptor import to Core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_core_import: Option<PendingCoreImport>,
+
     /// Maps transaction outpoints to their associated UTXO and spend information.
     #[serde(default, deserialize_with = "decodable_cache_entries")]
-    pub(super) utxo_cache: HashMap<OutPoint, (ListUnspentResultEntry, UTXOSpendInfo)>,
+    pub(crate) utxo_cache: HashMap<OutPoint, (ListUnspentResultEntry, UTXOSpendInfo)>,
     /// Outpoints promised to one in-flight swap, keyed by swap id. Unlike
     /// `locked_utxos` (a property of the coin), these live and die with the
     /// swap, so one swap's release must never free another's inputs.
@@ -379,6 +391,7 @@ impl Requires for WalletStore {
             wallet_birthday: _,
             // An older build that drops it rescans with its default gaps.
             pending_restore: _,
+            pending_core_import,
             // An entry this build can't read is dropped on load, never refused.
             utxo_cache: _,
             swap_locks,
@@ -405,6 +418,9 @@ impl Requires for WalletStore {
         swap_locks.values().for_each(|r| r.requires(out));
         ln_pending_swaps.values().for_each(|s| s.requires(out));
         ln_maker_swaps.values().for_each(|s| s.requires(out));
+        if pending_core_import.is_some() {
+            out.insert(CORE_IMPORT_RECOVERY);
+        }
     }
 }
 
@@ -867,6 +883,7 @@ impl WalletStore {
             last_synced_height: None,
             wallet_birthday,
             pending_restore,
+            pending_core_import: None,
             utxo_cache: HashMap::new(),
             swap_locks: HashMap::new(),
             ln_pending_swaps: HashMap::new(),
