@@ -78,6 +78,40 @@ pub const TAPROOT_SIZED_HASHLOCK: &str = "taproot-sized-hashlock";
 /// Requirements every swap of their flow has, on top of any configured.
 pub const BUILT_IN_REQUIRES: &[&str] = &[TAPROOT_SIZED_HASHLOCK];
 
+/// Required by a stored swap-out record that holds an authorization secret.
+///
+/// Older builds read such a record but ignore the secret and the fields
+/// beside it, then drop them on their next save: the maker loses the only
+/// copy of the secret its funded script commits to, the taker its claim. A
+/// name they do not know makes them refuse the wallet instead.
+pub const LN_SWAP_OUT_AUTH: &str = "ln-swap-out-auth";
+
+/// Required by a stored taker swap-out record that holds a broadcast claim.
+///
+/// The claim's broadcast made the preimage public. An older build reads the
+/// record but drops the claim on its next save; once upgraded again, the
+/// taker would no longer know the preimage is out, and could withhold the
+/// claim near the refund while the maker holds both the preimage and the
+/// refund. A name the older build does not know makes it refuse the wallet
+/// until the claim confirms and the record goes.
+pub const LN_SWAP_OUT_CLAIM: &str = "ln-swap-out-claim";
+
+/// Names only stored records require. They mark a record layout an older
+/// build would misread, never a protocol flow, so they stay out of [`KNOWN`]
+/// and its pin negotiation; the same append-only rules apply.
+pub const RECORD_ONLY: &[Feature] = &[
+    Feature {
+        name: LN_SWAP_OUT_AUTH,
+        flows: &[],
+        lightning: true,
+    },
+    Feature {
+        name: LN_SWAP_OUT_CLAIM,
+        flows: &[],
+        lightning: true,
+    },
+];
+
 /// Names this build can serve.
 pub fn supported() -> Vec<&'static str> {
     KNOWN

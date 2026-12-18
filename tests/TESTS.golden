@@ -259,6 +259,7 @@ openswap security::tests::v2_container_is_refused_by_old_readers
 openswap security::tests::v2_container_refuses_unknown_versions_and_edited_headers
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
 openswap taker::api::tests::a_bip324_hello_from_an_unproven_peer_records_nothing
+openswap taker::api::tests::a_greeting_by_a_deadline_ends_by_it
 openswap taker::api::tests::a_hello_refused_for_a_missing_feature_still_records_bip324
 openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_given_timeout
 openswap taker::api::tests::a_maker_known_for_bip324_is_never_reached_in_plaintext

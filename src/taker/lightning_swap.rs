@@ -22,10 +22,7 @@
 //! and replaces it at a higher fee if it lingers, since an evicted claim
 //! would leave the maker free to refund after the preimage was revealed.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use bitcoin::{
     hashes::Hash as _,
@@ -52,7 +49,7 @@ use crate::{
         Hash160,
     },
     utill::{generate_keypair, MIN_RELAY_FEE_RATE},
-    wallet::{AddressType, LnPendingSwap},
+    wallet::{AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap},
 };
 
 use super::{api::Taker, error::TakerError};
@@ -788,6 +785,9 @@ fn read_offer(socket: &mut PeerStream) -> Result<Offer, TakerError> {
 struct LnMakerConn {
     socket: PeerStream,
     address: String,
+    /// The key the maker's offer advertised, which every reconnect must
+    /// present again.
+    tweakable_point: bitcoin::PublicKey,
     ln_offer: LightningOffer,
     /// Exact feature names this swap uses, sent in its request.
     pins: Vec<String>,
@@ -833,6 +833,17 @@ impl LnMakerConn {
     /// Reads the next Lightning-family reply, surfacing `Reject` and
     /// `Unsupported` as errors.
     fn read_ln(&mut self) -> Result<LightningMakerMessage, TakerError> {
+        match self.read_ln_reply()? {
+            LightningMakerMessage::Reject(reject) => {
+                Err(general(format!("maker rejected swap: {}", reject.reason)))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Like [`Self::read_ln`], but hands a `Reject` back as a message, for
+    /// the one exchange where some refusals are worth retrying.
+    fn read_ln_reply(&mut self) -> Result<LightningMakerMessage, TakerError> {
         let bytes = self
             .socket
             .read_frame(None)
@@ -840,14 +851,16 @@ impl LnMakerConn {
         Self::parse_ln_reply(&bytes)
     }
 
-    /// Like [`Self::read_ln_reply`], but the whole reply, its first byte
-    /// included, must arrive by `deadline`, whatever the stream's own read
-    /// timeout.
+    /// Like [`Self::read_ln_reply`], but the reply's first byte must arrive
+    /// by `deadline`, whatever the stream's own read timeout, and the rest of
+    /// it by `deadline` too.
     fn read_ln_reply_until(
         &mut self,
         deadline: Instant,
     ) -> Result<LightningMakerMessage, TakerError> {
-        let bytes = read_message_until(&mut self.socket, deadline)
+        let bytes = self
+            .socket
+            .read_frame(Some(deadline))
             .map_err(|e| general(format!("read from maker failed: {e:?}")))?;
         Self::parse_ln_reply(&bytes)
     }
@@ -984,6 +997,7 @@ impl Taker {
         Ok(LnMakerConn {
             socket,
             address: address.to_string(),
+            tweakable_point: offer.tweakable_point,
             ln_offer,
             pins,
         })
@@ -1088,6 +1102,9 @@ impl Taker {
         let (socket, _) = self
             .net_connect_with_within(&conn.address, &["ln-swap-out".to_string()], deadline)
             .map_err(|e| general(format!("reconnecting to maker failed: {e:?}")))?;
+        socket
+            .authenticate(&conn.tweakable_point)
+            .map_err(|e| general(format!("maker failed channel authentication: {e:?}")))?;
         conn.socket = socket;
         Ok(())
     }
@@ -3046,6 +3063,7 @@ mod tests {
         LnMakerConn {
             socket: socket.into(),
             address: String::new(),
+            tweakable_point: generate_keypair().0,
             ln_offer: LightningOffer {
                 swap_in: true,
                 swap_out: true,
@@ -3068,6 +3086,167 @@ mod tests {
         (socket, peer)
     }
 
+    fn authorized(swap_id: &str) -> LightningMakerMessage {
+        LightningMakerMessage::SwapOutAuthorized(
+            crate::protocol::lightning_messages::LnSwapOutAuthorized {
+                swap_id: swap_id.to_string(),
+                auth_secret: [9; 32],
+            },
+        )
+    }
+
+    fn refused(reason: &str) -> LightningMakerMessage {
+        LightningMakerMessage::Reject(crate::protocol::lightning_messages::LnReject {
+            swap_id: "s".to_string(),
+            reason: reason.to_string(),
+        })
+    }
+
+    /// A refusal that says to ask again is retried on the same swap, and
+    /// the secret that follows is accepted. Every other refusal ends the
+    /// exchange at once.
+    #[test]
+    fn authorization_retries_only_ask_again_refusals() {
+        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
+        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
+        let window = Duration::from_secs(5);
+        let pause = Duration::from_millis(1);
+
+        let mut replies = vec![refused(&retry), refused(&retry), authorized("s")].into_iter();
+        let mut asked = 0;
+        let secret = authorize_with_retries("s", Instant::now() + window, pause, |reconnect, _| {
+            assert!(!reconnect);
+            asked += 1;
+            Ok(replies.next().unwrap())
+        })
+        .unwrap();
+        assert_eq!(secret, Ok([9; 32]));
+        assert_eq!(asked, 3);
+
+        let mut asked = 0;
+        let refusal = authorize_with_retries("s", Instant::now() + window, pause, |_, _| {
+            asked += 1;
+            Ok(refused(
+                "refusing to authorize: our refund branch opens at 130",
+            ))
+        })
+        .unwrap();
+        assert!(matches!(refusal, Err(reason) if reason.contains("refund branch")));
+        assert_eq!(asked, 1);
+
+        // Only the exact reason is retried, not one that merely ends alike.
+        let mut asked = 0;
+        let near_miss = format!("something else; {}", "ask again");
+        let refusal = authorize_with_retries("s", Instant::now() + window, pause, |_, _| {
+            asked += 1;
+            Ok(refused(&near_miss))
+        })
+        .unwrap();
+        assert_eq!(refusal, Err(near_miss.clone()));
+        assert_eq!(asked, 1);
+
+        // A secret for another swap is not ours to use.
+        assert!(
+            authorize_with_retries("s", Instant::now() + window, pause, |_, _| Ok(authorized(
+                "t"
+            )))
+            .is_err()
+        );
+    }
+
+    /// Retrying is bounded: a maker that never stops saying "ask again"
+    /// gets its refusal back as final once the window runs out. A dropped
+    /// connection on a retry is reopened; on the first ask it is an error.
+    #[test]
+    fn authorization_retries_stop_at_the_window() {
+        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
+        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
+        let start = Instant::now();
+        let refusal = authorize_with_retries(
+            "s",
+            start + Duration::from_millis(200),
+            Duration::from_millis(20),
+            |_, _| Ok(refused(&retry)),
+        )
+        .unwrap();
+        assert_eq!(refusal, Err(retry.clone()));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        assert!(authorize_with_retries(
+            "s",
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(1),
+            |_, _| Err(general("connection reset")),
+        )
+        .is_err());
+
+        let mut replies = vec![
+            Ok(refused(&retry)),
+            Err(general("connection reset")),
+            Ok(authorized("s")),
+        ]
+        .into_iter();
+        let mut reconnects = Vec::new();
+        let secret = authorize_with_retries(
+            "s",
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(1),
+            |reconnect, _| {
+                reconnects.push(reconnect);
+                replies.next().unwrap()
+            },
+        )
+        .unwrap();
+        assert_eq!(secret, Ok([9; 32]));
+        assert_eq!(reconnects, [false, false, true]);
+    }
+
+    /// Every exchange gets the window's deadline, and one that runs past it
+    /// is not followed by a pause and another request: the window bounds
+    /// the network exchange, not just the decision to retry.
+    #[test]
+    fn authorization_exchanges_run_within_the_window() {
+        use crate::protocol::lightning_messages::SWAP_OUT_AUTH_RETRY_REASON;
+        let retry = SWAP_OUT_AUTH_RETRY_REASON.to_string();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut seen = Vec::new();
+        let refusal = authorize_with_retries("s", deadline, Duration::from_millis(10), |_, by| {
+            seen.push(by);
+            // A slow exchange that ends after the window closed.
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(refused(&retry))
+        })
+        .unwrap();
+        assert_eq!(refusal, Err(retry));
+        assert_eq!(seen, [deadline], "asked again after the window closed");
+    }
+
+    /// The authorization reply read is bound by the deadline it is given,
+    /// not by the stream's own read timeout: a maker that goes quiet cannot
+    /// hold it open.
+    #[test]
+    fn authorization_reply_read_stops_at_its_deadline() {
+        let (socket, _silent) = loopback_pair(Some(Duration::from_secs(60)));
+        let mut conn = maker_conn(socket);
+        let start = Instant::now();
+        let read = conn.read_ln_reply_until(start + Duration::from_millis(300));
+        assert!(read.is_err(), "{:?}", read);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert!(conn
+            .send_by(
+                LightningTakerMessage::SwapOutAuthRequest(LnSwapOutAuthRequest {
+                    swap_id: "s".into(),
+                }),
+                start,
+            )
+            .is_err());
+    }
+
+    /// Longer than `MESSAGE_ASSEMBLY_TIMEOUT` at one byte every 3 s.
     fn long_swap_id() -> String {
         "a".repeat(64)
     }

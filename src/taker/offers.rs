@@ -2229,6 +2229,7 @@ impl MakerAddress {
             identity,
             &[],
             Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC),
+            None,
         )?;
 
         // Send GetOffer
