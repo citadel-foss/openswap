@@ -196,6 +196,15 @@ pub enum RpcMsgReq {
     /// Run one Lightning recovery pass now, over every swap on record rather
     /// than only those the background watchdog considers idle.
     LnRecover,
+    /// List swap history for a time range.
+    ListSwapsInRange {
+        /// Inclusive start in Unix seconds.
+        since: Option<u64>,
+        /// Exclusive end in Unix seconds.
+        until: Option<u64>,
+        /// Most rows to list, newest first. Totals cover the full range.
+        limit: Option<u32>,
+    },
 }
 
 /// Enum representing RPC message responses.
