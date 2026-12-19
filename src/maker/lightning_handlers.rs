@@ -35,7 +35,7 @@ use bitcoin::{
 
 use crate::{
     lightning::{
-        swap::{SwapHtlc, SPEND_FEE_RATE, SPEND_TX_VSIZE},
+        swap::{spend_at_estimate, SwapHtlc, SPEND_FEE_RATE, SPEND_TX_VSIZE},
         swap_out::{
             hold_cltv_delta, AUTH_FUNDING_DEPTH, CLAIM_CONF_BUDGET, CLAIM_REFUND_HEADROOM,
             FUNDING_CONF_BUDGET, MAX_SWAP_OUT_LOCKTIME, POST_REFUND_SETTLE_WINDOW,
@@ -53,7 +53,7 @@ use crate::{
         },
         Hash160,
     },
-    utill::{generate_keypair, MIN_RELAY_FEE_RATE},
+    utill::{fee_at_rate_sats, generate_keypair, MIN_RELAY_FEE_RATE},
     wallet::{FeePriority, LnMakerSwapRecord, LnRefundBroadcast},
     watch_tower::watcher::WatcherEvent,
 };
@@ -168,6 +168,10 @@ pub struct LnMakerSwap {
     /// earlier refunds it replaced, any of which may still confirm. Persisted
     /// beside the record, in the wallet's `ln_maker_refunds`.
     pub refund_bump: Option<LnRefundBroadcast>,
+    /// Feerate (sat/vB) our pending swap-in sweep was built at, so a rebuild
+    /// at it is the same transaction; a bump records its new rate. `None` on
+    /// a swept record means it was built at [`SPEND_FEE_RATE`].
+    pub sweep_feerate: Option<f64>,
     /// Chain tip when the swap was accepted.
     pub accepted_height: Option<u32>,
     /// Where this swap pays out, fixed on first use.
@@ -252,6 +256,7 @@ impl LnMakerSwap {
             invoice: self.invoice.clone(),
             preimage: self.preimage.map(|p| p.0),
             refund_txid: self.refund_txid,
+            sweep_feerate: self.sweep_feerate,
             accepted_height: self.accepted_height,
             payout_script: self.payout_script.clone(),
             funding_outpoint,
@@ -285,6 +290,7 @@ impl LnMakerSwap {
             preimage: record.preimage.map(Preimage),
             refund_txid: record.refund_txid,
             refund_bump,
+            sweep_feerate: record.sweep_feerate,
             accepted_height: record.accepted_height,
             payout_script: record.payout_script,
             funding: record.funding_outpoint.zip(record.funding_value),
@@ -815,6 +821,7 @@ fn handle_swap_in_request<M: Maker>(
             preimage: None,
             refund_txid: None,
             refund_bump: None,
+            sweep_feerate: None,
             accepted_height: maker.get_current_height().ok(),
             payout_script: None,
             funding: None,
@@ -1089,14 +1096,33 @@ fn sweep_swap_in<M: Maker>(
         .funding
         .ok_or(MakerError::General("swap-in sweep without funding"))?;
     let mut swap = swap.clone();
-    let destination = payout_script(maker, swap_id, &mut swap)?;
-    let claim_tx = swap
-        .htlc
-        .create_hashlock_spend(outpoint, value, &swap.privkey, preimage, destination)
+    // Not payout_script(), whose store is unconditional: on a stale paid copy
+    // it would write that copy back over a swept swap. The guarded store
+    // below writes the script with the swept phase.
+    let destination = match &swap.payout_script {
+        Some(script) => script.clone(),
+        None => {
+            let script = maker.get_receive_address()?.script_pubkey();
+            swap.payout_script = Some(script.clone());
+            script
+        }
+    };
+    let (claim_tx, rate) =
+        spend_at_estimate(maker.htlc_spend_feerate(), value, value / 2, |rate| {
+            swap.htlc.create_hashlock_spend_at(
+                outpoint,
+                value,
+                &swap.privkey,
+                preimage,
+                destination.clone(),
+                rate,
+            )
+        })
         .map_err(|e| {
             log::warn!("lightning: claim build failed: {e}");
             MakerError::General("claim build failed")
         })?;
+    swap.sweep_feerate = Some(rate);
     // Record the preimage and the swept phase before broadcasting: the
     // record is what lets the watchdog rebuild this sweep if the broadcast
     // is evicted, and it must not be dropped until the sweep confirms.
@@ -1104,7 +1130,13 @@ fn sweep_swap_in<M: Maker>(
     swept.preimage = Some(*preimage);
     swept.phase = LnMakerPhase::InSwept;
     swept.touch();
-    store_swap(maker, swap_id, swept)?;
+    // The inline handler and the watchdog can both get here for one swap.
+    // Only the first moves it to swept and sends: a second sweep, priced at
+    // a newer rate, could replace the first.
+    if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InPaid, swept)? {
+        log::info!("Swap-in {swap_id}: already swept; keeping the first sweep");
+        return Ok(());
+    }
 
     let claim_txid = maker.broadcast_transaction(&claim_tx)?;
     log::info!(
@@ -1139,25 +1171,304 @@ fn watchdog_finish_sweep<M: Maker>(
         ctx.router.unsubscribe(&swap.payment_hash);
         return maker.remove_ln_swap(swap_id);
     }
-    // Still unconfirmed: rebuild and rebroadcast. A duplicate is harmless,
-    // and this is what recovers from an eviction.
+    // Still unconfirmed. What spends the HTLC now is read from the node,
+    // not from the record: our sweep pending in the mempool is resent, or
+    // bumped once the market clears its rate and nothing spends its output;
+    // with nothing pending, evicted or never sent, the sweep goes out again
+    // at the market rate when that is higher. A spend that is not ours is
+    // the taker's refund racing the sweep, which the sweep outbids, as the
+    // recorded sweep when a swap builds on its output and it still wins.
     let Some(preimage) = swap.preimage else {
         return Err(MakerError::General("swept swap without a preimage"));
     };
     let mut swap = swap.clone();
     let destination = payout_script(maker, swap_id, &mut swap)?;
-    let claim_tx = swap
-        .htlc
-        .create_hashlock_spend(outpoint, value, &swap.privkey, &preimage, destination)
-        .map_err(|e| {
-            log::warn!("lightning: claim rebuild failed: {e}");
-            MakerError::General("claim rebuild failed")
-        })?;
-    match maker.broadcast_transaction(&claim_tx) {
+    let built_at = swap.sweep_feerate.unwrap_or(SPEND_FEE_RATE);
+    let sweep = |rate| {
+        swap.htlc.create_hashlock_spend_at(
+            outpoint,
+            value,
+            &swap.privkey,
+            &preimage,
+            destination.clone(),
+            rate,
+        )
+    };
+    let rebuild_failed = |e| {
+        log::warn!("lightning: claim rebuild failed: {e}");
+        MakerError::General("claim rebuild failed")
+    };
+    // Up to the whole HTLC: a contest outbids the taker's refund whatever it
+    // pays, and the recorded sweep can be one such bid.
+    let build = |rate| {
+        spend_at_estimate(rate, value, value, sweep)
+            .map(|(tx, _)| tx)
+            .map_err(rebuild_failed)
+    };
+    // The market rate while a sweep at it pays at most half the HTLC, as
+    // the first sweep; past that, the highest rate within half.
+    let (_, market) = spend_at_estimate(maker.htlc_spend_feerate(), value, value / 2, sweep)
+        .map_err(rebuild_failed)?;
+    // Only the maker signs the hashlock branch, so a spend revealing the
+    // preimage is our sweep.
+    let pending = maker.htlc_pending_spend(&outpoint, &spk);
+    #[cfg(feature = "integration-test")]
+    let pending = if FAIL_PENDING_SPEND_LOOKUP.is_on_for(swap_id) {
+        Err(MakerError::General("Test: pending spend lookup failed"))
+    } else {
+        pending
+    };
+    let pending = match pending {
+        Ok(Some(tx)) if swap.htlc.extract_preimage(&tx).is_some() => Some(tx),
+        Ok(None) => None,
+        Ok(Some(refund)) => {
+            // The taker's refund is racing the sweep. The invoice is already
+            // paid, so the sweep outbids it.
+            let fees = maker.mempool_package_fee(&refund.compute_txid());
+            #[cfg(feature = "integration-test")]
+            let fees = if FAIL_REFUND_FAMILY_LOOKUP.is_on_for(swap_id) {
+                Err(MakerError::General("Test: refund family lookup failed"))
+            } else {
+                fees
+            };
+            let (family, read_own) = match fees {
+                Ok(Some(fees)) => fees,
+                // Gone since it was read: the next pass sees what replaced it.
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    log::warn!(
+                        "Swap-in {swap_id}: cannot read what spends from the taker's refund: {e:?}"
+                    );
+                    (None, None)
+                }
+            };
+            // The taker signs the refund and can add inputs of its own, so its
+            // fee is read from all of them, unless the family read gave it.
+            let own = read_own.or_else(|| {
+                refund_fee(&refund, outpoint, value, |txid| {
+                    maker.read_refund_input(txid)
+                })
+            });
+            let Some((refund_paid, to_beat, _)) = refund_bid(family, own) else {
+                log::warn!(
+                    "Swap-in {swap_id}: cannot read what the taker's refund {} pays, \
+                     contesting it next pass",
+                    refund.compute_txid()
+                );
+                return Ok(());
+            };
+            let increment = maker.htlc_replacement_increment();
+            let bid = |floor_rate| {
+                outbid_refund(
+                    build,
+                    value,
+                    floor_rate,
+                    increment,
+                    &refund,
+                    refund_paid,
+                    to_beat,
+                )
+            };
+            let mut outbid = bid(built_at.max(market))?;
+            // A sweep with a new txid leaves whatever builds on the recorded
+            // sweep's output spending nothing: a swap holding it to fund, or
+            // funding a swap committed to. That sweep is sent instead when it
+            // still replaces the refund; when it cannot, the HTLC comes first,
+            // and the output leaves the wallet while the swap keeps its hold.
+            // With no new bid that fits, the recorded sweep goes out when it
+            // still replaces the refund.
+            let mut hold = ReplacementHold::new(maker, swap_id);
+            let recorded_sweep = build(built_at)?;
+            let recorded = recorded_sweep.compute_txid();
+            if let Some((sweep, _)) = &outbid {
+                let output = OutPoint::new(recorded, 0);
+                if sweep.compute_txid() != recorded && !hold.take(&output) {
+                    if replaces_refund(
+                        &recorded_sweep,
+                        value,
+                        increment,
+                        &refund,
+                        refund_paid,
+                        to_beat,
+                    ) {
+                        outbid = Some((recorded_sweep, built_at));
+                    } else {
+                        hold.displace(&output);
+                    }
+                }
+            } else if replaces_refund(
+                &recorded_sweep,
+                value,
+                increment,
+                &refund,
+                refund_paid,
+                to_beat,
+            ) {
+                outbid = Some((recorded_sweep, built_at));
+            }
+            let Some((sweep, rate)) = outbid else {
+                log::warn!(
+                    "Swap-in {swap_id}: the HTLC cannot pay enough to replace the taker's \
+                     refund {}, which pays {to_beat}",
+                    refund.compute_txid()
+                );
+                return Ok(());
+            };
+            // A sweep other than the recorded one has its rate recorded
+            // before it is sent, a lower one too, as when the market rate
+            // would leave dust, so a rebuild after an eviction gives the
+            // sweep whose output the wallet reads in. So is a bid on a family
+            // it could not read: an error can hide a send the node took.
+            let new_sweep = sweep.compute_txid() != recorded;
+            if new_sweep {
+                let mut next = swap.clone();
+                next.sweep_feerate = Some(rate);
+                if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)? {
+                    return Ok(());
+                }
+            }
+            log::info!(
+                "Swap-in {swap_id}: contesting the taker's refund {} at {rate} sat/vB",
+                refund.compute_txid()
+            );
+            let sent = maker.broadcast_transaction(&sweep);
+            if let Err(e) = &sent {
+                log::warn!("Swap-in {swap_id}: sweep did not replace the taker's refund: {e:?}")
+            }
+            // The replaced sweep's output leaves the wallet either way.
+            if new_sweep {
+                settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
+            } else if sent.is_ok() {
+                read_new_output_in(maker.as_ref(), swap_id);
+            }
+            return Ok(());
+        }
+        Err(e) => {
+            // The record can be ahead of what is pending, so resending it
+            // could replace a spend whose output something builds on. Send
+            // nothing until a lookup works.
+            log::warn!(
+                "Swap-in {swap_id}: cannot read what spends the HTLC, \
+                 sending nothing this pass: {e:?}"
+            );
+            return Ok(());
+        }
+    };
+    // A pending sweep that is not the record's while a swap builds on the
+    // recorded sweep's output, as after a bump the node took and later
+    // dropped while the older sweep came back: the recorded sweep replaces
+    // it, whatever the market, since any other sweep leaves that swap's
+    // funding without its parent. The hold the check takes is kept through
+    // planning, so no swap claims the recorded output meanwhile, and once
+    // the record moves off the recorded sweep, its output leaves the wallet.
+    let mut hold = ReplacementHold::new(maker, swap_id);
+    let mut abandoned = None;
+    if let Some(older) = &pending {
+        let recorded = build(built_at)?;
+        if recorded.compute_txid() != older.compute_txid() {
+            let Some(replaces) = replaces_for_a_holder(maker, &mut hold, &recorded, older, value)
+            else {
+                log::warn!("Swap-in {swap_id}: cannot read what spends the older sweep, sending nothing this pass");
+                return Ok(());
+            };
+            if replaces {
+                let sent = maker.broadcast_transaction(&recorded);
+                match &sent {
+                    Ok(txid) => log::info!("Swap-in {swap_id}: recorded sweep {txid} sent again"),
+                    Err(e) => log::debug!("Swap-in {swap_id}: recorded sweep rejected: {e:?}"),
+                }
+                settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
+                return Ok(());
+            }
+            abandoned = Some(OutPoint::new(recorded.compute_txid(), 0));
+        }
+    }
+    let had_pending = pending.is_some();
+    let (claim_tx, replaced) = match plan_spend(
+        build,
+        value,
+        built_at,
+        market,
+        maker.htlc_replacement_increment(),
+        pending,
+        |txid, pending| {
+            // Replacing a spend invalidates whatever spends its output: a
+            // swap of ours that holds it to fund and, while the spend is
+            // pending, a transaction in the mempool. The hold comes first,
+            // so a swap's funding sent just before it still reads as a spend.
+            let output = OutPoint::new(txid, 0);
+            hold.take(&output) && (!pending || maker.is_output_unspent(&output).unwrap_or(false))
+        },
+    )? {
+        // A pending sweep that is not the record's, as after a bump saved
+        // but never sent: the record follows it, so a rebuild after an
+        // eviction gives the same sweep and asks about its output.
+        PlannedSpend::Resend(tx) => {
+            let mut moved = false;
+            if had_pending && tx.compute_txid() != build(built_at)?.compute_txid() {
+                if let Some(rate) = rate_rebuilding(build, &tx, value) {
+                    let mut next = swap.clone();
+                    next.sweep_feerate = Some(rate);
+                    if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)? {
+                        return Ok(());
+                    }
+                    moved = true;
+                }
+            }
+            match abandoned.filter(|_| moved) {
+                Some(output) => {
+                    hold.keep(&OutPoint::new(tx.compute_txid(), 0));
+                    hold.include(&output);
+                    (tx, true)
+                }
+                None => (tx, false),
+            }
+        }
+        PlannedSpend::New { tx, rate, .. } => {
+            let mut next = swap.clone();
+            next.sweep_feerate = Some(rate);
+            if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::InSwept, next)? {
+                return Ok(());
+            }
+            log::info!("Swap-in {swap_id}: sweep sent at {rate} sat/vB, up from {built_at}");
+            if let Some(output) = abandoned {
+                hold.include(&output);
+            }
+            // The bump can be the recorded sweep itself, whose output stays.
+            hold.keep(&OutPoint::new(tx.compute_txid(), 0));
+            (tx, true)
+        }
+    };
+    let sent = maker.broadcast_transaction(&claim_tx);
+    match &sent {
         Ok(txid) => log::info!("Swap-in {swap_id}: sweep rebroadcast as {txid}"),
         Err(e) => log::debug!("Swap-in {swap_id}: sweep rebroadcast rejected: {e:?}"),
     }
+    if replaced {
+        settle_replaced(maker.as_ref(), swap_id, hold, sent.is_ok());
+    }
     Ok(())
+}
+
+/// Once a replacement of our pending spend was sent, the replaced output
+/// leaves the wallet as the hold goes and stays out until mined, also after
+/// a failed broadcast, which can hide a replacement the node took. An
+/// accepted replacement's output is read in with one sync.
+fn settle_replaced<M: Maker>(maker: &M, swap_id: &str, hold: ReplacementHold<'_, M>, sent: bool) {
+    hold.release_replaced();
+    if sent {
+        read_new_output_in(maker, swap_id);
+    }
+}
+
+/// Reads a new spend's output into the wallet with one sync, no retry, so a
+/// backend outage can't hold the watchdog or the wallet.
+fn read_new_output_in<M: Maker>(maker: &M, swap_id: &str) {
+    if let Err(e) = maker.sync_wallet_once() {
+        log::debug!(
+            "Swap {swap_id}: wallet sync after the spend failed, a later one reads it in: {e:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1248,6 +1559,7 @@ fn handle_swap_out_request<M: Maker>(
             preimage: None,
             refund_txid: None,
             refund_bump: None,
+            sweep_feerate: None,
             accepted_height: maker.get_current_height().ok(),
             payout_script: None,
             funding: None,
@@ -2729,6 +3041,17 @@ pub static INTERRUPT_REFUND: SwapSwitch = SwapSwitch::new();
 #[cfg(feature = "integration-test")]
 pub static HIDE_HTLC_SPENDS: SwapSwitch = SwapSwitch::new();
 
+/// Fails the lookup of what spends a swap-in's HTLC, the watchdog's for a
+/// swept one and the taker's in recovery, as a backend error would. Set by
+/// tests.
+#[cfg(feature = "integration-test")]
+pub static FAIL_PENDING_SPEND_LOOKUP: SwapSwitch = SwapSwitch::new();
+
+/// Fails the watchdog's read of what spends from the taker's refund, as a
+/// backend error would. Set by tests.
+#[cfg(feature = "integration-test")]
+pub static FAIL_REFUND_FAMILY_LOOKUP: SwapSwitch = SwapSwitch::new();
+
 /// The swaps a maker with `AskAgainOnFirstSwapOutAuth` has told to ask again.
 #[cfg(feature = "integration-test")]
 pub static ASKED_AGAIN: SwapSwitch = SwapSwitch::new();
@@ -2738,6 +3061,340 @@ pub static ASKED_AGAIN: SwapSwitch = SwapSwitch::new();
 /// persisted refund txids do.
 fn is_our_refund(swap: &LnMakerSwap, spend: &bitcoin::Transaction) -> bool {
     swap.refund_txids().contains(&spend.compute_txid())
+}
+
+/// What a spend of an HTLC holding `value` pays in fees: zero when its
+/// outputs add up to more than `value`, or overflow.
+fn fee_paid(tx: &bitcoin::Transaction, value: Amount) -> Amount {
+    outputs_total(tx)
+        .and_then(|out| value.checked_sub(out))
+        .unwrap_or(Amount::ZERO)
+}
+
+/// The sum of `tx`'s outputs, `None` when it overflows.
+fn outputs_total(tx: &bitcoin::Transaction) -> Option<Amount> {
+    tx.output
+        .iter()
+        .try_fold(Amount::ZERO, |sum, output| sum.checked_add(output.value))
+}
+
+/// What the sweep bids against for the taker's refund, from `family` (what
+/// the refund and anything spending from it pay) and `own` (the refund's
+/// own fee), each when read: the refund's own fee, the fee to beat, and
+/// whether the family was read.
+///
+/// With the family read and the own fee not, the family's fee stands in for
+/// the refund's: it is at least as much, so the feerate step is met however
+/// much of it is the refund's. With only the own fee, the sweep bids against
+/// the refund alone. That can only replace a refund nothing spends from.
+/// `None` when neither was read.
+pub(crate) fn refund_bid(
+    family: Option<Amount>,
+    own: Option<Amount>,
+) -> Option<(Amount, Amount, bool)> {
+    match (family, own) {
+        (Some(family), Some(own)) => Some((own, family.max(own), true)),
+        (Some(family), None) => Some((family, family, true)),
+        (None, Some(own)) => Some((own, own, false)),
+        (None, None) => None,
+    }
+}
+
+/// The most transactions read to price the taker's own inputs to a refund.
+const MAX_REFUND_FUNDING_READS: usize = 16;
+
+/// What the taker's `refund` pays in fees, from every input it spends: the
+/// HTLC at `htlc` holds `value`, and any other is read from the transaction
+/// it spends, through `read_tx`, each transaction once and at most
+/// [`MAX_REFUND_FUNDING_READS`] of them. `None` when an input cannot be read
+/// or the amounts do not add up.
+pub(crate) fn refund_fee(
+    refund: &bitcoin::Transaction,
+    htlc: OutPoint,
+    value: Amount,
+    read_tx: impl Fn(&bitcoin::Txid) -> Option<bitcoin::Transaction>,
+) -> Option<Amount> {
+    let mut read = std::collections::HashMap::new();
+    let mut inputs = Amount::ZERO;
+    for input in &refund.input {
+        let spent = input.previous_output;
+        let paid = if spent == htlc {
+            value
+        } else {
+            if !read.contains_key(&spent.txid) {
+                if read.len() >= MAX_REFUND_FUNDING_READS {
+                    return None;
+                }
+                read.insert(spent.txid, read_tx(&spent.txid)?);
+            }
+            read[&spent.txid].output.get(spent.vout as usize)?.value
+        };
+        inputs = inputs.checked_add(paid)?;
+    }
+    inputs.checked_sub(outputs_total(refund)?)
+}
+
+/// The sweep that replaces `refund`, the taker's pending refund paying
+/// `refund_paid`, with its rate. It pays `to_beat`, the fee of the refund and
+/// anything spending from it, plus the replacement step for
+/// [`SPEND_TX_VSIZE`]. It also pays more per vbyte than the refund by that
+/// step, since a replacement must, and the sweep is the larger of the two.
+/// It takes `floor_rate`, the market or recorded rate, when that is more and
+/// the HTLC affords it. `None` when the HTLC cannot pay even the least that
+/// replaces the refund.
+pub(crate) fn outbid_refund<E>(
+    build: impl Fn(f64) -> Result<bitcoin::Transaction, E>,
+    value: Amount,
+    floor_rate: f64,
+    increment: f64,
+    refund: &bitcoin::Transaction,
+    refund_paid: Amount,
+    to_beat: Amount,
+) -> Result<Option<(bitcoin::Transaction, f64)>, E> {
+    let refund_rate = refund_paid.to_sat() as f64 / refund.vsize() as f64;
+    let needed = (to_beat.to_sat() as f64 / SPEND_TX_VSIZE as f64 + increment)
+        .max(refund_rate + increment)
+        .max(SPEND_FEE_RATE);
+    // The market or recorded rate when the HTLC affords it, else the least
+    // that still replaces the refund. A build the dust fallback undid pays
+    // less than its rate asks, so it is never sent.
+    let mut rates = vec![floor_rate.max(needed)];
+    if floor_rate > needed {
+        rates.push(needed);
+    }
+    for rate in rates {
+        let sweep = build(rate)?;
+        if rate_paid(&sweep, value, rate) == rate {
+            return Ok(Some((sweep, rate)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `sweep` replaces the taker's `refund`, which pays `refund_paid`
+/// and, with what spends from it, `to_beat`, as the node decides: it pays
+/// `to_beat` plus `increment` for its own size, and more per vbyte than the
+/// refund.
+fn replaces_refund(
+    sweep: &bitcoin::Transaction,
+    value: Amount,
+    increment: f64,
+    refund: &bitcoin::Transaction,
+    refund_paid: Amount,
+    to_beat: Amount,
+) -> bool {
+    let fee = fee_paid(sweep, value).to_sat() as f64;
+    let vsize = sweep.vsize() as f64;
+    fee >= to_beat.to_sat() as f64 + increment * vsize
+        && fee / vsize > refund_paid.to_sat() as f64 / refund.vsize() as f64
+}
+
+/// Whether `recorded`, our spend of an HTLC, goes out to replace `pending`,
+/// an older spend of ours the node holds instead, as after a bump the node
+/// took and later dropped: when a swap holds the recorded spend's output and
+/// the recorded one pays more than the older by the replacement step. The
+/// older one's output is then held like any replaced output, settled once
+/// the recorded spend is sent, and must be unspent. Checked before
+/// `plan_spend`. `None` when that last lookup fails: the record must not
+/// move on a failed lookup, so the caller sends nothing that pass.
+fn replaces_for_a_holder<M: Maker>(
+    maker: &Arc<M>,
+    hold: &mut ReplacementHold<'_, M>,
+    recorded: &bitcoin::Transaction,
+    pending: &bitcoin::Transaction,
+    value: Amount,
+) -> Option<bool> {
+    let rate = |tx| fee_paid(tx, value).to_sat() as f64 / SPEND_TX_VSIZE as f64;
+    if rate(recorded) < rate(pending) + maker.htlc_replacement_increment()
+        || hold.take(&OutPoint::new(recorded.compute_txid(), 0))
+    {
+        return Some(false);
+    }
+    // The hold comes first, as for any replacement, so a swap's funding
+    // sent just before it still reads as a spend.
+    let older = OutPoint::new(pending.compute_txid(), 0);
+    if !hold.take(&older) {
+        return Some(false);
+    }
+    maker.is_output_unspent(&older).ok()
+}
+
+/// The rate at which `build` makes `tx` again, from the fee `tx` pays, or
+/// `None` when no rate does. A fee divided back into a rate can round up by a
+/// satoshi, so half a satoshi less is tried too.
+fn rate_rebuilding(
+    build: impl Fn(f64) -> Result<bitcoin::Transaction, MakerError>,
+    tx: &bitcoin::Transaction,
+    value: Amount,
+) -> Option<f64> {
+    let fee = fee_paid(tx, value).to_sat() as f64;
+    [fee, fee - 0.5]
+        .iter()
+        .map(|sats| sats / SPEND_TX_VSIZE as f64)
+        .find(|rate| build(*rate).is_ok_and(|built| built.compute_txid() == tx.compute_txid()))
+}
+
+/// The rate `tx` pays: `rate`, or the floor when the dust fallback stood in
+/// for it, so a record never claims a rate its spend did not pay.
+fn rate_paid(tx: &bitcoin::Transaction, value: Amount, rate: f64) -> f64 {
+    match fee_at_rate_sats(SPEND_TX_VSIZE, rate) {
+        Some(asked) if fee_paid(tx, value).to_sat() >= asked => rate,
+        _ => SPEND_FEE_RATE,
+    }
+}
+
+/// A hold on the output of a pending spend of ours while the spend is
+/// replaced, so no swap claims that output in between. Released when
+/// dropped.
+struct ReplacementHold<'a, M: Maker> {
+    maker: &'a Arc<M>,
+    key: String,
+    /// The outputs that leave the wallet once the spend is replaced: held
+    /// under `key`, or displaced while a swap holds them.
+    outputs: Vec<OutPoint>,
+    /// Whether anything is reserved under `key`, to release when dropped.
+    reserved: bool,
+}
+
+impl<'a, M: Maker> ReplacementHold<'a, M> {
+    fn new(maker: &'a Arc<M>, swap_id: &str) -> Self {
+        Self {
+            maker,
+            key: format!("ln-replace:{swap_id}"),
+            outputs: Vec::new(),
+            reserved: false,
+        }
+    }
+
+    /// Holds `output`; `false` when a swap already holds it.
+    fn take(&mut self, output: &OutPoint) -> bool {
+        let held = self
+            .maker
+            .hold_for_replacement(&self.key, output)
+            .unwrap_or(false);
+        if held {
+            self.outputs.push(*output);
+            self.reserved = true;
+        }
+        held
+    }
+
+    /// Marks `output`, which a swap holds, to leave the wallet once the
+    /// spend that created it is replaced, as a held output does. The swap
+    /// keeps its reservation.
+    fn displace(&mut self, output: &OutPoint) {
+        self.outputs.push(*output);
+    }
+
+    /// Adds `output` to what leaves the wallet: held when no swap holds it,
+    /// displaced otherwise.
+    fn include(&mut self, output: &OutPoint) {
+        if !self.outputs.contains(output) && !self.take(output) {
+            self.displace(output);
+        }
+    }
+
+    /// Keeps `output` in the wallet, as the output of the spend that stays
+    /// pending. It stays held until the hold is released.
+    fn keep(&mut self, output: &OutPoint) {
+        self.outputs.retain(|held| held != output);
+    }
+
+    /// Releases the hold once the spend that created the output was
+    /// replaced, taking the output out of the wallet in the same step and
+    /// keeping it out across syncs while it is listed unconfirmed.
+    fn release_replaced(mut self) {
+        let outputs = std::mem::take(&mut self.outputs);
+        if self.reserved || !outputs.is_empty() {
+            self.reserved = false;
+            self.maker.release_replacement_hold(&self.key, &outputs);
+        }
+    }
+}
+
+impl<M: Maker> Drop for ReplacementHold<'_, M> {
+    fn drop(&mut self) {
+        if self.reserved {
+            self.outputs.clear();
+            self.maker.release_replacement_hold(&self.key, &[]);
+        }
+    }
+}
+
+/// What the watchdog sends for an unconfirmed HTLC spend of ours.
+#[derive(Debug, PartialEq)]
+enum PlannedSpend {
+    /// Send this again: the spend already pending, or the recorded one.
+    Resend(bitcoin::Transaction),
+    /// Send this spend at `rate`, recording it first. `replaces` is the
+    /// pending spend it replaces, if any.
+    New {
+        tx: bitcoin::Transaction,
+        rate: f64,
+        replaces: Option<bitcoin::Txid>,
+    },
+}
+
+/// Decides what to send from the node's view of the HTLC. `pending` is our
+/// unconfirmed spend in the mempool; `None` means nothing of ours is
+/// pending, evicted or never sent, so a spend at the market rate goes out
+/// once the market clears the recorded rate by the replacement step. A
+/// pending spend is bumped once the market clears the rate it actually pays,
+/// read from its fee, by the replacement step. Either way a spend is given
+/// up only while `replaceable` says nothing builds on its output: asked with
+/// the spend's txid, and whether it is pending.
+fn plan_spend(
+    build: impl Fn(f64) -> Result<bitcoin::Transaction, MakerError>,
+    value: Amount,
+    built_at: f64,
+    market: f64,
+    increment: f64,
+    pending: Option<bitcoin::Transaction>,
+    replaceable: impl FnOnce(bitcoin::Txid, bool) -> bool,
+) -> Result<PlannedSpend, MakerError> {
+    let Some(pending) = pending else {
+        let recorded = build(built_at)?;
+        if market >= built_at + increment {
+            let tx = build(market)?;
+            // A rate the dust fallback undoes keeps the recorded spend, and
+            // so does a swap whose funding builds on the recorded spend's
+            // output: a new txid would leave that funding spending nothing.
+            if fee_paid(&tx, value) > fee_paid(&recorded, value)
+                && replaceable(recorded.compute_txid(), false)
+            {
+                let rate = rate_paid(&tx, value, market);
+                return Ok(PlannedSpend::New {
+                    tx,
+                    rate,
+                    replaces: None,
+                });
+            }
+        }
+        return Ok(PlannedSpend::Resend(recorded));
+    };
+    let paid = fee_paid(&pending, value);
+    let paying = paid.to_sat() as f64 / SPEND_TX_VSIZE as f64;
+    if market < paying + increment {
+        return Ok(PlannedSpend::Resend(pending));
+    }
+    let txid = pending.compute_txid();
+    if !replaceable(txid, true) {
+        return Ok(PlannedSpend::Resend(pending));
+    }
+    let tx = build(market)?;
+    // The node takes the bump only if it pays more per vbyte than the
+    // pending spend, in sat/kvB rounded down as the node compares them: a
+    // longer signature can leave a higher fee at a lower feerate.
+    let sat_per_kvb = |fee: Amount, vsize: usize| fee.to_sat() * 1000 / vsize as u64;
+    if sat_per_kvb(fee_paid(&tx, value), tx.vsize()) <= sat_per_kvb(paid, pending.vsize()) {
+        return Ok(PlannedSpend::Resend(pending));
+    }
+    let rate = rate_paid(&tx, value, market);
+    Ok(PlannedSpend::New {
+        tx,
+        rate,
+        replaces: Some(txid),
+    })
 }
 
 /// A swap-out HTLC as the watcher's answer describes it.
@@ -3547,6 +4204,7 @@ mod tests {
             preimage: Some(preimage),
             refund_txid: None,
             refund_bump: None,
+            sweep_feerate: None,
             accepted_height: Some(812_000),
             payout_script: None,
             funding: Some((OutPoint::default(), Amount::from_sat(40_000))),
@@ -3556,6 +4214,1010 @@ mod tests {
             authorized_height: None,
             updated_at: Instant::now(),
         }
+    }
+
+    /// A record written before sweeps were priced has no sweep feerate and
+    /// reads as built at the fixed rate.
+    #[test]
+    fn record_without_a_sweep_feerate_reads_as_built_at_the_fixed_rate() {
+        let mut swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        swap.sweep_feerate = Some(20.0);
+        let serde_cbor::Value::Map(mut fields) =
+            serde_cbor::value::to_value(swap.to_record()).unwrap()
+        else {
+            panic!("a record serializes as a map");
+        };
+        assert!(fields
+            .remove(&serde_cbor::Value::Text("sweep_feerate".to_string()))
+            .is_some());
+        let restored = LnMakerSwap::from_record(
+            serde_cbor::value::from_value(serde_cbor::Value::Map(fields)).unwrap(),
+            None,
+        );
+        assert_eq!(restored.sweep_feerate, None);
+    }
+
+    /// A refund of the sample swap's HTLC at `rate`, holding `value`.
+    fn refund_at(swap: &LnMakerSwap, value: Amount, rate: f64) -> bitcoin::Transaction {
+        let (outpoint, _) = swap.funding.unwrap();
+        let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
+        spend_at_estimate(rate, value, value, |rate| {
+            swap.htlc
+                .create_timelock_spend_at(outpoint, value, &swap.privkey, p2wpkh.clone(), rate)
+        })
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn nothing_pending_goes_out_at_the_market_rate_never_below_the_record() {
+        let swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        let value = Amount::from_sat(40_000);
+        let build = |rate| Ok(refund_at(&swap, value, rate));
+        let free = |_: bitcoin::Txid, pending: bool| {
+            assert!(!pending, "nothing is pending");
+            true
+        };
+        match plan_spend(build, value, 10.0, 40.0, 1.0, None, free).unwrap() {
+            PlannedSpend::New { tx, rate, replaces } => {
+                assert_eq!(rate, 40.0);
+                assert_eq!(replaces, None);
+                assert_eq!(fee_paid(&tx, value), Amount::from_sat(6_000));
+            }
+            other => panic!("expected a new spend, got {:?}", other),
+        }
+        assert_eq!(
+            plan_spend(build, value, 10.0, 5.0, 1.0, None, free).unwrap(),
+            PlannedSpend::Resend(refund_at(&swap, value, 10.0))
+        );
+    }
+
+    /// A spend evicted from the mempool can still have a swap's funding
+    /// built on its output, waiting on signatures. Rebuilt at a new rate it
+    /// would get a new txid and leave that funding spending nothing, so it
+    /// is resent as recorded.
+    #[test]
+    fn an_evicted_spend_a_swap_builds_on_is_resent_as_recorded() {
+        let swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        let value = Amount::from_sat(40_000);
+        let build = |rate| Ok(refund_at(&swap, value, rate));
+        let recorded = refund_at(&swap, value, 10.0);
+        let asked = std::cell::Cell::new(None);
+        assert_eq!(
+            plan_spend(build, value, 10.0, 40.0, 1.0, None, |txid, pending| {
+                asked.set(Some((txid, pending)));
+                false
+            })
+            .unwrap(),
+            PlannedSpend::Resend(recorded.clone())
+        );
+        assert_eq!(asked.get(), Some((recorded.compute_txid(), false)));
+    }
+
+    /// The taker signs its refund and can add inputs of its own, so the fee
+    /// it pays comes from all of them, never from the HTLC alone.
+    #[test]
+    fn a_taker_refund_is_priced_from_every_input() {
+        let htlc = OutPoint::new(bitcoin::Txid::from_byte_array([0x11; 32]), 0);
+        let extra = OutPoint::new(bitcoin::Txid::from_byte_array([0x22; 32]), 1);
+        let paying = |outputs: &[u64]| bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: [htlc, extra]
+                .iter()
+                .map(|spent| bitcoin::TxIn {
+                    previous_output: *spent,
+                    ..Default::default()
+                })
+                .collect(),
+            output: outputs
+                .iter()
+                .map(|sat| bitcoin::TxOut {
+                    value: Amount::from_sat(*sat),
+                    script_pubkey: ScriptBuf::new(),
+                })
+                .collect(),
+        };
+        let value = Amount::from_sat(40_500);
+        let funding = |sats: &[u64]| bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: Vec::new(),
+            output: sats
+                .iter()
+                .map(|sat| bitcoin::TxOut {
+                    value: Amount::from_sat(*sat),
+                    script_pubkey: ScriptBuf::new(),
+                })
+                .collect(),
+        };
+        let read = |txid: &bitcoin::Txid| (*txid == extra.txid).then(|| funding(&[7, 10_000]));
+        // Against the HTLC alone it reads as paying nothing.
+        let refund = paying(&[48_500]);
+        assert_eq!(fee_paid(&refund, value), Amount::ZERO);
+        assert_eq!(
+            refund_fee(&refund, htlc, value, read),
+            Some(Amount::from_sat(2_000))
+        );
+        // An input that cannot be read leaves the fee unknown, not zero.
+        assert_eq!(refund_fee(&refund, htlc, value, |_| None), None);
+        // Outputs past what the inputs hold, or past any amount.
+        assert_eq!(refund_fee(&paying(&[60_000]), htlc, value, read), None);
+        let overflowing = paying(&[u64::MAX, 1]);
+        assert_eq!(refund_fee(&overflowing, htlc, value, read), None);
+        assert_eq!(fee_paid(&overflowing, value), Amount::ZERO);
+        // Inputs from more transactions than it reads leave the fee unknown,
+        // and one transaction is read once however many inputs it funds.
+        let mut wide = paying(&[1_000]);
+        wide.input = (0..=MAX_REFUND_FUNDING_READS as u8)
+            .map(|n| bitcoin::TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([n; 32]), 0),
+                ..Default::default()
+            })
+            .collect();
+        let reads = std::cell::Cell::new(0);
+        let any = |_: &bitcoin::Txid| {
+            reads.set(reads.get() + 1);
+            Some(funding(&[1_000]))
+        };
+        assert_eq!(refund_fee(&wide, htlc, value, any), None);
+        assert_eq!(reads.get(), MAX_REFUND_FUNDING_READS);
+        let mut shared = paying(&[1_000]);
+        shared.input = (0..4)
+            .map(|vout| bitcoin::TxIn {
+                previous_output: OutPoint::new(extra.txid, vout),
+                ..Default::default()
+            })
+            .collect();
+        reads.set(0);
+        assert_eq!(
+            refund_fee(&shared, htlc, value, |_| {
+                reads.set(reads.get() + 1);
+                Some(funding(&[500; 4]))
+            }),
+            Some(Amount::from_sat(1_000))
+        );
+        assert_eq!(reads.get(), 1);
+    }
+
+    /// A pending spend's rate is found again from its fee, rounding
+    /// included, so the record can follow what is in the mempool.
+    #[test]
+    fn a_pending_spends_rate_is_found_from_its_fee() {
+        let swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let value = Amount::from_sat(40_000);
+        let build = |rate| Ok(sweep_at(&swap, value, rate));
+        for rate in [2.0, 2.01, 7.0, 12.34, 40.0] {
+            let tx = sweep_at(&swap, value, rate);
+            let found = rate_rebuilding(build, &tx, value).expect("a rate rebuilds it");
+            assert_eq!(
+                sweep_at(&swap, value, found).compute_txid(),
+                tx.compute_txid(),
+                "rate {}",
+                rate
+            );
+        }
+    }
+
+    /// A taker refund spread over more funding transactions than are read is
+    /// still contested when its family's fee is known: that fee stands in
+    /// for the refund's own, and the sweep still replaces the refund.
+    #[test]
+    fn a_refund_past_the_read_cap_is_contested_from_its_family_fee() {
+        let swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let value = Amount::from_sat(40_000);
+        let (htlc, _) = swap.funding.unwrap();
+        let build = |rate| Ok::<_, MakerError>(sweep_at(&swap, value, rate));
+        let mut refund = refund_at(&swap, value, SPEND_FEE_RATE);
+        refund.input.extend(
+            (1..=MAX_REFUND_FUNDING_READS as u8 + 1).map(|n| bitcoin::TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([n; 32]), 0),
+                ..Default::default()
+            }),
+        );
+        let funding = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: Vec::new(),
+            output: vec![bitcoin::TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let reads = std::cell::Cell::new(0);
+        let own = refund_fee(&refund, htlc, value, |_| {
+            reads.set(reads.get() + 1);
+            Some(funding.clone())
+        });
+        assert_eq!(own, None, "17 funding transactions are past the cap");
+        assert_eq!(reads.get(), MAX_REFUND_FUNDING_READS);
+        // The backend reads the refund's family as paying 2,500.
+        let family = Amount::from_sat(2_500);
+        let (refund_paid, to_beat, family_known) = refund_bid(Some(family), own).unwrap();
+        assert_eq!((refund_paid, to_beat, family_known), (family, family, true));
+        let (sweep, _) = outbid_refund(
+            build,
+            value,
+            SPEND_FEE_RATE,
+            1.0,
+            &refund,
+            refund_paid,
+            to_beat,
+        )
+        .unwrap()
+        .expect("the HTLC affords the bid");
+        let paid = fee_paid(&sweep, value).to_sat();
+        assert!(paid >= family.to_sat() + sweep.vsize() as u64);
+        assert!(
+            paid as f64 / sweep.vsize() as f64 > family.to_sat() as f64 / refund.vsize() as f64
+        );
+        // With only its own fee it bids against the refund alone, and with
+        // neither the contest waits a pass.
+        let own = Amount::from_sat(300);
+        assert_eq!(refund_bid(None, Some(own)), Some((own, own, false)));
+        assert_eq!(
+            refund_bid(Some(Amount::from_sat(1_800)), Some(own)),
+            Some((own, Amount::from_sat(1_800), true))
+        );
+        assert_eq!(refund_bid(None, None), None);
+    }
+
+    #[test]
+    fn a_pending_spend_is_bumped_past_the_step_while_its_output_is_unspent() {
+        let swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        let value = Amount::from_sat(40_000);
+        let build = |rate| Ok(refund_at(&swap, value, rate));
+        let pending = refund_at(&swap, value, 10.0);
+        match plan_spend(
+            build,
+            value,
+            10.0,
+            11.0,
+            1.0,
+            Some(pending.clone()),
+            |_, _| true,
+        )
+        .unwrap()
+        {
+            PlannedSpend::New { rate, replaces, .. } => {
+                assert_eq!(rate, 11.0);
+                assert_eq!(replaces, Some(pending.compute_txid()));
+            }
+            other => panic!("expected a bump, got {:?}", other),
+        }
+        // Under the replacement step.
+        assert_eq!(
+            plan_spend(
+                build,
+                value,
+                10.0,
+                10.5,
+                1.0,
+                Some(pending.clone()),
+                |_, _| { true }
+            )
+            .unwrap(),
+            PlannedSpend::Resend(pending.clone())
+        );
+        // Something spends its output: a replacement would evict it.
+        assert_eq!(
+            plan_spend(
+                build,
+                value,
+                10.0,
+                40.0,
+                1.0,
+                Some(pending.clone()),
+                |_, _| { false }
+            )
+            .unwrap(),
+            PlannedSpend::Resend(pending)
+        );
+    }
+
+    /// A bump recorded and never sent leaves the record ahead of the mempool.
+    /// The pending refund's own fee decides, so the recorded bump is sent.
+    #[test]
+    fn a_pending_spend_is_read_by_its_fee_not_by_the_record() {
+        let swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        let value = Amount::from_sat(40_000);
+        let build = |rate| Ok(refund_at(&swap, value, rate));
+        let sent = refund_at(&swap, value, 10.0);
+        let recorded = refund_at(&swap, value, 40.0);
+        match plan_spend(build, value, 40.0, 40.0, 1.0, Some(sent), |_, _| true).unwrap() {
+            PlannedSpend::New { tx, .. } => assert_eq!(tx.compute_txid(), recorded.compute_txid()),
+            other => panic!("expected the recorded bump, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_rate_the_dust_fallback_undoes_is_not_sent() {
+        let swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        // At 6 sat/vB the output would fall under dust, so the build falls
+        // back to the floor: no more fee than the spend already recorded.
+        let value = Amount::from_sat(1_000);
+        let build = |rate| Ok(refund_at(&swap, value, rate));
+        let floor = refund_at(&swap, value, SPEND_FEE_RATE);
+        assert_eq!(
+            plan_spend(
+                build,
+                value,
+                SPEND_FEE_RATE,
+                6.0,
+                1.0,
+                None,
+                |_, _| unreachable!()
+            )
+            .unwrap(),
+            PlannedSpend::Resend(floor.clone())
+        );
+        assert_eq!(
+            plan_spend(
+                build,
+                value,
+                SPEND_FEE_RATE,
+                6.0,
+                1.0,
+                Some(floor.clone()),
+                |_, _| true
+            )
+            .unwrap(),
+            PlannedSpend::Resend(floor)
+        );
+    }
+
+    /// A bump one step up whose signature is a byte longer pays more in fees
+    /// but less per vbyte than the pending sweep, so the node would reject it.
+    #[test]
+    fn a_bump_paying_less_per_vbyte_than_the_pending_spend_is_not_sent() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let mut swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let branch = SecretKey::from_slice(&[0x21; 32]).unwrap();
+        let other = SecretKey::from_slice(&[0x22; 32]).unwrap();
+        swap.locktime = 144;
+        swap.htlc = SwapHtlc::new(
+            &bitcoin::PublicKey::new(branch.public_key(&secp)),
+            &bitcoin::PublicKey::new(other.public_key(&secp)),
+            &swap.payment_hash,
+            144,
+        );
+        swap.privkey = branch;
+        let value = Amount::from_sat(40_000);
+        let build = |rate| Ok::<_, MakerError>(sweep_at(&swap, value, rate));
+        let pending = sweep_at(&swap, value, 199.0);
+        let bump = sweep_at(&swap, value, 200.0);
+        let feerate =
+            |tx: &bitcoin::Transaction| fee_paid(tx, value).to_sat() as f64 / tx.vsize() as f64;
+        let observed = (
+            fee_paid(&pending, value),
+            pending.vsize(),
+            fee_paid(&bump, value),
+            bump.vsize(),
+        );
+        assert!(
+            fee_paid(&bump, value).to_sat()
+                >= fee_paid(&pending, value).to_sat() + bump.vsize() as u64
+                && feerate(&bump) < feerate(&pending),
+            "{:?}",
+            observed
+        );
+        assert_eq!(
+            plan_spend(
+                build,
+                value,
+                199.0,
+                200.0,
+                1.0,
+                Some(pending.clone()),
+                |_, _| true
+            )
+            .unwrap(),
+            PlannedSpend::Resend(pending)
+        );
+    }
+
+    /// The node compares feerates in sat/kvB rounded down, so a bump paying
+    /// a hair more per vbyte than the pending sweep, 19,163 sat for 137 vB
+    /// against 19,023 sat for 136 vB, ties it at 139,875 sat/kvB and would be
+    /// rejected.
+    #[test]
+    fn a_bump_tying_the_pending_spend_in_sat_per_kvb_is_not_sent() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let mut swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let branch = SecretKey::from_slice(&[0x21; 32]).unwrap();
+        let other = SecretKey::from_slice(&[0x22; 32]).unwrap();
+        swap.locktime = 144;
+        swap.htlc = SwapHtlc::new(
+            &bitcoin::PublicKey::new(branch.public_key(&secp)),
+            &bitcoin::PublicKey::new(other.public_key(&secp)),
+            &swap.payment_hash,
+            144,
+        );
+        swap.privkey = branch;
+        let value = Amount::from_sat(40_000);
+        let paying = |rate, fee| {
+            let mut tx = sweep_at(&swap, value, rate);
+            tx.output[0].value = value - Amount::from_sat(fee);
+            tx
+        };
+        let pending = paying(199.0, 19_023);
+        let bump = paying(200.0, 19_163);
+        assert_eq!((pending.vsize(), bump.vsize()), (136, 137));
+        assert_eq!(
+            plan_spend(
+                |_| Ok::<_, MakerError>(bump.clone()),
+                value,
+                199.0,
+                200.0,
+                1.0,
+                Some(pending.clone()),
+                |_, _| true
+            )
+            .unwrap(),
+            PlannedSpend::Resend(pending)
+        );
+    }
+
+    fn sweep_at(swap: &LnMakerSwap, value: Amount, rate: f64) -> bitcoin::Transaction {
+        let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
+        sweep_to(swap, value, p2wpkh, rate)
+    }
+
+    /// The sweep of the sample swap's HTLC to `payout` at `rate`, as the
+    /// watchdog builds it.
+    fn sweep_to(
+        swap: &LnMakerSwap,
+        value: Amount,
+        payout: ScriptBuf,
+        rate: f64,
+    ) -> bitcoin::Transaction {
+        let (outpoint, _) = swap.funding.unwrap();
+        spend_at_estimate(rate, value, value, |rate| {
+            swap.htlc.create_hashlock_spend_at(
+                outpoint,
+                value,
+                &swap.privkey,
+                &swap.preimage.unwrap(),
+                payout.clone(),
+                rate,
+            )
+        })
+        .unwrap()
+        .0
+    }
+
+    /// The node takes a replacement only if it pays the fees it evicts plus
+    /// the incremental relay fee for its own size, and pays more per vbyte
+    /// than the transaction it conflicts with.
+    fn replaces(
+        sweep: &bitcoin::Transaction,
+        refund: &bitcoin::Transaction,
+        value: Amount,
+        to_beat: Amount,
+    ) -> bool {
+        let feerate =
+            |tx: &bitcoin::Transaction| fee_paid(tx, value).to_sat() as f64 / tx.vsize() as f64;
+        fee_paid(sweep, value).to_sat() >= to_beat.to_sat() + sweep.vsize() as u64
+            && feerate(sweep) > feerate(refund)
+    }
+
+    #[test]
+    fn a_taker_refund_is_outbid_by_fee_and_by_feerate() {
+        let swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let value = Amount::from_sat(40_000);
+        let build = |rate| Ok::<_, MakerError>(sweep_at(&swap, value, rate));
+        // At the floor, at a high rate where the larger sweep would lose on
+        // feerate with only the fee step, and with a child of the refund
+        // paying 1500 sat.
+        for (refund_rate, child_fee) in [(2.0, 0), (40.0, 0), (2.0, 1_500)] {
+            let refund = refund_at(&swap, value, refund_rate);
+            let to_beat = fee_paid(&refund, value) + Amount::from_sat(child_fee);
+            let (sweep, rate) = outbid_refund(
+                build,
+                value,
+                refund_rate,
+                1.0,
+                &refund,
+                fee_paid(&refund, value),
+                to_beat,
+            )
+            .unwrap()
+            .expect("the HTLC can pay to outbid this refund");
+            assert!(
+                replaces(&sweep, &refund, value, to_beat),
+                "{:?}",
+                (refund_rate, child_fee, rate, sweep.vsize(), refund.vsize())
+            );
+            assert_eq!(sweep, sweep_at(&swap, value, rate));
+        }
+        // The sweep carries the preimage, so it is the larger spend, and at
+        // 40 sat/vB the fee step alone loses on feerate.
+        let floor = SPEND_FEE_RATE;
+        assert!(sweep_at(&swap, value, floor).vsize() > refund_at(&swap, value, floor).vsize());
+        let refund = refund_at(&swap, value, 40.0);
+        let to_beat = fee_paid(&refund, value);
+        assert!(!replaces(
+            &sweep_at(&swap, value, 41.0),
+            &refund,
+            value,
+            to_beat
+        ));
+        // The market rate is a floor of its own.
+        let refund = refund_at(&swap, value, 2.0);
+        let (_, rate) = outbid_refund(
+            build,
+            value,
+            30.0,
+            1.0,
+            &refund,
+            fee_paid(&refund, value),
+            fee_paid(&refund, value),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rate, 30.0);
+    }
+
+    /// A spend whose rate left dust paid the floor, and is recorded at the
+    /// floor, so it is bumped once the market falls to a rate the HTLC
+    /// affords instead of being resent at the floor for good.
+    #[test]
+    fn a_fallback_spend_records_the_floor_it_pays() {
+        let swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let value = Amount::from_sat(40_000);
+        let build = |rate| Ok(sweep_at(&swap, value, rate));
+        let fallback = sweep_at(&swap, value, 300.0);
+        let recorded = rate_paid(&fallback, value, 300.0);
+        assert_eq!(recorded, SPEND_FEE_RATE);
+        assert_eq!(rate_paid(&sweep_at(&swap, value, 40.0), value, 40.0), 40.0);
+        match plan_spend(build, value, recorded, 40.0, 1.0, Some(fallback), |_, _| {
+            true
+        })
+        .unwrap()
+        {
+            PlannedSpend::New { rate, .. } => assert_eq!(rate, 40.0),
+            other => panic!("the floor spend was not bumped: {:?}", other),
+        }
+    }
+
+    /// A market rate the HTLC cannot afford does not stop the contest: the
+    /// sweep goes out at the least rate that replaces the refund's family.
+    #[test]
+    fn an_unaffordable_market_rate_outbids_at_the_least_that_replaces() {
+        let swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let value = Amount::from_sat(40_000);
+        let build = |rate| Ok::<_, MakerError>(sweep_at(&swap, value, rate));
+        let refund = refund_at(&swap, value, SPEND_FEE_RATE);
+        // The refund and a child pay 1800 sat; 300 sat/vB asks 45,000.
+        let to_beat = Amount::from_sat(1_800);
+        let (sweep, rate) = outbid_refund(
+            build,
+            value,
+            300.0,
+            1.0,
+            &refund,
+            fee_paid(&refund, value),
+            to_beat,
+        )
+        .unwrap()
+        .expect("13 sat/vB replaces the family");
+        assert_eq!(rate, 13.0);
+        assert_eq!(fee_paid(&sweep, value), Amount::from_sat(1_950));
+        assert!(replaces(&sweep, &refund, value, to_beat));
+    }
+
+    #[test]
+    fn a_refund_the_htlc_cannot_outbid_is_left_alone() {
+        let swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let value = Amount::from_sat(40_000);
+        let build = |rate| Ok::<_, MakerError>(sweep_at(&swap, value, rate));
+        let refund = refund_at(&swap, value, SPEND_FEE_RATE);
+        // A child paying most of the HTLC: the rate that beats it would
+        // leave dust, and the floor fallback pays less than the refund.
+        // Beating 39,600 sat takes 39,750, more than the 39,706 that keeps
+        // the output above dust.
+        let to_beat = Amount::from_sat(39_600);
+        assert_eq!(
+            outbid_refund(
+                build,
+                value,
+                SPEND_FEE_RATE,
+                1.0,
+                &refund,
+                fee_paid(&refund, value),
+                to_beat
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    /// A swept swap-in on a 144-block HTLC paying out to `payout`, recorded
+    /// at `sweep_feerate`, and the taker's refund of it at `refund_rate`,
+    /// pending on a mock Core. The family read gives `family`, or fails, and
+    /// a send is taken when `accept`. Gives the maker, the swap, the refund
+    /// and what was sent.
+    #[allow(clippy::type_complexity)]
+    fn contested_sweep(
+        path: &std::path::Path,
+        payout: ScriptBuf,
+        sweep_feerate: Option<f64>,
+        refund_rate: f64,
+        family: Option<Amount>,
+        accept: bool,
+    ) -> (
+        Arc<MakerServer>,
+        LnMakerSwap,
+        bitcoin::Transaction,
+        Arc<std::sync::Mutex<Vec<bitcoin::Transaction>>>,
+    ) {
+        use crate::{
+            wallet::{blockchain::BackendConnector, BackendConfig, CoreRpcConfig},
+            watch_tower::watcher::tests::mock_core_rpc,
+        };
+        use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+        use serde_json::json;
+
+        let mut maker = compat_test_maker(path, vec![]);
+        let mut swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InSwept);
+        let (branch_pubkey, branch_privkey) = generate_keypair();
+        let (other_pubkey, _) = generate_keypair();
+        swap.locktime = 144;
+        swap.htlc = SwapHtlc::new(&branch_pubkey, &other_pubkey, &swap.payment_hash, 144);
+        swap.privkey = branch_privkey;
+        swap.payout_script = Some(payout);
+        swap.sweep_feerate = sweep_feerate;
+        let (outpoint, value) = swap.funding.unwrap();
+        let refund = swap
+            .htlc
+            .create_timelock_spend_at(
+                outpoint,
+                value,
+                &swap.privkey,
+                swap.payout_script.clone().unwrap(),
+                refund_rate,
+            )
+            .unwrap();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (url, _) = mock_core_rpc({
+            let (refund, sent) = (refund.clone(), sent.clone());
+            let refund_id = json!(refund.compute_txid());
+            move |method, params| match method {
+                "gettxspendingprevout" => Ok(json!([{"txid": outpoint.txid,
+                    "vout": outpoint.vout, "spendingtxid": refund.compute_txid()}])),
+                "getrawtransaction"
+                    if params.get(0) == Some(&refund_id) && params.get(1) != Some(&json!(true)) =>
+                {
+                    Ok(json!(serialize_hex(&refund)))
+                }
+                "getmempoolentry" => match family {
+                    Some(fee) => Ok(json!({"fees": {"descendant": fee.to_btc()}})),
+                    None => Err(json!({"code": -1, "message": "backend failed"})),
+                },
+                "sendrawtransaction" => {
+                    let tx: bitcoin::Transaction =
+                        deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                    let txid = tx.compute_txid();
+                    sent.lock().unwrap().push(tx);
+                    if accept {
+                        Ok(json!(txid))
+                    } else {
+                        Err(json!({"code": -1, "message": "the reply was lost"}))
+                    }
+                }
+                _ => {
+                    Err(json!({"code": -5, "message": "No such mempool or blockchain transaction"}))
+                }
+            }
+        });
+        let inner = Arc::get_mut(&mut maker).unwrap();
+        let config = CoreRpcConfig {
+            url,
+            ..Default::default()
+        };
+        inner.wallet.write().unwrap().blockchain =
+            crate::wallet::AnyBlockchain::CoreRPC(crate::wallet::CoreRPC::new(&config).unwrap());
+        inner.backend = BackendConnector::new(
+            BackendConfig::CoreRpc(config),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let id = swap.payment_hash.to_string();
+        maker.store_ln_swap(&id, swap.clone()).unwrap();
+        (maker, swap, refund, sent)
+    }
+
+    /// The sweep a swap holds the output of is kept when it replaces the
+    /// taker's refund by the node's rules, though a bid would pay more: a
+    /// 6,450 sat sweep of 149 vB replaces a 6,000 sat refund of 141 vB at a
+    /// 1 sat/vB step, 301 sat over the fee rule and 0.7 sat/vB over the
+    /// feerate rule, where the bid asks 6,533 sat.
+    #[test]
+    fn a_held_sweep_that_replaces_the_refund_is_kept() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (maker, swap, refund, sent) = contested_sweep(
+            dir.path(),
+            ScriptBuf::from_bytes([&[0x51, 0x20][..], &[0x07; 32]].concat()),
+            Some(43.0),
+            40.0,
+            Some(Amount::from_sat(6_000)),
+            true,
+        );
+        let (_, value) = swap.funding.unwrap();
+        let recorded = sweep_to(&swap, value, swap.payout_script.clone().unwrap(), 43.0);
+        let to_beat = Amount::from_sat(6_000);
+        assert_eq!(fee_paid(&refund, value), to_beat);
+        assert_eq!(fee_paid(&recorded, value), Amount::from_sat(6_450));
+        assert!(replaces(&recorded, &refund, value, to_beat));
+        let build = |rate| {
+            Ok::<_, MakerError>(sweep_to(
+                &swap,
+                value,
+                swap.payout_script.clone().unwrap(),
+                rate,
+            ))
+        };
+        let (bid, _) = outbid_refund(build, value, 43.0, 1.0, &refund, to_beat, to_beat)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fee_paid(&bid, value), Amount::from_sat(6_533));
+        let output = OutPoint::new(recorded.compute_txid(), 0);
+        maker
+            .wallet
+            .write()
+            .unwrap()
+            .reserve_swap_locks("a-coinswap", &[output]);
+        let ln = Arc::new(crate::lightning::MockLightningBackend::new());
+        let ctx = LnContext {
+            ln: ln.clone(),
+            router: LnEventRouter::new(ln),
+        };
+        let id = swap.payment_hash.to_string();
+
+        watchdog_finish_sweep(&maker, &ctx, &id, &swap).unwrap();
+        assert_eq!(*sent.lock().unwrap(), vec![recorded]);
+        assert_eq!(
+            maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+            Some(43.0)
+        );
+        let wallet = maker.wallet.read().unwrap();
+        assert!(!wallet.retired_outputs.contains(&output));
+        assert!(wallet.is_swap_reserved(&output));
+        drop(wallet);
+        maker.watch_service.shutdown();
+    }
+
+    /// The recorded sweep goes out when no new bid fits but it still
+    /// replaces the refund: a 37,500 sat sweep of about 137 vB replaces a
+    /// 34,200 sat refund of about 129 vB at a 1 sat/vB step, where the bid
+    /// asks about 39,918 sat of the 40,000 and would leave dust.
+    #[test]
+    fn a_recorded_sweep_that_replaces_the_refund_goes_out_when_no_bid_fits() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
+        let (maker, swap, refund, sent) = contested_sweep(
+            dir.path(),
+            p2wpkh.clone(),
+            Some(250.0),
+            228.0,
+            Some(Amount::from_sat(34_200)),
+            true,
+        );
+        let (_, value) = swap.funding.unwrap();
+        let recorded = sweep_to(&swap, value, p2wpkh, 250.0);
+        let to_beat = Amount::from_sat(34_200);
+        assert_eq!(value, Amount::from_sat(40_000));
+        assert_eq!(fee_paid(&refund, value), to_beat);
+        assert_eq!(fee_paid(&recorded, value), Amount::from_sat(37_500));
+        assert!(replaces(&recorded, &refund, value, to_beat));
+        let build = |rate| {
+            Ok::<_, MakerError>(sweep_to(
+                &swap,
+                value,
+                swap.payout_script.clone().unwrap(),
+                rate,
+            ))
+        };
+        assert_eq!(
+            outbid_refund(build, value, 250.0, 1.0, &refund, to_beat, to_beat).unwrap(),
+            None
+        );
+        let ln = Arc::new(crate::lightning::MockLightningBackend::new());
+        let ctx = LnContext {
+            ln: ln.clone(),
+            router: LnEventRouter::new(ln),
+        };
+        let id = swap.payment_hash.to_string();
+
+        watchdog_finish_sweep(&maker, &ctx, &id, &swap).unwrap();
+        assert_eq!(*sent.lock().unwrap(), vec![recorded]);
+        assert_eq!(
+            maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+            Some(250.0)
+        );
+        maker.watch_service.shutdown();
+    }
+
+    /// A swap-in of the sample swap holding 100,000 sat in `phase`, recorded
+    /// at `sweep_feerate`, on a mock Core whose estimate is `market` sat/vB
+    /// and that holds no spend of the HTLC. Gives the maker, the swap and
+    /// what was sent.
+    #[allow(clippy::type_complexity)]
+    fn swap_in_at_market(
+        path: &std::path::Path,
+        phase: LnMakerPhase,
+        sweep_feerate: Option<f64>,
+        market: f64,
+    ) -> (
+        Arc<MakerServer>,
+        LnMakerSwap,
+        Arc<std::sync::Mutex<Vec<bitcoin::Transaction>>>,
+    ) {
+        use crate::watch_tower::watcher::tests::mock_core_rpc;
+        use bitcoin::consensus::encode::deserialize_hex;
+        use serde_json::json;
+
+        let mut maker = compat_test_maker(path, vec![]);
+        let mut swap = sample_swap(LnDirection::SwapIn, phase);
+        swap.funding = Some((OutPoint::default(), Amount::from_sat(100_000)));
+        swap.payout_script = Some(ScriptBuf::from_bytes(
+            [&[0x00, 0x14][..], &[0x07; 20]].concat(),
+        ));
+        swap.sweep_feerate = sweep_feerate;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (url, _) = mock_core_rpc({
+            let sent = sent.clone();
+            move |method, params| match method {
+                "estimatesmartfee" => Ok(json!({ "feerate": market / 100_000.0, "blocks": 6 })),
+                "gettxspendingprevout" => {
+                    Ok(json!([{ "txid": OutPoint::default().txid, "vout": 0 }]))
+                }
+                "sendrawtransaction" => {
+                    let tx: bitcoin::Transaction =
+                        deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                    let txid = tx.compute_txid();
+                    sent.lock().unwrap().push(tx);
+                    Ok(json!(txid))
+                }
+                _ => {
+                    Err(json!({"code": -5, "message": "No such mempool or blockchain transaction"}))
+                }
+            }
+        });
+        Arc::get_mut(&mut maker)
+            .unwrap()
+            .wallet
+            .write()
+            .unwrap()
+            .blockchain = crate::wallet::AnyBlockchain::CoreRPC(
+            crate::wallet::CoreRPC::new(&crate::wallet::CoreRpcConfig {
+                url,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        maker
+            .store_ln_swap(&swap.payment_hash.to_string(), swap.clone())
+            .unwrap();
+        (maker, swap, sent)
+    }
+
+    /// A first sweep at an estimate whose fee would pass half the HTLC goes
+    /// out at the highest rate within half, which is recorded: at 664 sat/vB
+    /// a 100,000 sat HTLC would pay 99,600 sat.
+    #[test]
+    fn a_first_sweep_over_half_the_htlc_goes_out_within_half() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (maker, swap, sent) = swap_in_at_market(dir.path(), LnMakerPhase::InPaid, None, 664.0);
+        let id = swap.payment_hash.to_string();
+        // The wallet sync after the send would retry on the mock until
+        // shutdown.
+        maker
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        sweep_swap_in(&maker, &id, &swap, &swap.preimage.unwrap()).unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            fee_paid(&sent[0], Amount::from_sat(100_000)),
+            Amount::from_sat(49_995)
+        );
+        assert_eq!(
+            maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+            Some(333.3)
+        );
+        maker.watch_service.shutdown();
+    }
+
+    /// An unconfirmed sweep is not bumped to an estimate whose fee would pass
+    /// half the HTLC: the recorded 5 sat/vB sweep is replaced by one at the
+    /// highest rate within half, 333.3 sat/vB, not one paying 99,600 of the
+    /// 100,000 sat at 664 sat/vB.
+    #[test]
+    fn a_sweep_is_not_bumped_past_half_the_htlc() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (maker, swap, sent) =
+            swap_in_at_market(dir.path(), LnMakerPhase::InSwept, Some(5.0), 664.0);
+        let id = swap.payment_hash.to_string();
+        let ln = Arc::new(crate::lightning::MockLightningBackend::new());
+        let ctx = LnContext {
+            ln: ln.clone(),
+            router: LnEventRouter::new(ln),
+        };
+
+        watchdog_finish_sweep(&maker, &ctx, &id, &swap).unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            fee_paid(&sent[0], Amount::from_sat(100_000)),
+            Amount::from_sat(49_995)
+        );
+        assert_eq!(
+            maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+            Some(333.3)
+        );
+        maker.watch_service.shutdown();
+    }
+
+    /// The inline handler and the watchdog can both sweep one swap-in, and a
+    /// second sweep at a newer rate could replace the first. Once the record
+    /// reads swept, nothing goes out and the recorded rate stays.
+    #[test]
+    fn a_swept_swap_in_is_not_swept_again() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (maker, swap, sent) =
+            swap_in_at_market(dir.path(), LnMakerPhase::InSwept, Some(3.0), 40.0);
+        let id = swap.payment_hash.to_string();
+        let mut paid = swap.clone();
+        paid.phase = LnMakerPhase::InPaid;
+        // A sweep sent anyway would be followed by a wallet sync that retries
+        // on the mock until shutdown.
+        maker
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        sweep_swap_in(&maker, &id, &paid, &swap.preimage.unwrap()).unwrap();
+        assert!(sent.lock().unwrap().is_empty());
+        let record = maker.get_ln_swap(&id).unwrap().unwrap();
+        assert_eq!(record.phase, LnMakerPhase::InSwept);
+        assert_eq!(record.sweep_feerate, Some(3.0));
+        maker.watch_service.shutdown();
+    }
+
+    /// A bid on a family it could not read is recorded before it is sent: a
+    /// send that errors can still be one the node took, and a rebuild after
+    /// an eviction must give that bid.
+    #[test]
+    fn a_bid_on_an_unread_family_is_recorded_before_it_is_sent() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (maker, swap, _, sent) = contested_sweep(
+            dir.path(),
+            ScriptBuf::from_bytes([&[0x51, 0x20][..], &[0x07; 32]].concat()),
+            None,
+            SPEND_FEE_RATE,
+            None,
+            false,
+        );
+        let ln = Arc::new(crate::lightning::MockLightningBackend::new());
+        let ctx = LnContext {
+            ln: ln.clone(),
+            router: LnEventRouter::new(ln),
+        };
+        let id = swap.payment_hash.to_string();
+
+        watchdog_finish_sweep(&maker, &ctx, &id, &swap).unwrap();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one bid was sent");
+        let rate = maker
+            .get_ln_swap(&id)
+            .unwrap()
+            .unwrap()
+            .sweep_feerate
+            .expect("the bid's rate is on record");
+        let (_, value) = swap.funding.unwrap();
+        let rebuilt = sweep_to(&swap, value, swap.payout_script.clone().unwrap(), rate);
+        assert_eq!(rebuilt, sent[0]);
+        maker.watch_service.shutdown();
     }
 
     /// A restarted maker rebuilds its state from the encrypted wallet store,

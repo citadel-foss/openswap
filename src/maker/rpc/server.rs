@@ -3,7 +3,7 @@ use std::{
     io::{ErrorKind, Write},
     net::{TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, Mutex,
     },
     thread::sleep,
@@ -304,20 +304,35 @@ fn handle_request<M: MakerRpc>(
                     change_address_type: AddressType::P2TR,
                 };
 
-                let coins_to_send = lock_debug!(maker.wallet().read())?.coin_select(
-                    amount,
-                    feerate,
-                    address_type,
-                    None,
-                    None,
-                )?;
-                let tx = lock_debug!(maker.wallet().write())?.spend_from_wallet(
-                    feerate,
-                    destination,
-                    &coins_to_send,
-                )?;
-
-                let txid = lock_debug!(maker.wallet().read())?.send_tx(&tx)?;
+                // Selected and claimed under one lock, so the Lightning
+                // watchdog either holds an output first and selection skips
+                // it, or finds it claimed and does not replace the spend that
+                // created it. The claim lasts until the send is out.
+                static SENDS: AtomicU64 = AtomicU64::new(0);
+                let key = format!("rpc-send:{}", SENDS.fetch_add(1, Relaxed));
+                let (coins_to_send, inputs) = {
+                    let mut wallet = lock_debug!(maker.wallet().write())?;
+                    let coins = wallet.coin_select(amount, feerate, address_type, None, None)?;
+                    let inputs: Vec<bitcoin::OutPoint> = coins
+                        .iter()
+                        .map(|(utxo, _)| bitcoin::OutPoint::new(utxo.txid, utxo.vout))
+                        .collect();
+                    wallet.reserve_swap_locks(&key, &inputs);
+                    (coins, inputs)
+                };
+                let sent = (|| -> Result<bitcoin::Txid, MakerError> {
+                    let tx = lock_debug!(maker.wallet().write())?.spend_from_wallet(
+                        feerate,
+                        destination,
+                        &coins_to_send,
+                    )?;
+                    Ok(lock_debug!(maker.wallet().read())?.send_tx(&tx)?)
+                })();
+                // A sent transaction's inputs leave the cache with the claim;
+                // otherwise they are only freed, as before the claim.
+                lock_debug!(maker.wallet().write())?
+                    .release_swap_locks(&key, sent.as_ref().ok().map(|_| inputs.as_slice()));
+                let txid = sent?;
 
                 log::info!("Sync at:----handle_request----");
                 lock_debug!(maker.wallet().write())?.sync_and_save(maker.shutdown())?;
@@ -681,6 +696,145 @@ mod tests {
             "the floor rate must clear the rate check: {:?}",
             e
         );
+    }
+
+    /// A maker whose wallet, each time the handler asks for it, tries to
+    /// hold `output` for a Lightning replacement as the watchdog would,
+    /// noting whether it could, and lets go of a hold it got.
+    #[cfg(feature = "lightning")]
+    struct ReplacingWatchdogDouble {
+        wallet: RwLock<Wallet>,
+        output: bitcoin::OutPoint,
+        held: Mutex<Vec<bool>>,
+        config: MakerServerConfig,
+        data_dir: std::path::PathBuf,
+        shutdown: ShutdownSignal,
+    }
+
+    #[cfg(feature = "lightning")]
+    impl MakerRpc for ReplacingWatchdogDouble {
+        fn wallet(&self) -> &RwLock<Wallet> {
+            let mut wallet = self.wallet.write().unwrap();
+            let held = wallet.hold_for_replacement("ln-replace:watchdog", self.output);
+            wallet.release_swap_locks("ln-replace:watchdog", None);
+            self.held.lock().unwrap().push(held);
+            &self.wallet
+        }
+        fn data_dir(&self) -> &Path {
+            &self.data_dir
+        }
+        fn config(&self) -> &MakerServerConfig {
+            &self.config
+        }
+        fn shutdown(&self) -> &ShutdownSignal {
+            &self.shutdown
+        }
+        fn start_drain(&self) {}
+        #[cfg(not(feature = "integration-test"))]
+        fn get_tor_hostname(&self) -> Result<String, TorError> {
+            unreachable!("send-to-address never asks for the hostname")
+        }
+    }
+
+    /// From coin selection until the send is out, the coins a send-to-address
+    /// spends are claimed, so the watchdog cannot hold one to replace the
+    /// spend that created it. Here the node refuses the send, which frees
+    /// them.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn send_to_address_claims_its_coins_until_the_send_is_out() {
+        use crate::wallet::{AnyBlockchain, CoreRPC, CoreRpcConfig};
+        use bitcoin::hashes::Hash;
+        use bitcoind::bitcoincore_rpc::json::ListUnspentResultEntry;
+        use serde_json::json;
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = crate::wallet::test_wallet(&dir.path().join("wallet"));
+        let destination = bitcoin::Address::from_script(
+            &bitcoin::ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x08; 20]].concat()),
+            bitcoin::Network::Regtest,
+        )
+        .unwrap();
+        let change = destination.to_string();
+        let (url, calls) =
+            crate::watch_tower::watcher::tests::mock_core_rpc(move |method, _| match method {
+                "getblockcount" => Ok(json!(100)),
+                "deriveaddresses" => Ok(json!([change])),
+                _ => Err(json!({ "code": -26, "message": "the node refused the send" })),
+            });
+        wallet.blockchain = AnyBlockchain::CoreRPC(
+            CoreRPC::new(&CoreRpcConfig {
+                url,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let output = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([5; 32]), 0);
+        // A coin of the wallet's first receive key, as a node lists it.
+        let fingerprint = wallet
+            .with_account_key(AddressType::P2WPKH, |account| {
+                Ok(account
+                    .fingerprint(&bitcoin::secp256k1::Secp256k1::new())
+                    .to_string())
+            })
+            .unwrap();
+        wallet
+            .update_utxo_cache(vec![ListUnspentResultEntry {
+                txid: output.txid,
+                vout: output.vout,
+                address: None,
+                label: None,
+                redeem_script: None,
+                witness_script: None,
+                script_pub_key: bitcoin::ScriptBuf::from_bytes(
+                    [&[0x00, 0x14][..], &[0x07; 20]].concat(),
+                ),
+                amount: Amount::from_sat(100_000),
+                confirmations: 1,
+                spendable: true,
+                solvable: true,
+                descriptor: Some(format!("wpkh([{fingerprint}/0/0])")),
+                safe: true,
+            }])
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let cookie = write_rpc_cookie(dir.path()).unwrap();
+        let maker = Arc::new(ReplacingWatchdogDouble {
+            wallet: RwLock::new(wallet),
+            output,
+            held: Mutex::new(Vec::new()),
+            config: MakerServerConfig::default(),
+            data_dir: dir.path().to_path_buf(),
+            shutdown: ShutdownSignal::new(),
+        });
+        send_message(
+            &mut client,
+            &AuthenticatedRpcRequest {
+                token: cookie.clone(),
+                request: RpcMsgReq::SendToAddress {
+                    address: destination.to_string(),
+                    amount: 50_000,
+                    feerate: MIN_RELAY_FEE_RATE,
+                },
+            },
+        )
+        .unwrap();
+        let sent = handle_request(&maker, &mut server, &cookie);
+        assert!(sent.is_err(), "the node refused the send: {:?}", sent);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["getblockcount", "deriveaddresses", "sendrawtransaction"]
+        );
+        assert_eq!(*maker.held.lock().unwrap(), [true, false, false, false]);
+        let wallet = maker.wallet.read().unwrap();
+        assert!(wallet.store.swap_locks.is_empty());
+        assert!(wallet
+            .list_all_utxo()
+            .iter()
+            .any(|utxo| bitcoin::OutPoint::new(utxo.txid, utxo.vout) == output));
     }
 
     /// A maker with no Lightning backend answers the Lightning commands with
