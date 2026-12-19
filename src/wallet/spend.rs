@@ -12,7 +12,10 @@ use bitcoind::bitcoincore_rpc::json::ListUnspentResultEntry;
 
 use crate::{
     utill::{fee_at_rate_sats, is_unusable_fee_rate},
-    wallet::{api::UTXOSpendInfo, p2tr_min_non_dust_sats, FidelityError},
+    wallet::{
+        api::{CoinPool, UTXOSpendInfo},
+        p2tr_min_non_dust_sats, FidelityError,
+    },
 };
 
 use super::{error::WalletError, AddressType, Blockchain, Wallet};
@@ -77,6 +80,218 @@ impl From<Destination> for SpendTarget {
                 change: Change::New(change_address_type),
             },
         }
+    }
+}
+
+/// Virtual size of a sweep of `inputs` coins holding `witness` witness bytes in
+/// all, paying one output whose script is `spk_len` bytes. The same arithmetic
+/// the sweep in [`Wallet::spend_coins_to`] prices its fee with.
+pub(crate) fn sweep_vsize(inputs: usize, witness: usize, spk_len: usize) -> u64 {
+    sweep_weight(inputs, witness, spk_len).div_ceil(4) as u64
+}
+
+/// Weight of a sweep with the given input witnesses and destination script.
+fn sweep_weight(inputs: usize, witness: usize, spk_len: usize) -> usize {
+    let varint = |n: usize| bitcoin::VarInt(n as u64).size();
+    // version, input count, 41 bytes per input, output count, output, locktime
+    let base = 4 + varint(inputs) + 41 * inputs + 1 + (8 + varint(spk_len) + spk_len) + 4;
+    base * 4 + witness + 2
+}
+
+/// What a sweep spends, and what it leaves.
+pub(crate) struct SweepPick {
+    /// The coins to spend: one pool only.
+    pub coins: CoinPool,
+    /// Whether these coins came from the swap pool.
+    pub from_swap_pool: bool,
+    /// Swap coins eligible for a later sweep once no payable regular coins remain.
+    pub left_behind: usize,
+    /// Coins left in either pool because they cost more to spend than they
+    /// hold, or because including them would leave a dust output.
+    pub uneconomic: usize,
+    /// Economic coins that exceed a single sweep's standard weight limit.
+    pub weight_limited: usize,
+}
+
+/// Keeps the coins worth more than their own input fee at `fee_rate`. An
+/// input is priced by its exact
+/// weight, a fraction of a vbyte included: only the whole sweep rounds up, as
+/// it does when the fee is paid, so many small coins that pay off together are
+/// not dropped one by one.
+fn economic_coins(pool: CoinPool, fee_rate: f64) -> CoinPool {
+    pool.into_iter()
+        .filter(|(utxo, info)| {
+            let input_weight = (41 * 4 + info.estimate_witness_size()) as f64;
+            utxo.amount.to_sat() as f64 > fee_rate * input_weight / 4.0
+        })
+        .collect()
+}
+
+/// The output value after the same rounded fee that will be paid on the sweep.
+fn sweep_value(
+    inputs: usize,
+    witness: usize,
+    total: u64,
+    fee_rate: f64,
+    spk_len: usize,
+) -> Option<u64> {
+    fee_at_rate_sats(sweep_vsize(inputs, witness, spk_len), fee_rate)
+        .and_then(|fee| total.checked_sub(fee))
+}
+
+/// Find the largest payable subset within the standard weight limit. The
+/// second result counts economic coins that cannot fit in a single sweep.
+fn payable_sweep_coins(
+    pool: CoinPool,
+    fee_rate: f64,
+    spk_len: usize,
+    dust: Amount,
+) -> (CoinPool, usize) {
+    if pool.is_empty() {
+        return (pool, 0);
+    }
+    let max_weight = Transaction::MAX_STANDARD_WEIGHT.to_wu() as usize;
+    let dust = dust.to_sat();
+    let total = pool.iter().map(|(utxo, _)| utxo.amount.to_sat()).sum();
+    let witness = pool
+        .iter()
+        .map(|(_, info)| info.estimate_witness_size())
+        .sum();
+    let pool_count = pool.len();
+    if sweep_weight(pool_count, witness, spk_len) <= max_weight
+        && sweep_value(pool_count, witness, total, fee_rate, spk_len)
+            .is_some_and(|value| value >= dust)
+    {
+        return (pool, 0);
+    }
+
+    // The two spendable script types have fixed but different input weights.
+    // For a given number of inputs of either type, its highest-value prefix
+    // covers every other choice of those same input counts.
+    let first_weight = pool[0].1.estimate_witness_size();
+    let (mut first, mut second): (CoinPool, CoinPool) = pool
+        .into_iter()
+        .partition(|(_, info)| info.estimate_witness_size() == first_weight);
+    let second_weight = second
+        .first()
+        .map_or(0, |(_, info)| info.estimate_witness_size());
+    let prefix_sums = |coins: &mut CoinPool| {
+        coins.sort_unstable_by_key(|(utxo, _)| std::cmp::Reverse(utxo.amount));
+        let mut sums = vec![0];
+        for (utxo, _) in coins {
+            sums.push(sums.last().unwrap() + utxo.amount.to_sat());
+        }
+        sums
+    };
+    let first_sums = prefix_sums(&mut first);
+    let second_sums = prefix_sums(&mut second);
+
+    let mut best = None;
+    let mut max_fit = 0;
+    for (first_count, first_total) in first_sums.into_iter().enumerate() {
+        let first_witness = first_count * first_weight;
+        if sweep_weight(first_count, first_witness, spk_len) > max_weight {
+            break;
+        }
+        // Within a CompactSize width and a weight remainder, adding four
+        // economic inputs cannot reduce the output. Only 1- and 3-byte
+        // counts can fit within the standard transaction weight.
+        for (lower, upper) in [(1usize, 252usize), (253, u16::MAX as usize)] {
+            if first_count > upper {
+                continue;
+            }
+            let min_second = lower.saturating_sub(first_count);
+            let max_second = second.len().min(upper - first_count);
+            if min_second > max_second {
+                continue;
+            }
+            let min_weight = sweep_weight(
+                first_count + min_second,
+                first_witness + min_second * second_weight,
+                spk_len,
+            );
+            if min_weight > max_weight {
+                continue;
+            }
+            // Beyond the first input count in this band, every additional
+            // input adds its weight and leaves the CompactSize width fixed.
+            let fit = min_second + (max_weight - min_weight) / (41 * 4 + second_weight);
+            let max_second = max_second.min(fit);
+            max_fit = max_fit.max(first_count + max_second);
+
+            for second_count in (min_second..=max_second).rev().take(4) {
+                let count = first_count + second_count;
+                let witness = first_witness + second_count * second_weight;
+                let total = first_total + second_sums[second_count];
+                if let Some(value) = sweep_value(count, witness, total, fee_rate, spk_len)
+                    .filter(|&value| value >= dust)
+                {
+                    let candidate = (count, value, first_count, second_count);
+                    if best.is_none_or(|best| candidate > best) {
+                        best = Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    match best {
+        Some((_, _, first_count, second_count)) => {
+            let coins = first
+                .into_iter()
+                .take(first_count)
+                .chain(second.into_iter().take(second_count))
+                .collect();
+            (coins, pool_count - max_fit)
+        }
+        None => (Vec::new(), 0),
+    }
+}
+
+/// Picks the pool a sweep spends. Regular coins go first and swap coins never
+/// go with them, but only a pool that can pay for a non-dust output is chosen:
+/// a dust-sized regular coin must not stop the swap coins from leaving. Coins
+/// that cost more than they hold are left out of the sweep.
+pub(crate) fn pick_sweep_pool(
+    regular: CoinPool,
+    swap: CoinPool,
+    fee_rate: f64,
+    spk_len: usize,
+    dust: Amount,
+) -> Result<SweepPick, WalletError> {
+    let spendable = regular.len() + swap.len();
+    if spendable == 0 {
+        return Err(WalletError::General(
+            "No spendable coins in the wallet".to_string(),
+        ));
+    }
+    let regular = economic_coins(regular, fee_rate);
+    let swap = economic_coins(swap, fee_rate);
+    let (regular, regular_weight_limited) = payable_sweep_coins(regular, fee_rate, spk_len, dust);
+    let (swap, swap_weight_limited) = payable_sweep_coins(swap, fee_rate, spk_len, dust);
+    let weight_limited = regular_weight_limited + swap_weight_limited;
+    let skipped = spendable - regular.len() - swap.len() - weight_limited;
+
+    if !regular.is_empty() {
+        Ok(SweepPick {
+            coins: regular,
+            from_swap_pool: false,
+            left_behind: swap.len(),
+            uneconomic: skipped,
+            weight_limited,
+        })
+    } else if !swap.is_empty() {
+        Ok(SweepPick {
+            coins: swap,
+            from_swap_pool: true,
+            left_behind: 0,
+            uneconomic: skipped,
+            weight_limited,
+        })
+    } else {
+        Err(WalletError::General(format!(
+            "The wallet's {spendable} spendable coin(s) are too small to send to this address at {fee_rate} sat/vB"
+        )))
     }
 }
 
@@ -572,6 +787,213 @@ mod tests {
 
     const fn sats(n: u64) -> Amount {
         Amount::from_sat(n)
+    }
+
+    fn coin(n: u8, amount: u64, info: UTXOSpendInfo) -> (ListUnspentResultEntry, UTXOSpendInfo) {
+        use bitcoin::hashes::Hash;
+        (
+            ListUnspentResultEntry {
+                txid: bitcoin::Txid::from_slice(&[n; 32]).unwrap(),
+                vout: 0,
+                address: None,
+                label: None,
+                redeem_script: None,
+                witness_script: None,
+                script_pub_key: ScriptBuf::new(),
+                amount: sats(amount),
+                confirmations: 1,
+                spendable: true,
+                solvable: true,
+                descriptor: None,
+                safe: true,
+            },
+            info,
+        )
+    }
+
+    fn seed(n: u8, amount: u64) -> (ListUnspentResultEntry, UTXOSpendInfo) {
+        coin(
+            n,
+            amount,
+            UTXOSpendInfo::SeedCoin {
+                path: "m/0/0".into(),
+                input_value: sats(amount),
+                address_type: AddressType::P2TR,
+            },
+        )
+    }
+
+    fn swept(n: u8, amount: u64) -> (ListUnspentResultEntry, UTXOSpendInfo) {
+        coin(
+            n,
+            amount,
+            UTXOSpendInfo::SweptCoin {
+                path: "m/0/1".into(),
+                input_value: sats(amount),
+                address_type: AddressType::P2TR,
+            },
+        )
+    }
+
+    /// A P2TR script is 34 bytes; 330 sats is its dust limit.
+    const P2TR_SPK: usize = 34;
+    const DUST: Amount = sats(330);
+
+    fn amounts(pool: &CoinPool) -> Vec<u64> {
+        pool.iter().map(|(utxo, _)| utxo.amount.to_sat()).collect()
+    }
+
+    /// The size the sweep prices its fee with must be the size of the
+    /// transaction it builds, for any number of inputs.
+    #[test]
+    fn sweep_vsize_is_the_size_of_the_sweep() {
+        use bitcoin::{absolute::LockTime, transaction::Version};
+        let witness_each = 66; // a P2TR key-path spend
+        for inputs in [1usize, 3, 252, 300] {
+            let tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: (0..inputs)
+                    .map(|_| TxIn {
+                        previous_output: OutPoint::null(),
+                        sequence: Sequence::ZERO,
+                        witness: Witness::new(),
+                        script_sig: ScriptBuf::new(),
+                    })
+                    .collect(),
+                output: vec![TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: ScriptBuf::from_bytes(vec![0; P2TR_SPK]),
+                }],
+            };
+            let expected = (tx.base_size() * 4 + witness_each * inputs + 2).div_ceil(4) as u64;
+            assert_eq!(
+                sweep_vsize(inputs, witness_each * inputs, P2TR_SPK),
+                expected,
+                "{inputs} inputs"
+            );
+        }
+    }
+
+    /// A dust-sized regular coin must not be picked alone while swap coins
+    /// that can leave exist: at 2 sat/vB it cannot pay for an output.
+    #[test]
+    fn a_regular_pool_too_small_to_send_does_not_block_the_swap_coins() {
+        let pick = pick_sweep_pool(
+            vec![seed(1, 400)],
+            vec![swept(2, 100_000)],
+            2.0,
+            P2TR_SPK,
+            DUST,
+        )
+        .unwrap();
+        assert_eq!(amounts(&pick.coins), [100_000]);
+        assert_eq!(pick.left_behind, 0);
+        assert_eq!(pick.uneconomic, 1, "the 400 sat coin stays and is counted");
+    }
+
+    #[test]
+    fn regular_coins_go_first_and_report_the_swap_coins_left() {
+        let pick = pick_sweep_pool(
+            vec![seed(1, 50_000), seed(2, 70_000)],
+            vec![swept(3, 100_000)],
+            2.0,
+            P2TR_SPK,
+            DUST,
+        )
+        .unwrap();
+        assert_eq!(amounts(&pick.coins), [50_000, 70_000]);
+        assert_eq!(pick.left_behind, 1);
+        assert_eq!(pick.uneconomic, 0);
+    }
+
+    /// A coin worth less than its own input fee only lowers what arrives.
+    #[test]
+    fn a_coin_that_costs_more_than_it_holds_is_left_out() {
+        // A P2TR input is 58 vB: 580 sats at 10 sat/vB.
+        let pick = pick_sweep_pool(
+            vec![seed(1, 500), seed(2, 50_000)],
+            Vec::new(),
+            10.0,
+            P2TR_SPK,
+            DUST,
+        )
+        .unwrap();
+        assert_eq!(amounts(&pick.coins), [50_000]);
+        assert_eq!(pick.uneconomic, 1);
+    }
+
+    /// Pricing each input in whole vbytes would drop all 200 coins at once: a
+    /// P2TR input is 57.5 vB, 1,150 sats at 20 sat/vB, and 1,160 rounded up.
+    /// Together they are worth sweeping.
+    #[test]
+    fn coins_are_priced_by_their_exact_weight_not_a_rounded_vbyte() {
+        let coins: CoinPool = (0..200).map(|n| seed(n as u8, 1_159)).collect();
+        let pick = pick_sweep_pool(coins, Vec::new(), 20.0, P2TR_SPK, DUST).unwrap();
+        assert_eq!(pick.coins.len(), 200);
+        assert_eq!(pick.uneconomic, 0);
+    }
+
+    #[test]
+    fn payable_regular_subset_takes_priority_over_swap_coins() {
+        let pick = pick_sweep_pool(
+            vec![seed(1, 2_550), seed(2, 1_151)],
+            vec![swept(3, 100_000)],
+            20.0,
+            P2TR_SPK,
+            DUST,
+        )
+        .unwrap();
+        assert_eq!(amounts(&pick.coins), [2_550]);
+        assert_eq!(pick.left_behind, 1);
+        assert_eq!(pick.uneconomic, 1);
+    }
+
+    #[test]
+    fn payable_subset_can_cross_an_input_count_encoding_boundary() {
+        // 252 inputs leave exactly 330 sats. The 253rd adds one sat of
+        // fractional value but expands the input count from 1 to 3 bytes.
+        let mut coins: CoinPool = (0..252).map(|n| seed(n as u8, 1_151)).collect();
+        coins[0] = seed(0, 2_309);
+        coins.push(seed(252, 1_151));
+        let pick = pick_sweep_pool(coins, Vec::new(), 20.0, P2TR_SPK, DUST).unwrap();
+        assert_eq!(pick.coins.len(), 252);
+        assert_eq!(pick.uneconomic, 1);
+    }
+
+    #[test]
+    fn oversized_sweep_leaves_coins_for_another_transaction() {
+        let coins = (0..1_739)
+            .map(|vout| {
+                let (mut utxo, info) = seed(1, 10_000);
+                utxo.vout = vout;
+                (utxo, info)
+            })
+            .collect();
+        let pick = pick_sweep_pool(coins, Vec::new(), 1.0, P2TR_SPK, DUST).unwrap();
+        assert_eq!(pick.coins.len(), 1_738);
+        assert_eq!(pick.weight_limited, 1);
+        assert_eq!(pick.uneconomic, 0);
+        let max_weight = Transaction::MAX_STANDARD_WEIGHT.to_wu() as usize;
+        assert!(sweep_weight(1_738, 1_738 * 66, P2TR_SPK) <= max_weight);
+        assert!(sweep_weight(1_739, 1_739 * 66, P2TR_SPK) > max_weight);
+    }
+
+    #[test]
+    fn a_wallet_with_nothing_to_send_says_why() {
+        let none = pick_sweep_pool(Vec::new(), Vec::new(), 2.0, P2TR_SPK, DUST)
+            .err()
+            .unwrap();
+        assert!(format!("{:?}", none).contains("No spendable coins"));
+
+        let small = pick_sweep_pool(vec![seed(1, 400)], vec![swept(2, 300)], 2.0, P2TR_SPK, DUST)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{:?}", small).contains("too small to send"),
+            "{:?}",
+            small
+        );
     }
 
     #[test]
