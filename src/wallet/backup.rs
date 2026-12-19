@@ -524,6 +524,7 @@ impl Wallet {
             store_enc_material: restored_enc_material,
             locked_utxos: std::collections::HashSet::new(),
             retired_outputs: std::collections::HashSet::new(),
+            electrum_coinbase: Default::default(),
             _in_use: Some(in_use),
         })
     }
