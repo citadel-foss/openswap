@@ -544,6 +544,7 @@ openswap wallet::api::timelock_reconcile_tests::electrum_records_our_confirmed_r
 openswap wallet::api::timelock_reconcile_tests::electrum_skips_an_unconfirmed_spend_listed_first
 openswap wallet::api::timelock_reconcile_tests::maker_shutdown_interrupts_a_pending_core_rescan_during_load
 openswap wallet::api::timelock_reconcile_tests::replacement_increment_comes_from_the_backend
+openswap wallet::api::utxo_corroboration_tests::cached_coinbase_becomes_immature_after_a_reorg
 openswap wallet::api::utxo_corroboration_tests::cached_utxo_refresh_preserves_transaction_value_and_script
 openswap wallet::api::utxo_corroboration_tests::fabricated_utxo_fails_corroboration
 openswap wallet::backup::tests::backup_debug_redacts_master_key
@@ -1257,6 +1258,7 @@ openswap::integration wallet::electrum_transport::unreachable_server_reports_exh
 openswap::integration wallet::list_transactions::lists_funding_transactions
 openswap::integration wallet::list_transactions::lists_self_transfer_without_change
 openswap::integration wallet::utxo_behavior::address_grouping_behavior
+openswap::integration wallet::utxo_behavior::electrum_excludes_immature_mining_rewards
 openswap::integration wallet::utxo_behavior::legacy_swap_completes_with_degraded_splits
 openswap::integration wallet::utxo_behavior::manual_coinselection
 openswap::integration wallet::utxo_behavior::separated_utxo_coin_selection

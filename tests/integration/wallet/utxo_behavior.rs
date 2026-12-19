@@ -4,18 +4,75 @@
 //! - Separated UTXO coin selection (regular vs swap UTXOs are not mixed)
 //! - Manual coin selection with regular/swap coin clause testing
 
-use bitcoin::{Amount, OutPoint};
+use bitcoin::{blockdata::constants::COINBASE_MATURITY, Amount, OutPoint};
 use bitcoind::bitcoincore_rpc::RpcApi;
 use log::info;
 use openswap::{
     protocol::common_messages::ProtocolVersion,
     taker::SwapParams,
-    utill::{funding_fee_policy_sats, sweep_fee_policy_sats, MIN_RELAY_FEE_RATE},
-    wallet::{AddressType, UTXOSpendInfo, WalletError},
+    utill::{funding_fee_policy_sats, sweep_fee_policy_sats, MIN_RELAY_FEE_RATE, NO_SHUTDOWN},
+    wallet::{AddressType, AnyBlockchain, UTXOSpendInfo, Wallet, WalletError},
 };
 use std::{collections::HashSet, thread, time::Duration};
+use zeroize::Zeroizing;
 
 use crate::test_framework::*;
+
+#[world_test(backend = ElectrumBackend)]
+fn electrum_excludes_immature_mining_rewards(node: &mut Node) {
+    let config = node.backend_config::<ElectrumBackend>("coinbase-maturity");
+    let mut wallet = Wallet::init(
+        &node.temp_dir().join("coinbase-maturity"),
+        AnyBlockchain::from_config(&config).unwrap(),
+        Zeroizing::new("integration-test".to_string()),
+    )
+    .unwrap();
+    let client = &node.bitcoind().client;
+    let payment = Amount::from_sat(20_000);
+    let payment_addr = wallet.get_next_external_address(AddressType::P2TR).unwrap();
+    let reward_addr = wallet.get_next_external_address(AddressType::P2TR).unwrap();
+    send_to_address(node.bitcoind(), &payment_addr, payment);
+    let block = client.generate_to_address(1, &reward_addr).unwrap()[0];
+    let block = client.get_block(&block).unwrap();
+    let reward_tx = &block.txdata[0];
+    let reward = reward_tx.output[0].value;
+    let reward_outpoint = OutPoint::new(reward_tx.compute_txid(), 0);
+
+    let mut check = |reward_is_spendable: bool| {
+        let tip = client.get_block_count().unwrap();
+        wait_until!(Duration::from_secs(30), "electrs to reach the Core tip", {
+            let _ = node.electrsd().trigger();
+            wallet.chain_tip().is_ok_and(|(height, _)| height == tip)
+        });
+        wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+        let balance = wallet.get_balances().unwrap().spendable;
+        let selected = wallet.coin_select(
+            Amount::from_sat(10_000),
+            MIN_RELAY_FEE_RATE,
+            AddressType::P2TR,
+            Some(vec![reward_outpoint]),
+            None,
+        );
+        if reward_is_spendable {
+            assert_eq!(balance, payment + reward);
+            let coins = selected.unwrap();
+            assert_eq!(coins.len(), 1);
+            assert_eq!(
+                OutPoint::new(coins[0].0.txid, coins[0].0.vout),
+                reward_outpoint
+            );
+        } else {
+            assert_eq!(balance, payment);
+            assert!(selected.is_err());
+        }
+    };
+
+    check(false);
+    node.mine(u64::from(COINBASE_MATURITY - 1));
+    check(false);
+    node.mine(1);
+    check(true);
+}
 
 // Test data: Create addresses with different UTXO patterns
 const UTXO_SETUP: &[(u8, &[f64])] = &[

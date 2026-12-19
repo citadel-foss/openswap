@@ -23,6 +23,7 @@ use bitcoin::{
     address::NetworkUnchecked,
     bip32::{ChainCode, ChildNumber, DerivationPath, Xpriv, Xpub},
     block::Header,
+    blockdata::constants::COINBASE_MATURITY,
     key::TapTweak,
     secp256k1,
     secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey},
@@ -104,6 +105,8 @@ pub struct Wallet {
     pub(crate) store_enc_material: KeyMaterial,
     /// Wallet-side set of outpoints excluded from coin selection.
     pub(crate) locked_utxos: HashSet<OutPoint>,
+    /// Validated transaction classes for the last Electrum UTXO snapshot.
+    pub(super) electrum_coinbase: HashMap<OutPoint, bool>,
     /// Shared for library wallets, exclusive for daemons, held for the
     /// wallet's lifetime. `None` only offline.
     pub(crate) _in_use: Option<WalletInUse>,
@@ -523,6 +526,7 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
+            electrum_coinbase: Default::default(),
             _in_use: Some(in_use),
         })
     }
@@ -650,6 +654,7 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
+            electrum_coinbase: Default::default(),
             _in_use: Some(in_use),
         };
         wallet.warn_if_seed_not_backed_up();
@@ -4833,33 +4838,48 @@ impl Wallet {
         Ok(all_utxos)
     }
 
-    /// Every UTXO the backend reports must be backed by a real transaction
-    /// paying that script and value. Bad data here is permanent —
-    /// `post_sync_updates` persists the advanced keychain indices — so a lie
-    /// fails the sync before the cache or any index can move.
+    /// Verify new outputs before updating the wallet cache and exclude immature
+    /// coinbase outputs from the Electrum results.
     fn corroborate_utxos(
-        &self,
-        utxos: &[ListUnspentResultEntry],
+        &mut self,
+        mut utxos: Vec<ListUnspentResultEntry>,
         shutdown: &std::sync::atomic::AtomicBool,
-    ) -> Result<(), WalletError> {
-        for utxo in utxos {
+    ) -> Result<Vec<ListUnspentResultEntry>, WalletError> {
+        let is_electrum = self.blockchain.is_electrum();
+        let mut seen = HashMap::new();
+        let mut immature_coinbase = HashSet::new();
+        for utxo in &utxos {
             Self::check_shutdown(shutdown)?;
-            let outpoint = OutPoint {
-                txid: utxo.txid,
-                vout: utxo.vout,
+            let outpoint = OutPoint::new(utxo.txid, utxo.vout);
+            let is_cached = self.store.utxo_cache.contains_key(&outpoint);
+            // Core's wallet lists coinbase outputs from 101 confirmations.
+            // Electrum reorgs can make cached outputs immature, but the
+            // transaction's classification is fixed by its txid.
+            let check_maturity = is_electrum && utxo.confirmations <= COINBASE_MATURITY;
+            let known = self.electrum_coinbase.get(&outpoint).copied();
+            let coinbase = if !is_cached || (check_maturity && known.is_none()) {
+                let tx = self.blockchain.get_raw_transaction(&utxo.txid, None)?;
+                if !is_cached && !utxo_matches_tx(&tx, utxo) {
+                    return Err(WalletError::General(format!(
+                        "Backend reported UTXO {outpoint} that its transaction does not pay"
+                    )));
+                }
+                Some(tx.is_coinbase())
+            } else {
+                known
             };
-            // Already corroborated when it first entered the cache.
-            if self.store.utxo_cache.contains_key(&outpoint) {
-                continue;
-            }
-            let tx = self.blockchain.get_raw_transaction(&utxo.txid, None)?;
-            if !utxo_matches_tx(&tx, utxo) {
-                return Err(WalletError::General(format!(
-                    "Backend reported UTXO {outpoint} that its transaction does not pay"
-                )));
+            if let Some(coinbase) = coinbase.filter(|_| is_electrum) {
+                seen.insert(outpoint, coinbase);
+                if check_maturity && coinbase {
+                    immature_coinbase.insert(outpoint);
+                }
             }
         }
-        Ok(())
+        self.electrum_coinbase = seen;
+        if !immature_coinbase.is_empty() {
+            utxos.retain(|utxo| !immature_coinbase.contains(&OutPoint::new(utxo.txid, utxo.vout)));
+        }
+        Ok(utxos)
     }
 
     fn check_watch_window(window: (u32, u32)) -> Result<(), WalletError> {
@@ -4893,8 +4913,7 @@ impl Wallet {
             Self::check_shutdown(shutdown)?;
             pass(self)?;
             Self::check_shutdown(shutdown)?;
-            let utxos = self.get_all_utxo_from_blockchain()?;
-            self.corroborate_utxos(&utxos, shutdown)?;
+            let utxos = self.corroborate_utxos(self.get_all_utxo_from_blockchain()?, shutdown)?;
             Self::check_shutdown(shutdown)?;
             self.update_utxo_cache(utxos)?;
             let window = (
@@ -5164,7 +5183,14 @@ impl Wallet {
 #[cfg(test)]
 mod utxo_corroboration_tests {
     use super::*;
-    use bitcoin::{absolute::LockTime, hashes::Hash, transaction::Version};
+    use crate::{
+        utill::NO_SHUTDOWN,
+        wallet::blockchain::{mock_electrum, ElectrumConfig},
+    };
+    use bitcoin::{
+        absolute::LockTime, consensus::encode::serialize_hex, hashes::Hash, transaction::Version,
+        TxIn,
+    };
     use bitcoind::tempfile::tempdir;
 
     fn entry_for(
@@ -5225,6 +5251,85 @@ mod utxo_corroboration_tests {
         let mut lying = entry_for(&tx, 0, spk, value);
         lying.txid = Txid::all_zeros();
         assert!(!utxo_matches_tx(&tx, &lying));
+    }
+
+    #[test]
+    fn cached_coinbase_becomes_immature_after_a_reorg() {
+        let dir = tempdir().unwrap();
+        let mut wallet = super::test_support::test_wallet(&dir.path().join("coinbase-wallet"));
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        let value = Amount::from_sat(1_000);
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value,
+                script_pubkey: script.clone(),
+            }],
+        };
+        let mut payment = tx.clone();
+        payment.input[0].previous_output = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+        let transactions = [&tx, &payment]
+            .iter()
+            .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
+            .collect::<HashMap<_, _>>();
+        let server = mock_electrum(move |method, params| {
+            assert_eq!(method, "blockchain.transaction.get");
+            Ok(json!(transactions[params[0].as_str().unwrap()]))
+        });
+        let backend = BackendConfig::Electrum(ElectrumConfig {
+            url: server.url.clone(),
+            ..Default::default()
+        });
+        wallet.blockchain = AnyBlockchain::from_config(&backend).unwrap();
+
+        let mut reported = entry_for(&tx, 0, script.clone(), value);
+        let shallow = entry_for(&payment, 0, script, value);
+        reported.confirmations = COINBASE_MATURITY + 1;
+        let outpoint = OutPoint::new(reported.txid, reported.vout);
+        let mature = wallet
+            .corroborate_utxos(vec![reported.clone(), shallow.clone()], &NO_SHUTDOWN)
+            .unwrap();
+        assert_eq!(mature.len(), 2);
+        for utxo in mature {
+            wallet.store.utxo_cache.insert(
+                OutPoint::new(utxo.txid, utxo.vout),
+                (
+                    utxo,
+                    UTXOSpendInfo::SeedCoin {
+                        path: "m/0/0".into(),
+                        input_value: value,
+                        address_type: AddressType::P2WPKH,
+                    },
+                ),
+            );
+        }
+
+        // A fresh backend has no transactions cached. The wallet can still
+        // retain the shallow payment and drop the now-immature reward.
+        wallet.blockchain = AnyBlockchain::from_config(&backend).unwrap();
+        reported.confirmations -= 1;
+        let utxos = wallet
+            .corroborate_utxos(vec![reported, shallow.clone()], &NO_SHUTDOWN)
+            .unwrap();
+        assert_eq!(utxos.len(), 1);
+        assert_eq!(utxos[0].txid, shallow.txid);
+        wallet.update_utxo_cache(utxos).unwrap();
+        assert!(!wallet.store.utxo_cache.contains_key(&outpoint));
+        assert_eq!(
+            server
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.as_str() == "blockchain.transaction.get")
+                .count(),
+            2,
+        );
     }
 
     #[test]
@@ -5308,6 +5413,7 @@ pub(crate) mod test_support {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            electrum_coinbase: Default::default(),
             _in_use: None,
         }
     }
@@ -5684,6 +5790,7 @@ mod restore_history_probe_tests {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            electrum_coinbase: Default::default(),
             _in_use: None,
         }
     }
@@ -6889,6 +6996,7 @@ mod timelock_reconcile_tests {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            electrum_coinbase: Default::default(),
             _in_use: None,
         }
     }
