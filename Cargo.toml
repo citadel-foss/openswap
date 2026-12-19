@@ -43,6 +43,7 @@ rustls = { version = "0.23.40", default-features = false, features = ["std", "ri
 webpki-roots = { version = "1.0", optional = true }
 nostr = "0.44.2"
 crossbeam-channel = "0.5.15"
+bip324 = "0.11.1"
 # Lightning (optional, behind the `lightning` feature).
 # `ldk-server-client` is unpublished; pinned to a specific upstream commit.
 ldk-server-client = { git = "https://github.com/lightningdevkit/ldk-server", rev = "3e9e537144830d0b8debf62ebc1f723d75f45e31", optional = true }

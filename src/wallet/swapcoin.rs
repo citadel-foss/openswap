@@ -14,7 +14,8 @@ use std::{collections::BTreeSet, convert::TryInto};
 use crate::{
     protocol::{
         common_messages::ProtocolVersion,
-        contract2::calculate_contract_sighash,
+        contract2::{calculate_contract_sighash, parse_hashlock_script},
+        features::TAPROOT_SIZED_HASHLOCK,
         musig_interface::{
             aggregate_partial_signatures_compat, generate_new_nonce_pair_compat,
             generate_partial_signature_compat, get_aggregated_nonce_compat,
@@ -29,6 +30,19 @@ use super::{contract_and_timelock_vsize, storage::Requires, SpendKind, WalletErr
 fn protocol_requires(protocol: &ProtocolVersion) {
     match protocol {
         ProtocolVersion::Legacy | ProtocolVersion::Taproot => {}
+    }
+}
+
+/// A swap on the size-checked hashlock leaf requires its name: an older build
+/// reads the hash at the unsized leaf's offset, so as a maker it would never
+/// match the preimage a downstream claim reveals, and the sender could refund
+/// its incoming coin. Swaps on the unsized leaf still open in older builds.
+fn hashlock_requires(hashlock_script: &Option<ScriptBuf>, out: &mut BTreeSet<&'static str>) {
+    if hashlock_script
+        .as_deref()
+        .is_some_and(|s| parse_hashlock_script(s).is_ok())
+    {
+        out.insert(TAPROOT_SIZED_HASHLOCK);
     }
 }
 
@@ -134,7 +148,7 @@ pub struct IncomingSwapCoin {
 }
 
 impl Requires for IncomingSwapCoin {
-    fn requires(&self, _out: &mut BTreeSet<&'static str>) {
+    fn requires(&self, out: &mut BTreeSet<&'static str>) {
         let Self {
             protocol,
             my_privkey: _,
@@ -149,7 +163,7 @@ impl Requires for IncomingSwapCoin {
             swap_id: _,
             contract_redeemscript: _,
             multisig_redeemscript: _,
-            hashlock_script: _,
+            hashlock_script,
             timelock_script: _,
             others_contract_sig: _,
             tap_tweak: _,
@@ -159,6 +173,7 @@ impl Requires for IncomingSwapCoin {
             negotiated_feerate: _,
         } = self;
         protocol_requires(protocol);
+        hashlock_requires(hashlock_script, out);
         if let Some(PaymentTarget {
             script_pubkey: _,
             amount: _,
@@ -923,7 +938,7 @@ fn yes() -> bool {
 }
 
 impl Requires for OutgoingSwapCoin {
-    fn requires(&self, _out: &mut BTreeSet<&'static str>) {
+    fn requires(&self, out: &mut BTreeSet<&'static str>) {
         let Self {
             protocol,
             my_privkey: _,
@@ -937,7 +952,7 @@ impl Requires for OutgoingSwapCoin {
             hash_preimage: _,
             swap_id: _,
             contract_redeemscript: _,
-            hashlock_script: _,
+            hashlock_script,
             timelock_script: _,
             others_contract_sig: _,
             tap_tweak: _,
@@ -948,6 +963,7 @@ impl Requires for OutgoingSwapCoin {
             incoming_claimed: _,
         } = self;
         protocol_requires(protocol);
+        hashlock_requires(hashlock_script, out);
     }
 }
 
@@ -1435,18 +1451,19 @@ pub struct WatchOnlySwapCoin {
 }
 
 impl Requires for WatchOnlySwapCoin {
-    fn requires(&self, _out: &mut BTreeSet<&'static str>) {
+    fn requires(&self, out: &mut BTreeSet<&'static str>) {
         let Self {
             protocol,
             sender_pubkey: _,
             receiver_pubkey: _,
             contract_tx: _,
             contract_redeemscript: _,
-            hashlock_script: _,
+            hashlock_script,
             timelock_script: _,
             funding_amount: _,
         } = self;
         protocol_requires(protocol);
+        hashlock_requires(hashlock_script, out);
     }
 }
 
@@ -1716,5 +1733,72 @@ mod timelock_spend_tests {
             .unwrap();
         recovery.input[0].previous_output = OutPoint::null();
         assert!(!coin.is_own_timelock_spend(&recovery));
+    }
+}
+
+#[cfg(test)]
+mod requires_tests {
+    use super::*;
+    use crate::protocol::contract2::{
+        create_hashlock_script, create_timelock_script, create_unsized_hashlock_script,
+    };
+    use bitcoin::{
+        absolute::LockTime, secp256k1::Secp256k1, transaction::Version, PublicKey as BtcPublicKey,
+    };
+
+    fn names(coin: &impl Requires) -> BTreeSet<&'static str> {
+        let mut out = BTreeSet::new();
+        coin.requires(&mut out);
+        out
+    }
+
+    #[test]
+    fn sized_hashlock_swapcoins_require_its_name() {
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[2; 32]).unwrap();
+        let (xonly, _) = key.x_only_public_key(&secp);
+        let pubkey = BtcPublicKey::new(key.public_key(&secp));
+        let timelock = create_timelock_script(LockTime::from_height(100).unwrap(), &xonly);
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        };
+        let coins = |hashlock: ScriptBuf| {
+            [
+                names(&IncomingSwapCoin::new_taproot(
+                    key,
+                    hashlock.clone(),
+                    timelock.clone(),
+                    tx.clone(),
+                    Amount::ONE_BTC,
+                    2,
+                )),
+                names(&OutgoingSwapCoin::new_taproot(
+                    key,
+                    hashlock.clone(),
+                    timelock.clone(),
+                    tx.clone(),
+                    Amount::ONE_BTC,
+                    2,
+                )),
+                names(&WatchOnlySwapCoin::new_taproot(
+                    pubkey,
+                    pubkey,
+                    tx.clone(),
+                    hashlock,
+                    timelock.clone(),
+                    Amount::ONE_BTC,
+                )),
+            ]
+        };
+        for required in coins(create_hashlock_script(&[7; 32], &xonly)) {
+            assert_eq!(required, BTreeSet::from([TAPROOT_SIZED_HASHLOCK]));
+        }
+        // Swaps stored before the size check still open in older builds.
+        for required in coins(create_unsized_hashlock_script(&[7; 32], &xonly)) {
+            assert!(required.is_empty());
+        }
     }
 }

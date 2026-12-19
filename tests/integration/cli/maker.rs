@@ -184,6 +184,8 @@ fn rpc_server(world: &mut World) {
     world.taker().sync();
     world.mine(1);
     world.sync_makers();
+    let target = world.makers()[0].inner();
+    let maker_report = wait_for_maker_report(target, &swap_id);
 
     assert_balances!(world, since before; {
         taker: { regular: 14_500_000, swap: 496_294, contract: 0, fidelity: 0, loss: 3_706 },
@@ -196,7 +198,6 @@ fn rpc_server(world: &mut World) {
         },
     });
 
-    let target = world.makers()[0].inner();
     let data_dir = target.config.data_dir.clone();
     let rpc = Rpc {
         port: target.config.rpc_port,
@@ -241,17 +242,7 @@ fn rpc_server(world: &mut World) {
     );
 
     // The fee the maker's own stored report says it earned.
-    let fee_earned = target
-        .wallet
-        .read()
-        .unwrap()
-        .swap_reports()
-        .maker
-        .values()
-        .flatten()
-        .find(|report| report.swap_id == swap_id)
-        .expect("the maker must hold a report for the swap")
-        .fee_earned;
+    let fee_earned = maker_report.fee_earned;
     assert!(fee_earned > 0, "the maker must have earned a fee");
 
     // ---- Queries ----
@@ -402,6 +393,50 @@ fn rpc_server(world: &mut World) {
         "maker-cli list-swaps printed: {}",
         stdout
     );
+
+    let list_swaps_with_bounds = |bounds: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_maker-cli"))
+            .args([
+                "-p",
+                &format!("127.0.0.1:{}", rpc.port),
+                "-d",
+                data_dir.to_str().unwrap(),
+                "list-swaps",
+            ])
+            .args(bounds)
+            .args(["--limit", "0"])
+            .output()
+            .expect("failed to run maker-cli");
+        assert!(
+            output.status.success(),
+            "maker-cli list-swaps {bounds:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+
+    let end_timestamp = maker_report.end_timestamp;
+    let end = end_timestamp.to_string();
+    let after_end = (end_timestamp + 1).to_string();
+    let history = list_swaps_with_bounds(&["--since", &end, "--until", &after_end]);
+    assert_eq!(history["totals"]["fees_earned"], fee_earned);
+    assert_eq!(history["totals"]["succeeded"], 1);
+    assert_eq!(history["swaps"], serde_json::json!([]));
+    assert_eq!(history["omitted"], 1);
+
+    // Each flag on its own must filter the report before totals are computed.
+    for bounds in [["--until", end.as_str()], ["--since", after_end.as_str()]] {
+        let history = list_swaps_with_bounds(&bounds);
+        assert_eq!(history["totals"]["fees_earned"], 0, "{bounds:?}");
+        assert_eq!(history["totals"]["succeeded"], 0, "{bounds:?}");
+        assert_eq!(history["swaps"], serde_json::json!([]), "{bounds:?}");
+        assert_eq!(history["omitted"], 0, "{bounds:?}");
+    }
+
+    assert_rpc!(rpc, {
+        Req::ListSwapsInRange { since: Some(2), until: Some(1), limit: None }
+            => Resp::ServerError(error) if error.contains("--since must be earlier than --until"),
+    });
 
     // An id that does not exist is an error: stderr, and a failing exit code.
     let output = Command::new(env!("CARGO_BIN_EXE_maker-cli"))

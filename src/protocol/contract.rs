@@ -494,6 +494,45 @@ pub(crate) fn read_hashlock_pubkey_from_contract(
     Ok(PublicKey::from_slice(&redeemscript.to_bytes()[27..60])?)
 }
 
+/// Read the timelock pubkey from a contract redeem script.
+pub(crate) fn read_timelock_pubkey_from_contract(
+    redeemscript: &Script,
+) -> Result<PublicKey, ProtocolError> {
+    match redeemscript
+        .instructions()
+        .nth(10)
+        .ok_or(ProtocolError::General("contract redeemscript too short"))??
+    {
+        Instruction::PushBytes(pubkey_bytes) => Ok(PublicKey::from_slice(pubkey_bytes.as_bytes())?),
+        Instruction::Op(_) => Err(ProtocolError::General(
+            "Contract redeemscript has no timelock pubkey",
+        )),
+    }
+}
+
+/// Check that a contract redeem script is exactly the contract
+/// [`create_contract_redeemscript`] builds from the fields read out of it.
+///
+/// The readers above take each field from a fixed position, so a script that
+/// only puts the right bytes there passes them all while spending some other
+/// way. Rebuilding from those fields and comparing closes that.
+pub(crate) fn check_contract_redeemscript_template(
+    redeemscript: &Script,
+) -> Result<(), ProtocolError> {
+    let expected = create_contract_redeemscript(
+        &read_hashlock_pubkey_from_contract(redeemscript)?,
+        &read_timelock_pubkey_from_contract(redeemscript)?,
+        &read_hashvalue_from_contract(redeemscript)?,
+        &read_contract_locktime(redeemscript)?,
+    );
+    if redeemscript != expected.as_script() {
+        return Err(ProtocolError::General(
+            "Contract redeemscript is not the expected contract template",
+        ));
+    }
+    Ok(())
+}
+
 /// Read the pubkeys from a multisig redeem script.
 pub(crate) fn read_pubkeys_from_multisig_redeemscript(
     redeemscript: &Script,
@@ -705,6 +744,54 @@ mod test {
     use std::str::FromStr;
 
     const TEST_CURRENT_HEIGHT: u32 = 100;
+
+    #[test]
+    fn contract_template_check_rejects_lookalike_scripts() {
+        let secp = Secp256k1::new();
+        let key =
+            |b: u8| PublicKey::new(SecretKey::from_slice(&[b; 32]).unwrap().public_key(&secp));
+        let (hashlock_pk, timelock_pk, attacker_pk) = (key(1), key(2), key(3));
+        let hashvalue = Hash160::hash(&[9u8; 32]);
+        let locktime = 140u16;
+
+        let contract =
+            create_contract_redeemscript(&hashlock_pk, &timelock_pk, &hashvalue, &locktime);
+        assert!(check_contract_redeemscript_template(&contract).is_ok());
+
+        // Every positional reader sees the expected hash, hashlock key and
+        // locktime, but the script spends with the attacker's key alone.
+        let lookalike = Builder::new()
+            .push_opcode(opcodes::all::OP_SIZE)
+            .push_opcode(opcodes::all::OP_SWAP)
+            .push_opcode(opcodes::all::OP_HASH160)
+            .push_slice(hashvalue.to_byte_array())
+            .push_opcode(opcodes::all::OP_EQUAL)
+            .push_opcode(opcodes::all::OP_2DROP)
+            .push_key(&hashlock_pk)
+            .push_opcode(opcodes::all::OP_DROP)
+            .push_opcode(opcodes::all::OP_NOP)
+            .push_opcode(opcodes::all::OP_NOP)
+            .push_key(&timelock_pk)
+            .push_opcode(opcodes::all::OP_DROP)
+            .push_int(locktime as i64)
+            .push_opcode(opcodes::all::OP_DROP)
+            .push_key(&attacker_pk)
+            .push_opcode(opcodes::all::OP_CHECKSIG)
+            .into_script();
+        assert_eq!(read_hashvalue_from_contract(&lookalike).unwrap(), hashvalue);
+        assert_eq!(
+            read_hashlock_pubkey_from_contract(&lookalike).unwrap(),
+            hashlock_pk
+        );
+        assert_eq!(read_contract_locktime(&lookalike).unwrap(), locktime);
+        assert!(check_contract_redeemscript_template(&lookalike).is_err());
+
+        // Any single changed byte fails as well.
+        let mut tampered = contract.to_bytes();
+        let last = tampered.len() - 1;
+        tampered[last] = opcodes::all::OP_CHECKSIGVERIFY.to_u8();
+        assert!(check_contract_redeemscript_template(Script::from_bytes(&tampered)).is_err());
+    }
 
     fn read_pubkeys_from_contract_reedimscript(
         contract_script: &Script,
