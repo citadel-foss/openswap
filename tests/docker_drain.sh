@@ -12,9 +12,11 @@ BITCOIN_DATADIR="$DRAIN_FIXTURE/bitcoin"
 USE_EXTERNAL_BITCOIND=true
 USE_EXTERNAL_TOR=true
 export DRAIN_SCRIPT_PID=$$
-if [[ "$DRAIN_CASE" == deadline ]]; then
-    trap 'SECONDS=$((SECONDS + 3900))' USR1
-fi
+case "$DRAIN_CASE" in
+    deadline|deadline_unknown|delayed_restart_expired) trap 'SECONDS=$((SECONDS + 3900))' USR1 ;;
+    delayed_restart_budget) trap 'SECONDS=$((SECONDS + 3880))' USR1 ;;
+    delayed_restart*) trap 'SECONDS=$((SECONDS + 20))' USR1 ;;
+esac
 CONFIG
 printf '%s\n' 'fixture-passphrase' > "$fixture_dir/.docker-wallet-passphrase"
 
@@ -48,8 +50,30 @@ case "$1:${2:-}" in
             case "$DRAIN_CASE" in
                 post_drain_inspection_failed) exit 1 ;;
                 post_drain_inspection_timeout) stall; echo 'false|original-start'; exit 0 ;;
-                accepted_exit|seed_graceful|lookup_timeout|stop_timeout) echo 'false|original-start'; exit 0 ;;
+                accepted_exit|seed_graceful|seed_restarting|lookup_timeout|stop_timeout) echo 'false|original-start'; exit 0 ;;
                 accepted_restart) echo 'true|new-start'; exit 0 ;;
+                delayed_restart*)
+                    case "$polls" in
+                        1)
+                            if [[ "$DRAIN_CASE" != delayed_restart_expired ]]; then kill -USR1 "$DRAIN_SCRIPT_PID"; fi
+                            exit 1
+                            ;;
+                        2|3|4) exit 1 ;;
+                        5)
+                            if [[ "$DRAIN_CASE" == delayed_restart_expired ]]; then kill -USR1 "$DRAIN_SCRIPT_PID"; fi
+                            printf 'rpc_port = 6303\n' > "$DRAIN_FIXTURE/config.toml"
+                            touch "$DRAIN_FIXTURE/replacement"
+                            echo 'true|new-start'
+                            exit 0
+                            ;;
+                        *)
+                            [[ -f "$DRAIN_FIXTURE/replacement-drained" ]] || exit 97
+                            echo 'false|new-start'
+                            exit 0
+                            ;;
+                    esac
+                    ;;
+                deadline_unknown) kill -USR1 "$DRAIN_SCRIPT_PID"; exit 1 ;;
                 deadline)
                     # All 65 minutes elapse inside an inspect, before any sleep.
                     if [[ "$polls" == 1 ]]; then
@@ -92,10 +116,21 @@ case "$1:${2:-}" in
                 sed "$4" "$5" "$DRAIN_FIXTURE/config.toml"
                 ;;
             maker-cli)
+                if [[ -f "$DRAIN_FIXTURE/replacement" ]]; then
+                    [[ "$*" == 'exec openswap-makerd maker-cli -p 127.0.0.1:6303 stop' ]]
+                    if [[ "$DRAIN_CASE" == delayed_restart_unconfirmed ]]; then
+                        echo 'Error: IO(ConnectionReset)' >&2
+                        exit 1
+                    fi
+                    if [[ "$DRAIN_CASE" == delayed_restart_budget ]]; then stall; fi
+                    touch "$DRAIN_FIXTURE/replacement-drained"
+                    echo 'replacement drain accepted'
+                    exit 0
+                fi
                 [[ "$*" == 'exec openswap-makerd maker-cli -p 127.0.0.1:6203 stop' ]]
                 if [[ "$DRAIN_CASE" == stop_timeout ]]; then stall; fi
                 case "$DRAIN_CASE" in
-                    post_drain_inspection_failed|post_drain_inspection_timeout|lookup_timeout|stop_timeout|accepted_*|deadline|transient|seed_graceful|seed_cancel_drain)
+                    post_drain_inspection_failed|post_drain_inspection_timeout|lookup_timeout|stop_timeout|accepted_*|deadline*|delayed_restart*|transient|seed_graceful|seed_restarting|seed_cancel_drain)
                         touch "$DRAIN_FIXTURE/drained"
                         echo 'drain accepted'
                         ;;
@@ -119,7 +154,11 @@ case "$1:${2:-}" in
             *) exit 97 ;;
         esac
         ;;
-    compose:ps) echo 'maker-container-id' ;;
+    compose:ps)
+        if [[ "$DRAIN_CASE" != seed_restarting || "$*" == *'--status restarting'* ]]; then
+            echo 'maker-container-id'
+        fi
+        ;;
     compose:down|compose:up|compose:stop|compose:logs|compose:run) ;;
     compose:-f)
         [[ "$*" == *" --entrypoint makerd makerd -w openswap-maker "* ]]
@@ -199,6 +238,7 @@ run_case() {
     shift 2
     : > "$fixture_dir/calls"
     rm -f "$fixture_dir/drained" "$fixture_dir/listed" "$fixture_dir/polls" "$fixture_dir/seed-stopped"
+    rm -f "$fixture_dir/replacement" "$fixture_dir/replacement-drained"
     printf 'network_port = 6102\n  rpc_port = 6203 # rebound port\nrpc_port_backup = 6103\n' \
         > "$fixture_dir/config.toml"
     case "$scenario" in
@@ -206,7 +246,7 @@ run_case() {
         lookup_empty) printf 'network_port = 6102\n' > "$fixture_dir/config.toml" ;;
         lookup_invalid) printf 'rpc_port = 65536\n' > "$fixture_dir/config.toml" ;;
         no_timeout) commands="$fixture_dir/no-timeout" ;;
-        *_timeout) commands="$fixture_dir/short-timeouts:$commands" ;;
+        *_timeout|delayed_restart_budget) commands="$fixture_dir/short-timeouts:$commands" ;;
     esac
     local -a runner=()
     if [[ "$1" == show-seed || "$1" == attach-seed ]]; then
@@ -252,6 +292,22 @@ check_stop() {
             expect_calls 0 '^sleep '
             expect_output 'makerd is still running after 65 minutes.'
             ;;
+        deadline_unknown)
+            expect_output "Cannot confirm makerd's state. Leaving the stack running."
+            ;;
+        delayed_restart)
+            expect_calls 1 '^exec openswap-makerd maker-cli -p 127.0.0.1:6303 stop$'
+            expect_output 'Asking the replacement to drain'
+            expect_output 'makerd has exited.'
+            ;;
+        delayed_restart_unconfirmed|delayed_restart_expired)
+            expect_output 'Asking the replacement to drain'
+            expect_output 'Could not confirm makerd accepted the drain. Leaving the stack running.'
+            ;;
+        delayed_restart_budget)
+            expect_timeout 1 '([1-9]|1[0-9]|20)' 'exec openswap-makerd maker-cli -p 127.0.0.1:6303 stop$'
+            expect_output 'Could not confirm makerd accepted the drain. Leaving the stack running.'
+            ;;
         no_timeout) expect_output 'Graceful stop needs timeout' ;;
         initial_inspection_timeout|post_drain_inspection_timeout)
             expect_timeout 5 5 'container inspect '
@@ -283,10 +339,15 @@ check_stop lookup_empty 1 1 0 0
 check_stop lookup_invalid 1 1 0 0
 check_stop accepted_exit 0 2 1 1
 check_stop accepted_restart 0 2 1 1
+check_stop delayed_restart 0 7 2 1
+check_stop delayed_restart_unconfirmed 1 6 2 0
+check_stop delayed_restart_expired 1 6 1 0
+check_stop delayed_restart_budget 1 6 2 0
 check_stop absent 0 1 0 1
 check_stop stopped 0 1 0 1
 check_stop immediate 0 0 0 1 --now
 check_stop deadline 0 2 1 1
+check_stop deadline_unknown 1 2 1 0
 check_stop transient 0 12 1 1
 check_stop no_timeout 1 1 0 0
 check_stop initial_inspection_timeout 1 5 0 0
@@ -323,6 +384,14 @@ expect_calls 1 '^compose -f .* show-seed$'
 expect_calls 1 '^compose up -d makerd$'
 expect_output 'makerd has exited.'
 printf 'PASS seed_graceful\n'
+
+run_case seed_restarting 0 show-seed
+expect_calls 1 '^compose ps -q --status running --status restarting makerd$'
+expect_calls 1 '^exec openswap-makerd maker-cli '
+expect_calls 1 '^compose stop makerd$'
+expect_calls 1 '^compose -f .* show-seed$'
+expect_calls 1 '^compose up -d makerd$'
+printf 'PASS seed_restarting\n'
 
 run_case seed_unconfirmed 1 show-seed
 expect_calls 1 '^exec openswap-makerd maker-cli '
