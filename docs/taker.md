@@ -2,6 +2,10 @@
 
 The **Taker** is the party that initiates the openswap. It discovers makers, requests offers from them and selects suitable makers for the swap.
 
+BIP324 is opt-in. The Taker talks to makers that serve [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki) over it: the connection is encrypted, and the maker must sign the session with its offer's key before it learns a swap id. A maker from a release before BIP324 hangs up on the handshake, and the Taker then talks to it in plaintext, as older releases did. A plaintext connection has neither encryption nor that signature.
+
+Every maker is reached through its onion address, which authenticates the maker on first contact, and Tor encrypts the connection end to end, so nobody on the path can break the handshake to fake an older maker. Once a maker has answered over BIP324 with a Hello that lists `bip324-v1`, the offerbook records it for good, even if the Taker then turns the maker down. When the Taker already knows the maker's offer key, it records the maker only after the session is signed with that key, so another peer cannot lock the real maker out. The record survives stale pruning, rediscovery, removal and a restart. The Taker never talks plaintext to that maker again, and a maker that stops serving BIP324 stays unreachable. Plaintext is only for makers that have never listed `bip324-v1`.
+
 In this tutorial, we will guide you through the process of setting up and running the taker, and conducting a openswap.
 
 ## Setup
@@ -715,7 +719,7 @@ Go back only like this:
 ### Later releases
 
 - A newer wallet may need a feature your build does not have. Your build then refuses to open it and names the missing feature. Upgrade and try again.
-- The `require_features` setting lists features you insist on. Each one counts only in the swaps it belongs to. For example, `taproot` counts in Taproot swaps only. It does not turn Legacy swaps off. A name your node does not know counts in every swap. The list must sit on one line. That line takes no comment.
+- The `require_features` setting lists features you insist on. Each one counts only in the swaps it belongs to. For example, `taproot` counts in Taproot swaps only. It does not turn Legacy swaps off. `bip324-v1` is about the connection, not the swap: with it, your node deals only with a Maker it reached over BIP324 and refuses a plaintext one, also when it fetches offers. A name your node does not know counts in every swap. The list must sit on one line. That line takes no comment.
 - Changing the default of `require_features` in a later release counts as a break.
 
 ### A coin that stays locked
