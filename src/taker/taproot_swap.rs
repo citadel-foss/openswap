@@ -13,10 +13,10 @@ use crate::{
         common_messages::{MakerToTakerMessage, TakerToMakerMessage},
         contract2::{
             check_taproot_hashlock_has_pubkey, create_hashlock_script, create_timelock_script,
+            parse_hashlock_script,
         },
         taproot_messages::{SerializableScalar, TaprootContractData},
     },
-    utill::{read_message, send_message},
     wallet::{
         swapcoin::{IncomingSwapCoin, OutgoingSwapCoin, WatchOnlySwapCoin},
         Blockchain, Wallet,
@@ -374,10 +374,9 @@ impl Taker {
 
             #[cfg(feature = "integration-test")]
             let entered = crate::maker::handlers::funding_steps_entered(&contract_data.id);
-            send_message(
-                &mut stream,
-                &TakerToMakerMessage::TaprootContractData(Box::new(contract_data.clone())),
-            )?;
+            stream.send_message(&TakerToMakerMessage::TaprootContractData(Box::new(
+                contract_data.clone(),
+            )))?;
 
             #[cfg(feature = "integration-test")]
             if self.races_funding_step(&maker_address)? {
@@ -393,7 +392,7 @@ impl Taker {
                 }
             }
 
-            let msg_bytes = read_message(&mut stream).map_err(TakerError::from);
+            let msg_bytes = stream.read_frame(None).map_err(TakerError::from);
             #[cfg(feature = "integration-test")]
             let msg_bytes = match msg_bytes {
                 Err(_)
@@ -487,31 +486,16 @@ impl Taker {
                     } else {
                         // Last maker: hashlock pubkey should be taker's own key
                         let (expected_xonly, _) = my_pubkey.inner.x_only_public_key();
-                        let mut hl_instructions = maker_contract.hashlock_script.instructions();
-                        // Skip first 3 instructions to get to the pubkey
-                        for _ in 0..3 {
-                            hl_instructions.next();
-                        }
                         // A script without a pubkey here used to skip the check,
                         // which would accept a hashlock only the maker can claim.
-                        let Some(Ok(bitcoin::script::Instruction::PushBytes(pk_bytes))) =
-                            hl_instructions.next()
-                        else {
-                            self.note_proven_violation(i);
-                            return Err(TakerError::General(format!(
-                                "Last maker {} Taproot hashlock script carries no pubkey",
-                                i
-                            )));
-                        };
-
-                        let script_xonly = secp256k1::XOnlyPublicKey::from_slice(
-                            pk_bytes.as_bytes(),
+                        let (_, script_xonly) = parse_hashlock_script(
+                            &maker_contract.hashlock_script,
                         )
-                        .map_err(|_| {
+                        .map_err(|e| {
                             self.note_proven_violation(i);
                             TakerError::General(format!(
-                                "Last maker {} Taproot hashlock has invalid pubkey",
-                                i
+                                "Last maker {} Taproot hashlock script is invalid: {:?}",
+                                i, e
                             ))
                         })?;
                         if script_xonly != expected_xonly {
@@ -620,11 +604,11 @@ impl Taker {
         contract_data: &TaprootContractData,
     ) -> Result<Vec<u8>, TakerError> {
         let mut stream = self.net_connect(maker_address)?;
-        send_message(&mut stream, &TakerToMakerMessage::GetOffer(GetOffer))?;
-        read_message(&mut stream)?;
+        stream.send_message(&TakerToMakerMessage::GetOffer(GetOffer))?;
+        stream.read_frame(None)?;
         let details = self.current_swap_details(maker_idx)?;
-        send_message(&mut stream, &TakerToMakerMessage::SwapDetails(details))?;
-        let ack: MakerToTakerMessage = serde_cbor::from_slice(&read_message(&mut stream)?)?;
+        stream.send_message(&TakerToMakerMessage::SwapDetails(details))?;
+        let ack: MakerToTakerMessage = serde_cbor::from_slice(&stream.read_frame(None)?)?;
         match ack {
             MakerToTakerMessage::AckSwapDetails(ref ack) if ack.tweakable_point.is_some() => {}
             other => {
@@ -634,11 +618,10 @@ impl Taker {
                 )));
             }
         }
-        send_message(
-            &mut stream,
-            &TakerToMakerMessage::TaprootContractData(Box::new(contract_data.clone())),
-        )?;
-        Ok(read_message(&mut stream)?)
+        stream.send_message(&TakerToMakerMessage::TaprootContractData(Box::new(
+            contract_data.clone(),
+        )))?;
+        Ok(stream.read_frame(None)?)
     }
 
     /// Build contract data from our outgoing swapcoins (first hop).

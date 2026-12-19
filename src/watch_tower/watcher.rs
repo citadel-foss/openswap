@@ -13,14 +13,15 @@ use std::{
     thread,
 };
 
-use bitcoin::{
-    consensus::deserialize, Block, BlockHash, Network, OutPoint, ScriptBuf, Transaction,
-};
+use bitcoin::{consensus::deserialize, Block, BlockHash, OutPoint, ScriptBuf, Transaction};
 use crossbeam_channel::Sender as CbSender;
 
 use crate::{
     utill::HEART_BEAT_INTERVAL,
-    wallet::{blockchain::WatchEvent, AnyBlockchain, Blockchain, CoreRPC, Electrum},
+    wallet::{
+        blockchain::{network_for_chain_name, WatchEvent},
+        AnyBlockchain, Blockchain, CoreRPC, Electrum,
+    },
     watch_tower::{
         nostr,
         registry_storage::{FileRegistry, WatchRequest},
@@ -146,18 +147,10 @@ impl<R: Role> Watcher<R> {
         log::info!("Watcher initiated");
 
         // Detect network from the chain name.
-        let network = match self.blockchain.chain_name()?.as_str() {
-            "main" => Network::Bitcoin,
-            "test" => Network::Testnet,
-            "testnet4" => Network::Testnet4,
-            "signet" => Network::Signet,
-            "regtest" => Network::Regtest,
-            unknown => {
-                return Err(WatcherError::General(format!(
-                    "Unsupported Bitcoin network: {unknown}"
-                )))
-            }
-        };
+        let chain = self.blockchain.chain_name()?;
+        let network = network_for_chain_name(&chain).ok_or_else(|| {
+            WatcherError::General(format!("Unsupported Bitcoin network: {chain}"))
+        })?;
 
         // Establish the Core ZMQ Connection.
         if let AnyBlockchain::CoreRPC(core) = &self.blockchain {
@@ -1014,7 +1007,7 @@ pub(crate) mod tests {
         consensus::{encode::serialize_hex, serialize},
         constants::genesis_block,
         hashes::Hash,
-        Sequence, TxIn, Txid, Witness,
+        Network, Sequence, TxIn, Txid, Witness,
     };
     use serde_json::{json, Value};
     use std::{
