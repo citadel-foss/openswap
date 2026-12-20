@@ -44,24 +44,27 @@ use crate::{
     watch_tower::{registry_storage::FileRegistry, utils::is_valid_maker_address},
 };
 
-#[cfg(not(feature = "integration-test"))]
-use crate::utill::socks5_connect;
-
 /// Maximum number of attempts to connect to a maker.
 const FIRST_CONNECT_ATTEMPTS: u32 = 2;
 /// Tor's default `SocksTimeout`. Cutting the onion setup off sooner marks
 /// healthy makers unresponsive; this way Tor decides when it is unreachable.
+/// It also bounds the wait for a relay to take a session's subscription.
 #[cfg(not(feature = "integration-test"))]
 const TOR_CONNECT_TIMEOUT_SEC: u64 = 120;
+/// Integration tests reach loopback and a local relay, which answer at once.
+#[cfg(feature = "integration-test")]
+const TOR_CONNECT_TIMEOUT_SEC: u64 = 10;
 /// Timeout in seconds for each read and write once connected.
 const FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC: u64 = 30;
 /// Sleep delay in milliseconds between connection retry attempts.
 const FIRST_CONNECT_SLEEP_DELAY_SEC: u64 = 1000;
 
 use super::{
-    api::{Transport, Transports},
+    api::{dial_maker_within, ConnectionType, Transport, Transports},
+    background_services::{can_reach, PeerDial},
     error::TakerError,
 };
+use crate::nostr_tunnel::RelayDialer;
 
 enum SyncCommand {
     SyncNow(mpsc::Sender<()>),
@@ -725,6 +728,10 @@ pub struct OfferSyncService {
     /// Shared with the handle and the fetch workers so shutdown stops new
     /// fetches; in-flight ones abort via the backend's own flag.
     shutdown: Arc<AtomicBool>,
+    /// Tor or clearnet, from the taker's config.
+    connection_type: ConnectionType,
+    /// Reaches makers known by their `npub`; without it none is polled.
+    relays: Option<Arc<RelayDialer>>,
 }
 
 /// OfferSync handle, use for shutting down OfferSyncService
@@ -903,6 +910,35 @@ impl OfferSyncService {
             blockchain,
             initial_sync_complete,
             shutdown,
+            connection_type: ConnectionType::Tor,
+            relays: None,
+        }
+    }
+
+    /// Reach makers as a taker with `connection_type` does: makers known by
+    /// their `npub` over `relays`, onions only through Tor.
+    pub(crate) fn reach_with(
+        mut self,
+        connection_type: ConnectionType,
+        relays: Arc<RelayDialer>,
+    ) -> Self {
+        self.connection_type = connection_type;
+        self.relays = Some(relays);
+        self
+    }
+
+    /// Whether this taker can reach `address` at all.
+    fn can_reach(&self, address: &MakerAddress) -> bool {
+        can_reach(self.connection_type, self.relays.is_some(), &address.0)
+    }
+
+    /// How a fetch on `network` reaches makers.
+    fn dial(&self, network: Network) -> PeerDial {
+        PeerDial {
+            connection_type: self.connection_type,
+            socks_port: self.socks_port,
+            network,
+            relays: self.relays.clone(),
         }
     }
 
@@ -951,6 +987,9 @@ impl OfferSyncService {
                     continue;
                 }
             };
+            if !self.can_reach(&address) {
+                continue;
+            }
             registry_candidates.insert((address.clone(), outpoint));
             match self
                 .blockchain
@@ -987,6 +1026,11 @@ impl OfferSyncService {
                 });
                 changed |= book.makers.len() != before;
             }
+            let before = book.makers.len();
+            book.makers.retain(|maker| {
+                matches!(maker.state, MakerState::Banned(_)) || self.can_reach(&maker.address)
+            });
+            changed |= book.makers.len() != before;
             for outpoint in spent_outpoints {
                 changed |= book.remove_fidelity_outpoint(outpoint);
             }
@@ -1049,11 +1093,9 @@ impl OfferSyncService {
     /// worker pool and the manual `poll_one` path. Returns the recorded maker, or
     /// `None` if no entry exists for `addr` after the update (e.g. a concurrent
     /// `remove` raced the poll).
-    #[allow(clippy::too_many_arguments)]
     fn fetch_and_record_one(
         addr: MakerAddress,
-        socks_port: u16,
-        network: Network,
+        dial: &PeerDial,
         blockchain: &AnyBlockchain,
         offerbook: &OfferBookHandle,
         now: u64,
@@ -1071,8 +1113,7 @@ impl OfferSyncService {
         };
         let transports = Transports::from_offerbook(offerbook.clone());
         let downloaded = addr.clone().download_offer_with_retries(
-            socks_port,
-            network,
+            dial,
             &transports,
             identity.as_ref(),
             shutdown,
@@ -1162,11 +1203,15 @@ impl OfferSyncService {
             return Ok(Some(banned));
         }
 
-        let network = self.network()?;
+        let dial = self.dial(self.network()?);
+        if !dial.can_reach(&address.0) {
+            return Err(TakerError::General(format!(
+                "maker {address} is reachable only over Tor, and this taker runs without it"
+            )));
+        }
         Ok(Self::fetch_and_record_one(
             address,
-            self.socks_port,
-            network,
+            &dial,
             &self.blockchain,
             &self.offerbook,
             now,
@@ -1188,7 +1233,7 @@ impl OfferSyncService {
 
         let queue = Arc::new(Mutex::new(makers.into_iter()));
         let offerbook = self.offerbook.clone();
-        let socks_port = self.socks_port;
+        let dial = self.dial(network);
         let blockchain = self.blockchain.clone();
         let shutdown = self.shutdown.clone();
 
@@ -1197,6 +1242,7 @@ impl OfferSyncService {
         for i in 0..workers {
             let queue = Arc::clone(&queue);
             let offerbook = offerbook.clone();
+            let dial = dial.clone();
             let blockchain = blockchain.clone();
             let shutdown = shutdown.clone();
 
@@ -1234,8 +1280,7 @@ impl OfferSyncService {
 
                         let _ = Self::fetch_and_record_one(
                             addr,
-                            socks_port,
-                            network,
+                            &dial,
                             &backend,
                             &offerbook,
                             now,
@@ -2146,8 +2191,7 @@ impl TryFrom<String> for MakerAddress {
 impl MakerAddress {
     fn download_offer_with_retries(
         self,
-        socks_port: u16,
-        network: Network,
+        dial: &PeerDial,
         transports: &Transports,
         identity: Option<&bitcoin::PublicKey>,
         shutdown: &AtomicBool,
@@ -2156,10 +2200,7 @@ impl MakerAddress {
             if shutdown.load(Ordering::Relaxed) {
                 return None;
             }
-            match self
-                .clone()
-                .download_offer_auto(socks_port, network, transports, identity)
-            {
+            match self.clone().download_offer_auto(dial, transports, identity) {
                 Ok(offer) => return Some(offer),
                 Err(e) if attempt < FIRST_CONNECT_ATTEMPTS => {
                     log::debug!(
@@ -2190,13 +2231,11 @@ impl MakerAddress {
 
     fn download_offer_auto(
         self,
-        socks_port: u16,
-        network: Network,
+        dial: &PeerDial,
         transports: &Transports,
         identity: Option<&bitcoin::PublicKey>,
     ) -> Result<OfferAndAddress, TakerError> {
-        let (offer, protocol, features) =
-            self.fetch_offer(socks_port, network, transports, identity)?;
+        let (offer, protocol, features) = self.fetch_offer(dial, transports, identity)?;
         Ok(OfferAndAddress {
             offer,
             address: self,
@@ -2211,8 +2250,7 @@ impl MakerAddress {
     /// [`Transports::open`].
     fn fetch_offer(
         &self,
-        socks_port: u16,
-        network: Network,
+        dial: &PeerDial,
         transports: &Transports,
         identity: Option<&bitcoin::PublicKey>,
     ) -> Result<(Offer, MakerProtocol, Vec<String>), TakerError> {
@@ -2222,34 +2260,19 @@ impl MakerAddress {
         log::debug!("Downloading offer from maker: {}", self);
 
         let connect = || -> Result<std::net::TcpStream, TakerError> {
-            #[cfg(feature = "integration-test")]
-            let socket = {
-                let _ = socks_port;
-                // Integration test: self.0 is "ip:port"
-                TcpStream::connect(self.to_string())?
-            };
-            #[cfg(not(feature = "integration-test"))]
-            let socket = {
-                use crate::protocol::common_messages::OPENSWAP_PORT;
-
-                // Production: self.0 is a .onion hostname, connect via the Tor proxy
-                socks5_connect(
-                    socks_port,
-                    &self.0,
-                    OPENSWAP_PORT,
-                    None,
-                    Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC),
-                )?
-            };
-            socket
-                .set_read_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
+            let socket = dial_maker_within(
+                &self.0,
+                dial,
+                Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC),
+                Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC),
+            )?;
             socket
                 .set_write_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
             Ok(socket)
         };
         let (mut socket, features) = transports.open(
             connect,
-            network,
+            dial.network,
             &self.0,
             identity,
             &[],
@@ -2390,6 +2413,16 @@ impl fmt::Display for BanReason {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(feature = "integration-test")]
+    fn regtest_dial() -> PeerDial {
+        PeerDial {
+            connection_type: ConnectionType::Tor,
+            socks_port: 0,
+            network: Network::Regtest,
+            relays: None,
+        }
+    }
     use crate::{
         wallet::{CoreRPC, CoreRpcConfig},
         watch_tower::utils::FidelityAnnouncement,
@@ -2822,7 +2855,7 @@ pub(crate) mod tests {
         let dir = tempdir().unwrap();
         let transports =
             Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
-        let fetched = address.fetch_offer(0, Network::Regtest, &transports, identity);
+        let fetched = address.fetch_offer(&regtest_dial(), &transports, identity);
         maker.join().unwrap();
         fetched
     }
@@ -3988,7 +4021,7 @@ pub(crate) mod tests {
         });
 
         assert!(address
-            .fetch_offer(0, Network::Regtest, &transports, None)
+            .fetch_offer(&regtest_dial(), &transports, None)
             .is_err());
         maker.join().unwrap();
         assert_eq!(
@@ -4021,7 +4054,7 @@ pub(crate) mod tests {
         });
 
         assert!(address
-            .fetch_offer(0, Network::Regtest, &transports, None)
+            .fetch_offer(&regtest_dial(), &transports, None)
             .is_err());
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
     }

@@ -34,7 +34,7 @@ pub struct WatchRequest {
 pub struct Fidelity {
     /// Transaction ID of the maker's fidelity bond.
     pub txid: Txid,
-    /// Maker's advertised onion address.
+    /// Maker's advertised address: its onion, or its `npub` over relays.
     pub onion_address: String,
     /// Fidelity expiry height used later for pruning.
     pub expire_height: u32,

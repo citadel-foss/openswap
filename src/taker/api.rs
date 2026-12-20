@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     convert::TryFrom,
     fs,
-    net::{SocketAddr, TcpStream},
+    net::TcpStream,
     path::PathBuf,
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread,
@@ -28,7 +28,8 @@ use crate::{
     blocklist::{AddOutcome, AddressBlocklist, BlocklistEntry},
     error::NetError,
     lock_debug,
-    maker::nostr::NOSTR_RELAYS,
+    maker::nostr::{NostrRoute, NOSTR_RELAYS},
+    nostr_tunnel::RelayDialer,
     protocol::{
         common_messages::{
             GetOffer, Hello, MakerToTakerMessage, Offer, PrivateKeyHandover, ProtocolVersion,
@@ -54,6 +55,7 @@ use crate::{
     watch_tower::{
         registry_storage::FileRegistry,
         service::WatchService,
+        utils::clearnet_identity,
         watcher::{Role, Watcher},
     },
 };
@@ -78,14 +80,7 @@ use crate::utill::socks5_connect;
 #[cfg(feature = "integration-test")]
 use crate::wallet::min_contract_value_sats;
 
-/// Connection type for the taker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionType {
-    /// Direct TCP connection.
-    Clearnet,
-    /// Connection through Tor SOCKS proxy.
-    Tor,
-}
+pub use crate::utill::ConnectionType;
 
 /// Timeout for connecting to makers.
 pub const CONNECT_TIMEOUT_SECS: u64 = 30;
@@ -273,6 +268,18 @@ impl TakerInitConfig {
     pub fn with_nostr_relays(mut self, relays: Vec<String>) -> Self {
         self.nostr_relays = relays;
         self
+    }
+
+    /// How this taker reaches its Nostr relays: directly over clearnet, else
+    /// through Tor.
+    pub(crate) fn nostr_route(&self) -> NostrRoute {
+        match self.connection_type {
+            ConnectionType::Clearnet => NostrRoute::Direct,
+            ConnectionType::Tor => NostrRoute::Tor {
+                socks_port: self.socks_port,
+                auth_password: self.tor_auth_password.clone().unwrap_or_default(),
+            },
+        }
     }
 }
 
@@ -637,6 +644,8 @@ pub struct Taker {
     pub(crate) watch_service: WatchService,
     /// Handle for offer sync background service.
     offer_sync_handle: OfferSyncHandle,
+    /// Opens sessions with makers known by their `npub`, over the relays.
+    relay_dialer: Arc<RelayDialer>,
     /// Ongoing swap state (`None` when no swap is active).
     pub(crate) ongoing_swap: Option<OngoingSwapState>,
     /// Excludes the active swap from wallet recovery.
@@ -817,14 +826,21 @@ impl Taker {
         // Init OfferBook Sync
         let offerbook = OfferBookHandle::load_or_create(&data_dir)?;
         offerbook.require_bip324(unmet_by_session(&require_features, false).is_err());
-        let offer_sync_handle = Self::init_offer_sync(
-            &offerbook,
+        let relay_dialer = Arc::new(RelayDialer::new(
+            config.nostr_relays.clone(),
+            config.nostr_route(),
+            network,
+        ));
+        let offer_sync_handle = OfferSyncService::new(
+            offerbook.clone(),
             registry,
             config.socks_port,
             Arc::new(connector.connect()?),
             initial_sync_complete,
             shutdown.clone(),
-        )?;
+        )
+        .reach_with(config.connection_type, relay_dialer.clone())
+        .start()?;
 
         let mut taker = Taker {
             config,
@@ -836,6 +852,7 @@ impl Taker {
             offerbook,
             watch_service,
             offer_sync_handle,
+            relay_dialer,
             ongoing_swap: None,
             live_swap: Arc::new(Mutex::new(None)),
             recovery_loop: None,
@@ -990,12 +1007,10 @@ impl Taker {
             registry,
             rx_requests,
             nostr_relays,
-            Some((
-                config.socks_port,
-                config.tor_auth_password.clone().unwrap_or_default(),
-            )),
+            None,
             shutdown.clone(),
-        );
+        )
+        .with_nostr_route(config.nostr_route());
         let tip = watcher.tip.clone();
         let watch_service = WatchService::spawn(tx_requests, shutdown, tip, move || {
             watcher.run(initial_sync_clone)
@@ -1079,26 +1094,6 @@ impl Taker {
             }
         }
         Ok(loaded.require_features)
-    }
-
-    /// Start the background offer sync service.
-    fn init_offer_sync(
-        offerbook: &OfferBookHandle,
-        registry: FileRegistry,
-        socks_port: u16,
-        chain: Arc<AnyBlockchain>,
-        initial_sync_complete: Arc<AtomicBool>,
-        shutdown: Arc<AtomicBool>,
-    ) -> Result<OfferSyncHandle, TakerError> {
-        OfferSyncService::new(
-            offerbook.clone(),
-            registry,
-            socks_port,
-            chain,
-            initial_sync_complete,
-            shutdown,
-        )
-        .start()
     }
 
     /// Get reference to the wallet.
@@ -2979,7 +2974,7 @@ impl Taker {
         };
         let identity = self.maker_identity(address)?;
         let (stream, _) = self.transports().greet(
-            self.dial(),
+            &self.dial(),
             address,
             identity.as_ref(),
             &needed,
@@ -3038,6 +3033,7 @@ impl Taker {
             connection_type: self.config.connection_type,
             socks_port: self.config.socks_port,
             network: self.network,
+            relays: Some(self.relay_dialer.clone()),
         }
     }
 
@@ -3052,7 +3048,7 @@ impl Taker {
     ) -> Result<(PeerStream, Vec<String>), TakerError> {
         let identity = self.maker_identity(address)?;
         self.transports().greet(
-            self.dial(),
+            &self.dial(),
             address,
             identity.as_ref(),
             needed,
@@ -3073,7 +3069,7 @@ impl Taker {
     ) -> Result<(PeerStream, Vec<String>), TakerError> {
         let identity = self.maker_identity(address)?;
         self.transports().greet_by(
-            self.dial(),
+            &self.dial(),
             address,
             identity.as_ref(),
             needed,
@@ -3110,11 +3106,15 @@ impl Transports {
         &self.offerbook
     }
 
-    /// How to reach `address`: BIP324 when this taker requires it or the
-    /// maker has answered over BIP324 with a Hello listing it, else a probe.
-    /// First contact is authenticated by the maker's onion address, which
-    /// nobody on the path can impersonate.
+    /// How to reach `address`: BIP324 for a maker known by its `npub`, which
+    /// is reached only over the relays and never in plaintext; BIP324 when
+    /// this taker requires it or the maker has answered over BIP324 with a
+    /// Hello listing it; else a probe. First contact is authenticated by the
+    /// maker's onion address, or by the `npub` only its maker can answer as.
     pub(crate) fn of(&self, address: &str) -> Result<Transport, TakerError> {
+        if clearnet_identity(address).is_some() {
+            return Ok(Transport::Bip324);
+        }
         #[cfg(feature = "integration-test")]
         if self.plaintext_only {
             return Ok(Transport::PlaintextOnly);
@@ -3125,7 +3125,7 @@ impl Transports {
     /// [`open`](Self::open) over a connection [`PeerDial`] makes to `address`.
     pub(crate) fn greet(
         &self,
-        dial: PeerDial,
+        dial: &PeerDial,
         address: &str,
         identity: Option<&PublicKey>,
         needed: &[String],
@@ -3133,7 +3133,7 @@ impl Transports {
         read_timeout: Duration,
     ) -> Result<(PeerStream, Vec<String>), TakerError> {
         self.open(
-            || dial_maker(address, dial.connection_type, dial.socks_port, read_timeout),
+            || dial_maker(address, dial, read_timeout),
             dial.network,
             address,
             identity,
@@ -3150,7 +3150,7 @@ impl Transports {
     #[cfg(feature = "lightning-core")]
     pub(crate) fn greet_by(
         &self,
-        dial: PeerDial,
+        dial: &PeerDial,
         address: &str,
         identity: Option<&PublicKey>,
         needed: &[String],
@@ -3172,8 +3172,7 @@ impl Transports {
             || {
                 dial_maker_within(
                     address,
-                    dial.connection_type,
-                    dial.socks_port,
+                    dial,
                     read_timeout,
                     left()?.min(Duration::from_secs(CONNECT_TIMEOUT_SECS)),
                 )
@@ -3297,7 +3296,7 @@ fn require_listed(needed: &[String], features: &[String]) -> Result<(), TakerErr
 /// `Taker`, and of the BIP324 record [`Transports`] keeps.
 #[cfg(test)]
 pub(crate) fn greet_maker(
-    dial: PeerDial,
+    dial: &PeerDial,
     address: &str,
     transport: Transport,
     needed: &[String],
@@ -3305,7 +3304,7 @@ pub(crate) fn greet_maker(
     read_timeout: Duration,
 ) -> Result<(PeerStream, Vec<String>), TakerError> {
     open_maker_session(
-        || dial_maker(address, dial.connection_type, dial.socks_port, read_timeout),
+        || dial_maker(address, dial, read_timeout),
         dial.network,
         || Ok(transport),
         needed,
@@ -3393,55 +3392,48 @@ fn closed_during_handshake(error: &NetError) -> bool {
 fn connect_to_clearnet_maker(address: &str, timeout: Duration) -> Result<TcpStream, TakerError> {
     // Clearnet endpoints use IP:port. Parsing also keeps DNS resolution
     // outside the handover retry path.
-    let endpoint: SocketAddr = address.parse().map_err(|err| {
+    let endpoint: std::net::SocketAddr = address.parse().map_err(|err| {
         TakerError::General(format!("Invalid clearnet maker address {address}: {err}"))
     })?;
     TcpStream::connect_timeout(&endpoint, timeout)
         .map_err(|err| TakerError::General(format!("Failed to connect to {address}: {err}")))
 }
 
-/// Open a TCP connection to a maker directly or through Tor.
-// The integration-test build connects directly and reads neither knob.
-#[cfg_attr(feature = "integration-test", allow(unused_variables))]
+/// Open a connection to a maker: over the Nostr relays to an `npub`, else
+/// through Tor, or directly in integration tests.
 fn dial_maker(
     address: &str,
-    connection_type: ConnectionType,
-    socks_port: u16,
+    dial: &PeerDial,
     read_timeout: Duration,
 ) -> Result<TcpStream, TakerError> {
     dial_maker_within(
         address,
-        connection_type,
-        socks_port,
+        dial,
         read_timeout,
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
     )
 }
 
 /// [`dial_maker`] with the connect bounded by `timeout`.
-#[cfg_attr(feature = "integration-test", allow(unused_variables))]
-fn dial_maker_within(
+pub(crate) fn dial_maker_within(
     address: &str,
-    connection_type: ConnectionType,
-    socks_port: u16,
+    dial: &PeerDial,
     read_timeout: Duration,
     timeout: Duration,
 ) -> Result<TcpStream, TakerError> {
     log::debug!("Connecting to maker at {}", address);
 
-    #[cfg(feature = "integration-test")]
-    let socket = connect_to_clearnet_maker(address, timeout)?;
-
-    #[cfg(not(feature = "integration-test"))]
-    let socket = match connection_type {
-        ConnectionType::Clearnet => connect_to_clearnet_maker(address, timeout)?,
-        ConnectionType::Tor => {
-            use crate::protocol::common_messages::OPENSWAP_PORT;
-
-            socks5_connect(socks_port, address, OPENSWAP_PORT, None, timeout).map_err(|e| {
-                TakerError::General(format!("Failed to connect to {} via Tor: {}", address, e))
-            })?
-        }
+    let socket = if let Some(maker) = clearnet_identity(address) {
+        let relays = dial.relays.as_ref().ok_or_else(|| {
+            TakerError::General(format!("no Nostr relays to reach maker {address}"))
+        })?;
+        relays.connect(maker, timeout).map_err(|e| {
+            TakerError::General(format!(
+                "Failed to reach {address} over the Nostr relays: {e}"
+            ))
+        })?
+    } else {
+        dial_onion(address, dial, timeout)?
     };
 
     // Reads can block for minutes: a maker answers contract data only after
@@ -3451,6 +3443,30 @@ fn dial_maker_within(
         .and_then(|_| socket.set_write_timeout(Some(timeout)))
         .map_err(|e| TakerError::General(format!("Failed to set socket timeout: {}", e)))?;
     Ok(socket)
+}
+
+/// A connection to a maker known by its onion, through Tor. A clearnet taker
+/// has no Tor and reaches no onion; it dials only a direct `ip:port`.
+/// Integration tests connect directly.
+#[cfg_attr(feature = "integration-test", allow(unused_variables))]
+fn dial_onion(address: &str, dial: &PeerDial, timeout: Duration) -> Result<TcpStream, TakerError> {
+    #[cfg(feature = "integration-test")]
+    return connect_to_clearnet_maker(address, timeout);
+
+    #[cfg(not(feature = "integration-test"))]
+    match dial.connection_type {
+        ConnectionType::Clearnet if address.ends_with(".onion") => Err(TakerError::General(
+            format!("maker {address} is reachable only over Tor, and this taker runs without it"),
+        )),
+        ConnectionType::Clearnet => connect_to_clearnet_maker(address, timeout),
+        ConnectionType::Tor => {
+            use crate::protocol::common_messages::OPENSWAP_PORT;
+
+            socks5_connect(dial.socks_port, address, OPENSWAP_PORT, None, timeout).map_err(|e| {
+                TakerError::General(format!("Failed to connect to {} via Tor: {}", address, e))
+            })
+        }
+    }
 }
 
 impl Taker {
@@ -4634,7 +4650,7 @@ mod tests {
         let expired = std::time::Instant::now();
         thread::sleep(Duration::from_millis(5));
         let result = transports.greet_by(
-            test_dial(),
+            &test_dial(),
             &address,
             None,
             &[],
@@ -4653,7 +4669,7 @@ mod tests {
         thread::spawn(move || {
             let started = std::time::Instant::now();
             let result = transports.greet_by(
-                test_dial(),
+                &test_dial(),
                 &address,
                 None,
                 &[],
@@ -4684,7 +4700,7 @@ mod tests {
         thread::spawn(move || {
             let started = std::time::Instant::now();
             let result = greet_maker(
-                test_dial(),
+                &test_dial(),
                 &address,
                 Transport::Bip324,
                 &[],
@@ -4728,7 +4744,7 @@ mod tests {
 
         let started = Instant::now();
         let result = greet_maker(
-            test_dial(),
+            &test_dial(),
             &address,
             Transport::Bip324,
             &[],
@@ -4846,6 +4862,62 @@ mod tests {
         (address, later)
     }
 
+    /// A maker known by its `npub` gets BIP324 from first contact, with no
+    /// probe and so no plaintext retry, and is reached only over relays: a
+    /// taker without them reaches none, and one without Tor reaches no onion.
+    #[test]
+    fn an_npub_maker_gets_bip324_only_and_only_over_relays() {
+        use nostr::nips::nip19::ToBech32;
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let transports =
+            Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
+        let Ok(npub) = nostr::Keys::generate().public_key().to_bech32();
+        assert_eq!(transports.of(&npub).unwrap(), Transport::Bip324);
+        assert_eq!(transports.of("127.0.0.1:1").unwrap(), Transport::Probe);
+
+        let without_relays = test_dial();
+        assert!(!without_relays.can_reach(&npub));
+        let error = dial_maker_within(
+            &npub,
+            &without_relays,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{:?}", error).contains("no Nostr relays"),
+            "{:?}",
+            error
+        );
+
+        let with_relays = |connection_type| PeerDial {
+            connection_type,
+            relays: Some(Arc::new(RelayDialer::new(
+                Vec::new(),
+                NostrRoute::Direct,
+                bitcoin::Network::Regtest,
+            ))),
+            ..test_dial()
+        };
+        assert!(with_relays(ConnectionType::Clearnet).can_reach(&npub));
+        assert!(with_relays(ConnectionType::Tor).can_reach(&npub));
+        let onion = "a".repeat(56) + ".onion";
+        assert!(with_relays(ConnectionType::Tor).can_reach(&onion));
+        assert!(!with_relays(ConnectionType::Clearnet).can_reach(&onion));
+        let error = dial_maker_within(
+            &npub,
+            &with_relays(ConnectionType::Clearnet),
+            Duration::from_secs(1),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{:?}", error).contains("Nostr relays"),
+            "{:?}",
+            error
+        );
+    }
+
     /// Once a maker answered over BIP324 listing it, a reset handshake and a
     /// plaintext Hello that drops BIP324 get no plaintext session, from this
     /// taker or after a restart.
@@ -4858,7 +4930,7 @@ mod tests {
         let needed = ["taproot".to_string()];
         let greet = |transports: &Transports| {
             transports.greet(
-                test_dial(),
+                &test_dial(),
                 &address,
                 None,
                 &needed,
@@ -4919,7 +4991,7 @@ mod tests {
         let (address, maker) = bip324_maker(&["legacy", BIP324]);
         let error = transports
             .greet(
-                test_dial(),
+                &test_dial(),
                 &address,
                 None,
                 &["taproot".to_string()],
@@ -4948,7 +5020,7 @@ mod tests {
         let (address, maker) = bip324_maker(&["taproot", BIP324]);
         let (stream, _) = transports
             .greet(
-                test_dial(),
+                &test_dial(),
                 &address,
                 Some(&identity),
                 &[],
@@ -5001,7 +5073,7 @@ mod tests {
         });
         assert!(transports
             .greet(
-                test_dial(),
+                &test_dial(),
                 &address,
                 None,
                 &[],
@@ -5047,7 +5119,7 @@ mod tests {
         });
         let error = transports
             .greet(
-                test_dial(),
+                &test_dial(),
                 &address,
                 None,
                 &[],
@@ -5073,7 +5145,7 @@ mod tests {
         assert_eq!(transports.of(&address).unwrap(), Transport::Bip324);
         assert!(transports
             .greet(
-                test_dial(),
+                &test_dial(),
                 &address,
                 None,
                 &[],
@@ -5206,7 +5278,7 @@ mod tests {
             server
         });
         let (stream, _) = greet_maker(
-            test_dial(),
+            &test_dial(),
             &address,
             Transport::Bip324,
             &[],
@@ -5230,6 +5302,7 @@ mod tests {
             connection_type: ConnectionType::Clearnet,
             socks_port: 9050,
             network: bitcoin::Network::Regtest,
+            relays: None,
         }
     }
     use std::{collections::BTreeMap, net::TcpListener, thread};

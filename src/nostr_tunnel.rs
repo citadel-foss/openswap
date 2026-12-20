@@ -1,0 +1,1157 @@
+//! BIP324 sessions with makers known by their `npub`, carried over Nostr
+//! relays.
+//!
+//! Such a maker publishes no network address. Each side holds a loopback
+//! socket whose bytes travel as ephemeral Nostr events, so the BIP324
+//! handshake, the maker's session signature and every swap message run over
+//! it unchanged. Each event is NIP-44 encrypted to the peer and signed by its
+//! sender: a relay learns who talks to whom and when, never what, and cannot
+//! answer in the maker's name, since only the key the maker's bond commits to
+//! reads a taker's opening and signs the replies. Every frame goes to every
+//! relay. Sequence numbers, acks and retransmits restore the byte stream when
+//! a relay drops, repeats or reorders events, and a session whose data stays
+//! unacknowledged for [`GIVE_UP`] is reset.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    convert::TryInto,
+    io::{self, ErrorKind, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use bitcoin::Network;
+use crossbeam_channel::{bounded, never, select, tick, Receiver, RecvTimeoutError, Sender};
+use nostr::{
+    event::{Event, EventBuilder, Kind, Tag, TagStandard},
+    filter::Filter,
+    key::{Keys, PublicKey},
+    message::{ClientMessage, RelayMessage, SubscriptionId},
+    nips::nip44,
+    types::Timestamp,
+    util::JsonUtil,
+};
+use tungstenite::{stream::MaybeTlsStream, Message, WebSocket};
+
+use crate::{
+    bip324_stream::BIP324_PREAMBLE,
+    maker::nostr::{connect_relay, NostrRoute},
+};
+
+/// Bytes of the stream one event carries.
+const CHUNK: usize = 16 * 1024;
+/// Frames a side may have unacknowledged before it stops reading its socket.
+const WINDOW: usize = 32;
+/// Frames held ahead of a gap; later ones are dropped and come again.
+const REORDER_LIMIT: usize = 2 * WINDOW;
+/// The wait before a frame is first sent again; it doubles up to
+/// [`RETRANSMIT_MAX`].
+const RETRANSMIT_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait between two sends of one frame.
+const RETRANSMIT_MAX: Duration = Duration::from_secs(8);
+/// How long a frame may go unacknowledged before its session is reset.
+pub(crate) const GIVE_UP: Duration = Duration::from_secs(120);
+/// How often a session looks for frames due again.
+const TICK: Duration = Duration::from_millis(250);
+/// How long a relay link waits on its socket before sending what is queued.
+const RELAY_POLL: Duration = Duration::from_millis(50);
+/// Events dated further back are ignored. Wide enough for the clocks of a
+/// taker and a maker to disagree; a replayed frame changes nothing.
+const MAX_EVENT_AGE_SECS: u64 = 600;
+/// Events dated further ahead are ignored.
+const MAX_EVENT_SKEW_SECS: u64 = 300;
+/// The NIP-40 lifetime of an event, past which relays may drop it.
+const EVENT_EXPIRY_SECS: u64 = 120;
+/// Sessions a maker serves at once.
+const MAX_SESSIONS: usize = 64;
+/// Ended sessions a maker remembers, so their late frames open nothing.
+const ENDED_MEMORY: usize = 1024;
+/// Frames queued for one relay while it is down; further ones are dropped.
+const RELAY_QUEUE: usize = 1024;
+/// Events received but not yet taken by a session.
+const INBOUND_QUEUE: usize = 1024;
+/// How long a maker waits for its own listener to accept a session.
+const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a maker waits for a relay connection.
+const MAKER_RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The ephemeral event kind carrying sessions on `network`.
+pub(crate) fn tunnel_kind(network: Network) -> Kind {
+    Kind::Custom(match network {
+        Network::Bitcoin => 23790,
+        Network::Signet => 23791,
+        Network::Regtest => 23792,
+        Network::Testnet => 23793,
+        Network::Testnet4 => 23794,
+    })
+}
+
+/// Names one session between a taker key and a maker.
+type SessionId = [u8; 16];
+
+/// What a frame carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Body {
+    /// Bytes of the sender's stream, the `seq`th frame of it.
+    Data { seq: u32, bytes: Vec<u8> },
+    /// The sender's stream ends after frame `seq - 1`.
+    Fin { seq: u32 },
+    /// Only the acknowledgement the frame carries.
+    Ack,
+    /// The sender has dropped the session.
+    Reset,
+}
+
+/// One event's content, before encryption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Frame {
+    session: SessionId,
+    /// Every frame of the peer's stream below this one has arrived.
+    ack: u32,
+    body: Body,
+}
+
+impl Frame {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(25 + CHUNK);
+        out.extend_from_slice(&self.session);
+        out.extend_from_slice(&self.ack.to_be_bytes());
+        match &self.body {
+            Body::Data { seq, bytes } => {
+                out.push(0);
+                out.extend_from_slice(&seq.to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
+            Body::Fin { seq } => {
+                out.push(1);
+                out.extend_from_slice(&seq.to_be_bytes());
+            }
+            Body::Ack => out.push(2),
+            Body::Reset => out.push(3),
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let session = bytes.get(..16)?.try_into().ok()?;
+        let ack = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+        let tag = *bytes.get(20)?;
+        let rest = &bytes[21..];
+        let seq = || -> Option<u32> { Some(u32::from_be_bytes(rest.get(..4)?.try_into().ok()?)) };
+        let body = match tag {
+            0 if (5..=4 + CHUNK).contains(&rest.len()) => Body::Data {
+                seq: seq()?,
+                bytes: rest[4..].to_vec(),
+            },
+            1 if rest.len() == 4 => Body::Fin { seq: seq()? },
+            2 if rest.is_empty() => Body::Ack,
+            3 if rest.is_empty() => Body::Reset,
+            _ => return None,
+        };
+        Some(Self { session, ack, body })
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `frame` as an event `keys` signs, readable only by `to`.
+fn seal(keys: &Keys, to: &PublicKey, kind: Kind, frame: &Frame) -> Option<Event> {
+    let content = nip44::encrypt(keys.secret_key(), to, frame.encode(), nip44::Version::V2).ok()?;
+    let expiry = Timestamp::from_secs(now_secs() + EVENT_EXPIRY_SECS);
+    EventBuilder::new(kind, content)
+        .tag(Tag::public_key(*to))
+        .tag(Tag::from_standardized(TagStandard::Expiration(expiry)))
+        .sign_with_keys(keys)
+        .ok()
+}
+
+/// The frame `event` carries for `keys`, if it decrypts to one.
+fn unseal(keys: &Keys, event: &Event) -> Option<Frame> {
+    let plain = nip44::decrypt_to_bytes(keys.secret_key(), &event.pubkey, &event.content).ok()?;
+    Frame::decode(&plain)
+}
+
+/// A frame sent and not yet acknowledged.
+struct Pending {
+    body: Body,
+    first_sent: Instant,
+    last_sent: Instant,
+    wait: Duration,
+}
+
+/// What a received frame gives the local socket.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Delivery {
+    bytes: Vec<u8>,
+    fin: bool,
+    reset: bool,
+    ack_owed: bool,
+}
+
+/// Both directions of one session's byte stream.
+struct Reliable {
+    next_seq: u32,
+    unacked: BTreeMap<u32, Pending>,
+    recv_next: u32,
+    ahead: BTreeMap<u32, Body>,
+    fin_sent: bool,
+    fin_received: bool,
+}
+
+impl Reliable {
+    fn new() -> Self {
+        Self {
+            next_seq: 0,
+            unacked: BTreeMap::new(),
+            recv_next: 0,
+            ahead: BTreeMap::new(),
+            fin_sent: false,
+            fin_received: false,
+        }
+    }
+
+    fn track(&mut self, body: impl FnOnce(u32) -> Body, now: Instant) -> Body {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let body = body(seq);
+        self.unacked.insert(
+            seq,
+            Pending {
+                body: body.clone(),
+                first_sent: now,
+                last_sent: now,
+                wait: RETRANSMIT_FIRST,
+            },
+        );
+        body
+    }
+
+    fn send_bytes(&mut self, bytes: Vec<u8>, now: Instant) -> Body {
+        self.track(|seq| Body::Data { seq, bytes }, now)
+    }
+
+    fn send_fin(&mut self, now: Instant) -> Body {
+        self.fin_sent = true;
+        self.track(|seq| Body::Fin { seq }, now)
+    }
+
+    fn receive(&mut self, frame: Frame) -> Delivery {
+        self.unacked.retain(|seq, _| *seq >= frame.ack);
+        let mut out = Delivery::default();
+        let seq = match &frame.body {
+            Body::Ack => return out,
+            Body::Reset => {
+                out.reset = true;
+                return out;
+            }
+            Body::Data { seq, .. } | Body::Fin { seq } => *seq,
+        };
+        out.ack_owed = true;
+        if self.fin_received || seq < self.recv_next {
+            return out;
+        }
+        if seq > self.recv_next {
+            if self.ahead.len() < REORDER_LIMIT {
+                self.ahead.insert(seq, frame.body);
+            }
+            return out;
+        }
+        let mut next = Some(frame.body);
+        while let Some(body) = next {
+            self.recv_next += 1;
+            match body {
+                Body::Data { bytes, .. } => out.bytes.extend(bytes),
+                _ => {
+                    self.fin_received = true;
+                    out.fin = true;
+                    self.ahead.clear();
+                    break;
+                }
+            }
+            next = self.ahead.remove(&self.recv_next);
+        }
+        out
+    }
+
+    /// The oldest unacknowledged frame, once its wait is over. Frames after
+    /// it wait their turn: the peer keeps what arrived past a gap, so filling
+    /// the gap acknowledges them, and the next one missing becomes the oldest.
+    fn due(&mut self, now: Instant) -> Option<Body> {
+        let oldest = self.unacked.values_mut().next()?;
+        if now.saturating_duration_since(oldest.last_sent) < oldest.wait {
+            return None;
+        }
+        oldest.last_sent = now;
+        oldest.wait = (oldest.wait * 2).min(RETRANSMIT_MAX);
+        Some(oldest.body.clone())
+    }
+
+    fn stalled(&self, now: Instant) -> bool {
+        self.unacked
+            .values()
+            .next()
+            .is_some_and(|oldest| now.saturating_duration_since(oldest.first_sent) >= GIVE_UP)
+    }
+
+    fn window_open(&self) -> bool {
+        self.unacked.len() < WINDOW
+    }
+
+    fn finished(&self) -> bool {
+        self.fin_sent && self.fin_received && self.unacked.is_empty()
+    }
+}
+
+/// Reads `socket` in chunks into `chunks`, then `None` once it ends.
+fn pump_socket(mut socket: TcpStream, chunks: Sender<Option<Vec<u8>>>) {
+    loop {
+        let mut buf = vec![0; CHUNK];
+        match socket.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.truncate(n);
+                if chunks.send(Some(buf)).is_err() {
+                    return;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = chunks.send(None);
+}
+
+/// What wakes a session.
+enum Wake {
+    Local(Option<Vec<u8>>),
+    Peer(Option<Frame>),
+    Tick,
+}
+
+/// Carries `local`'s bytes to the peer as frames `send` delivers, and the
+/// peer's frames from `inbound` back to `local`, until both streams have
+/// ended, either side resets, or a frame stays unacknowledged for [`GIVE_UP`].
+fn run_session(
+    local: TcpStream,
+    session: SessionId,
+    inbound: Receiver<Frame>,
+    send: impl Fn(Frame),
+) {
+    let Ok(reader) = local.try_clone() else {
+        send(Frame {
+            session,
+            ack: 0,
+            body: Body::Reset,
+        });
+        return;
+    };
+    let (chunks_tx, chunks_rx) = bounded(2);
+    let pump = thread::Builder::new()
+        .name("nostr-session-pump".to_string())
+        .spawn(move || pump_socket(reader, chunks_tx));
+    let mut writer = local;
+    let ticker = tick(TICK);
+    let paused = never();
+    let mut link = Reliable::new();
+    let mut reading = pump.is_ok();
+    let reset = |link: &Reliable| Frame {
+        session,
+        ack: link.recv_next,
+        body: Body::Reset,
+    };
+
+    loop {
+        let source = if reading && link.window_open() {
+            &chunks_rx
+        } else {
+            &paused
+        };
+        let wake = select! {
+            recv(source) -> chunk => Wake::Local(chunk.ok().flatten()),
+            recv(inbound) -> frame => Wake::Peer(frame.ok()),
+            recv(ticker) -> _ => Wake::Tick,
+        };
+        let now = Instant::now();
+        match wake {
+            Wake::Local(Some(bytes)) => {
+                let body = link.send_bytes(bytes, now);
+                send(Frame {
+                    session,
+                    ack: link.recv_next,
+                    body,
+                });
+            }
+            Wake::Local(None) => {
+                reading = false;
+                let body = link.send_fin(now);
+                send(Frame {
+                    session,
+                    ack: link.recv_next,
+                    body,
+                });
+            }
+            Wake::Peer(None) => break,
+            Wake::Peer(Some(first)) => {
+                let mut ack_owed = false;
+                let mut ended = false;
+                for frame in std::iter::once(first).chain(inbound.try_iter()) {
+                    let delivery = link.receive(frame);
+                    if delivery.reset {
+                        ended = true;
+                        break;
+                    }
+                    if !delivery.bytes.is_empty() && writer.write_all(&delivery.bytes).is_err() {
+                        send(reset(&link));
+                        ended = true;
+                        break;
+                    }
+                    if delivery.fin {
+                        let _ = writer.shutdown(Shutdown::Write);
+                    }
+                    ack_owed |= delivery.ack_owed;
+                }
+                if ended {
+                    break;
+                }
+                if ack_owed {
+                    send(Frame {
+                        session,
+                        ack: link.recv_next,
+                        body: Body::Ack,
+                    });
+                }
+            }
+            Wake::Tick => {
+                if link.stalled(now) {
+                    log::debug!("Nostr session stalled; resetting it");
+                    send(reset(&link));
+                    break;
+                }
+                if let Some(body) = link.due(now) {
+                    send(Frame {
+                        session,
+                        ack: link.recv_next,
+                        body,
+                    });
+                }
+            }
+        }
+        if link.finished() {
+            break;
+        }
+    }
+    let _ = writer.shutdown(Shutdown::Both);
+    drop(chunks_rx);
+    if let Ok(pump) = pump {
+        let _ = pump.join();
+    }
+}
+
+/// Connections to every relay, each kept by its own thread, sharing one
+/// subscription. Events go to every relay; verified, fresh ones matching the
+/// subscription come back on `inbound`. Dropping it ends the connections.
+struct RelayHub {
+    links: Vec<Sender<String>>,
+    inbound: Receiver<Event>,
+    subscribed: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl RelayHub {
+    fn start(
+        relays: &[String],
+        route: &NostrRoute,
+        filter: Filter,
+        connect_timeout: Duration,
+    ) -> Self {
+        let (inbound_tx, inbound) = bounded(INBOUND_QUEUE);
+        let subscribed = Arc::new(AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut links = Vec::with_capacity(relays.len());
+        for relay in relays {
+            let (outbound_tx, outbound) = bounded(RELAY_QUEUE);
+            let link = RelayLink {
+                relay: relay.clone(),
+                route: route.clone(),
+                filter: filter.clone(),
+                outbound,
+                inbound: inbound_tx.clone(),
+                subscribed: subscribed.clone(),
+                shutdown: shutdown.clone(),
+                connect_timeout,
+            };
+            match thread::Builder::new()
+                .name(format!("nostr-link-{relay}"))
+                .spawn(move || link.run())
+            {
+                Ok(_) => links.push(outbound_tx),
+                Err(e) => log::warn!("Cannot start a Nostr relay link to {relay}: {e}"),
+            }
+        }
+        Self {
+            links,
+            inbound,
+            subscribed,
+            shutdown,
+        }
+    }
+
+    fn publish(&self, event: Event) {
+        let json = ClientMessage::event(event).as_json();
+        for link in &self.links {
+            let _ = link.try_send(json.clone());
+        }
+    }
+
+    /// Whether a relay has taken the subscription by `deadline`.
+    fn wait_subscribed(&self, deadline: Instant) -> bool {
+        while self.subscribed.load(Ordering::SeqCst) == 0 {
+            if Instant::now() >= deadline || self.links.is_empty() {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+}
+
+impl Drop for RelayHub {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+/// One relay connection of a [`RelayHub`], reconnected until shutdown.
+struct RelayLink {
+    relay: String,
+    route: NostrRoute,
+    filter: Filter,
+    outbound: Receiver<String>,
+    inbound: Sender<Event>,
+    subscribed: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+    connect_timeout: Duration,
+}
+
+impl RelayLink {
+    fn run(self) {
+        let mut backoff = Duration::from_secs(1);
+        while !self.shutdown.load(Ordering::SeqCst) {
+            match connect_relay(&self.relay, &self.route, self.connect_timeout) {
+                Ok(socket) => {
+                    backoff = Duration::from_secs(1);
+                    if let Err(e) = self.serve(socket) {
+                        log::debug!("Nostr relay link to {} dropped: {e}", self.relay);
+                    }
+                }
+                Err(e) => log::warn!("Cannot reach Nostr relay {}: {e}", self.relay),
+            }
+            let until = Instant::now() + backoff;
+            while Instant::now() < until && !self.shutdown.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(100));
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(10));
+        }
+    }
+
+    fn serve(&self, mut socket: WebSocket<MaybeTlsStream<TcpStream>>) -> tungstenite::Result<()> {
+        let tcp = match socket.get_mut() {
+            MaybeTlsStream::Plain(tcp) => Some(tcp),
+            MaybeTlsStream::Rustls(tls) => Some(&mut tls.sock),
+            _ => None,
+        };
+        if let Some(tcp) = tcp {
+            tcp.set_read_timeout(Some(RELAY_POLL))?;
+        }
+        let since = Timestamp::from_secs(now_secs().saturating_sub(MAX_EVENT_AGE_SECS));
+        let request = ClientMessage::req(
+            SubscriptionId::generate(),
+            vec![self.filter.clone().since(since)],
+        );
+        socket.send(Message::Text(request.as_json().into()))?;
+        let mut counted = false;
+        let result = self.pump(&mut socket, &mut counted);
+        if counted {
+            self.subscribed.fetch_sub(1, Ordering::SeqCst);
+        }
+        let _ = socket.close(None);
+        result
+    }
+
+    fn pump(
+        &self,
+        socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+        counted: &mut bool,
+    ) -> tungstenite::Result<()> {
+        while !self.shutdown.load(Ordering::SeqCst) {
+            while let Ok(json) = self.outbound.try_recv() {
+                socket.send(Message::Text(json.into()))?;
+            }
+            let text = match socket.read() {
+                Ok(Message::Text(text)) => text,
+                Ok(Message::Close(_)) => return Err(tungstenite::Error::ConnectionClosed),
+                Ok(_) => continue,
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e),
+            };
+            match RelayMessage::from_json(text.as_str()) {
+                Ok(RelayMessage::Event { event, .. }) => {
+                    let event = event.into_owned();
+                    if is_fresh(&event) && event.verify().is_ok() {
+                        let _ = self.inbound.try_send(event);
+                    }
+                }
+                Ok(RelayMessage::EndOfStoredEvents(_)) if !*counted => {
+                    *counted = true;
+                    self.subscribed.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(RelayMessage::Ok {
+                    status: false,
+                    message,
+                    ..
+                }) => log::debug!("Nostr relay {} refused an event: {message}", self.relay),
+                Ok(RelayMessage::Closed { message, .. }) => {
+                    return Err(io::Error::other(format!("subscription closed: {message}")).into())
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_fresh(event: &Event) -> bool {
+    let now = now_secs();
+    let at = event.created_at.as_secs();
+    at + MAX_EVENT_AGE_SECS >= now && at <= now + MAX_EVENT_SKEW_SECS
+}
+
+/// A connected socket pair on loopback: one end for the caller, one for the
+/// session that carries its bytes.
+fn loopback_pair() -> io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let local = TcpStream::connect(listener.local_addr()?)?;
+    let expected = local.local_addr()?;
+    loop {
+        let (bridge, from) = listener.accept()?;
+        if from == expected {
+            local.set_nodelay(true)?;
+            bridge.set_nodelay(true)?;
+            return Ok((local, bridge));
+        }
+    }
+}
+
+/// How a taker opens sessions with makers known by their `npub`.
+#[derive(Debug, Clone)]
+pub(crate) struct RelayDialer {
+    relays: Vec<String>,
+    route: NostrRoute,
+    network: Network,
+}
+
+impl RelayDialer {
+    /// Sessions over `relays`, reached over `route`.
+    pub(crate) fn new(relays: Vec<String>, route: NostrRoute, network: Network) -> Self {
+        Self {
+            relays,
+            route,
+            network,
+        }
+    }
+
+    /// A loopback socket whose bytes reach `maker` over the relays, under a
+    /// key made for this session alone. Fails when no relay has taken the
+    /// session's subscription within `timeout`.
+    pub(crate) fn connect(&self, maker: PublicKey, timeout: Duration) -> io::Result<TcpStream> {
+        let keys = Keys::generate();
+        let session: SessionId = secp256k1::rand::random();
+        let kind = tunnel_kind(self.network);
+        let filter = Filter::new()
+            .kind(kind)
+            .author(maker)
+            .pubkey(keys.public_key());
+        let hub = Arc::new(RelayHub::start(&self.relays, &self.route, filter, timeout));
+        if !hub.wait_subscribed(Instant::now() + timeout) {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "no Nostr relay took the session's subscription",
+            ));
+        }
+        let (local, bridge) = loopback_pair()?;
+        thread::Builder::new()
+            .name("nostr-session".to_string())
+            .spawn(move || {
+                let (frames_tx, frames) = bounded(INBOUND_QUEUE);
+                let done = Arc::new(AtomicBool::new(false));
+                let feeder = {
+                    let (hub, keys, done) = (hub.clone(), keys.clone(), done.clone());
+                    thread::Builder::new()
+                        .name("nostr-session-feed".to_string())
+                        .spawn(move || loop {
+                            match hub.inbound.recv_timeout(Duration::from_millis(500)) {
+                                Ok(event) if event.pubkey == maker => {
+                                    let frame = unseal(&keys, &event)
+                                        .filter(|frame| frame.session == session);
+                                    if let Some(frame) = frame {
+                                        if frames_tx.send(frame).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(RecvTimeoutError::Timeout) if !done.load(Ordering::SeqCst) => {}
+                                Err(_) => return,
+                            }
+                        })
+                };
+                if feeder.is_ok() {
+                    run_session(bridge, session, frames, |frame| {
+                        if let Some(event) = seal(&keys, &maker, kind, &frame) {
+                            hub.publish(event);
+                        }
+                    });
+                }
+                done.store(true, Ordering::SeqCst);
+                if let Ok(feeder) = feeder {
+                    let _ = feeder.join();
+                }
+            })?;
+        Ok(local)
+    }
+}
+
+/// Whether `frame` may open a session: the first frame of a stream that
+/// starts as BIP324 does, never in the plaintext framing.
+fn opens_bip324(frame: &Frame) -> bool {
+    match &frame.body {
+        Body::Data { seq: 0, bytes } if frame.ack == 0 => {
+            let n = bytes.len().min(BIP324_PREAMBLE.len());
+            bytes[..n] == BIP324_PREAMBLE[..n]
+        }
+        _ => false,
+    }
+}
+
+/// Sessions a maker has ended, so late frames of theirs open nothing.
+struct Ended {
+    order: VecDeque<(PublicKey, SessionId)>,
+    set: HashSet<(PublicKey, SessionId)>,
+}
+
+impl Ended {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: HashSet::new(),
+        }
+    }
+
+    fn insert(&mut self, key: (PublicKey, SessionId)) {
+        if self.set.insert(key) {
+            self.order.push_back(key);
+            if self.order.len() > ENDED_MEMORY {
+                if let Some(old) = self.order.pop_front() {
+                    self.set.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, key: &(PublicKey, SessionId)) -> bool {
+        self.set.contains(key)
+    }
+}
+
+/// Serves takers that reach this maker by its `npub`. Each session the relays
+/// carry becomes a connection to the maker's own listener on `local_port`,
+/// as an onion service forwards one, and must open with BIP324. Returns once
+/// `shutdown` is set.
+pub(crate) fn serve_sessions(
+    keys: Keys,
+    relays: &[String],
+    route: &NostrRoute,
+    network: Network,
+    local_port: u16,
+    shutdown: &AtomicBool,
+) {
+    let kind = tunnel_kind(network);
+    let filter = Filter::new().kind(kind).pubkey(keys.public_key());
+    let hub = Arc::new(RelayHub::start(
+        relays,
+        route,
+        filter,
+        MAKER_RELAY_CONNECT_TIMEOUT,
+    ));
+    let listener = SocketAddr::from(([127, 0, 0, 1], local_port));
+    let mut sessions: HashMap<(PublicKey, SessionId), (Sender<Frame>, Arc<AtomicBool>)> =
+        HashMap::new();
+    let mut ended = Ended::new();
+    let reply = |to: &PublicKey, frame: Frame| {
+        if let Some(event) = seal(&keys, to, kind, &frame) {
+            hub.publish(event);
+        }
+    };
+
+    while !shutdown.load(Ordering::SeqCst) {
+        sessions.retain(|key, (_, done)| {
+            let live = !done.load(Ordering::SeqCst);
+            if !live {
+                ended.insert(*key);
+            }
+            live
+        });
+        let event = match hub.inbound.recv_timeout(Duration::from_millis(500)) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let Some(frame) = unseal(&keys, &event) else {
+            continue;
+        };
+        let key = (event.pubkey, frame.session);
+        if let Some((session, _)) = sessions.get(&key) {
+            let _ = session.try_send(frame);
+            continue;
+        }
+        let refuse = Frame {
+            session: frame.session,
+            ack: 0,
+            body: Body::Reset,
+        };
+        if frame.body == Body::Reset {
+            continue;
+        }
+        if ended.contains(&key) || !opens_bip324(&frame) {
+            reply(&event.pubkey, refuse);
+            continue;
+        }
+        if sessions.len() >= MAX_SESSIONS {
+            log::warn!("Refusing a Nostr session: {MAX_SESSIONS} are open");
+            reply(&event.pubkey, refuse);
+            continue;
+        }
+        let local = match TcpStream::connect_timeout(&listener, LOCAL_CONNECT_TIMEOUT) {
+            Ok(local) => local,
+            Err(e) => {
+                log::warn!("Cannot hand a Nostr session to the maker's listener: {e}");
+                reply(&event.pubkey, refuse);
+                continue;
+            }
+        };
+        let _ = local.set_nodelay(true);
+        let (frames_tx, frames) = bounded(INBOUND_QUEUE);
+        let _ = frames_tx.try_send(frame);
+        let done = Arc::new(AtomicBool::new(false));
+        let spawned = {
+            let (hub, keys, done) = (hub.clone(), keys.clone(), done.clone());
+            let (taker, session) = key;
+            thread::Builder::new()
+                .name("nostr-session".to_string())
+                .spawn(move || {
+                    run_session(local, session, frames, |frame| {
+                        if let Some(event) = seal(&keys, &taker, kind, &frame) {
+                            hub.publish(event);
+                        }
+                    });
+                    done.store(true, Ordering::SeqCst);
+                })
+        };
+        match spawned {
+            Ok(_) => {
+                sessions.insert(key, (frames_tx, done));
+            }
+            Err(e) => {
+                log::warn!("Cannot start a Nostr session: {e}");
+                reply(&event.pubkey, refuse);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bip324_stream::{Bip324Stream, PeerStream};
+
+    fn data(seq: u32, bytes: &[u8]) -> Frame {
+        Frame {
+            session: [7; 16],
+            ack: 0,
+            body: Body::Data {
+                seq,
+                bytes: bytes.to_vec(),
+            },
+        }
+    }
+
+    #[test]
+    fn compat_tunnel_kinds_are_ephemeral_and_frozen() {
+        for (network, kind) in [
+            (Network::Bitcoin, 23790),
+            (Network::Signet, 23791),
+            (Network::Regtest, 23792),
+            (Network::Testnet, 23793),
+            (Network::Testnet4, 23794),
+        ] {
+            assert_eq!(tunnel_kind(network), Kind::Custom(kind));
+            assert!((20_000..30_000).contains(&kind));
+        }
+    }
+
+    #[test]
+    fn frames_round_trip_and_malformed_ones_are_refused() {
+        let frames = [
+            data(3, b"hello"),
+            data(0, &[0xff; CHUNK]),
+            Frame {
+                session: [1; 16],
+                ack: 9,
+                body: Body::Fin { seq: 4 },
+            },
+            Frame {
+                session: [2; 16],
+                ack: u32::MAX,
+                body: Body::Ack,
+            },
+            Frame {
+                session: [3; 16],
+                ack: 0,
+                body: Body::Reset,
+            },
+        ];
+        for frame in frames {
+            assert_eq!(Frame::decode(&frame.encode()), Some(frame));
+        }
+        let mut oversized = data(0, &[0; CHUNK]).encode();
+        oversized.push(0);
+        let mut ack_with_tail = Frame {
+            session: [0; 16],
+            ack: 0,
+            body: Body::Ack,
+        }
+        .encode();
+        ack_with_tail.push(0);
+        for bad in [
+            Vec::new(),
+            vec![0; 20],
+            data(0, b"").encode(),
+            oversized,
+            ack_with_tail,
+            {
+                let mut unknown = data(0, b"x").encode();
+                unknown[20] = 9;
+                unknown
+            },
+        ] {
+            assert_eq!(Frame::decode(&bad), None);
+        }
+    }
+
+    /// Only the recipient opens a frame, and a changed event fails its
+    /// signature check before anyone tries.
+    #[test]
+    fn only_the_recipient_reads_a_frame() {
+        let (taker, maker, stranger) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let kind = tunnel_kind(Network::Regtest);
+        let frame = data(0, b"secret");
+        let event = seal(&taker, &maker.public_key(), kind, &frame).unwrap();
+        assert!(event.verify().is_ok());
+        assert_eq!(event.pubkey, taker.public_key());
+        assert!(!event.content.contains("secret"));
+        assert_eq!(unseal(&maker, &event), Some(frame));
+        assert_eq!(unseal(&stranger, &event), None);
+
+        let mut forged = event.clone();
+        forged.pubkey = stranger.public_key();
+        assert!(forged.verify().is_err());
+    }
+
+    #[test]
+    fn frames_arrive_in_order_once_whatever_the_relays_do() {
+        let mut link = Reliable::new();
+        assert_eq!(link.receive(data(1, b"b")).bytes, b"");
+        let repeat = link.receive(data(1, b"b"));
+        assert!(repeat.ack_owed && repeat.bytes.is_empty());
+        assert_eq!(link.receive(data(0, b"a")).bytes, b"ab");
+        assert_eq!(link.recv_next, 2);
+        assert_eq!(link.receive(data(0, b"a")).bytes, b"");
+        let fin = link.receive(Frame {
+            session: [7; 16],
+            ack: 0,
+            body: Body::Fin { seq: 2 },
+        });
+        assert!(fin.fin && fin.bytes.is_empty());
+        assert_eq!(link.receive(data(3, b"late")).bytes, b"");
+        let reset = link.receive(Frame {
+            session: [7; 16],
+            ack: 0,
+            body: Body::Reset,
+        });
+        assert!(reset.reset);
+    }
+
+    #[test]
+    fn the_oldest_unacknowledged_frame_comes_again_slower_until_the_session_gives_up() {
+        let start = Instant::now();
+        let mut link = Reliable::new();
+        link.send_bytes(b"a".to_vec(), start);
+        link.send_bytes(b"b".to_vec(), start);
+        let first = || Body::Data {
+            seq: 0,
+            bytes: b"a".to_vec(),
+        };
+        assert_eq!(link.due(start), None);
+        assert_eq!(link.due(start + RETRANSMIT_FIRST), Some(first()));
+        assert_eq!(link.due(start + RETRANSMIT_FIRST * 2), None);
+        assert_eq!(link.due(start + RETRANSMIT_FIRST * 3), Some(first()));
+
+        link.receive(Frame {
+            session: [7; 16],
+            ack: 1,
+            body: Body::Ack,
+        });
+        assert_eq!(link.unacked.len(), 1);
+        assert_eq!(
+            link.due(start + RETRANSMIT_FIRST * 3),
+            Some(Body::Data {
+                seq: 1,
+                bytes: b"b".to_vec()
+            })
+        );
+        assert!(!link.stalled(start + GIVE_UP - Duration::from_millis(1)));
+        assert!(link.stalled(start + GIVE_UP));
+
+        let mut full = Reliable::new();
+        for _ in 0..WINDOW {
+            assert!(full.window_open());
+            full.send_bytes(b"x".to_vec(), start);
+        }
+        assert!(!full.window_open());
+    }
+
+    #[test]
+    fn a_session_opens_only_as_bip324() {
+        assert!(opens_bip324(&data(0, &BIP324_PREAMBLE)));
+        assert!(opens_bip324(&data(0, &BIP324_PREAMBLE[..1])));
+        assert!(!opens_bip324(&data(0, &[0, 0, 0, 5])));
+        assert!(!opens_bip324(&data(1, &BIP324_PREAMBLE)));
+        let mut acked = data(0, &BIP324_PREAMBLE);
+        acked.ack = 1;
+        assert!(!opens_bip324(&acked));
+    }
+
+    /// A relay that drops about a quarter of the frames, repeats about one in
+    /// eight and holds about one in eight back behind the next, by a fixed
+    /// pseudo-random sequence from `seed`.
+    fn lossy_relay(frames: Receiver<Frame>, to: Sender<Frame>, seed: u64) {
+        thread::spawn(move || {
+            let mut state = seed;
+            let mut roll = move || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % 8
+            };
+            let mut held = None;
+            for frame in frames.iter() {
+                match roll() {
+                    0 | 1 => continue,
+                    2 => {
+                        held = Some(frame);
+                        continue;
+                    }
+                    _ => {}
+                }
+                let repeat = (roll() == 0).then(|| frame.clone());
+                for frame in std::iter::once(frame).chain(repeat).chain(held.take()) {
+                    if to.send(frame).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// A BIP324 session, its maker signature check and a message larger than
+    /// several frames all pass through two sessions joined by a lossy relay.
+    #[test]
+    fn bip324_runs_over_a_lossy_relay() {
+        let (taker_socket, taker_bridge) = loopback_pair().unwrap();
+        let (maker_socket, maker_bridge) = loopback_pair().unwrap();
+        let (to_maker_tx, to_maker_rx) = bounded(INBOUND_QUEUE);
+        let (to_taker_tx, to_taker_rx) = bounded(INBOUND_QUEUE);
+        let (maker_in_tx, maker_in) = bounded(INBOUND_QUEUE);
+        let (taker_in_tx, taker_in) = bounded(INBOUND_QUEUE);
+        lossy_relay(to_maker_rx, maker_in_tx, 1);
+        lossy_relay(to_taker_rx, taker_in_tx, 2);
+        let session = [5; 16];
+        let taker_bridge = thread::spawn(move || {
+            run_session(taker_bridge, session, taker_in, |f| {
+                let _ = to_maker_tx.send(f);
+            })
+        });
+        let maker_bridge = thread::spawn(move || {
+            run_session(maker_bridge, session, maker_in, |f| {
+                let _ = to_taker_tx.send(f);
+            })
+        });
+
+        let big: Vec<u8> = (0..3 * CHUNK + 17).map(|i| i as u8).collect();
+        let maker = thread::spawn({
+            let big = big.clone();
+            move || {
+                maker_socket
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                let mut maker = PeerStream::accept(
+                    maker_socket,
+                    Network::Regtest,
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .unwrap();
+                assert!(maker.is_encrypted());
+                let request: Vec<u8> = maker.read_message().unwrap();
+                assert_eq!(request, big);
+                maker.send_message(&b"reply".to_vec()).unwrap();
+            }
+        });
+        taker_socket
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut taker = Bip324Stream::new(
+            taker_socket,
+            Network::Regtest,
+            bip324::Role::Initiator,
+            Some(Instant::now() + Duration::from_secs(30)),
+        )
+        .unwrap();
+        taker.send_message(&big).unwrap();
+        let reply: Vec<u8> = taker.read_message().unwrap();
+        assert_eq!(reply, b"reply");
+        maker.join().unwrap();
+        drop(taker);
+        taker_bridge.join().unwrap();
+        maker_bridge.join().unwrap();
+    }
+}
