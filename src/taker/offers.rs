@@ -60,7 +60,7 @@ const FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC: u64 = 30;
 const FIRST_CONNECT_SLEEP_DELAY_SEC: u64 = 1000;
 
 use super::{
-    api::{dial_maker_within, ConnectionType, Transport, Transports},
+    api::{capped, dial_maker_within, ConnectionType, Transport, Transports},
     background_services::{can_reach, PeerDial},
     error::TakerError,
 };
@@ -1178,7 +1178,8 @@ impl OfferSyncService {
     /// Returns the maker's final state after the poll, or `None` if a
     /// concurrent `remove` evicted the entry before the recorded state could
     /// be captured. Fails if the poll cannot run: a poisoned offerbook lock,
-    /// or a backend that cannot name its network.
+    /// or a backend that cannot name its network, which first schedules the
+    /// same non-penalizing retry a periodic sync would.
     fn poll_one(&self, address: MakerAddress) -> Result<Option<MakerOfferCandidate>, TakerError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1203,7 +1204,15 @@ impl OfferSyncService {
             return Ok(Some(banned));
         }
 
-        let dial = self.dial(self.network()?);
+        let network = match self.network() {
+            Ok(network) => network,
+            Err(e) => {
+                let cause = TakerError::General(format!("backend cannot name its network: {e:?}"));
+                self.defer_polls(std::slice::from_ref(&address), cause, now)?;
+                return Err(e);
+            }
+        };
+        let dial = self.dial(network);
         if !dial.can_reach(&address.0) {
             return Err(TakerError::General(format!(
                 "maker {address} is reachable only over Tor, and this taker runs without it"
@@ -2259,12 +2268,12 @@ impl MakerAddress {
         }
         log::debug!("Downloading offer from maker: {}", self);
 
-        let connect = || -> Result<std::net::TcpStream, TakerError> {
+        let connect = |most| -> Result<std::net::TcpStream, TakerError> {
             let socket = dial_maker_within(
                 &self.0,
                 dial,
                 Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC),
-                Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC),
+                capped(most, Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC)),
             )?;
             socket
                 .set_write_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
@@ -2860,8 +2869,9 @@ pub(crate) mod tests {
         fetched
     }
 
-    /// An offer refresh is accepted only from the key on record: an answer
-    /// that proves another key, its own offer's, does not replace it.
+    /// An offer refresh is accepted only from the key on record: a session
+    /// that proves another key, its own offer's, is refused before its offer
+    /// can replace it.
     #[cfg(feature = "integration-test")]
     #[test]
     fn an_offer_refresh_must_come_from_the_key_on_record() {
@@ -2872,7 +2882,7 @@ pub(crate) mod tests {
 
         let error = fetch_from_dummy_maker(Some(&other)).unwrap_err();
         assert!(
-            format!("{error:?}").contains("differs from the one on record"),
+            format!("{error:?}").contains("did not prove its key on record"),
             "{:?}",
             error
         );
@@ -4459,6 +4469,29 @@ pub(crate) mod tests {
         let (service, address, now) = sync_of_a_nearly_stale_maker(&path);
 
         service.run_once().unwrap();
+
+        for mut book in [
+            service.offerbook.snapshot().unwrap(),
+            OfferBook::read_from_disk(&path).unwrap(),
+        ] {
+            assert!(book.makers[0].backend_retry_pending);
+            assert!(book.makers[0]
+                .next_offer_check_ts
+                .is_some_and(|ts| ts > now));
+            assert_eq!(book.prune_stale_makers(now + 3_600), 0);
+            assert_eq!(book.makers[0].address, address);
+        }
+    }
+
+    /// A manual poll the backend cannot serve fails, after scheduling the same
+    /// non-penalizing retry, so the maker is not pruned for it either.
+    #[test]
+    fn a_manual_poll_the_backend_cannot_serve_keeps_the_maker_due() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let (service, address, now) = sync_of_a_nearly_stale_maker(&path);
+
+        assert!(service.poll_one(address.clone()).is_err());
 
         for mut book in [
             service.offerbook.snapshot().unwrap(),

@@ -270,7 +270,8 @@ openswap security::tests::sealed_secret_needs_the_password_on_every_open
 openswap security::tests::v2_container_is_refused_by_old_readers
 openswap security::tests::v2_container_refuses_unknown_versions_and_edited_headers
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
-openswap taker::api::tests::a_bip324_hello_from_an_unproven_peer_records_nothing
+openswap taker::api::tests::a_bip324_hello_from_an_unproven_peer_is_refused_and_records_nothing
+openswap taker::api::tests::a_bip324_record_that_cannot_be_saved_keeps_the_session
 openswap taker::api::tests::a_greeting_by_a_deadline_ends_by_it
 openswap taker::api::tests::a_hello_refused_for_a_missing_feature_still_records_bip324
 openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_given_timeout
@@ -279,6 +280,7 @@ openswap taker::api::tests::a_maker_met_over_bip324_is_never_downgraded_by_a_str
 openswap taker::api::tests::a_maker_recorded_during_a_probe_gets_no_plaintext_retry
 openswap taker::api::tests::a_maker_recorded_during_the_plaintext_retry_is_refused
 openswap taker::api::tests::a_plaintext_hello_that_lists_bip324_is_refused
+openswap taker::api::tests::a_plaintext_retry_is_not_dialed_once_the_hello_budget_is_spent
 openswap taker::api::tests::a_plaintext_retry_shares_the_hello_budget
 openswap taker::api::tests::a_probe_reaches_a_maker_from_before_bip324_in_plaintext
 openswap taker::api::tests::a_probe_stays_on_bip324_with_a_maker_that_serves_it
@@ -365,6 +367,7 @@ openswap taker::offers::tests::a_disputed_maker_is_tied_to_the_bond_it_proves
 openswap taker::offers::tests::a_forged_bond_claim_cannot_remove_an_authenticated_maker
 openswap taker::offers::tests::a_lone_claim_against_the_cached_bond_is_proven_not_trusted
 openswap taker::offers::tests::a_maker_met_over_bip324_keeps_it_for_good
+openswap taker::offers::tests::a_manual_poll_the_backend_cannot_serve_keeps_the_maker_due
 openswap taker::offers::tests::a_poll_the_backend_cannot_serve_fails_with_its_cause
 openswap taker::offers::tests::a_sync_that_cannot_save_its_deferred_polls_still_finishes
 openswap taker::offers::tests::a_sync_the_backend_cannot_serve_keeps_its_polls_due
