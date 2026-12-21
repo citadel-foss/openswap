@@ -113,6 +113,18 @@ struct Cli {
     command: Commands,
 }
 
+impl Cli {
+    /// The connection type for this run: clearnet with `--clearnet`, else the
+    /// one `configured`.
+    fn connection_type(&self, configured: ConnectionType) -> ConnectionType {
+        if self.clearnet {
+            ConnectionType::Clearnet
+        } else {
+            configured
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 enum Commands {
     // TODO: Design a better structure to display different utxos and balance groups.
@@ -724,11 +736,7 @@ fn run() -> Result<(), TakerError> {
     let config = TakerInitConfig {
         data_dir: Some(data_dir),
         socks_port: file_config.socks_port,
-        connection_type: if args.clearnet {
-            ConnectionType::Clearnet
-        } else {
-            file_config.connection_type
-        },
+        connection_type: args.connection_type(file_config.connection_type),
         check_blocklist: Some(file_config.check_blocklist),
         control_port: Some(file_config.control_port),
         ldk_server_url: file_config.ldk_server_url.clone(),
@@ -1217,6 +1225,26 @@ mod tests {
             assert!(!needs(&[cmd]), "{} must not need Tor", cmd);
         }
         assert!(!needs(&["blocklist-remove", "bcrt1qxyz"]));
+    }
+
+    /// `--clearnet` overrides a Tor config for the run; without it the
+    /// configured connection type stands.
+    #[test]
+    fn the_clearnet_flag_overrides_the_configured_connection_type() {
+        let flagged = parse(&["--clearnet", "fetch-offers"]).unwrap();
+        let plain = parse(&["fetch-offers"]).unwrap();
+        assert_eq!(
+            flagged.connection_type(ConnectionType::Tor),
+            ConnectionType::Clearnet
+        );
+        assert_eq!(
+            plain.connection_type(ConnectionType::Tor),
+            ConnectionType::Tor
+        );
+        assert_eq!(
+            plain.connection_type(ConnectionType::Clearnet),
+            ConnectionType::Clearnet
+        );
     }
 
     #[test]

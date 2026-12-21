@@ -522,8 +522,8 @@ const HEARTBEAT_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct PeerDial {
     /// Clearnet or Tor, from the taker's config.
     pub(crate) connection_type: ConnectionType,
-    /// Tor SOCKS port, ignored for clearnet. Integration tests dial directly.
-    #[cfg_attr(feature = "integration-test", allow(dead_code))]
+    /// Tor SOCKS port, ignored for clearnet. Tests dial directly.
+    #[cfg_attr(any(test, feature = "integration-test"), allow(dead_code))]
     pub(crate) socks_port: u16,
     /// Network, for the BIP324 magic.
     pub(crate) network: bitcoin::Network,
@@ -1001,7 +1001,7 @@ mod tests {
 
     fn test_dial() -> PeerDial {
         PeerDial {
-            connection_type: ConnectionType::Clearnet,
+            connection_type: ConnectionType::Tor,
             socks_port: 0,
             network: bitcoin::Network::Regtest,
             relays: None,

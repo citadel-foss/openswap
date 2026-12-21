@@ -75,7 +75,7 @@ use super::{
 use crate::protocol::taproot_messages::TaprootContractData;
 #[cfg(not(feature = "integration-test"))]
 use crate::utill::check_tor_status;
-#[cfg(not(feature = "integration-test"))]
+#[cfg(not(any(test, feature = "integration-test")))]
 use crate::utill::socks5_connect;
 #[cfg(feature = "integration-test")]
 use crate::wallet::min_contract_value_sats;
@@ -3426,8 +3426,10 @@ fn closed_during_handshake(error: &NetError) -> bool {
     }
 }
 
-/// Dial a direct maker endpoint within the same TCP budget as Tor.
-fn connect_to_clearnet_maker(address: &str, timeout: Duration) -> Result<TcpStream, TakerError> {
+/// Dial `ip:port` directly within the same TCP budget as Tor, as tests do in
+/// place of Tor.
+#[cfg(any(test, feature = "integration-test"))]
+fn connect_directly(address: &str, timeout: Duration) -> Result<TcpStream, TakerError> {
     // Clearnet endpoints use IP:port. Parsing also keeps DNS resolution
     // outside the handover retry path.
     let endpoint: std::net::SocketAddr = address.parse().map_err(|err| {
@@ -3486,27 +3488,30 @@ fn vouches_for_its_maker(address: &str) -> bool {
 }
 
 /// A connection to a maker known by its onion, through Tor. A clearnet taker
-/// has no Tor and reaches no onion; it dials only a direct `ip:port`.
-/// Integration tests connect directly.
-#[cfg_attr(feature = "integration-test", allow(unused_variables))]
+/// has no Tor and reaches makers only as `npub`s over the relays, so it dials
+/// nothing here.
 fn dial_onion(address: &str, dial: &PeerDial, timeout: Duration) -> Result<TcpStream, TakerError> {
-    #[cfg(feature = "integration-test")]
-    return connect_to_clearnet_maker(address, timeout);
-
-    #[cfg(not(feature = "integration-test"))]
     match dial.connection_type {
-        ConnectionType::Clearnet if address.ends_with(".onion") => Err(TakerError::General(
-            format!("maker {address} is reachable only over Tor, and this taker runs without it"),
-        )),
-        ConnectionType::Clearnet => connect_to_clearnet_maker(address, timeout),
-        ConnectionType::Tor => {
-            use crate::protocol::common_messages::OPENSWAP_PORT;
-
-            socks5_connect(dial.socks_port, address, OPENSWAP_PORT, None, timeout).map_err(|e| {
-                TakerError::General(format!("Failed to connect to {} via Tor: {}", address, e))
-            })
-        }
+        ConnectionType::Clearnet => Err(TakerError::General(format!(
+            "maker {address} is reachable only over Tor, and this taker runs without it"
+        ))),
+        ConnectionType::Tor => through_tor(address, dial, timeout),
     }
+}
+
+/// A connection to `address` through the Tor proxy `dial` names.
+#[cfg(not(any(test, feature = "integration-test")))]
+fn through_tor(address: &str, dial: &PeerDial, timeout: Duration) -> Result<TcpStream, TakerError> {
+    use crate::protocol::common_messages::OPENSWAP_PORT;
+
+    socks5_connect(dial.socks_port, address, OPENSWAP_PORT, None, timeout)
+        .map_err(|e| TakerError::General(format!("Failed to connect to {address} via Tor: {e}")))
+}
+
+/// Tests reach makers at loopback addresses standing in for onions.
+#[cfg(any(test, feature = "integration-test"))]
+fn through_tor(address: &str, _: &PeerDial, timeout: Duration) -> Result<TcpStream, TakerError> {
+    connect_directly(address, timeout)
 }
 
 impl Taker {
@@ -4671,9 +4676,72 @@ mod tests {
     fn clearnet_connect_enforces_the_supplied_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        assert!(connect_to_clearnet_maker(&address, Duration::ZERO).is_err());
-        let stream = connect_to_clearnet_maker(&address, Duration::from_secs(1)).unwrap();
+        assert!(connect_directly(&address, Duration::ZERO).is_err());
+        let stream = connect_directly(&address, Duration::from_secs(1)).unwrap();
         assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+    }
+
+    /// A Tor taker reaches its relays through its own Tor proxy, password
+    /// and all; a clearnet taker reaches them directly.
+    #[test]
+    fn a_taker_reaches_its_relays_the_way_it_runs() {
+        let config = |connection_type, tor_auth_password: Option<&str>| TakerInitConfig {
+            connection_type,
+            socks_port: 9150,
+            tor_auth_password: tor_auth_password.map(String::from),
+            ..TakerInitConfig::default()
+        };
+        assert_eq!(
+            config(ConnectionType::Tor, Some("secret")).nostr_route(),
+            NostrRoute::Tor {
+                socks_port: 9150,
+                auth_password: "secret".to_string(),
+            }
+        );
+        assert_eq!(
+            config(ConnectionType::Tor, None).nostr_route(),
+            NostrRoute::Tor {
+                socks_port: 9150,
+                auth_password: String::new(),
+            }
+        );
+        assert_eq!(
+            config(ConnectionType::Clearnet, Some("secret")).nostr_route(),
+            NostrRoute::Direct
+        );
+    }
+
+    /// A clearnet taker dials no maker address, even one that would answer:
+    /// it reaches makers only as `npub`s over the relays.
+    #[test]
+    fn a_clearnet_taker_dials_no_maker_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let clearnet = PeerDial {
+            connection_type: ConnectionType::Clearnet,
+            ..test_dial()
+        };
+        for address in [address.as_str(), MAKER_ONION] {
+            let error = dial_maker_within(
+                address,
+                &clearnet,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&error, TakerError::General(msg) if msg.contains("reachable only over Tor")),
+                "{:?}",
+                error
+            );
+        }
+        assert!(dial_maker_within(
+            &address,
+            &test_dial(),
+            Duration::from_secs(1),
+            Duration::from_secs(1)
+        )
+        .is_ok());
     }
 
     /// The swap-out authorization's reconnect is bounded by one deadline:
@@ -5418,7 +5486,7 @@ mod tests {
 
     fn test_dial() -> PeerDial {
         PeerDial {
-            connection_type: ConnectionType::Clearnet,
+            connection_type: ConnectionType::Tor,
             socks_port: 9050,
             network: bitcoin::Network::Regtest,
             relays: None,

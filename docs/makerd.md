@@ -27,6 +27,8 @@ A Maker can run without Tor. Set `connection_type = "clearnet"` in `config.toml`
 
 The relays see the Maker's IP address, the Taker's, which `npub` talks to which key and when, and how much data passes. They do not see what is said. Tor hides more. A clearnet Maker reaches its relays directly and needs no Tor.
 
+A Tor Maker that switches to clearnet while it holds a live bond keeps that bond, and the bond still commits to its onion. Takers cannot reach the Maker until its next bond, which commits to the `npub`. To switch without that gap, switch once the live bond has expired.
+
 ## Data, Configuration, and Wallets
 
 Maker stores all its data in a directory located by default at `$HOME/.openswap/maker`. This directory contains the following important files:
@@ -107,7 +109,7 @@ Each percentage fee must be at least 0 and below 100. Your node refuses to start
 > If `network_port` is still the default 6102, `makerd` binds 6102, or else the first free port in steps of two (6104, 6106, …), and saves that to `config.toml`. `makerd` does the same for `rpc_port` on every start, beginning at the configured port.
 
 > **Important:**  
-> At the moment, OpenSwap operates only on the **TOR** network for peer-to-peer connections. There is no clearnet option; the app will only work over Tor until multi-network support is added.
+> Makers run over **Tor** by default. A maker with `connection_type = "clearnet"` runs without Tor and serves takers only over its Nostr relays; see "Clearnet Makers".
 
 ### 2. **wallets Directory**
 

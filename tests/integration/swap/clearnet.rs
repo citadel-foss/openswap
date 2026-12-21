@@ -6,14 +6,15 @@
 use bitcoin::Amount;
 use bitcoind::{bitcoincore_rpc::RpcApi, BitcoinD};
 use openswap::{
-    protocol::common_messages::ProtocolVersion,
+    bip324_stream::PlaintextStream,
+    protocol::common_messages::{Hello, ProtocolVersion, TakerToMakerMessage},
     taker::{MakerState, SwapParams, Taker},
     utill::ConnectionType,
 };
 
 use crate::test_framework::*;
 
-use std::time::Duration;
+use std::{net::TcpStream, time::Duration};
 
 /// Every OP_RETURN payload on the chain.
 fn op_return_payloads(bitcoind: &BitcoinD) -> Vec<String> {
@@ -201,4 +202,42 @@ fn a_clearnet_taker_lists_no_tor_maker(world: &mut World) {
         .map(|maker| maker.address.to_string())
         .collect();
     assert!(listed.is_empty(), "{:?}", listed);
+}
+
+/// A clearnet maker serves BIP324 only, at its listener too: a plaintext
+/// Hello gets no answer and the connection is closed. A Tor maker still
+/// answers one, as `a_taker_from_before_bip324_swaps_with_current_makers`
+/// shows.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    clearnet,
+    setup = [
+        fund_makers_default(),
+        start_makers(120),
+    ],
+)]
+fn a_clearnet_maker_refuses_a_plaintext_peer(world: &mut World) {
+    let port = world.makers()[0].inner().config.network_port;
+    let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut peer = PlaintextStream::new(socket).unwrap();
+    let hello = TakerToMakerMessage::Hello(Hello {
+        features: vec!["taproot".to_string()],
+        ..Default::default()
+    });
+    peer.send_frame(&serde_cbor::to_vec(&hello).unwrap())
+        .unwrap();
+    let reply = peer.read_frame(None);
+    assert!(
+        reply.is_err(),
+        "the maker answered in plaintext: {:?}",
+        reply
+    );
+    assert_log!(world; {
+        has "Refusing a plaintext peer",
+    });
 }

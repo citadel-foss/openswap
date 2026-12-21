@@ -77,6 +77,8 @@ const RELAY_QUEUE: usize = 1024;
 const INBOUND_QUEUE: usize = 1024;
 /// How long a maker waits for its own listener to accept a session.
 const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a write to the local socket may block before the session resets.
+const LOCAL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a maker waits for a relay connection.
 const MAKER_RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -203,7 +205,7 @@ struct Reliable {
     unacked: BTreeMap<u32, Pending>,
     recv_next: u32,
     ahead: BTreeMap<u32, Body>,
-    fin_sent: bool,
+    fin_sent: Option<Instant>,
     fin_received: bool,
 }
 
@@ -214,7 +216,7 @@ impl Reliable {
             unacked: BTreeMap::new(),
             recv_next: 0,
             ahead: BTreeMap::new(),
-            fin_sent: false,
+            fin_sent: None,
             fin_received: false,
         }
     }
@@ -240,7 +242,7 @@ impl Reliable {
     }
 
     fn send_fin(&mut self, now: Instant) -> Body {
-        self.fin_sent = true;
+        self.fin_sent = Some(now);
         self.track(|seq| Body::Fin { seq }, now)
     }
 
@@ -295,11 +297,19 @@ impl Reliable {
         Some(oldest.body.clone())
     }
 
+    /// Whether a frame has gone unacknowledged for [`GIVE_UP`], or the peer
+    /// has not ended its stream within [`GIVE_UP`] of this side ending its own.
     fn stalled(&self, now: Instant) -> bool {
-        self.unacked
+        let unacked = self
+            .unacked
             .values()
             .next()
-            .is_some_and(|oldest| now.saturating_duration_since(oldest.first_sent) >= GIVE_UP)
+            .is_some_and(|oldest| now.saturating_duration_since(oldest.first_sent) >= GIVE_UP);
+        let unanswered = !self.fin_received
+            && self
+                .fin_sent
+                .is_some_and(|at| now.saturating_duration_since(at) >= GIVE_UP);
+        unacked || unanswered
     }
 
     fn window_open(&self) -> bool {
@@ -307,7 +317,7 @@ impl Reliable {
     }
 
     fn finished(&self) -> bool {
-        self.fin_sent && self.fin_received && self.unacked.is_empty()
+        self.fin_sent.is_some() && self.fin_received && self.unacked.is_empty()
     }
 }
 
@@ -343,14 +353,19 @@ enum Wake {
 
 /// Carries `local`'s bytes to the peer as frames `send` delivers, and the
 /// peer's frames from `inbound` back to `local`, until both streams have
-/// ended, either side resets, or a frame stays unacknowledged for [`GIVE_UP`].
+/// ended, either side resets, the session [stalls](Reliable::stalled), or a
+/// write to `local` blocks for `write_timeout`.
 fn run_session(
     local: TcpStream,
     session: SessionId,
     inbound: Receiver<Frame>,
     send: impl Fn(Frame),
+    write_timeout: Duration,
 ) {
-    let Ok(reader) = local.try_clone() else {
+    let reader = local
+        .set_write_timeout(Some(write_timeout))
+        .and_then(|()| local.try_clone());
+    let Ok(reader) = reader else {
         send(Frame {
             session,
             ack: 0,
@@ -643,7 +658,7 @@ impl RelayLink {
 fn is_fresh(event: &Event) -> bool {
     let now = now_secs();
     let at = event.created_at.as_secs();
-    at + MAX_EVENT_AGE_SECS >= now && at <= now + MAX_EVENT_SKEW_SECS
+    now.saturating_sub(MAX_EVENT_AGE_SECS) <= at && at <= now.saturating_add(MAX_EVENT_SKEW_SECS)
 }
 
 /// A connected socket pair on loopback: one end for the caller, one for the
@@ -726,11 +741,17 @@ impl RelayDialer {
                         })
                 };
                 if feeder.is_ok() {
-                    run_session(bridge, session, frames, |frame| {
-                        if let Some(event) = seal(&keys, &maker, kind, &frame) {
-                            hub.publish(event);
-                        }
-                    });
+                    run_session(
+                        bridge,
+                        session,
+                        frames,
+                        |frame| {
+                            if let Some(event) = seal(&keys, &maker, kind, &frame) {
+                                hub.publish(event);
+                            }
+                        },
+                        LOCAL_WRITE_TIMEOUT,
+                    );
                 }
                 done.store(true, Ordering::SeqCst);
                 if let Ok(feeder) = feeder {
@@ -869,11 +890,17 @@ pub(crate) fn serve_sessions(
             thread::Builder::new()
                 .name("nostr-session".to_string())
                 .spawn(move || {
-                    run_session(local, session, frames, |frame| {
-                        if let Some(event) = seal(&keys, &taker, kind, &frame) {
-                            hub.publish(event);
-                        }
-                    });
+                    run_session(
+                        local,
+                        session,
+                        frames,
+                        |frame| {
+                            if let Some(event) = seal(&keys, &taker, kind, &frame) {
+                                hub.publish(event);
+                            }
+                        },
+                        LOCAL_WRITE_TIMEOUT,
+                    );
                     done.store(true, Ordering::SeqCst);
                 })
         };
@@ -893,6 +920,7 @@ pub(crate) fn serve_sessions(
 mod tests {
     use super::*;
     use crate::bip324_stream::{Bip324Stream, PeerStream};
+    use crossbeam_channel::unbounded;
 
     fn data(seq: u32, bytes: &[u8]) -> Frame {
         Frame {
@@ -1050,6 +1078,89 @@ mod tests {
         assert!(!full.window_open());
     }
 
+    /// A side that has ended its stream, its end acknowledged, gives up on a
+    /// peer that never ends its own, so the session does not hold its slot.
+    #[test]
+    fn a_session_whose_peer_never_ends_its_stream_gives_up() {
+        let start = Instant::now();
+        let mut link = Reliable::new();
+        link.send_fin(start);
+        link.receive(Frame {
+            session: [7; 16],
+            ack: 1,
+            body: Body::Ack,
+        });
+        assert!(link.unacked.is_empty());
+        assert!(!link.finished());
+        assert!(!link.stalled(start + GIVE_UP - Duration::from_millis(1)));
+        assert!(link.stalled(start + GIVE_UP));
+
+        link.receive(Frame {
+            session: [7; 16],
+            ack: 1,
+            body: Body::Fin { seq: 0 },
+        });
+        assert!(link.finished());
+        assert!(!link.stalled(start + GIVE_UP));
+    }
+
+    /// A local socket that stops reading cannot hold the session: the write
+    /// gives up after its timeout and the session resets.
+    #[test]
+    fn a_local_socket_that_stops_reading_resets_the_session() {
+        let (_unread, bridge) = loopback_pair().unwrap();
+        let (frames_tx, frames) = unbounded();
+        let (sent_tx, sent) = unbounded();
+        let session = [7; 16];
+        let bridge = thread::spawn(move || {
+            run_session(
+                bridge,
+                session,
+                frames,
+                |f| {
+                    let _ = sent_tx.send(f);
+                },
+                Duration::from_millis(200),
+            )
+        });
+        let chunk = vec![0u8; CHUNK];
+        for seq in 0..1024 {
+            if frames_tx.send(data(seq, &chunk)).is_err() {
+                break;
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let reset = loop {
+            match sent.recv_deadline(deadline) {
+                Ok(frame) if frame.body == Body::Reset => break true,
+                Ok(_) => {}
+                Err(_) => break false,
+            }
+        };
+        assert!(reset);
+        drop(frames_tx);
+        bridge.join().unwrap();
+    }
+
+    /// A relay's event with any timestamp, the largest included, is judged
+    /// fresh or not without overflowing.
+    #[test]
+    fn freshness_holds_for_any_timestamp() {
+        let keys = Keys::generate();
+        let at = |secs: u64| {
+            EventBuilder::new(tunnel_kind(Network::Regtest), "")
+                .custom_created_at(Timestamp::from(secs))
+                .sign_with_keys(&keys)
+                .unwrap()
+        };
+        let now = now_secs();
+        assert!(is_fresh(&at(now)));
+        assert!(!is_fresh(&at(u64::MAX)));
+        assert!(!is_fresh(&at(0)));
+        assert!(!is_fresh(&at(now + MAX_EVENT_SKEW_SECS + 60)));
+        assert!(!is_fresh(&at(now - MAX_EVENT_AGE_SECS - 60)));
+    }
+
     #[test]
     fn a_session_opens_only_as_bip324() {
         assert!(opens_bip324(&data(0, &BIP324_PREAMBLE)));
@@ -1107,14 +1218,26 @@ mod tests {
         lossy_relay(to_taker_rx, taker_in_tx, 2);
         let session = [5; 16];
         let taker_bridge = thread::spawn(move || {
-            run_session(taker_bridge, session, taker_in, |f| {
-                let _ = to_maker_tx.send(f);
-            })
+            run_session(
+                taker_bridge,
+                session,
+                taker_in,
+                |f| {
+                    let _ = to_maker_tx.send(f);
+                },
+                LOCAL_WRITE_TIMEOUT,
+            )
         });
         let maker_bridge = thread::spawn(move || {
-            run_session(maker_bridge, session, maker_in, |f| {
-                let _ = to_taker_tx.send(f);
-            })
+            run_session(
+                maker_bridge,
+                session,
+                maker_in,
+                |f| {
+                    let _ = to_taker_tx.send(f);
+                },
+                LOCAL_WRITE_TIMEOUT,
+            )
         });
 
         let big: Vec<u8> = (0..3 * CHUNK + 17).map(|i| i as u8).collect();

@@ -204,11 +204,14 @@ openswap maker::taproot_verification::tests::rejects_hashlock_script_without_pre
 openswap maker::taproot_verification::tests::rejects_self_consistent_wrong_internal_key
 openswap maker::taproot_verification::tests::rejects_tap_tweak_that_does_not_match_script_tree
 openswap maker::taproot_verification::tests::rejects_timelock_script_with_wrong_template
+openswap nostr_tunnel::tests::a_local_socket_that_stops_reading_resets_the_session
 openswap nostr_tunnel::tests::a_session_opens_only_as_bip324
+openswap nostr_tunnel::tests::a_session_whose_peer_never_ends_its_stream_gives_up
 openswap nostr_tunnel::tests::bip324_runs_over_a_lossy_relay
 openswap nostr_tunnel::tests::compat_tunnel_kinds_are_ephemeral_and_frozen
 openswap nostr_tunnel::tests::frames_arrive_in_order_once_whatever_the_relays_do
 openswap nostr_tunnel::tests::frames_round_trip_and_malformed_ones_are_refused
+openswap nostr_tunnel::tests::freshness_holds_for_any_timestamp
 openswap nostr_tunnel::tests::only_the_recipient_reads_a_frame
 openswap nostr_tunnel::tests::the_oldest_unacknowledged_frame_comes_again_slower_until_the_session_gives_up
 openswap protocol::common_messages::tests::compat_hello_and_unsupported_accept_future_fields_both_ways
@@ -272,6 +275,7 @@ openswap security::tests::v2_container_refuses_unknown_versions_and_edited_heade
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
 openswap taker::api::tests::a_bip324_hello_from_an_unproven_peer_is_refused_and_records_nothing
 openswap taker::api::tests::a_bip324_record_that_cannot_be_saved_keeps_the_session
+openswap taker::api::tests::a_clearnet_taker_dials_no_maker_address
 openswap taker::api::tests::a_greeting_by_a_deadline_ends_by_it
 openswap taker::api::tests::a_hello_refused_for_a_missing_feature_still_records_bip324
 openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_given_timeout
@@ -284,6 +288,7 @@ openswap taker::api::tests::a_plaintext_retry_is_not_dialed_once_the_hello_budge
 openswap taker::api::tests::a_plaintext_retry_shares_the_hello_budget
 openswap taker::api::tests::a_probe_reaches_a_maker_from_before_bip324_in_plaintext
 openswap taker::api::tests::a_probe_stays_on_bip324_with_a_maker_that_serves_it
+openswap taker::api::tests::a_taker_reaches_its_relays_the_way_it_runs
 openswap taker::api::tests::a_taker_requiring_bip324_never_retries_in_plaintext
 openswap taker::api::tests::an_npub_maker_gets_bip324_only_and_only_over_relays
 openswap taker::api::tests::clearnet_connect_enforces_the_supplied_timeout
@@ -901,6 +906,8 @@ openswap::bin/taker tests::only_market_commands_need_tor
 openswap::bin/taker tests::password_file_excludes_the_argv_password
 openswap::bin/taker tests::restore_needs_exactly_one_source
 openswap::bin/taker tests::restore_reads_options_and_keeps_wallet_name_unset
+openswap::bin/taker tests::the_clearnet_flag_overrides_the_configured_connection_type
+openswap::integration cli::maker::a_clearnet_maker_reports_its_npub_for_its_address
 openswap::integration cli::maker::rpc_server
 openswap::integration cli::makerd::maker_cli_works_while_waiting_for_bond_funds
 openswap::integration cli::makerd::makerd_stops_cleanly_on_sigterm_and_sigint
@@ -1181,6 +1188,7 @@ openswap::integration restart::watchtower_liveness::funded_legacy_maker_reaches_
 openswap::integration restart::watchtower_liveness::funded_maker_restarts_recovery_only_without_watcher
 openswap::integration restart::watchtower_liveness::maker_rejects_new_swaps_after_watcher_exit
 openswap::integration restart::watchtower_liveness::taker_refuses_swap_before_funding_after_watcher_exit
+openswap::integration swap::clearnet::a_clearnet_maker_refuses_a_plaintext_peer
 openswap::integration swap::clearnet::a_clearnet_taker_lists_no_tor_maker
 openswap::integration swap::clearnet::a_tor_taker_swaps_across_an_onion_and_a_clearnet_maker
 openswap::integration swap::clearnet::clearnet_makers_are_found_by_npub_and_complete_a_swap

@@ -24,7 +24,10 @@ use crate::{
     protocol::common_messages::{
         message_name, MakerToTakerMessage, ProtocolVersion, TakerToMakerMessage, UnsupportedMessage,
     },
-    utill::{now_secs, HEART_BEAT_INTERVAL, MIN_RELAY_FEE_RATE, UNBROADCAST_DISCARD_GRACE},
+    utill::{
+        now_secs, ConnectionType, HEART_BEAT_INTERVAL, MIN_RELAY_FEE_RATE,
+        UNBROADCAST_DISCARD_GRACE,
+    },
     wallet::{AnyBlockchain, Blockchain, RecoveryOutcome, RecoveryReport, SwapRole, Wallet},
     watch_tower::{service::WatchService, watcher::WatcherEvent},
 };
@@ -731,6 +734,13 @@ fn handle_connection(
     } else {
         PeerStream::accept(socket, maker.network(), pending_deadline)?
     };
+    if matches!(maker.config.connection_type, ConnectionType::Clearnet) && !peer.is_encrypted() {
+        log::warn!(
+            "[{}] Refusing a plaintext peer: a clearnet maker serves BIP324 only",
+            maker.config.network_port
+        );
+        return Ok(());
+    }
     let session_id = peer.session_id().copied();
 
     loop {
