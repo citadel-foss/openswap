@@ -204,6 +204,7 @@ openswap maker::taproot_verification::tests::rejects_hashlock_script_without_pre
 openswap maker::taproot_verification::tests::rejects_self_consistent_wrong_internal_key
 openswap maker::taproot_verification::tests::rejects_tap_tweak_that_does_not_match_script_tree
 openswap maker::taproot_verification::tests::rejects_timelock_script_with_wrong_template
+openswap nostr_tunnel::tests::a_frame_ahead_of_the_session_opening_waits_for_it
 openswap nostr_tunnel::tests::a_local_socket_that_stops_reading_resets_the_session
 openswap nostr_tunnel::tests::a_session_opens_only_as_bip324
 openswap nostr_tunnel::tests::a_session_whose_peer_never_ends_its_stream_gives_up

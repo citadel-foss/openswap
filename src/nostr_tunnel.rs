@@ -774,6 +774,28 @@ fn opens_bip324(frame: &Frame) -> bool {
     }
 }
 
+/// What a maker does with a frame of a session it is not serving.
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    /// Start the session.
+    Open,
+    /// Answer with a reset.
+    Refuse,
+    /// Drop the frame. The opening frame may still be on its way, and the
+    /// taker sends it again until it is acknowledged.
+    Wait,
+}
+
+fn admit(frame: &Frame, ended: bool) -> Admission {
+    match &frame.body {
+        Body::Reset => Admission::Wait,
+        _ if ended => Admission::Refuse,
+        _ if opens_bip324(frame) => Admission::Open,
+        Body::Data { seq: 0, .. } => Admission::Refuse,
+        _ => Admission::Wait,
+    }
+}
+
 /// Sessions a maker has ended, so late frames of theirs open nothing.
 struct Ended {
     order: VecDeque<(PublicKey, SessionId)>,
@@ -860,12 +882,13 @@ pub(crate) fn serve_sessions(
             ack: 0,
             body: Body::Reset,
         };
-        if frame.body == Body::Reset {
-            continue;
-        }
-        if ended.contains(&key) || !opens_bip324(&frame) {
-            reply(&event.pubkey, refuse);
-            continue;
+        match admit(&frame, ended.contains(&key)) {
+            Admission::Open => {}
+            Admission::Wait => continue,
+            Admission::Refuse => {
+                reply(&event.pubkey, refuse);
+                continue;
+            }
         }
         if sessions.len() >= MAX_SESSIONS {
             log::warn!("Refusing a Nostr session: {MAX_SESSIONS} are open");
@@ -1144,6 +1167,27 @@ mod tests {
 
     /// A relay's event with any timestamp, the largest included, is judged
     /// fresh or not without overflowing.
+    #[test]
+    fn a_frame_ahead_of_the_session_opening_waits_for_it() {
+        let ahead = data(1, &[0; 32]);
+        assert_eq!(admit(&ahead, false), Admission::Wait);
+        assert_eq!(admit(&data(0, &BIP324_PREAMBLE), false), Admission::Open);
+        let fin = Frame {
+            body: Body::Fin { seq: 1 },
+            ..data(0, &[])
+        };
+        assert_eq!(admit(&fin, false), Admission::Wait);
+        let reset = Frame {
+            body: Body::Reset,
+            ..data(0, &[])
+        };
+        assert_eq!(admit(&reset, false), Admission::Wait);
+        assert_eq!(admit(&reset, true), Admission::Wait);
+        assert_eq!(admit(&data(0, &[0, 0, 0, 5]), false), Admission::Refuse);
+        assert_eq!(admit(&ahead, true), Admission::Refuse);
+        assert_eq!(admit(&data(0, &BIP324_PREAMBLE), true), Admission::Refuse);
+    }
+
     #[test]
     fn freshness_holds_for_any_timestamp() {
         let keys = Keys::generate();

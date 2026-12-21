@@ -14,7 +14,11 @@ use openswap::{
 
 use crate::test_framework::*;
 
-use std::{net::TcpStream, time::Duration};
+use std::{
+    io::{ErrorKind, Read},
+    net::TcpStream,
+    time::Duration,
+};
 
 /// Every OP_RETURN payload on the chain.
 fn op_return_payloads(bitcoind: &BitcoinD) -> Vec<String> {
@@ -224,18 +228,25 @@ fn a_clearnet_maker_refuses_a_plaintext_peer(world: &mut World) {
     socket
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
+    let mut reader = socket.try_clone().unwrap();
     let mut peer = PlaintextStream::new(socket).unwrap();
     let hello = TakerToMakerMessage::Hello(Hello {
         features: vec!["taproot".to_string()],
         ..Default::default()
     });
-    peer.send_frame(&serde_cbor::to_vec(&hello).unwrap())
-        .unwrap();
-    let reply = peer.read_frame(None);
+    let _ = peer.send_frame(&serde_cbor::to_vec(&hello).unwrap());
+    let mut byte = [0u8; 1];
+    let closed = match reader.read(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => matches!(
+            e.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+        ),
+    };
     assert!(
-        reply.is_err(),
-        "the maker answered in plaintext: {:?}",
-        reply
+        closed,
+        "the maker kept a plaintext peer instead of closing its connection"
     );
     assert_log!(world; {
         has "Refusing a plaintext peer",
