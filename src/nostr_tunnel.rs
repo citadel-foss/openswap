@@ -210,6 +210,7 @@ struct Reliable {
     ahead: BTreeMap<u32, Body>,
     fin_sent: Option<Instant>,
     fin_received: bool,
+    heard_back: bool,
 }
 
 impl Reliable {
@@ -221,6 +222,7 @@ impl Reliable {
             ahead: BTreeMap::new(),
             fin_sent: None,
             fin_received: false,
+            heard_back: false,
         }
     }
 
@@ -251,6 +253,7 @@ impl Reliable {
 
     fn receive(&mut self, frame: Frame) -> Delivery {
         self.unacked.retain(|seq, _| *seq >= frame.ack);
+        self.heard_back |= frame.ack > 0;
         let mut out = Delivery::default();
         let seq = match &frame.body {
             Body::Ack => return out,
@@ -321,6 +324,13 @@ impl Reliable {
 
     fn finished(&self) -> bool {
         self.fin_sent.is_some() && self.fin_received && self.unacked.is_empty()
+    }
+
+    /// Whether the peer has acknowledged any frame of this side's stream.
+    /// A peer that has not cannot have completed a BIP324 handshake, whose
+    /// later bytes depend on this side's first ones.
+    fn heard_back(&self) -> bool {
+        self.heard_back
     }
 }
 
@@ -413,6 +423,10 @@ fn run_session(
                     ack: link.recv_next,
                     body,
                 });
+            }
+            Wake::Local(None) if !link.heard_back() => {
+                send(reset(&link));
+                break;
             }
             Wake::Local(None) => {
                 reading = false;
@@ -701,6 +715,20 @@ impl RelayDialer {
         }
     }
 
+    /// The route one session's relay connections take. Through Tor each
+    /// session gets SOCKS credentials of its own, so Tor's default
+    /// `IsolateSOCKSAuth` puts it on a circuit no other session shares, and a
+    /// relay cannot link the sessions of one swap by their circuit.
+    fn session_route(&self) -> NostrRoute {
+        match &self.route {
+            NostrRoute::Tor { socks_port, .. } => NostrRoute::Tor {
+                socks_port: *socks_port,
+                auth_password: format!("{:032x}", secp256k1::rand::random::<u128>()),
+            },
+            NostrRoute::Direct => NostrRoute::Direct,
+        }
+    }
+
     /// A loopback socket whose bytes reach `maker` over the relays, under a
     /// key made for this session alone. Fails when no relay has taken the
     /// session's subscription within `timeout`.
@@ -712,7 +740,12 @@ impl RelayDialer {
             .kind(kind)
             .author(maker)
             .pubkey(keys.public_key());
-        let hub = Arc::new(RelayHub::start(&self.relays, &self.route, filter, timeout));
+        let hub = Arc::new(RelayHub::start(
+            &self.relays,
+            &self.session_route(),
+            filter,
+            timeout,
+        ));
         if !hub.wait_subscribed(Instant::now() + timeout) {
             return Err(io::Error::new(
                 ErrorKind::TimedOut,
@@ -892,12 +925,14 @@ pub(crate) fn serve_sessions(
             Admission::Open => {}
             Admission::Wait => continue,
             Admission::Refuse => {
+                ended.insert(key);
                 reply(&event.pubkey, refuse);
                 continue;
             }
         }
         if sessions.len() >= MAX_SESSIONS {
             log::warn!("Refusing a Nostr session: {MAX_SESSIONS} are open");
+            ended.insert(key);
             reply(&event.pubkey, refuse);
             continue;
         }
@@ -905,6 +940,7 @@ pub(crate) fn serve_sessions(
             Ok(local) => local,
             Err(e) => {
                 log::warn!("Cannot hand a Nostr session to the maker's listener: {e}");
+                ended.insert(key);
                 reply(&event.pubkey, refuse);
                 continue;
             }
@@ -939,6 +975,7 @@ pub(crate) fn serve_sessions(
             }
             Err(e) => {
                 log::warn!("Cannot start a Nostr session: {e}");
+                ended.insert(key);
                 reply(&event.pubkey, refuse);
             }
         }
@@ -1192,6 +1229,64 @@ mod tests {
         assert_eq!(admit(&data(0, &[0, 0, 0, 5]), false), Admission::Refuse);
         assert_eq!(admit(&ahead, true), Admission::Refuse);
         assert_eq!(admit(&data(0, &BIP324_PREAMBLE), true), Admission::Refuse);
+    }
+
+    #[test]
+    fn a_session_whose_peer_never_answers_ends_with_its_local_socket() {
+        let (local, bridge) = loopback_pair().unwrap();
+        let (frames_tx, frames) = unbounded::<Frame>();
+        let (sent_tx, sent) = unbounded();
+        let (done_tx, done) = unbounded();
+        let session = [7; 16];
+        thread::spawn(move || {
+            run_session(
+                bridge,
+                session,
+                frames,
+                |f| {
+                    let _ = sent_tx.send(f);
+                },
+                LOCAL_WRITE_TIMEOUT,
+            );
+            let _ = done_tx.send(());
+        });
+        (&local).write_all(&BIP324_PREAMBLE).unwrap();
+        let first = sent.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(first.body, Body::Data { seq: 0, .. }));
+        drop(local);
+        assert!(
+            done.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the session outlived its local socket though the peer never answered"
+        );
+        assert!(sent.try_iter().any(|f| f.body == Body::Reset));
+        drop(frames_tx);
+    }
+
+    #[test]
+    fn each_session_takes_a_tor_circuit_of_its_own() {
+        let tor = RelayDialer::new(
+            vec![],
+            NostrRoute::Tor {
+                socks_port: 9050,
+                auth_password: String::new(),
+            },
+            Network::Regtest,
+        );
+        let (first, second) = (tor.session_route(), tor.session_route());
+        assert_ne!(first, second);
+        for route in [first, second] {
+            let NostrRoute::Tor {
+                socks_port,
+                auth_password,
+            } = route
+            else {
+                panic!("a Tor taker's session left Tor");
+            };
+            assert_eq!(socks_port, 9050);
+            assert!(!auth_password.is_empty());
+        }
+        let direct = RelayDialer::new(vec![], NostrRoute::Direct, Network::Regtest);
+        assert_eq!(direct.session_route(), NostrRoute::Direct);
     }
 
     #[test]
