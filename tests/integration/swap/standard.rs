@@ -6,7 +6,8 @@ use bitcoin::Amount;
 use openswap::{
     protocol::common_messages::ProtocolVersion,
     taker::{error::TakerError, SwapParams},
-    wallet::AddressType,
+    utill::NO_SHUTDOWN,
+    wallet::{AddressType, Destination},
 };
 
 use crate::test_framework::*;
@@ -100,8 +101,8 @@ fn legacy_two_maker_swap_completes(world: &mut World) {
     }
 }
 
-/// A deposit that confirms alongside funding belongs in the wallet balance
-/// but must leave the swap's change and fees alone.
+/// A deposit and a self-transfer during the swap must leave its fees alone,
+/// even when the self-transfer spends the funding change.
 #[world_test(
     backend = BitcoindBackend,
     maker_behaviors = [Normal],
@@ -130,7 +131,7 @@ fn run_swap_with_deposit(world: &mut World, protocol: ProtocolVersion) {
     let send_amount = Amount::from_sat(500_000);
     let params = SwapParams::new(protocol, send_amount, 1)
         .with_tx_count(2)
-        .with_required_confirms(1);
+        .with_required_confirms(2);
     let summary = taker.prepare(params).unwrap();
 
     world.framework().set_block_gen_paused(true);
@@ -140,9 +141,24 @@ fn run_swap_with_deposit(world: &mut World, protocol: ProtocolVersion) {
     });
     wait_logged!(
         world,
-        "Waiting for 1 confirmation(s) on 2 transaction(s)",
+        "Waiting for 2 confirmation(s) on 2 transaction(s)",
         Duration::from_secs(120)
     );
+    // Spend both change outputs and the unused initial coin while funding
+    // still needs its second confirmation.
+    world.mine(1);
+    let transfer_fee = {
+        let mut wallet = wallet.write().unwrap();
+        wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+        let coins = wallet.list_descriptor_utxo_spend_info();
+        assert_eq!(coins.len(), 3);
+        let total: Amount = coins.iter().map(|(coin, _)| coin.amount).sum();
+        let tx = wallet
+            .spend_coins(&coins, Destination::Sweep(address.clone()), 1.0)
+            .unwrap();
+        wallet.send_tx(&tx).unwrap();
+        total - tx.output[0].value
+    };
     send_to_address(world.bitcoind(), &address, deposit);
     world.framework().set_block_gen_paused(false);
     world.mine(1);
@@ -150,8 +166,9 @@ fn run_swap_with_deposit(world: &mut World, protocol: ProtocolVersion) {
     let (taker, result) = handle.join().unwrap();
     let report = result.unwrap();
     taker.sync();
-    let cost = before + deposit - taker.balances().spendable;
+    let cost = before + deposit - taker.balances().spendable - transfer_fee;
     assert_taker_report_exact(&report, send_amount, cost);
+    assert_eq!(report.input_utxos, [5_000_000, 5_000_000]);
     assert_eq!(report.output_change_amounts, [4_750_000, 4_750_000]);
     assert_eq!(report.output_change_utxos.len(), 2);
     assert_eq!(report.mining_fee + report.total_maker_fees, cost.to_sat());

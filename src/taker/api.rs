@@ -3751,9 +3751,8 @@ impl Taker {
         Ok(())
     }
 
-    /// Print the swap report and save it inside the wallet: UTXO diffs,
-    /// per-maker fees, contract and funding txids. `swept` is `None` on failure
-    /// paths where no sweep ran.
+    /// Print and save the swap's funding inputs, change, sweeps and fees.
+    /// `swept` is `None` on failure paths where no sweep ran.
     fn generate_swap_report(
         &self,
         initial_utxos: &[ListUnspentResultEntry],
@@ -3767,20 +3766,7 @@ impl Taker {
 
         let wallet = self.read_wallet()?;
 
-        let mut own_funding_txids = HashSet::new();
-        let mut funding_inputs = HashSet::new();
-        for tx in swap
-            .outgoing_swapcoins
-            .iter()
-            .filter_map(Wallet::own_funding)
-        {
-            own_funding_txids.insert(tx.compute_txid());
-            funding_inputs.extend(tx.input.iter().map(|input| input.previous_output));
-        }
-
-        // Every category the wallet still holds, not just seed coins: a coin
-        // the taker swapped earlier rests as a swept or swap coin, and reading
-        // only seed coins would count it as spent by this swap.
+        // A failed swap can have signed funding transactions it never sent.
         let current_outpoints: HashSet<OutPoint> = wallet
             .list_all_utxo_spend_info()
             .iter()
@@ -3790,32 +3776,45 @@ impl Taker {
             })
             .collect();
 
-        // Input UTXOs consumed by the swap (present initially, absent now)
-        let input_utxos: Vec<u64> = initial_utxos
+        let network = wallet.store.network;
+        let mut funding_inputs = HashSet::new();
+        let mut output_change_utxos = Vec::new();
+        for tx in swap
+            .outgoing_swapcoins
             .iter()
-            .filter(|utxo| {
-                !current_outpoints.contains(&OutPoint {
-                    txid: utxo.txid,
-                    vout: utxo.vout,
-                })
-            })
+            .filter_map(Wallet::own_funding)
+        {
+            if tx
+                .input
+                .iter()
+                .any(|input| current_outpoints.contains(&input.previous_output))
+            {
+                continue;
+            }
+            funding_inputs.extend(tx.input.iter().map(|input| input.previous_output));
+
+            // Each split pays the contract first, then optional wallet change.
+            // The change may already be spent by the time we save the report.
+            if let [_, change] = tx.output.as_slice() {
+                let address = bitcoin::Address::from_script(&change.script_pubkey, network)
+                    .map(|address| address.to_string())
+                    .unwrap_or_else(|_| "Unknown".to_string());
+                output_change_utxos.push((change.value.to_sat(), address));
+            }
+        }
+
+        let funding_utxos = initial_utxos
+            .iter()
+            .filter(|utxo| funding_inputs.contains(&OutPoint::new(utxo.txid, utxo.vout)));
+        let input_utxos: Vec<u64> = funding_utxos
+            .clone()
             .map(|utxo| utxo.amount.to_sat())
             .collect();
-
-        // Only our funding transactions return change. Unrelated deposits can
-        // arrive while the swap waits for confirmations.
-        let all_regular_utxo = wallet.list_descriptor_utxo_spend_info();
-        let output_regular_utxos: Vec<&(ListUnspentResultEntry, _)> = all_regular_utxo
+        let output_change_amounts: Vec<u64> = output_change_utxos
             .iter()
-            .filter(|(utxo, _)| own_funding_txids.contains(&utxo.txid))
+            .map(|(amount, _)| *amount)
             .collect();
 
-        let output_change_amounts: Vec<u64> = output_regular_utxos
-            .iter()
-            .map(|(utxo, _)| utxo.amount.to_sat())
-            .collect();
-
-        let network = wallet.store.network;
         let incoming_contract_txids: HashSet<_> = swap
             .incoming_swapcoins
             .iter()
@@ -3849,20 +3848,6 @@ impl Taker {
         let output_swap_amounts: Vec<u64> = output_swap_utxos
             .iter()
             .map(|(amount, _)| *amount)
-            .collect();
-
-        let output_change_utxos: Vec<(u64, String)> = output_regular_utxos
-            .iter()
-            .map(|(utxo, _)| {
-                let address = utxo
-                    .address
-                    .as_ref()
-                    .and_then(|address| address.clone().require_network(network).ok())
-                    .or_else(|| bitcoin::Address::from_script(&utxo.script_pub_key, network).ok())
-                    .map(|address| address.to_string())
-                    .unwrap_or_else(|| "Unknown".to_string());
-                (utxo.amount.to_sat(), address)
-            })
             .collect();
 
         let output_utxos = [output_change_amounts.clone(), output_swap_amounts.clone()].concat();
@@ -3997,14 +3982,7 @@ impl Taker {
             (total_fee as f64 / fee_denominator as f64) * 100.0
         };
 
-        let outgoing_utxos = initial_utxos
-            .iter()
-            .filter(|utxo| {
-                funding_inputs.contains(&OutPoint {
-                    txid: utxo.txid,
-                    vout: utxo.vout,
-                })
-            })
+        let outgoing_utxos = funding_utxos
             .filter_map(|utxo| {
                 let address = utxo
                     .address
