@@ -60,6 +60,9 @@ pub(crate) const GIVE_UP: Duration = Duration::from_secs(120);
 const TICK: Duration = Duration::from_millis(250);
 /// How long a relay link waits on its socket before sending what is queued.
 const RELAY_POLL: Duration = Duration::from_millis(50);
+/// How long a write to a relay may make no progress before the link drops and
+/// reconnects.
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Events dated further back are ignored. Wide enough for the clocks of a
 /// taker and a maker to disagree; a replayed frame changes nothing.
 const MAX_EVENT_AGE_SECS: u64 = 600;
@@ -590,6 +593,7 @@ impl RelayLink {
         };
         if let Some(tcp) = tcp {
             tcp.set_read_timeout(Some(RELAY_POLL))?;
+            tcp.set_write_timeout(Some(RELAY_WRITE_TIMEOUT))?;
         }
         let since = Timestamp::from_secs(now_secs().saturating_sub(MAX_EVENT_AGE_SECS));
         let request = ClientMessage::req(
@@ -1186,6 +1190,41 @@ mod tests {
         assert_eq!(admit(&data(0, &[0, 0, 0, 5]), false), Admission::Refuse);
         assert_eq!(admit(&ahead, true), Admission::Refuse);
         assert_eq!(admit(&data(0, &BIP324_PREAMBLE), true), Admission::Refuse);
+    }
+
+    #[test]
+    fn a_relay_that_stops_reading_is_reconnected() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = format!("ws://{}", listener.local_addr().unwrap());
+        let (accepted_tx, accepted) = unbounded();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let Ok(socket) = tungstenite::accept(stream) else {
+                    return;
+                };
+                if accepted_tx.send(socket).is_err() {
+                    return;
+                }
+            }
+        });
+        let hub = RelayHub::start(
+            &[relay],
+            &NostrRoute::Direct,
+            Filter::new(),
+            Duration::from_secs(5),
+        );
+        let _stalled = accepted.recv_timeout(Duration::from_secs(10)).unwrap();
+        let event = "x".repeat(1 << 20);
+        for _ in 0..64 {
+            let _ = hub.links[0].try_send(event.clone());
+        }
+        assert!(
+            accepted
+                .recv_timeout(4 * RELAY_WRITE_TIMEOUT + Duration::from_secs(30))
+                .is_ok(),
+            "the link stayed on a relay that stopped reading"
+        );
     }
 
     #[test]
