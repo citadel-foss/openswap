@@ -365,26 +365,28 @@ fn run_session(
     send: impl Fn(Frame),
     write_timeout: Duration,
 ) {
-    let reader = local
+    let (chunks_tx, chunks_rx) = bounded(2);
+    let pump = local
         .set_write_timeout(Some(write_timeout))
-        .and_then(|()| local.try_clone());
-    let Ok(reader) = reader else {
+        .and_then(|()| local.try_clone())
+        .and_then(|reader| {
+            thread::Builder::new()
+                .name("nostr-session-pump".to_string())
+                .spawn(move || pump_socket(reader, chunks_tx))
+        });
+    if pump.is_err() {
         send(Frame {
             session,
             ack: 0,
             body: Body::Reset,
         });
         return;
-    };
-    let (chunks_tx, chunks_rx) = bounded(2);
-    let pump = thread::Builder::new()
-        .name("nostr-session-pump".to_string())
-        .spawn(move || pump_socket(reader, chunks_tx));
+    }
     let mut writer = local;
     let ticker = tick(TICK);
     let paused = never();
     let mut link = Reliable::new();
-    let mut reading = pump.is_ok();
+    let mut reading = true;
     let reset = |link: &Reliable| Frame {
         session,
         ack: link.recv_next,
