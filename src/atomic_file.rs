@@ -75,7 +75,9 @@ pub(crate) fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> io:
 /// that file replaces `path`. A fixed `*.partial` name collides when two
 /// writers stage the same path. On Unix the containing directory is synced
 /// after the rename. On Windows the move uses `MOVEFILE_WRITE_THROUGH`, which
-/// does not return until the filesystem has flushed the replacement.
+/// does not return until the filesystem has flushed the replacement. Both
+/// paths are made absolute and passed in verbatim form to support data
+/// directories beyond `MAX_PATH`.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = parent_dir(path);
     std::fs::create_dir_all(parent)?;
@@ -132,22 +134,54 @@ fn replace_durable(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
+        use std::{
+            os::windows::ffi::OsStrExt,
+            path::{Component, Prefix},
+        };
 
         const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
         const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
         #[link(name = "kernel32")]
         extern "system" {
             fn MoveFileExW(existing_name: *const u16, new_name: *const u16, flags: u32) -> i32;
         }
 
-        fn wide(path: &Path) -> Vec<u16> {
-            path.as_os_str().encode_wide().chain(Some(0)).collect()
+        fn wide(path: &Path) -> io::Result<Vec<u16>> {
+            // An interior NUL would end the buffer early and replace a different path.
+            if path.as_os_str().encode_wide().any(|unit| unit == 0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path contains NUL",
+                ));
+            }
+            // Preserve native NT paths, which absolute() would interpret as
+            // relative to the current drive.
+            if path.as_os_str().as_encoded_bytes().starts_with(br"\??\") {
+                return Ok(path.as_os_str().encode_wide().chain([0]).collect());
+            }
+
+            // Resolve relative paths, dot segments and separators before adding
+            // a verbatim prefix, which disables Win32 normalization.
+            let absolute = std::path::absolute(path)?;
+            let wide: Vec<_> = absolute.as_os_str().encode_wide().collect();
+            let (prefix, tail) = match absolute.components().next() {
+                Some(Component::Prefix(component)) => match component.kind() {
+                    Prefix::Disk(_) => (r"\\?\", wide.as_slice()),
+                    Prefix::UNC(..) => (r"\\?\UNC\", &wide[2..]),
+                    Prefix::DeviceNS(_) => (r"\\?\", &wide[4..]),
+                    _ => ("", wide.as_slice()),
+                },
+                _ => ("", wide.as_slice()),
+            };
+            Ok(prefix
+                .encode_utf16()
+                .chain(tail.iter().copied())
+                .chain([0])
+                .collect())
         }
 
-        let from_wide = wide(from);
-        let to_wide = wide(to);
+        let from_wide = wide(from)?;
+        let to_wide = wide(to)?;
         // SAFETY: both pointers address null-terminated buffers that live
         // until this call returns.
         let replaced = unsafe {
@@ -286,5 +320,36 @@ mod tests {
         contender.unlock().unwrap();
         assert!(lock_path.exists());
         drop(WalletInUse::owner(&lock_path.with_extension("")).unwrap());
+    }
+
+    /// `MoveFileExW` without a verbatim prefix fails once the path passes
+    /// `MAX_PATH`, even though the staging file was created through std.
+    #[cfg(windows)]
+    #[test]
+    fn write_atomically_replaces_a_long_windows_path() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let cwd = std::env::current_dir().unwrap();
+        let temporary = tempfile::tempdir_in(&cwd).unwrap();
+        let mut path = temporary.path().to_path_buf();
+        for _ in 0..16 {
+            path.push("nested-directory");
+        }
+        path.push("config");
+        let relative = path.strip_prefix(&cwd).unwrap();
+        assert!(
+            relative.as_os_str().encode_wide().count() > 260,
+            "the relative path must itself pass MAX_PATH"
+        );
+
+        write_atomically(relative, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        // The saved path may already be absolute and still past the limit.
+        write_atomically(&path, b"replacement").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+
+        let verbatim = std::fs::canonicalize(&path).unwrap();
+        write_atomically(&verbatim, b"verbatim replacement").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"verbatim replacement");
     }
 }

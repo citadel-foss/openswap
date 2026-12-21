@@ -124,7 +124,7 @@ jobs:
           if ($actual -ne $expected) { throw "Bitcoin Core checksum mismatch: $actual" }
           Add-Content -Path $env:GITHUB_ENV -Value "BITCOIND_TARBALL_FILE=$pwd\bitcoin-28.1-win64.zip"
 
-      - name: Run standard swap scenarios on Bitcoind and Electrum
+      - name: Run atomic replace and standard swap scenarios
         shell: bash
         env:
           ELECTRS_EXEC: ${{ github.workspace }}\tools-bin\electrs.exe
@@ -134,6 +134,8 @@ jobs:
           CXXFLAGS: /UZMQ_HAVE_IPC
         run: |
           set -euo pipefail
+          cargo test --features integration-test --lib \
+            atomic_file::tests::write_atomically_replaces_a_long_windows_path -- --exact
           cargo test --features integration-test --test integration \
             swap::standard::legacy_two_maker_swap_completes -- \
             --exact --nocapture --test-threads=1
