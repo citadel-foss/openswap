@@ -104,6 +104,7 @@ fn keepalive_naming_unseen_funding_is_refused(world: &mut World) {
 
     // The swap runs on its own thread, so the taker leaves the world here.
     let mut taker = world.take_taker();
+    let wallet = taker.inner().get_wallet().clone();
     let swap_thread = thread::spawn(move || taker.start(&swap_id));
 
     // The maker claimed the withheld txids and waits for a tx that will never
@@ -126,6 +127,14 @@ fn keepalive_naming_unseen_funding_is_refused(world: &mut World) {
         .join()
         .unwrap()
         .expect_err("the swap must fail: the maker never answers withheld funding");
+
+    // The signed funding never left the wallet.
+    let reports = wallet.read().unwrap().swap_reports();
+    let report = &reports.taker[0];
+    assert!(report.input_utxos.is_empty());
+    assert!(report.outgoing_utxos.is_empty());
+    assert!(report.output_change_utxos.is_empty());
+    assert_eq!(report.fee_paid, 0);
 
     assert_log!(log_path, since claim_offset; {
         // A post-claim keepalive was refused ...

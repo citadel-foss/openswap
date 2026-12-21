@@ -3766,16 +3766,6 @@ impl Taker {
 
         let wallet = self.read_wallet()?;
 
-        // A failed swap can have signed funding transactions it never sent.
-        let current_outpoints: HashSet<OutPoint> = wallet
-            .list_all_utxo_spend_info()
-            .iter()
-            .map(|(utxo, _)| OutPoint {
-                txid: utxo.txid,
-                vout: utxo.vout,
-            })
-            .collect();
-
         let network = wallet.store.network;
         let mut funding_inputs = HashSet::new();
         let mut output_change_utxos = Vec::new();
@@ -3784,10 +3774,12 @@ impl Taker {
             .iter()
             .filter_map(Wallet::own_funding)
         {
+            // We reserve inputs before signing and release each split's claim
+            // as soon as the backend accepts it, even before the next sync.
             if tx
                 .input
                 .iter()
-                .any(|input| current_outpoints.contains(&input.previous_output))
+                .any(|input| wallet.is_swap_reserved(&input.previous_output))
             {
                 continue;
             }
