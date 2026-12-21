@@ -1194,9 +1194,11 @@ openswap::integration swap::spare_pricing::heterogeneous_substitution_aborts_wit
 openswap::integration swap::spare_pricing::last_hop_equal_priced_spare_completes
 openswap::integration swap::spare_pricing::last_hop_expensive_spare_aborts_instead_of_repricing
 openswap::integration swap::standard::legacy_payment_cannot_take_planned_funding_coins
+openswap::integration swap::standard::legacy_report_excludes_unrelated_deposit
 openswap::integration swap::standard::legacy_swap_at_custom_feerate
 openswap::integration swap::standard::legacy_two_maker_swap_completes
 openswap::integration swap::standard::taproot_payment_cannot_take_planned_funding_coins
+openswap::integration swap::standard::taproot_report_excludes_unrelated_deposit
 openswap::integration swap::standard::taproot_swap_at_custom_feerate
 openswap::integration swap::standard::taproot_swap_survives_unconfirmed_confirmation_wait
 openswap::integration swap::taproot::taproot_two_maker_swap_completes

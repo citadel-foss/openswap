@@ -3767,16 +3767,16 @@ impl Taker {
 
         let wallet = self.read_wallet()?;
 
-        // UTXO tracking: compute consumed inputs and new outputs
-        let all_regular_utxo = wallet.list_descriptor_utxo_spend_info();
-
-        let initial_outpoints: HashSet<OutPoint> = initial_utxos
+        let mut own_funding_txids = HashSet::new();
+        let mut funding_inputs = HashSet::new();
+        for tx in swap
+            .outgoing_swapcoins
             .iter()
-            .map(|utxo| OutPoint {
-                txid: utxo.txid,
-                vout: utxo.vout,
-            })
-            .collect();
+            .filter_map(Wallet::own_funding)
+        {
+            own_funding_txids.insert(tx.compute_txid());
+            funding_inputs.extend(tx.input.iter().map(|input| input.previous_output));
+        }
 
         // Every category the wallet still holds, not just seed coins: a coin
         // the taker swapped earlier rests as a swept or swap coin, and reading
@@ -3802,15 +3802,12 @@ impl Taker {
             .map(|utxo| utxo.amount.to_sat())
             .collect();
 
-        // New regular UTXOs created (present now, absent initially)
+        // Only our funding transactions return change. Unrelated deposits can
+        // arrive while the swap waits for confirmations.
+        let all_regular_utxo = wallet.list_descriptor_utxo_spend_info();
         let output_regular_utxos: Vec<&(ListUnspentResultEntry, _)> = all_regular_utxo
             .iter()
-            .filter(|(utxo, _)| {
-                !initial_outpoints.contains(&OutPoint {
-                    txid: utxo.txid,
-                    vout: utxo.vout,
-                })
-            })
+            .filter(|(utxo, _)| own_funding_txids.contains(&utxo.txid))
             .collect();
 
         let output_change_amounts: Vec<u64> = output_regular_utxos
@@ -4000,15 +3997,6 @@ impl Taker {
             (total_fee as f64 / fee_denominator as f64) * 100.0
         };
 
-        let funding_inputs: HashSet<OutPoint> = swap
-            .outgoing_swapcoins
-            .iter()
-            .filter_map(|swapcoin| match swapcoin.protocol {
-                ProtocolVersion::Legacy => swapcoin.funding_tx.as_ref(),
-                ProtocolVersion::Taproot => Some(&swapcoin.contract_tx),
-            })
-            .flat_map(|funding_tx| funding_tx.input.iter().map(|input| input.previous_output))
-            .collect();
         let outgoing_utxos = initial_utxos
             .iter()
             .filter(|utxo| {
