@@ -388,15 +388,31 @@ fn run_session(
             thread::Builder::new()
                 .name("nostr-session-pump".to_string())
                 .spawn(move || pump_socket(reader, chunks_tx))
-        });
-    if pump.is_err() {
+        })
+        .map(|pump| (pump, chunks_rx));
+    carry(local, pump, session, inbound, send);
+}
+
+/// The thread reading a session's local socket, and the chunks it reads.
+type Pump = (thread::JoinHandle<()>, Receiver<Option<Vec<u8>>>);
+
+/// Runs a [session](run_session) once `pump` reads its local socket. A session
+/// whose pump could not start is reset at once, as nothing would ever end it.
+fn carry(
+    local: TcpStream,
+    pump: io::Result<Pump>,
+    session: SessionId,
+    inbound: Receiver<Frame>,
+    send: impl Fn(Frame),
+) {
+    let Ok((pump, chunks_rx)) = pump else {
         send(Frame {
             session,
             ack: 0,
             body: Body::Reset,
         });
         return;
-    }
+    };
     let mut writer = local;
     let ticker = tick(TICK);
     let paused = never();
@@ -494,9 +510,7 @@ fn run_session(
     }
     let _ = writer.shutdown(Shutdown::Both);
     drop(chunks_rx);
-    if let Ok(pump) = pump {
-        let _ = pump.join();
-    }
+    let _ = pump.join();
 }
 
 /// Connections to every relay, each kept by its own thread, sharing one
@@ -870,6 +884,73 @@ impl Ended {
     }
 }
 
+/// A session a maker has started: where its frames go, and whether it is over.
+type Started = (Sender<Frame>, Arc<AtomicBool>);
+
+/// The sessions a maker serves, and those it has ended or refused.
+struct Sessions {
+    open: HashMap<(PublicKey, SessionId), Started>,
+    ended: Ended,
+}
+
+impl Sessions {
+    fn new() -> Self {
+        Self {
+            open: HashMap::new(),
+            ended: Ended::new(),
+        }
+    }
+
+    /// Forgets the open sessions that are over, remembering them as ended.
+    fn reap(&mut self) {
+        let ended = &mut self.ended;
+        self.open.retain(|key, (_, done)| {
+            let live = !done.load(Ordering::SeqCst);
+            if !live {
+                ended.insert(*key);
+            }
+            live
+        });
+    }
+
+    /// Hands `frame` of session `key` to that session, or to a new one
+    /// `start` begins. Returns the reset to answer with when the session is
+    /// refused, which is then remembered as ended so no later copy of its
+    /// opening starts it.
+    fn route(
+        &mut self,
+        key: (PublicKey, SessionId),
+        frame: Frame,
+        start: impl FnOnce(Frame) -> io::Result<Started>,
+    ) -> Option<Frame> {
+        if let Some((session, _)) = self.open.get(&key) {
+            let _ = session.try_send(frame);
+            return None;
+        }
+        let refuse = Frame {
+            session: frame.session,
+            ack: 0,
+            body: Body::Reset,
+        };
+        match admit(&frame, self.ended.contains(&key)) {
+            Admission::Wait => return None,
+            Admission::Refuse => {}
+            Admission::Open if self.open.len() >= MAX_SESSIONS => {
+                log::warn!("Refusing a Nostr session: {MAX_SESSIONS} are open");
+            }
+            Admission::Open => match start(frame) {
+                Ok(started) => {
+                    self.open.insert(key, started);
+                    return None;
+                }
+                Err(e) => log::warn!("Cannot start a Nostr session: {e}"),
+            },
+        }
+        self.ended.insert(key);
+        Some(refuse)
+    }
+}
+
 /// Serves takers that reach this maker by its `npub`. Each session the relays
 /// carry becomes a connection to the maker's own listener on `local_port`,
 /// as an onion service forwards one, and must open with BIP324. Returns once
@@ -891,9 +972,7 @@ pub(crate) fn serve_sessions(
         MAKER_RELAY_CONNECT_TIMEOUT,
     ));
     let listener = SocketAddr::from(([127, 0, 0, 1], local_port));
-    let mut sessions: HashMap<(PublicKey, SessionId), (Sender<Frame>, Arc<AtomicBool>)> =
-        HashMap::new();
-    let mut ended = Ended::new();
+    let mut sessions = Sessions::new();
     let reply = |to: &PublicKey, frame: Frame| {
         if let Some(event) = seal(&keys, to, kind, &frame) {
             hub.publish(event);
@@ -901,13 +980,7 @@ pub(crate) fn serve_sessions(
     };
 
     while !shutdown.load(Ordering::SeqCst) {
-        sessions.retain(|key, (_, done)| {
-            let live = !done.load(Ordering::SeqCst);
-            if !live {
-                ended.insert(*key);
-            }
-            live
-        });
+        sessions.reap();
         let event = match hub.inbound.recv_timeout(Duration::from_millis(500)) {
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -916,47 +989,15 @@ pub(crate) fn serve_sessions(
         let Some(frame) = unseal(&keys, &event) else {
             continue;
         };
-        let key = (event.pubkey, frame.session);
-        if let Some((session, _)) = sessions.get(&key) {
-            let _ = session.try_send(frame);
-            continue;
-        }
-        let refuse = Frame {
-            session: frame.session,
-            ack: 0,
-            body: Body::Reset,
-        };
-        match admit(&frame, ended.contains(&key)) {
-            Admission::Open => {}
-            Admission::Wait => continue,
-            Admission::Refuse => {
-                ended.insert(key);
-                reply(&event.pubkey, refuse);
-                continue;
-            }
-        }
-        if sessions.len() >= MAX_SESSIONS {
-            log::warn!("Refusing a Nostr session: {MAX_SESSIONS} are open");
-            ended.insert(key);
-            reply(&event.pubkey, refuse);
-            continue;
-        }
-        let local = match TcpStream::connect_timeout(&listener, LOCAL_CONNECT_TIMEOUT) {
-            Ok(local) => local,
-            Err(e) => {
-                log::warn!("Cannot hand a Nostr session to the maker's listener: {e}");
-                ended.insert(key);
-                reply(&event.pubkey, refuse);
-                continue;
-            }
-        };
-        let _ = local.set_nodelay(true);
-        let (frames_tx, frames) = bounded(INBOUND_QUEUE);
-        let _ = frames_tx.try_send(frame);
-        let done = Arc::new(AtomicBool::new(false));
-        let spawned = {
-            let (hub, keys, done) = (hub.clone(), keys.clone(), done.clone());
-            let (taker, session) = key;
+        let taker = event.pubkey;
+        let refused = sessions.route((taker, frame.session), frame, |frame| {
+            let session = frame.session;
+            let local = TcpStream::connect_timeout(&listener, LOCAL_CONNECT_TIMEOUT)?;
+            let _ = local.set_nodelay(true);
+            let (frames_tx, frames) = bounded(INBOUND_QUEUE);
+            let _ = frames_tx.try_send(frame);
+            let done = Arc::new(AtomicBool::new(false));
+            let (hub, keys, finished) = (hub.clone(), keys.clone(), done.clone());
             thread::Builder::new()
                 .name("nostr-session".to_string())
                 .spawn(move || {
@@ -971,18 +1012,12 @@ pub(crate) fn serve_sessions(
                         },
                         LOCAL_WRITE_TIMEOUT,
                     );
-                    done.store(true, Ordering::SeqCst);
-                })
-        };
-        match spawned {
-            Ok(_) => {
-                sessions.insert(key, (frames_tx, done));
-            }
-            Err(e) => {
-                log::warn!("Cannot start a Nostr session: {e}");
-                ended.insert(key);
-                reply(&event.pubkey, refuse);
-            }
+                    finished.store(true, Ordering::SeqCst);
+                })?;
+            Ok((frames_tx, done))
+        });
+        if let Some(refuse) = refused {
+            reply(&taker, refuse);
         }
     }
 }
@@ -1306,31 +1341,174 @@ mod tests {
         drop(frames_tx);
     }
 
+    #[cfg(not(feature = "integration-test"))]
+    fn socks_credentials(proxy: &mut TcpStream) -> Option<(String, String)> {
+        let mut head = [0u8; 2];
+        proxy.read_exact(&mut head).ok()?;
+        let mut methods = vec![0u8; head[1] as usize];
+        proxy.read_exact(&mut methods).ok()?;
+        proxy.write_all(&[5, 2]).ok()?;
+        let field = |proxy: &mut TcpStream| {
+            let mut len = [0u8; 1];
+            proxy.read_exact(&mut len).ok()?;
+            let mut value = vec![0u8; len[0] as usize];
+            proxy.read_exact(&mut value).ok()?;
+            String::from_utf8(value).ok()
+        };
+        let mut version = [0u8; 1];
+        proxy.read_exact(&mut version).ok()?;
+        let username = field(proxy)?;
+        let password = field(proxy)?;
+        let _ = proxy.write_all(&[1, 1]);
+        Some((username, password))
+    }
+
+    #[cfg(not(feature = "integration-test"))]
     #[test]
-    fn each_session_takes_a_tor_circuit_of_its_own() {
-        let tor = RelayDialer::new(
-            vec![],
+    fn each_session_reaches_the_relays_on_a_tor_circuit_of_its_own() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_port = proxy.local_addr().unwrap().port();
+        let (seen_tx, seen) = unbounded();
+        thread::spawn(move || {
+            for stream in proxy.incoming() {
+                let Ok(mut stream) = stream else { return };
+                if let Some(credentials) = socks_credentials(&mut stream) {
+                    if seen_tx.send(credentials).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let dialer = RelayDialer::new(
+            vec!["ws://relay.example".to_string()],
             NostrRoute::Tor {
-                socks_port: 9050,
-                auth_password: String::new(),
+                socks_port,
+                auth_password: "configured".to_string(),
             },
             Network::Regtest,
         );
-        let (first, second) = (tor.session_route(), tor.session_route());
-        assert_ne!(first, second);
-        for route in [first, second] {
-            let NostrRoute::Tor {
-                socks_port,
-                auth_password,
-            } = route
-            else {
-                panic!("a Tor taker's session left Tor");
-            };
-            assert_eq!(socks_port, 9050);
-            assert!(!auth_password.is_empty());
-        }
+        let maker = Keys::generate().public_key();
+        let wait = Duration::from_millis(500);
+
+        assert!(dialer.connect(maker, wait).is_err());
+        let (host, first) = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(host, "relay.example");
+        assert!(dialer.connect(maker, wait).is_err());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let second = loop {
+            match seen.recv_deadline(deadline) {
+                Ok((_, password)) if password != first => break Some(password),
+                Ok(_) => {}
+                Err(_) => break None,
+            }
+        };
+        assert!(
+            second.is_some(),
+            "two sessions reached the relay under the same SOCKS credentials"
+        );
         let direct = RelayDialer::new(vec![], NostrRoute::Direct, Network::Regtest);
         assert_eq!(direct.session_route(), NostrRoute::Direct);
+    }
+
+    fn opening(session: SessionId) -> Frame {
+        Frame {
+            session,
+            ack: 0,
+            body: Body::Data {
+                seq: 0,
+                bytes: BIP324_PREAMBLE.to_vec(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_refused_session_stays_refused() {
+        let taker = Keys::generate().public_key();
+        let mut sessions = Sessions::new();
+        let started = std::cell::RefCell::new(Vec::new());
+        let start = |_: Frame| -> io::Result<Started> {
+            let done = Arc::new(AtomicBool::new(false));
+            started.borrow_mut().push(done.clone());
+            Ok((unbounded().0, done))
+        };
+        let fail = |_: Frame| -> io::Result<Started> { Err(io::Error::other("no listener")) };
+        let refused = |reply: Option<Frame>| reply.is_some_and(|f| f.body == Body::Reset);
+
+        for i in 0..MAX_SESSIONS as u8 {
+            assert!(sessions
+                .route((taker, [i; 16]), opening([i; 16]), start)
+                .is_none());
+        }
+        assert!(refused(sessions.route(
+            (taker, [200; 16]),
+            opening([200; 16]),
+            start
+        )));
+        started.borrow()[0].store(true, Ordering::SeqCst);
+        sessions.reap();
+        assert!(refused(sessions.route(
+            (taker, [200; 16]),
+            opening([200; 16]),
+            start
+        )));
+
+        assert!(refused(sessions.route(
+            (taker, [201; 16]),
+            opening([201; 16]),
+            fail
+        )));
+        assert!(refused(sessions.route(
+            (taker, [201; 16]),
+            opening([201; 16]),
+            start
+        )));
+
+        let plaintext = Frame {
+            session: [202; 16],
+            ..data(0, &[0, 0, 0, 5])
+        };
+        assert!(refused(sessions.route(
+            (taker, [202; 16]),
+            plaintext,
+            start
+        )));
+        assert!(refused(sessions.route(
+            (taker, [202; 16]),
+            opening([202; 16]),
+            start
+        )));
+
+        assert_eq!(started.borrow().len(), MAX_SESSIONS);
+        assert!(sessions
+            .route((taker, [203; 16]), opening([203; 16]), start)
+            .is_none());
+        assert_eq!(started.borrow().len(), MAX_SESSIONS + 1);
+    }
+
+    #[test]
+    fn a_session_whose_pump_cannot_start_resets_at_once() {
+        let (_local, bridge) = loopback_pair().unwrap();
+        let (frames_tx, frames) = unbounded::<Frame>();
+        let (sent_tx, sent) = unbounded();
+        let (done_tx, done) = unbounded();
+        thread::spawn(move || {
+            carry(
+                bridge,
+                Err(io::Error::other("no thread")),
+                [7; 16],
+                frames,
+                |f| {
+                    let _ = sent_tx.send(f);
+                },
+            );
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "a session without a pump ran on"
+        );
+        assert!(sent.try_iter().any(|f| f.body == Body::Reset));
+        drop(frames_tx);
     }
 
     #[test]
