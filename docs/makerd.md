@@ -157,7 +157,7 @@ $ makerd restore --mnemonic
 
 The phrase goes in at a hidden prompt. A restore never overwrites an existing wallet. The new wallet uses the maker wallet name (`maker` by default, or what you pass with `-w`).
 
-A restore cannot bring back swaps in progress or pending refunds. It does find coins and your announced fidelity bond. After the restore, start `makerd` as usual. It adopts the restored bond and does not make a second one.
+A restore cannot bring back swaps in progress or pending refunds. It does find coins and your announced fidelity bond. After the restore, start `makerd` as usual. It adopts the restored bond and does not make a second one. Restore a clearnet Maker with this release or a later one: earlier releases cannot read a bond announced for an `npub`, so their restore misses that bond unless you give its index and locktime with `--bond-hint`, where that release has the option.
 
 Options:
 

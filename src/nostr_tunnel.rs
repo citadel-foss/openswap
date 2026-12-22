@@ -29,7 +29,7 @@ use bitcoin::Network;
 use crossbeam_channel::{bounded, never, select, tick, Receiver, RecvTimeoutError, Sender};
 use nostr::{
     event::{Event, EventBuilder, Kind, Tag, TagStandard},
-    filter::Filter,
+    filter::{Filter, MatchEventOptions},
     key::{Keys, PublicKey},
     message::{ClientMessage, RelayMessage, SubscriptionId},
     nips::nip44,
@@ -661,6 +661,9 @@ impl RelayLink {
         while !self.shutdown.load(Ordering::SeqCst) {
             while let Ok(json) = self.outbound.try_recv() {
                 socket.send(Message::Text(json.into()))?;
+                if self.shutdown.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
             }
             let message = match socket.read() {
                 Ok(message) => message,
@@ -696,7 +699,10 @@ impl RelayLink {
             match RelayMessage::from_json(text.as_str()) {
                 Ok(RelayMessage::Event { event, .. }) => {
                     let event = event.into_owned();
-                    if is_fresh(&event) && event.verify().is_ok() {
+                    if is_fresh(&event)
+                        && self.filter.match_event(&event, MatchEventOptions::new())
+                        && event.verify().is_ok()
+                    {
                         let _ = self.inbound.try_send(event);
                     }
                 }
@@ -1677,6 +1683,113 @@ mod tests {
                 .is_err(),
             "the link dropped a relay that answered its pings"
         );
+    }
+
+    #[test]
+    fn a_dropped_hub_abandons_the_frames_still_queued() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = format!("ws://{}", listener.local_addr().unwrap());
+        let (accepted_tx, accepted) = unbounded();
+        let (dropped_tx, dropped) = unbounded::<()>();
+        let (received_tx, received) = unbounded();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            accepted_tx.send(()).unwrap();
+            let mut frames = 0;
+            while frames < 20 {
+                match socket.read() {
+                    Ok(Message::Text(text)) if text.len() > 1000 => frames += 1,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            let _ = dropped.recv();
+            while let Ok(message) = socket.read() {
+                if matches!(message, Message::Text(text) if text.len() > 1000) {
+                    frames += 1;
+                }
+            }
+            received_tx.send(frames).unwrap();
+        });
+        let hub = RelayHub::start(
+            &[relay],
+            &NostrRoute::Direct,
+            Filter::new(),
+            Duration::from_secs(5),
+        );
+        accepted.recv_timeout(Duration::from_secs(10)).unwrap();
+        let frame = "x".repeat(1 << 16);
+        for _ in 0..RELAY_QUEUE {
+            hub.links[0].try_send(frame.clone()).unwrap();
+        }
+        thread::sleep(Duration::from_secs(2));
+        drop(hub);
+        dropped_tx.send(()).unwrap();
+        let frames = received.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(
+            frames < RELAY_QUEUE / 2,
+            "a dropped hub still sent {} of its {} queued frames",
+            frames,
+            RELAY_QUEUE
+        );
+    }
+
+    #[test]
+    fn a_relay_link_passes_on_only_events_its_subscription_asked_for() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = format!("ws://{}", listener.local_addr().unwrap());
+        let ours = Keys::generate().public_key();
+        let author = Keys::generate();
+        let kind = tunnel_kind(Network::Regtest);
+        let event = |kind: Kind, to: PublicKey| {
+            EventBuilder::new(kind, "")
+                .tag(Tag::public_key(to))
+                .sign_with_keys(&author)
+                .unwrap()
+        };
+        let unasked = vec![
+            event(Kind::TextNote, ours),
+            event(kind, Keys::generate().public_key()),
+        ];
+        let asked = event(kind, ours);
+        let sent = asked.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let Ok(Message::Text(request)) = socket.read() else {
+                return;
+            };
+            let Ok(ClientMessage::Req {
+                subscription_id, ..
+            }) = ClientMessage::from_json(request.as_str())
+            else {
+                return;
+            };
+            for event in unasked.into_iter().chain(std::iter::once(sent)) {
+                let message = RelayMessage::event(subscription_id.clone().into_owned(), event);
+                socket
+                    .send(Message::Text(message.as_json().into()))
+                    .unwrap();
+            }
+            while socket.read().is_ok() {}
+        });
+        let hub = RelayHub::start(
+            &[relay],
+            &NostrRoute::Direct,
+            Filter::new().kind(kind).pubkey(ours),
+            Duration::from_secs(5),
+        );
+        let first = hub.inbound.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            first.id, asked.id,
+            "an event the subscription did not ask for got through"
+        );
+        assert!(hub
+            .inbound
+            .recv_timeout(Duration::from_millis(500))
+            .is_err());
     }
 
     #[test]
