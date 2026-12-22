@@ -24,6 +24,7 @@ use bitcoin::{
     address::NetworkUnchecked,
     bip32::{ChainCode, ChildNumber, DerivationPath, Xpriv, Xpub},
     block::Header,
+    blockdata::constants::COINBASE_MATURITY,
     key::TapTweak,
     secp256k1,
     secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey},
@@ -85,7 +86,8 @@ pub(crate) const RESTORE_ADDRESS_GAP: u32 = 100;
 /// higher indices must not keep the loop or the watch window growing forever.
 const MAX_SYNC_PASSES: u32 = 100;
 pub(crate) const MAX_WATCH_WINDOW: u32 = 100_000;
-/// script-path: sig+preimage+script+control_block (~154)
+/// script-path: sig+preimage+script+control_block (618 WU with the
+/// size-checked hashlock leaf and a SIGHASH_ALL signature)
 const TAPROOT_SCRIPTPATH_VSIZE: u64 = 155;
 /// ≈141 + 1 (growing block-height)
 const LEGACY_TIMELOCK_VSIZE: u64 = 142;
@@ -109,6 +111,8 @@ pub struct Wallet {
     /// Set while a sync has released the wallet for a Core import or rescan.
     /// Address allocation waits until that sync applies the result.
     pub(crate) core_scan_active: bool,
+    /// Validated transaction classes for the last Electrum UTXO snapshot.
+    pub(super) electrum_coinbase: HashMap<OutPoint, bool>,
     /// Shared for library wallets, exclusive for daemons, held for the
     /// wallet's lifetime. `None` only offline.
     pub(crate) _in_use: Option<WalletInUse>,
@@ -530,6 +534,7 @@ impl Wallet {
             locked_utxos: HashSet::new(),
             sync_lock: Default::default(),
             core_scan_active: false,
+            electrum_coinbase: Default::default(),
             _in_use: Some(in_use),
         })
     }
@@ -659,6 +664,7 @@ impl Wallet {
             locked_utxos: HashSet::new(),
             sync_lock: Default::default(),
             core_scan_active: false,
+            electrum_coinbase: Default::default(),
             _in_use: Some(in_use),
         };
         wallet.warn_if_seed_not_backed_up();
@@ -696,7 +702,13 @@ impl Wallet {
     ) -> Result<Wallet, WalletError> {
         let password = password.map(Zeroizing::new);
         let in_use = Self::shared_after_migration(path, password.as_ref())?;
-        Self::load_or_init_with_lock(path, blockchain, password, in_use)
+        Self::load_or_init_with_lock(
+            path,
+            blockchain,
+            password,
+            in_use,
+            &crate::utill::NO_SHUTDOWN,
+        )
     }
 
     /// Consumes an already-held guard, so daemon startup reads, migrates and
@@ -706,6 +718,7 @@ impl Wallet {
         blockchain: AnyBlockchain,
         password: Option<Zeroizing<String>>,
         in_use: WalletInUse,
+        shutdown: &std::sync::atomic::AtomicBool,
     ) -> Result<Wallet, WalletError> {
         let wallet = if path.exists() {
             // wallet already exists, load the wallet. Refuse old Core first,
@@ -715,9 +728,11 @@ impl Wallet {
                 core.require_v22()?;
             }
             let mut wallet = Self::load_with_lock(path, blockchain, password, in_use)?;
-            if wallet.store.pending_restore.is_some() {
-                log::warn!("Wallet at {path:?} has an unfinished first scan; resuming it");
-                wallet.sync_and_save(&crate::utill::NO_SHUTDOWN)?;
+            if wallet.store.pending_restore.is_some()
+                || (wallet.store.pending_core_rescan.is_some() && !wallet.blockchain.is_electrum())
+            {
+                log::warn!("Wallet at {path:?} has an unfinished scan; resuming it");
+                wallet.sync_and_save(shutdown)?;
             }
             log::info!("Wallet file at {path:?} successfully loaded.");
             wallet
@@ -4928,8 +4943,7 @@ impl Wallet {
 
     fn refresh_scanned_utxos(&mut self, shutdown: &AtomicBool) -> Result<(), WalletError> {
         Self::check_shutdown(shutdown)?;
-        let utxos = self.get_all_utxo_from_blockchain()?;
-        self.corroborate_utxos(&utxos, shutdown)?;
+        let utxos = self.corroborate_utxos(self.get_all_utxo_from_blockchain()?, shutdown)?;
         Self::check_shutdown(shutdown)?;
         self.update_utxo_cache(utxos)
     }
@@ -4974,33 +4988,48 @@ impl Wallet {
         Ok(all_utxos)
     }
 
-    /// Every UTXO the backend reports must be backed by a real transaction
-    /// paying that script and value. Bad data here is permanent —
-    /// `post_sync_updates` persists the advanced keychain indices — so a lie
-    /// fails the sync before the cache or any index can move.
+    /// Verify new outputs before updating the wallet cache and exclude immature
+    /// coinbase outputs from the Electrum results.
     fn corroborate_utxos(
-        &self,
-        utxos: &[ListUnspentResultEntry],
+        &mut self,
+        mut utxos: Vec<ListUnspentResultEntry>,
         shutdown: &std::sync::atomic::AtomicBool,
-    ) -> Result<(), WalletError> {
-        for utxo in utxos {
+    ) -> Result<Vec<ListUnspentResultEntry>, WalletError> {
+        let is_electrum = self.blockchain.is_electrum();
+        let mut seen = HashMap::new();
+        let mut immature_coinbase = HashSet::new();
+        for utxo in &utxos {
             Self::check_shutdown(shutdown)?;
-            let outpoint = OutPoint {
-                txid: utxo.txid,
-                vout: utxo.vout,
+            let outpoint = OutPoint::new(utxo.txid, utxo.vout);
+            let is_cached = self.store.utxo_cache.contains_key(&outpoint);
+            // Core's wallet lists coinbase outputs from 101 confirmations.
+            // Electrum reorgs can make cached outputs immature, but the
+            // transaction's classification is fixed by its txid.
+            let check_maturity = is_electrum && utxo.confirmations <= COINBASE_MATURITY;
+            let known = self.electrum_coinbase.get(&outpoint).copied();
+            let coinbase = if !is_cached || (check_maturity && known.is_none()) {
+                let tx = self.blockchain.get_raw_transaction(&utxo.txid, None)?;
+                if !is_cached && !utxo_matches_tx(&tx, utxo) {
+                    return Err(WalletError::General(format!(
+                        "Backend reported UTXO {outpoint} that its transaction does not pay"
+                    )));
+                }
+                Some(tx.is_coinbase())
+            } else {
+                known
             };
-            // Already corroborated when it first entered the cache.
-            if self.store.utxo_cache.contains_key(&outpoint) {
-                continue;
-            }
-            let tx = self.blockchain.get_raw_transaction(&utxo.txid, None)?;
-            if !utxo_matches_tx(&tx, utxo) {
-                return Err(WalletError::General(format!(
-                    "Backend reported UTXO {outpoint} that its transaction does not pay"
-                )));
+            if let Some(coinbase) = coinbase.filter(|_| is_electrum) {
+                seen.insert(outpoint, coinbase);
+                if check_maturity && coinbase {
+                    immature_coinbase.insert(outpoint);
+                }
             }
         }
-        Ok(())
+        self.electrum_coinbase = seen;
+        if !immature_coinbase.is_empty() {
+            utxos.retain(|utxo| !immature_coinbase.contains(&OutPoint::new(utxo.txid, utxo.vout)));
+        }
+        Ok(utxos)
     }
 
     fn check_watch_window(window: (u32, u32)) -> Result<(), WalletError> {
@@ -5041,6 +5070,31 @@ impl Wallet {
         Err(WalletError::General(format!(
             "Wallet sync did not settle within {MAX_SYNC_PASSES} passes"
         )))
+    }
+
+    /// A new Core wallet has no history for an existing OpenSwap wallet.
+    /// Record the scan before Core can persist the imported descriptors.
+    fn mark_core_rescan_if_needed(&mut self, descriptors: &[String]) -> Result<(), SyncError> {
+        if self.store.pending_core_rescan.is_some()
+            || self.store.pending_restore.is_some()
+            || self.store.last_synced_height.is_none()
+        {
+            return Ok(());
+        }
+
+        for descriptor in descriptors.iter().filter(|desc| desc.contains("/*")) {
+            // Coverage from index zero distinguishes a wider range from a
+            // descriptor that Core has never watched from the start.
+            if !self.blockchain.imported_range_covers(descriptor, 0)? {
+                self.store.pending_core_rescan = Some(self.store.wallet_birthday.unwrap_or(0));
+                if let Err(error) = self.save_to_disk() {
+                    self.store.pending_core_rescan = None;
+                    return Err(SyncError::Final(error));
+                }
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Electrum-style sync: register every wallet-owned script client-side, then
@@ -5227,15 +5281,21 @@ impl WalletSync<'_> {
         self.with_wallet(|w| {
             Wallet::check_shutdown(shutdown)?;
             let restore = w.store.pending_restore.take();
-            let pending = if w.blockchain.is_electrum() {
-                None
+            let (pending, rescan) = if w.blockchain.is_electrum() {
+                (None, None)
             } else {
-                w.store.pending_core_import.take()
+                (
+                    w.store.pending_core_import.take(),
+                    w.store.pending_core_rescan.take(),
+                )
             };
             if let Err(e) = w.save_to_disk() {
                 w.store.pending_restore = restore;
                 if pending.is_some() {
                     w.store.pending_core_import = pending;
+                }
+                if rescan.is_some() {
+                    w.store.pending_core_rescan = rescan;
                 }
                 return Err(e);
             }
@@ -5289,7 +5349,13 @@ impl WalletSync<'_> {
         // An interrupted import can finish on Core after the waiting caller
         // returns. Wait for it before using descriptor coverage or UTXOs.
         Self::wait_for_core_scan(&core, shutdown)?;
-        let pending = self.with_wallet(|w| Ok(w.store.pending_core_import.clone()))?;
+        let pending = self.with_wallet(|w| {
+            // Before the replay: it would give a rebuilt Core wallet coverage
+            // from index zero, but only the history since the old import time.
+            let descriptors = w.descriptors_to_import(w.watch_window()?)?;
+            Ok(w.mark_core_rescan_if_needed(&descriptors)
+                .map(|()| w.store.pending_core_import.clone()))
+        })??;
         if let Some(import) = &pending {
             // Registration precedes scanning in Core. Coverage alone cannot
             // tell whether a failed or interrupted import finished scanning.
@@ -5301,7 +5367,10 @@ impl WalletSync<'_> {
             let window = w.watch_window()?;
             let descriptors = w.descriptors_to_import(window)?;
             let restoring = w.store.pending_restore.is_some();
-            if descriptors.is_empty() && !restoring {
+            // A restore or a rebuilt Core wallet can have its descriptors
+            // imported without a complete scan of their history.
+            let rescanning = restoring || w.store.pending_core_rescan.is_some();
+            if descriptors.is_empty() && !rescanning {
                 let stable = w.apply_core_scan(shutdown, window)?;
                 let window = if stable { window } else { w.watch_window()? };
                 if w.descriptors_to_import(window)?.is_empty() {
@@ -5314,11 +5383,12 @@ impl WalletSync<'_> {
             if restoring {
                 Wallet::check_watch_window(window)?;
             }
-            let start = w
-                .store
-                .last_synced_height
-                .unwrap_or(0)
-                .max(w.store.wallet_birthday.unwrap_or(0));
+            let start = w.store.pending_core_rescan.unwrap_or_else(|| {
+                w.store
+                    .last_synced_height
+                    .unwrap_or(0)
+                    .max(w.store.wallet_birthday.unwrap_or(0))
+            });
             let tip = core.get_block_count()?;
             let start = if start > tip {
                 log::warn!("Wallet last synced height {start} exceeds chain height {tip}, rescanning from 0");
@@ -5330,14 +5400,14 @@ impl WalletSync<'_> {
             };
             log::info!("Re-scanning Blockchain from:{start} to:{tip}");
             w.core_scan_active = true;
-            Ok(Some((start, restoring && descriptors.is_empty())))
+            Ok(Some((start, rescanning && descriptors.is_empty())))
         })?;
         let Some((start, restore_rescan)) = scan_start else {
             return Ok(());
         };
 
-        // Resumed restores can already have imported their full descriptor
-        // range. Recheck those scripts from the birthday.
+        // Resumed restores and Core rebuilds can already have imported their
+        // full descriptor range. Recheck those scripts from the start height.
         if restore_rescan {
             Wallet::check_shutdown(shutdown)?;
             core.rescan_wallet_from(start)?;
@@ -5557,11 +5627,18 @@ mod shared_sync_tests {
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let mut wallet = test_wallet(&dir.path().join("wallet"));
         let wallet_name = wallet.store.file_name.clone();
+        // Watched from index 0, so this is not a rebuilt Core wallet, but short
+        // of the window, so the pass still has something to import.
+        let imported: Vec<Value> = [AddressType::P2TR, AddressType::P2WPKH]
+            .iter()
+            .flat_map(|kind| wallet.get_wallet_descriptors(*kind).unwrap().into_values())
+            .map(|desc| json!({ "desc": desc, "range": [0, 0] }))
+            .collect();
         let (url, _) = mock_core_rpc(move |method, _| match method {
             "getnetworkinfo" => Ok(json!({ "version": 280100 })),
             "listwallets" => Ok(json!([wallet_name])),
             "getwalletinfo" => Ok(json!({ "descriptors": true, "scanning": false })),
-            "listdescriptors" => Ok(json!({ "descriptors": [] })),
+            "listdescriptors" => Ok(json!({ "descriptors": imported })),
             "getblockcount" => Ok(json!(1)),
             "getblockhash" => Err(json!({"code": -1, "message": "connection dropped"})),
             _ => panic!("unexpected Core RPC {}", method),
@@ -5581,6 +5658,44 @@ mod shared_sync_tests {
 
         assert!(WalletSync::Owned(&mut wallet).sync(&shutdown).is_err());
         assert_eq!(wallet.store.last_synced_height, Some(0));
+        assert_eq!(wallet.store.pending_core_rescan, None);
+    }
+
+    /// Core can lose its wallet while an import is still pending. Replaying
+    /// that import registers every descriptor again, but only scans from the
+    /// import's own time, so the rebuild must be noticed before the replay.
+    #[test]
+    fn core_rebuild_is_noticed_before_a_pending_import_is_replayed() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        wallet.store.wallet_birthday = Some(5);
+        wallet.store.last_synced_height = Some(90);
+        let imported = Mutex::new(Vec::<Value>::new());
+        let rescans = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = rescans.clone();
+        crate::wallet::pend_core_import_with_rpc(&mut wallet, move |method, params| match method {
+            "listdescriptors" => Some(json!({ "descriptors": *imported.lock().unwrap() })),
+            "importdescriptors" => {
+                let requests = params[0].as_array().unwrap();
+                *imported.lock().unwrap() = requests
+                    .iter()
+                    .map(|r| json!({ "desc": r["desc"], "range": [0, r["range"]] }))
+                    .collect();
+                None
+            }
+            "rescanblockchain" => {
+                seen.lock().unwrap().push(params[0].clone());
+                Some(json!({ "start_height": params[0], "stop_height": 100 }))
+            }
+            "getblockcount" => Some(json!(100)),
+            _ => None,
+        });
+
+        wallet.sync_and_save(&crate::utill::NO_SHUTDOWN).unwrap();
+
+        assert_eq!(*rescans.lock().unwrap(), vec![json!(5)]);
+        assert_eq!(wallet.store.pending_core_rescan, None);
+        assert!(wallet.store.pending_core_import.is_none());
     }
 
     enum ImportTest {
@@ -5675,15 +5790,18 @@ mod shared_sync_tests {
             .collect();
         // The failed-tip and ordinary cases start with all required
         // descriptors already imported so the refresh uses Core's no-import path.
+        // The aborted case starts short of the window but watched from index 0,
+        // so its import is a wider range and not a rebuilt Core wallet.
         let mut imported = Vec::new();
-        if failed_tip || ordinary || restore_rescan || failed_rescan {
+        if failed_tip || ordinary || restore_rescan || failed_rescan || abort {
+            let end = if abort { 0 } else { initial_window + 1 };
             for address_type in [AddressType::P2TR, AddressType::P2WPKH] {
                 for desc in wallet
                     .get_wallet_descriptors(address_type)
                     .unwrap()
                     .values()
                 {
-                    imported.push(json!({ "desc": desc, "range": [0, initial_window + 1] }));
+                    imported.push(json!({ "desc": desc, "range": [0, end] }));
                 }
             }
         }
@@ -6101,7 +6219,14 @@ mod shared_sync_tests {
 #[cfg(test)]
 mod utxo_corroboration_tests {
     use super::*;
-    use bitcoin::{absolute::LockTime, hashes::Hash, transaction::Version};
+    use crate::{
+        utill::NO_SHUTDOWN,
+        wallet::blockchain::{mock_electrum, ElectrumConfig},
+    };
+    use bitcoin::{
+        absolute::LockTime, consensus::encode::serialize_hex, hashes::Hash, transaction::Version,
+        TxIn,
+    };
     use bitcoind::tempfile::tempdir;
 
     fn entry_for(
@@ -6162,6 +6287,85 @@ mod utxo_corroboration_tests {
         let mut lying = entry_for(&tx, 0, spk, value);
         lying.txid = Txid::all_zeros();
         assert!(!utxo_matches_tx(&tx, &lying));
+    }
+
+    #[test]
+    fn cached_coinbase_becomes_immature_after_a_reorg() {
+        let dir = tempdir().unwrap();
+        let mut wallet = super::test_support::test_wallet(&dir.path().join("coinbase-wallet"));
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        let value = Amount::from_sat(1_000);
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value,
+                script_pubkey: script.clone(),
+            }],
+        };
+        let mut payment = tx.clone();
+        payment.input[0].previous_output = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+        let transactions = [&tx, &payment]
+            .iter()
+            .map(|tx| (tx.compute_txid().to_string(), serialize_hex(*tx)))
+            .collect::<HashMap<_, _>>();
+        let server = mock_electrum(move |method, params| {
+            assert_eq!(method, "blockchain.transaction.get");
+            Ok(json!(transactions[params[0].as_str().unwrap()]))
+        });
+        let backend = BackendConfig::Electrum(ElectrumConfig {
+            url: server.url.clone(),
+            ..Default::default()
+        });
+        wallet.blockchain = AnyBlockchain::from_config(&backend).unwrap();
+
+        let mut reported = entry_for(&tx, 0, script.clone(), value);
+        let shallow = entry_for(&payment, 0, script, value);
+        reported.confirmations = COINBASE_MATURITY + 1;
+        let outpoint = OutPoint::new(reported.txid, reported.vout);
+        let mature = wallet
+            .corroborate_utxos(vec![reported.clone(), shallow.clone()], &NO_SHUTDOWN)
+            .unwrap();
+        assert_eq!(mature.len(), 2);
+        for utxo in mature {
+            wallet.store.utxo_cache.insert(
+                OutPoint::new(utxo.txid, utxo.vout),
+                (
+                    utxo,
+                    UTXOSpendInfo::SeedCoin {
+                        path: "m/0/0".into(),
+                        input_value: value,
+                        address_type: AddressType::P2WPKH,
+                    },
+                ),
+            );
+        }
+
+        // A fresh backend has no transactions cached. The wallet can still
+        // retain the shallow payment and drop the now-immature reward.
+        wallet.blockchain = AnyBlockchain::from_config(&backend).unwrap();
+        reported.confirmations -= 1;
+        let utxos = wallet
+            .corroborate_utxos(vec![reported, shallow.clone()], &NO_SHUTDOWN)
+            .unwrap();
+        assert_eq!(utxos.len(), 1);
+        assert_eq!(utxos[0].txid, shallow.txid);
+        wallet.update_utxo_cache(utxos).unwrap();
+        assert!(!wallet.store.utxo_cache.contains_key(&outpoint));
+        assert_eq!(
+            server
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.as_str() == "blockchain.transaction.get")
+                .count(),
+            2,
+        );
     }
 
     #[test]
@@ -6247,6 +6451,7 @@ pub(crate) mod test_support {
             locked_utxos: HashSet::new(),
             sync_lock: Default::default(),
             core_scan_active: false,
+            electrum_coinbase: Default::default(),
             _in_use: None,
         }
     }
@@ -6753,6 +6958,7 @@ mod restore_history_probe_tests {
             locked_utxos: HashSet::new(),
             sync_lock: Default::default(),
             core_scan_active: false,
+            electrum_coinbase: Default::default(),
             _in_use: None,
         }
     }
@@ -7217,9 +7423,14 @@ mod restore_history_probe_tests {
                     AnyBlockchain::Electrum(Electrum::new(&electrum_config(url.clone())).unwrap());
                 // The same entry point used by maker and taker, with a real
                 // exclusive owner even in integration-test builds.
-                let mut wallet =
-                    Wallet::load_or_init_with_lock(&path, blockchain, Some(password()), owner)
-                        .unwrap();
+                let mut wallet = Wallet::load_or_init_with_lock(
+                    &path,
+                    blockchain,
+                    Some(password()),
+                    owner,
+                    &crate::utill::NO_SHUTDOWN,
+                )
+                .unwrap();
                 let words = wallet.get_wallet_mnemonic(password()).unwrap().words();
                 assert_eq!(first_words.get_or_insert_with(|| words.clone()), &words);
                 // show-seed's confirmation and attach-seed share this gate.
@@ -7248,6 +7459,7 @@ mod restore_history_probe_tests {
                 blockchain,
                 Some(password()),
                 WalletInUse::owner(&path).unwrap(),
+                &crate::utill::NO_SHUTDOWN,
             )
             .unwrap();
             let (started_tx, started_rx) = mpsc::channel();
@@ -7293,6 +7505,7 @@ mod restore_history_probe_tests {
                 blockchain,
                 Some(password()),
                 WalletInUse::owner(&path).unwrap(),
+                &crate::utill::NO_SHUTDOWN,
             )
             .unwrap();
             original.store.seed_backed_up = true;
@@ -7319,6 +7532,7 @@ mod restore_history_probe_tests {
                 blockchain,
                 Some(password()),
                 WalletInUse::owner(&path).unwrap(),
+                &crate::utill::NO_SHUTDOWN,
             )
             .unwrap();
             assert_eq!(
@@ -7368,6 +7582,7 @@ mod restore_history_probe_tests {
                     blockchain,
                     Some(Zeroizing::new("compat-v023".to_string())),
                     WalletInUse::owner(&legacy).unwrap(),
+                    &crate::utill::NO_SHUTDOWN,
                 );
                 let archive = path.with_file_name(format!("{name}.v023"));
                 if closed {
@@ -7432,6 +7647,7 @@ mod restore_history_probe_tests {
                 backend(),
                 Some(Zeroizing::new(password)),
                 WalletInUse::owner(&path).unwrap(),
+                &crate::utill::NO_SHUTDOWN,
             )
         };
         assert!(open(String::new()).is_err());
@@ -7950,8 +8166,267 @@ mod timelock_reconcile_tests {
             locked_utxos: HashSet::new(),
             sync_lock: Default::default(),
             core_scan_active: false,
+            electrum_coinbase: Default::default(),
             _in_use: None,
         }
+    }
+
+    #[test]
+    fn core_rebuild_checkpoint_survives_import_and_save_failures() {
+        use crate::{
+            wallet::{blockchain::CoreRPC, CoreRpcConfig},
+            watch_tower::watcher::tests::mock_core_rpc,
+        };
+        use std::{
+            fs,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc, Mutex,
+            },
+        };
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("wallet.cbor");
+        let backup = temp_dir.path().join("wallet.saved");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let recorded_checkpoint = Arc::new(Mutex::new(None));
+        let (url, calls) = mock_core_rpc({
+            let path = path.clone();
+            let shutdown = shutdown.clone();
+            let recorded_checkpoint = recorded_checkpoint.clone();
+            let imported = Mutex::new(Vec::<serde_json::Value>::new());
+            move |method, args| match method {
+                "getnetworkinfo" => Ok(serde_json::json!({"version": 280100})),
+                "listwallets" => Ok(serde_json::json!(["timelock-reconcile-test"])),
+                "getwalletinfo" => Ok(serde_json::json!({"descriptors": true, "scanning": false})),
+                "listdescriptors" => {
+                    Ok(serde_json::json!({"descriptors": *imported.lock().unwrap()}))
+                }
+                "getblockchaininfo" => Ok(serde_json::json!({
+                    "chain": "regtest", "blocks": 105, "headers": 105,
+                    "bestblockhash": "0".repeat(64), "difficulty": 0.0,
+                    "mediantime": 0, "verificationprogress": 1.0,
+                    "initialblockdownload": false, "chainwork": "00",
+                    "size_on_disk": 0, "pruned": false, "warnings": ""
+                })),
+                "getblockcount" => Ok(serde_json::json!(105)),
+                "getblockhash" | "getbestblockhash" => Ok(serde_json::json!("00".repeat(32))),
+                "getblockheader" => Ok(serde_json::json!("00".repeat(80))),
+                "importdescriptors" => {
+                    let requests = args[0].as_array().unwrap();
+                    let mut imported = imported.lock().unwrap();
+                    // Only the first import is interrupted. A resumed sync
+                    // replays it, since it cannot tell if its scan finished.
+                    if imported.is_empty() {
+                        let (saved, _) =
+                            WalletStore::read_from_disk(&path, Some(PASSWORD.to_string())).unwrap();
+                        *recorded_checkpoint.lock().unwrap() = saved.pending_core_rescan;
+                        shutdown.store(true, Ordering::Relaxed);
+                    }
+                    *imported = requests
+                        .iter()
+                        .map(|request| {
+                            serde_json::json!({
+                                "desc": request["desc"],
+                                "range": [0, request["range"]],
+                            })
+                        })
+                        .collect();
+                    Ok(serde_json::json!(vec![
+                        serde_json::json!({"success": true});
+                        requests.len()
+                    ]))
+                }
+                "rescanblockchain" => {
+                    assert_eq!(args[0], serde_json::json!(101));
+                    Ok(serde_json::json!({"start_height": 101, "stop_height": 105}))
+                }
+                "listunspent" => Ok(serde_json::json!([])),
+                other => Err(
+                    serde_json::json!({"code": -32601, "message": format!("unexpected {other}")}),
+                ),
+            }
+        });
+        let config = CoreRpcConfig {
+            url,
+            wallet_name: "timelock-reconcile-test".to_string(),
+            ..Default::default()
+        };
+        let mut wallet = stub_wallet(
+            &path,
+            AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap()),
+        );
+        wallet.store.wallet_birthday = Some(101);
+        wallet.store.last_synced_height = Some(104);
+        wallet.save_to_disk().unwrap();
+
+        // An atomic wallet save cannot replace a directory. The failed
+        // checkpoint must prevent Core from importing any descriptor.
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(WalletSync::Owned(&mut wallet).sync(&shutdown).is_err());
+        assert_eq!(wallet.store.pending_core_rescan, None);
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "importdescriptors"));
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+
+        assert!(matches!(
+            wallet.sync_and_save(&shutdown),
+            Err(WalletError::Interrupted(_))
+        ));
+        assert_eq!(*recorded_checkpoint.lock().unwrap(), Some(101));
+
+        // Read the checkpoint from disk after the interrupted owner exits.
+        drop(wallet);
+        let password = Zeroizing::new(PASSWORD.to_string());
+        let lock = Wallet::shared_after_migration(&path, Some(&password)).unwrap();
+        assert!(matches!(
+            Wallet::load_or_init_with_lock(
+                &path,
+                AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap()),
+                Some(password),
+                lock,
+                &shutdown,
+            ),
+            Err(WalletError::Interrupted(_))
+        ));
+        let mut wallet = Wallet::load(
+            &path,
+            AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap()),
+            Some(PASSWORD.to_string()),
+        )
+        .unwrap();
+        assert_eq!(wallet.store.pending_core_rescan, Some(101));
+        shutdown.store(false, Ordering::Relaxed);
+
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+        let completion = wallet.sync_and_save(&shutdown);
+        assert!(
+            completion.is_err() && !shutdown.load(Ordering::Relaxed),
+            "{completion:?}, {:?}",
+            calls.lock().unwrap()
+        );
+        assert_eq!(wallet.store.pending_core_rescan, Some(101));
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+
+        let (saved, _) = WalletStore::read_from_disk(&path, Some(PASSWORD.to_string())).unwrap();
+        assert_eq!(saved.pending_core_rescan, Some(101));
+        wallet.sync_and_save(&shutdown).unwrap();
+        let (saved, _) = WalletStore::read_from_disk(&path, Some(PASSWORD.to_string())).unwrap();
+        assert_eq!(saved.pending_core_rescan, None);
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "rescanblockchain")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn maker_shutdown_interrupts_a_pending_core_rescan_during_load() {
+        use crate::{
+            maker::{MakerError, MakerServer, MakerServerConfig, ShutdownSignal},
+            wallet::CoreRpcConfig,
+            watch_tower::watcher::tests::mock_core_rpc,
+        };
+        use serde_json::json;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let wallets = temp_dir.path().join("wallets");
+        std::fs::create_dir(&wallets).unwrap();
+        let name = "maker-rescan";
+        let path = wallets.join(name);
+        let backend =
+            AnyBlockchain::from_config(&BackendConfig::CoreRpc(CoreRpcConfig::default())).unwrap();
+        let mut wallet = stub_wallet(&path, backend);
+        wallet.store.file_name = name.to_string();
+        wallet.store.wallet_birthday = Some(1);
+        wallet.store.last_synced_height = Some(2);
+        wallet.store.pending_core_rescan = Some(1);
+        wallet.save_to_disk().unwrap();
+        drop(wallet);
+
+        let shutdown = ShutdownSignal::new();
+        let signal = shutdown.clone();
+        let zmq_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let zmq_addr = format!("tcp://{}", zmq_listener.local_addr().unwrap());
+        let (url, calls) = mock_core_rpc({
+            let zmq_addr = zmq_addr.clone();
+            move |method, _| match method {
+                // A second attempt must fail without making the test hang if
+                // the loader accidentally uses an unrelated shutdown flag.
+                "getnetworkinfo" if signal.load(std::sync::atomic::Ordering::Relaxed) => {
+                    Ok(json!({"version": 210000}))
+                }
+                "getnetworkinfo" => Ok(json!({"version": 280100})),
+                "getindexinfo" => Ok(json!({"txindex": {"synced": true}})),
+                "getzmqnotifications" => Ok(json!([
+                    {"type": "pubrawtx", "address": zmq_addr},
+                    {"type": "pubrawblock", "address": zmq_addr},
+                ])),
+                "getblockchaininfo" => Ok(json!({
+                    "chain": "regtest", "blocks": 2, "headers": 2,
+                    "bestblockhash": "00".repeat(32), "difficulty": 0.0,
+                    "mediantime": 0, "verificationprogress": 1.0,
+                    "initialblockdownload": false, "chainwork": "00",
+                    "size_on_disk": 0, "pruned": false, "warnings": "",
+                })),
+                "listwallets" => Ok(json!([name])),
+                "getwalletinfo" => Ok(json!({"descriptors": true, "scanning": false})),
+                "listdescriptors" => Ok(json!({"descriptors": []})),
+                "getblockcount" => Ok(json!(2)),
+                "getblockhash" => Ok(json!("00".repeat(32))),
+                "getblockheader" => {
+                    signal.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Err(json!({"code": -28, "message": "Core restarting"}))
+                }
+                other => {
+                    signal.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Err(json!({"code": -32601, "message": format!("unexpected {other}")}))
+                }
+            }
+        });
+        let password = PASSWORD;
+        let config = MakerServerConfig {
+            data_dir: temp_dir.path().to_path_buf(),
+            wallet_name: name.to_string(),
+            password: Some(password.to_string()),
+            backend: BackendConfig::CoreRpc(CoreRpcConfig {
+                url,
+                zmq_addr,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let result = MakerServer::init_with_shutdown(config, shutdown);
+        assert!(
+            matches!(
+                &result,
+                Err(MakerError::Wallet(WalletError::Interrupted(_)))
+            ),
+            "startup returned {:?}",
+            result.err()
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| *call == "getblockheader")
+                .count(),
+            1,
+            "{calls:?}"
+        );
+        let (saved, _) = WalletStore::read_from_disk(&path, Some(password.to_string())).unwrap();
+        assert_eq!(saved.pending_core_rescan, Some(1));
     }
 
     /// Fails the pass instead of hanging if the stub cannot satisfy a sync:

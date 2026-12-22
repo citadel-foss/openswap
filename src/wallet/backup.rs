@@ -525,6 +525,7 @@ impl Wallet {
             locked_utxos: std::collections::HashSet::new(),
             sync_lock: Default::default(),
             core_scan_active: false,
+            electrum_coinbase: Default::default(),
             _in_use: Some(in_use),
         })
     }

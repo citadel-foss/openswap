@@ -8,7 +8,7 @@ use std::fmt;
 use bitcoin::{
     ecdsa,
     hashes::{sha256, Hash},
-    opcodes::all::{OP_CHECKSIG, OP_CLTV, OP_DROP, OP_EQUALVERIFY, OP_SHA256},
+    opcodes::all::{OP_CHECKSIG, OP_CLTV, OP_DROP},
     secp256k1::{self, ecdsa::Signature as SecpEcdsaSignature, Keypair, Secp256k1, SecretKey},
     OutPoint, PublicKey, ScriptBuf, XOnlyPublicKey,
 };
@@ -379,42 +379,15 @@ pub(crate) fn verify_proof_for_test(
 }
 
 /// Parses a Taproot hashlock leaf script and returns the embedded x-only pubkey.
+/// Proofs can cover contracts from earlier releases, so the unsized leaf is read too.
 fn parse_taproot_hashlock_script(
     script: &ScriptBuf,
 ) -> Result<XOnlyPublicKey, DeniabilityProofError> {
-    let instructions: Vec<_> = script.instructions().collect();
-    if instructions.len() != 5 {
-        return Err(DeniabilityProofError::InvalidProof(
-            "Taproot hashlock script has unexpected length",
-        ));
-    }
-    if !matches!(
-        instructions[0],
-        Ok(bitcoin::script::Instruction::Op(OP_SHA256))
-    ) || !matches!(
-        instructions[2],
-        Ok(bitcoin::script::Instruction::Op(OP_EQUALVERIFY))
-    ) || !matches!(
-        instructions[4],
-        Ok(bitcoin::script::Instruction::Op(OP_CHECKSIG))
-    ) {
-        return Err(DeniabilityProofError::InvalidProof(
-            "Taproot hashlock script has unexpected opcodes",
-        ));
-    }
-    match (&instructions[1], &instructions[3]) {
-        (
-            Ok(bitcoin::script::Instruction::PushBytes(hash_bytes)),
-            Ok(bitcoin::script::Instruction::PushBytes(pubkey_bytes)),
-        ) if hash_bytes.len() == 32 && pubkey_bytes.len() == 32 => {
-            XOnlyPublicKey::from_slice(pubkey_bytes.as_bytes()).map_err(|e| {
-                DeniabilityProofError::General(format!("invalid hashlock pubkey: {e:?}"))
-            })
-        }
-        _ => Err(DeniabilityProofError::InvalidProof(
-            "Taproot hashlock script has unexpected pushes",
-        )),
-    }
+    crate::protocol::contract2::parse_stored_hashlock_script(script)
+        .map(|(_, pubkey)| pubkey)
+        .map_err(|_| {
+            DeniabilityProofError::InvalidProof("Taproot hashlock script has unexpected template")
+        })
 }
 
 /// Validates the structure of a Taproot timelock leaf script.

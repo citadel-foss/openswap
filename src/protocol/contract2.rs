@@ -5,16 +5,43 @@ use crate::protocol::error::ProtocolError;
 use bitcoin::{
     blockdata::transaction::{Transaction, TxOut},
     locktime::absolute::LockTime,
-    opcodes::all::{OP_CHECKSIG, OP_CLTV, OP_DROP, OP_EQUALVERIFY, OP_SHA256},
-    script,
+    opcodes::all::{OP_CHECKSIG, OP_CLTV, OP_DROP, OP_EQUALVERIFY, OP_SHA256, OP_SIZE},
+    script::{self, Instruction, Script},
     secp256k1::{Secp256k1, SecretKey, XOnlyPublicKey},
     sighash::{Prevouts, SighashCache},
     taproot::{LeafVersion, TaprootBuilder, TaprootSpendInfo},
     Amount, PublicKey, ScriptBuf,
 };
 
-// create_hashlock_script
+/// Length every hashlock preimage has. The hashlock leaf enforces it.
+pub(crate) const PREIMAGE_LEN: usize = 32;
+
+/// Hashlock leaf: `OP_SIZE 32 OP_EQUALVERIFY OP_SHA256 <hash> OP_EQUALVERIFY
+/// <pubkey> OP_CHECKSIG`.
+///
+/// The size check matters: the party whose coin this leaf releases learns the
+/// preimage only from this spend's witness, and stores and claims with exactly
+/// [`PREIMAGE_LEN`] bytes. Without it, a claim with a preimage of any other
+/// length hashing to `hash` would take this coin and hide the preimage.
 pub(crate) fn create_hashlock_script(hash: &[u8; 32], pubkey: &XOnlyPublicKey) -> ScriptBuf {
+    script::Builder::new()
+        .push_opcode(OP_SIZE)
+        .push_int(PREIMAGE_LEN as i64)
+        .push_opcode(OP_EQUALVERIFY)
+        .push_opcode(OP_SHA256)
+        .push_slice(hash)
+        .push_opcode(OP_EQUALVERIFY)
+        .push_x_only_key(pubkey)
+        .push_opcode(OP_CHECKSIG)
+        .into_script()
+}
+
+/// The hashlock leaf earlier releases built, without the size check. Only
+/// read, for contracts already on chain or stored; never offered or accepted.
+pub(crate) fn create_unsized_hashlock_script(
+    hash: &[u8; 32],
+    pubkey: &XOnlyPublicKey,
+) -> ScriptBuf {
     script::Builder::new()
         .push_opcode(OP_SHA256)
         .push_slice(hash)
@@ -24,28 +51,54 @@ pub(crate) fn create_hashlock_script(hash: &[u8; 32], pubkey: &XOnlyPublicKey) -
         .into_script()
 }
 
-/// Extract the hash from a hashlock script
-/// Hashlock script format: `OP_SHA256 <32-byte hash> OP_EQUALVERIFY <pubkey> OP_CHECKSIG`
-pub(crate) fn extract_hash_from_hashlock(script: &ScriptBuf) -> Result<[u8; 32], ProtocolError> {
-    let instructions: Vec<_> = script.instructions().collect();
+/// Splits a hashlock leaf into its hash and pubkey, if it is exactly the leaf
+/// [`create_hashlock_script`] builds from them.
+pub(crate) fn parse_hashlock_script(
+    script: &Script,
+) -> Result<([u8; 32], XOnlyPublicKey), ProtocolError> {
+    parse_hashlock_leaf(script, false)
+}
 
-    // We expect: OP_SHA256, PUSH(32 bytes), OP_EQUALVERIFY, PUSH(32 bytes), OP_CHECKSIG
-    if instructions.len() < 5 {
+/// Like [`parse_hashlock_script`], but also reads the unsized leaf of earlier
+/// releases. Only for contracts already stored or on chain.
+pub(crate) fn parse_stored_hashlock_script(
+    script: &Script,
+) -> Result<([u8; 32], XOnlyPublicKey), ProtocolError> {
+    parse_hashlock_leaf(script, true)
+}
+
+fn parse_hashlock_leaf(
+    script: &Script,
+    accept_unsized: bool,
+) -> Result<([u8; 32], XOnlyPublicKey), ProtocolError> {
+    // Both templates carry exactly two 32-byte pushes: the hash, then the key.
+    // Rebuilding from them and comparing rejects anything else.
+    let pushes = script
+        .instructions()
+        .filter_map(|i| match i {
+            Ok(Instruction::PushBytes(b)) if b.len() == 32 => Some(b.as_bytes()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [hash_bytes, key_bytes] = pushes[..] else {
         return Err(ProtocolError::General("Invalid hashlock script format"));
+    };
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(hash_bytes);
+    let pubkey = XOnlyPublicKey::from_slice(key_bytes)
+        .map_err(|_| ProtocolError::General("Invalid hashlock script pubkey"))?;
+    if script == create_hashlock_script(&hash, &pubkey).as_script()
+        || (accept_unsized && script == create_unsized_hashlock_script(&hash, &pubkey).as_script())
+    {
+        Ok((hash, pubkey))
+    } else {
+        Err(ProtocolError::General("Invalid hashlock script format"))
     }
+}
 
-    // The hash is the second instruction (after OP_SHA256)
-    if let Some(Ok(bitcoin::script::Instruction::PushBytes(hash_bytes))) = instructions.get(1) {
-        if hash_bytes.len() == 32 {
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(hash_bytes.as_bytes());
-            return Ok(hash);
-        }
-    }
-
-    Err(ProtocolError::General(
-        "Failed to extract hash from hashlock script",
-    ))
+/// Extract the hash from a hashlock script built by [`create_hashlock_script`].
+pub(crate) fn extract_hash_from_hashlock(script: &ScriptBuf) -> Result<[u8; 32], ProtocolError> {
+    Ok(parse_hashlock_script(script)?.0)
 }
 
 /// Check that a Taproot hashlock script contains the pubkey derived from
@@ -58,14 +111,9 @@ pub(crate) fn check_taproot_hashlock_has_pubkey(
     let expected = crate::protocol::contract::calculate_pubkey_from_nonce(tweakable_point, nonce)?;
     let (expected_xonly, _) = expected.inner.x_only_public_key();
 
-    // Hashlock script: OP_SHA256 <hash> OP_EQUALVERIFY <pubkey> OP_CHECKSIG
-    let instructions: Vec<_> = hashlock_script.instructions().collect();
-    if let Some(Ok(bitcoin::script::Instruction::PushBytes(pk_bytes))) = instructions.get(3) {
-        if let Ok(script_xonly) = XOnlyPublicKey::from_slice(pk_bytes.as_bytes()) {
-            if script_xonly == expected_xonly {
-                return Ok(());
-            }
-        }
+    let (_, script_xonly) = parse_hashlock_script(hashlock_script)?;
+    if script_xonly == expected_xonly {
+        return Ok(());
     }
 
     Err(ProtocolError::General(
@@ -143,4 +191,79 @@ pub(crate) fn calculate_contract_sighash(
     )?;
 
     Ok(bitcoin::secp256k1::Message::from(sighash))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::opcodes::all::OP_PUSHBYTES_1;
+
+    fn xonly(b: u8) -> XOnlyPublicKey {
+        SecretKey::from_slice(&[b; 32])
+            .unwrap()
+            .x_only_public_key(&Secp256k1::new())
+            .0
+    }
+
+    #[test]
+    fn hashlock_leaf_requires_a_32_byte_preimage() {
+        let script = create_hashlock_script(&[7; 32], &xonly(2));
+        // OP_SIZE <32> OP_EQUALVERIFY before the hash check: a preimage of any
+        // other length fails the leaf, so whoever claims reveals 32 bytes.
+        assert_eq!(
+            &script.as_bytes()[..4],
+            &[
+                OP_SIZE.to_u8(),
+                OP_PUSHBYTES_1.to_u8(),
+                PREIMAGE_LEN as u8,
+                OP_EQUALVERIFY.to_u8()
+            ]
+        );
+        assert_eq!(parse_hashlock_script(&script).unwrap(), ([7; 32], xonly(2)));
+        assert_eq!(extract_hash_from_hashlock(&script).unwrap(), [7; 32]);
+    }
+
+    #[test]
+    fn unsized_hashlock_leaf_is_only_read_from_storage() {
+        let unsized_leaf = create_unsized_hashlock_script(&[7; 32], &xonly(2));
+        assert!(parse_hashlock_script(&unsized_leaf).is_err());
+        assert!(extract_hash_from_hashlock(&unsized_leaf).is_err());
+        assert_eq!(
+            parse_stored_hashlock_script(&unsized_leaf).unwrap(),
+            ([7; 32], xonly(2))
+        );
+    }
+
+    #[test]
+    fn hashlock_parsers_reject_other_scripts() {
+        let leaf = create_hashlock_script(&[7; 32], &xonly(2));
+        let mut wrong_size = leaf.to_bytes();
+        wrong_size[2] = 33;
+        let mut extra = leaf.to_bytes();
+        extra.push(OP_DROP.to_u8());
+        for bad in [
+            ScriptBuf::from_bytes(wrong_size),
+            ScriptBuf::from_bytes(extra),
+            ScriptBuf::new(),
+        ] {
+            assert!(parse_hashlock_script(&bad).is_err(), "{}", bad);
+            assert!(parse_stored_hashlock_script(&bad).is_err(), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn hashlock_pubkey_check_reads_the_sized_leaf() {
+        let secp = Secp256k1::new();
+        let tweakable = PublicKey::new(SecretKey::from_slice(&[3; 32]).unwrap().public_key(&secp));
+        let nonce = SecretKey::from_slice(&[4; 32]).unwrap();
+        let key = crate::protocol::contract::calculate_pubkey_from_nonce(&tweakable, &nonce)
+            .unwrap()
+            .inner
+            .x_only_public_key()
+            .0;
+        let leaf = create_hashlock_script(&[7; 32], &key);
+        assert!(check_taproot_hashlock_has_pubkey(&leaf, &tweakable, &nonce).is_ok());
+        let unsized_leaf = create_unsized_hashlock_script(&[7; 32], &key);
+        assert!(check_taproot_hashlock_has_pubkey(&unsized_leaf, &tweakable, &nonce).is_err());
+    }
 }

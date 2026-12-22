@@ -1652,6 +1652,13 @@ fn handle_swap_out_auth_request<M: Maker>(
     maker: &Arc<M>,
     swap_id: &str,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
+    #[cfg(feature = "integration-test")]
+    if maker.behavior() == super::handlers::MakerBehavior::AskAgainOnFirstSwapOutAuth
+        && !ASKED_AGAIN.is_on_for(swap_id)
+    {
+        ASKED_AGAIN.turn_on(swap_id);
+        return Ok(reject(swap_id, SWAP_OUT_AUTH_RETRY_REASON));
+    }
     // A snapshot for the checks below. The authorization itself is written
     // through `authorize_ln_swap_out`, never by storing this copy back: the
     // chain calls below leave the watchdog time to record a refund, which a
@@ -2777,6 +2784,10 @@ pub static INTERRUPT_REFUND: SwapSwitch = SwapSwitch::new();
 /// notifications is still pending. Set by tests.
 #[cfg(feature = "integration-test")]
 pub static HIDE_HTLC_SPENDS: SwapSwitch = SwapSwitch::new();
+
+/// The swaps a maker with `AskAgainOnFirstSwapOutAuth` has told to ask again.
+#[cfg(feature = "integration-test")]
+pub static ASKED_AGAIN: SwapSwitch = SwapSwitch::new();
 
 /// Whether `spend` is a refund this swap built: the current one or one it
 /// replaced. Lacking the preimage does not make a spend ours; only the

@@ -23,7 +23,6 @@
 //! would leave the maker free to refund after the preimage was revealed.
 
 use std::{
-    net::TcpStream,
     sync::RwLock,
     time::{Duration, Instant},
 };
@@ -35,6 +34,7 @@ use bitcoin::{
 };
 
 use crate::{
+    bip324_stream::PeerStream,
     lightning::{
         invoice::verify_invoice,
         swap::{SwapHtlc, SPEND_FEE_RATE},
@@ -43,7 +43,7 @@ use crate::{
     },
     protocol::{
         common_messages::{GetOffer, MakerToTakerMessage, Offer, TakerToMakerMessage},
-        features::{choose_pins, unmet_for_flow},
+        features::{choose_pins, unmet_for_swap},
         lightning_messages::{
             LightningMakerMessage, LightningOffer, LightningTakerMessage, LnHtlcFunded,
             LnSwapInRequest, LnSwapOutAuthRequest, LnSwapOutClaimed, LnSwapOutPaid,
@@ -51,17 +51,14 @@ use crate::{
         },
         Hash160,
     },
-    utill::{
-        generate_keypair, read_message_assembled_within, read_message_until, send_message,
-        MESSAGE_ASSEMBLY_TIMEOUT, MIN_RELAY_FEE_RATE,
-    },
+    utill::{generate_keypair, MIN_RELAY_FEE_RATE},
     wallet::{
         funding::CreateFundingTxesResult, AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast,
         LnPendingSwap, Wallet, WalletError,
     },
 };
 
-use super::{api::Taker, error::TakerError};
+use super::{api::Taker, error::TakerError, offers::OfferAndAddress};
 
 // Only the direct swaps, which run over the taker's own Lightning node, need
 // these; a `lightning-core` build (routed swaps only) has no node.
@@ -310,6 +307,54 @@ fn msat(amount: Amount) -> Result<u64, TakerError> {
         .to_sat()
         .checked_mul(1000)
         .ok_or_else(|| general(format!("{amount} is too large to express in millisatoshis")))
+}
+
+/// Whether `maker` advertises Lightning terms that serve `amount` in this
+/// direction.
+fn serves_lightning(maker: &OfferAndAddress, swap_in: bool, amount: Amount) -> bool {
+    maker.offer.lightning.is_some_and(|ln| {
+        let (served, max_size) = ln.direction_limits(swap_in);
+        served && amount.to_sat() >= ln.min_size && amount.to_sat() <= max_size
+    })
+}
+
+/// The first of `makers` that serves `amount` in this direction, skipping
+/// the maker at `exclude`.
+fn pick_lightning_maker(
+    makers: &[OfferAndAddress],
+    swap_in: bool,
+    amount: Amount,
+    exclude: Option<&str>,
+) -> Option<String> {
+    makers
+        .iter()
+        .filter(|maker| serves_lightning(maker, swap_in, amount))
+        .map(|maker| maker.address.to_string())
+        .find(|address| Some(address.as_str()) != exclude)
+}
+
+/// The first of `makers` that can take a routed swap's second hop for
+/// `amount` and leave a different maker for the first hop. With `first`
+/// given, that maker takes the first hop and is skipped here. Otherwise
+/// some other maker must serve the swap-in of `amount` plus this maker's
+/// advertised fee.
+fn pick_routed_second_maker(
+    makers: &[OfferAndAddress],
+    amount: Amount,
+    first: Option<&str>,
+) -> Option<String> {
+    makers
+        .iter()
+        .filter(|maker| serves_lightning(maker, false, amount))
+        .filter_map(|maker| Some((maker.address.to_string(), maker.offer.lightning?)))
+        .find(|(address, offer)| match first {
+            Some(first) => first != address,
+            None => amount
+                .checked_add(advertised_fee(offer, amount))
+                .and_then(|middle| pick_lightning_maker(makers, true, middle, Some(address)))
+                .is_some(),
+        })
+        .map(|(address, _)| address)
 }
 
 /// `amount + fee`, rejected rather than panicking on overflow. The fee is
@@ -784,8 +829,9 @@ enum SpendStep {
 }
 
 /// Reads the maker's reply to `GetOffer`.
-fn read_offer(socket: &mut TcpStream) -> Result<Offer, TakerError> {
-    let bytes = read_message_assembled_within(socket, MESSAGE_ASSEMBLY_TIMEOUT)
+fn read_offer(socket: &mut PeerStream) -> Result<Offer, TakerError> {
+    let bytes = socket
+        .read_frame(None)
         .map_err(|e| general(format!("offer reply: {e:?}")))?;
     let msg: MakerToTakerMessage =
         serde_cbor::from_slice(&bytes).map_err(|e| general(format!("bad offer: {e:?}")))?;
@@ -797,8 +843,11 @@ fn read_offer(socket: &mut TcpStream) -> Result<Offer, TakerError> {
 
 /// A maker connection with the hello/offer handshake completed.
 struct LnMakerConn {
-    socket: TcpStream,
+    socket: PeerStream,
     address: String,
+    /// The key the maker's offer advertised, which every reconnect must
+    /// present again.
+    tweakable_point: bitcoin::PublicKey,
     ln_offer: LightningOffer,
     /// Exact feature names this swap uses, sent in its request.
     pins: Vec<String>,
@@ -806,11 +855,9 @@ struct LnMakerConn {
 
 impl LnMakerConn {
     fn send(&mut self, msg: LightningTakerMessage) -> Result<(), TakerError> {
-        send_message(
-            &mut self.socket,
-            &TakerToMakerMessage::Lightning(Box::new(msg)),
-        )
-        .map_err(|e| general(format!("send to maker failed: {e:?}")))
+        self.socket
+            .send_message(&TakerToMakerMessage::Lightning(Box::new(msg)))
+            .map_err(|e| general(format!("send to maker failed: {e:?}")))
     }
 
     /// Listens briefly for an early rejection. A maker that refuses replies
@@ -820,8 +867,7 @@ impl LnMakerConn {
     /// The caller must not read this connection again afterwards: a read
     /// that times out mid-frame would leave the stream unaligned.
     fn check_no_early_reject(&mut self, window: Duration) -> Result<(), TakerError> {
-        let deadline = Instant::now() + window;
-        let early = read_message_until(&mut self.socket, deadline);
+        let early = self.socket.read_frame(Some(Instant::now() + window));
         match early {
             Ok(bytes) => match serde_cbor::from_slice::<MakerToTakerMessage>(&bytes) {
                 Ok(MakerToTakerMessage::Lightning(ln)) => match *ln {
@@ -858,19 +904,23 @@ impl LnMakerConn {
     /// Like [`Self::read_ln`], but hands a `Reject` back as a message, for
     /// the one exchange where some refusals are worth retrying.
     fn read_ln_reply(&mut self) -> Result<LightningMakerMessage, TakerError> {
-        let bytes = read_message_assembled_within(&mut self.socket, MESSAGE_ASSEMBLY_TIMEOUT)
+        let bytes = self
+            .socket
+            .read_frame(None)
             .map_err(|e| general(format!("read from maker failed: {e:?}")))?;
         Self::parse_ln_reply(&bytes)
     }
 
-    /// Like [`Self::read_ln_reply`], but the whole reply, its first byte
-    /// included, must arrive by `deadline`, whatever the stream's own read
-    /// timeout.
+    /// Like [`Self::read_ln_reply`], but the reply's first byte must arrive
+    /// by `deadline`, whatever the stream's own read timeout, and the rest of
+    /// it by `deadline` too.
     fn read_ln_reply_until(
         &mut self,
         deadline: Instant,
     ) -> Result<LightningMakerMessage, TakerError> {
-        let bytes = read_message_until(&mut self.socket, deadline)
+        let bytes = self
+            .socket
+            .read_frame(Some(deadline))
             .map_err(|e| general(format!("read from maker failed: {e:?}")))?;
         Self::parse_ln_reply(&bytes)
     }
@@ -1052,27 +1102,37 @@ impl Taker {
     }
 
     /// Picks a maker for a Lightning swap: the explicit address, or the
-    /// first good offerbook maker advertising suitable Lightning terms.
+    /// first good offerbook maker advertising suitable Lightning terms other
+    /// than `exclude`.
     fn select_lightning_maker(
         &self,
         explicit: Option<String>,
         swap_in: bool,
         amount: Amount,
+        exclude: Option<&str>,
     ) -> Result<String, TakerError> {
         if let Some(address) = explicit {
             return Ok(address);
         }
-        let makers = self.offerbook.good_makers()?;
-        makers
-            .iter()
-            .find(|m| {
-                m.offer.lightning.is_some_and(|ln| {
-                    let (served, max_size) = ln.direction_limits(swap_in);
-                    served && amount.to_sat() >= ln.min_size && amount.to_sat() <= max_size
-                })
-            })
-            .map(|m| m.address.to_string())
+        pick_lightning_maker(&self.offerbook.good_makers()?, swap_in, amount, exclude)
             .ok_or_else(|| general("no maker in the offerbook advertises suitable Lightning terms"))
+    }
+
+    /// Picks the second hop's maker for a routed swap: the explicit address,
+    /// or a good offerbook maker that leaves a distinct first-hop maker able
+    /// to forward the payout plus its advertised fee.
+    fn select_routed_second_maker(
+        &self,
+        explicit: Option<String>,
+        amount: Amount,
+        first: Option<&str>,
+    ) -> Result<String, TakerError> {
+        if let Some(address) = explicit {
+            return Ok(address);
+        }
+        pick_routed_second_maker(&self.offerbook.good_makers()?, amount, first).ok_or_else(|| {
+            general("no two distinct makers in the offerbook advertise suitable Lightning terms")
+        })
     }
 
     /// Connects, runs the hello/offer handshake and checks the maker's live
@@ -1089,13 +1149,27 @@ impl Taker {
             .map_err(|e| general(format!("hello failed: {e:?}")))?;
         let pins = choose_pins(flow, &features);
         // Checked before anything is funded or paid.
-        unmet_for_flow(&self.require_features, &pins, flow).map_err(|missing| {
-            general(format!("maker cannot meet required features {missing:?}"))
-        })?;
+        unmet_for_swap(&self.require_features, &pins, flow, socket.is_encrypted()).map_err(
+            |missing| general(format!("maker cannot meet required features {missing:?}")),
+        )?;
 
-        send_message(&mut socket, &TakerToMakerMessage::GetOffer(GetOffer))
+        socket
+            .send_message(&TakerToMakerMessage::GetOffer(GetOffer))
             .map_err(|e| general(format!("get offer failed: {e:?}")))?;
         let offer = read_offer(&mut socket)?;
+        // A maker from the verified offerbook must still present that offer's
+        // key; otherwise whoever answered could substitute its own. An
+        // explicit address not in the offerbook has no known key and is
+        // trusted on first use, bound to the key in its own offer.
+        if let Some(known) = self.offerbook.identity(address)? {
+            if known != offer.tweakable_point {
+                return Err(general("maker's offer key differs from the offerbook"));
+            }
+        }
+        // Whoever answered must hold the key the offer advertises.
+        socket
+            .authenticate(&offer.tweakable_point)
+            .map_err(|e| general(format!("maker failed channel authentication: {e:?}")))?;
         let ln_offer = offer
             .lightning
             .ok_or_else(|| general("maker does not offer Lightning swaps"))?;
@@ -1115,6 +1189,7 @@ impl Taker {
         Ok(LnMakerConn {
             socket,
             address: address.to_string(),
+            tweakable_point: offer.tweakable_point,
             ln_offer,
             pins,
         })
@@ -1219,6 +1294,9 @@ impl Taker {
         let (socket, _) = self
             .net_connect_with_within(&conn.address, &["ln-swap-out".to_string()], deadline)
             .map_err(|e| general(format!("reconnecting to maker failed: {e:?}")))?;
+        socket
+            .authenticate(&conn.tweakable_point)
+            .map_err(|e| general(format!("maker failed channel authentication: {e:?}")))?;
         conn.socket = socket;
         Ok(())
     }
@@ -1828,7 +1906,7 @@ impl Taker {
     pub fn lightning_swap_in(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
         let ln = self.ln_backend()?;
         let address =
-            self.select_lightning_maker(params.maker_address.clone(), true, params.amount)?;
+            self.select_lightning_maker(params.maker_address.clone(), true, params.amount, None)?;
         settle_core_scan(&self.wallet)?;
         let mut conn = self.connect_ln_maker(&address, true, params.amount)?;
         let expected_fee = advertised_fee(&conn.ln_offer, params.amount);
@@ -1984,7 +2062,7 @@ impl Taker {
     pub fn lightning_swap_out(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
         let ln = self.ln_backend()?;
         let address =
-            self.select_lightning_maker(params.maker_address.clone(), false, params.amount)?;
+            self.select_lightning_maker(params.maker_address.clone(), false, params.amount, None)?;
         let mut conn = self.connect_ln_maker(&address, false, params.amount)?;
         let expected_fee = advertised_fee(&conn.ln_offer, params.amount);
 
@@ -2218,12 +2296,21 @@ impl Taker {
         let (hashlock_pubkey, hashlock_privkey) = generate_keypair();
         let out_locktime = params.locktime.unwrap_or(DEFAULT_SWAP_OUT_LOCKTIME);
 
+        if params.first_maker.is_some() && params.first_maker == params.second_maker {
+            return Err(general(
+                "routed swap needs two distinct makers; one maker would see both ends",
+            ));
+        }
+
         settle_core_scan(&self.wallet)?;
         let fund_by = Instant::now() + SWAP_IN_FUNDING_WINDOW;
 
         // ---- Hop 2 first: maker 1 cannot pay an invoice that does not exist ----
-        let address2 =
-            self.select_lightning_maker(params.second_maker.clone(), false, params.amount)?;
+        let address2 = self.select_routed_second_maker(
+            params.second_maker.clone(),
+            params.amount,
+            params.first_maker.as_deref(),
+        )?;
         let mut conn2 = self.connect_ln_maker(&address2, false, params.amount)?;
         let expected_fee2 = advertised_fee(&conn2.ln_offer, params.amount);
 
@@ -2280,8 +2367,12 @@ impl Taker {
             .saturating_add(ROUTED_HOP_TIMELOCK_MARGIN);
 
         // ---- Hop 1: hand maker 2's invoice to maker 1 ----
-        let address1 =
-            self.select_lightning_maker(params.first_maker.clone(), true, middle_amount)?;
+        let address1 = self.select_lightning_maker(
+            params.first_maker.clone(),
+            true,
+            middle_amount,
+            Some(&address2),
+        )?;
         if address1 == address2 {
             return Err(general(
                 "routed swap needs two distinct makers; one maker would see both ends",
@@ -2595,6 +2686,96 @@ impl Taker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bip324_stream::{loopback_pair, Bip324Stream, MESSAGE_ASSEMBLY_TIMEOUT};
+
+    fn ln_maker(id: &str, swap_in: bool, swap_out: bool, max: u64) -> OfferAndAddress {
+        use crate::taker::offers::{
+            tests::{addr, dummy_offer},
+            MakerProtocol, MakerState,
+        };
+        let address = addr(id);
+        let mut offer = dummy_offer(&address.to_string());
+        offer.lightning = Some(LightningOffer {
+            swap_in,
+            swap_out,
+            base_fee: 1_000,
+            amount_relative_fee_pct: 0.0,
+            min_size: 10_000,
+            max_swap_in: max,
+            max_swap_out: max,
+        });
+        OfferAndAddress {
+            offer,
+            address,
+            state: MakerState::Good,
+            protocol: MakerProtocol::Taproot,
+            features: Vec::new(),
+        }
+    }
+
+    /// Two makers serving both directions: an auto-picked route must not
+    /// put both hops on the first one.
+    #[test]
+    fn routed_auto_pick_uses_two_distinct_dual_direction_makers() {
+        let makers = [
+            ln_maker("6102", true, true, 100_000),
+            ln_maker("16102", true, true, 100_000),
+        ];
+        let amount = Amount::from_sat(50_000);
+        let second = pick_routed_second_maker(&makers, amount, None).unwrap();
+        let middle = amount + advertised_fee(&makers[0].offer.lightning.unwrap(), amount);
+        let first = pick_lightning_maker(&makers, true, middle, Some(&second)).unwrap();
+        assert_ne!(first, second);
+    }
+
+    /// Only the first-listed maker serves swap-in, so it must take the first
+    /// hop and the other maker the second, not the first maker both.
+    #[test]
+    fn routed_auto_pick_leaves_the_only_swap_in_maker_for_the_first_hop() {
+        let makers = [
+            ln_maker("6102", true, true, 100_000),
+            ln_maker("16102", false, true, 100_000),
+        ];
+        let amount = Amount::from_sat(50_000);
+        let second = pick_routed_second_maker(&makers, amount, None).unwrap();
+        assert_eq!(second, makers[1].address.to_string());
+    }
+
+    /// The first hop forwards the payout plus the second maker's fee, so a
+    /// maker whose swap-in limit covers only the payout cannot take it.
+    #[test]
+    fn routed_auto_pick_checks_the_first_hop_against_the_second_makers_fee() {
+        let amount = Amount::from_sat(50_000);
+        let makers = [
+            ln_maker("6102", false, true, 100_000),
+            ln_maker("16102", true, false, amount.to_sat()),
+        ];
+        assert_eq!(pick_routed_second_maker(&makers, amount, None), None);
+    }
+
+    /// A caller-chosen maker for one hop is skipped when picking the other.
+    #[test]
+    fn routed_auto_pick_skips_the_caller_chosen_maker() {
+        let makers = [
+            ln_maker("6102", true, true, 100_000),
+            ln_maker("16102", true, true, 100_000),
+        ];
+        let amount = Amount::from_sat(50_000);
+        let first = makers[0].address.to_string();
+        let second = makers[1].address.to_string();
+        assert_eq!(
+            pick_routed_second_maker(&makers, amount, Some(&first)),
+            Some(second.clone())
+        );
+        assert_eq!(
+            pick_lightning_maker(&makers, true, amount, Some(&first)),
+            Some(second)
+        );
+        assert_eq!(
+            pick_routed_second_maker(&makers[..1], amount, Some(&first)),
+            None
+        );
+    }
 
     /// No cached coin can fund the HTLC, so a pending Core scan must delay
     /// coin selection too. The funding is still broadcast exactly once.
@@ -3344,14 +3525,15 @@ mod tests {
     /// starting at once. The connection's read timeout is 5 s, so each byte
     /// lands inside it. The peer stops once the reader hangs up.
     fn slow_maker(message: LightningMakerMessage) -> (LnMakerConn, std::thread::JoinHandle<()>) {
-        let (socket, peer) = slow_peer(&MakerToTakerMessage::Lightning(Box::new(message)));
+        let (socket, peer) = slow_peer(MakerToTakerMessage::Lightning(Box::new(message)));
         (maker_conn(socket), peer)
     }
 
-    fn maker_conn(socket: TcpStream) -> LnMakerConn {
+    fn maker_conn(socket: crate::bip324_stream::Bip324Stream) -> LnMakerConn {
         LnMakerConn {
-            socket,
+            socket: socket.into(),
             address: String::new(),
+            tweakable_point: generate_keypair().0,
             ln_offer: LightningOffer {
                 swap_in: true,
                 swap_out: true,
@@ -3365,26 +3547,11 @@ mod tests {
         }
     }
 
-    /// A socket whose peer sends `message` as `slow_maker` describes.
-    fn slow_peer(message: &MakerToTakerMessage) -> (TcpStream, std::thread::JoinHandle<()>) {
-        use std::io::Write as _;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let body = serde_cbor::to_vec(message).unwrap();
-        let frame = [&(body.len() as u32).to_be_bytes()[..], &body].concat();
+    /// A stream whose peer sends `message` as `slow_maker` describes.
+    fn slow_peer(message: MakerToTakerMessage) -> (Bip324Stream, std::thread::JoinHandle<()>) {
+        let (socket, mut maker) = loopback_pair(Some(Duration::from_secs(5)));
         let peer = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            for (i, byte) in frame.iter().enumerate() {
-                if i > 0 {
-                    std::thread::sleep(Duration::from_secs(3));
-                }
-                if socket.write_all(&[*byte]).is_err() {
-                    return;
-                }
-            }
+            maker.send_message_slowly_for_test(&message, Duration::from_secs(3));
         });
         (socket, peer)
     }
@@ -3529,12 +3696,7 @@ mod tests {
     /// hold it open.
     #[test]
     fn authorization_reply_read_stops_at_its_deadline() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .unwrap();
-        let (_silent, _) = listener.accept().unwrap();
+        let (socket, _silent) = loopback_pair(Some(Duration::from_secs(60)));
         let mut conn = maker_conn(socket);
         let start = Instant::now();
         let read = conn.read_ln_reply_until(start + Duration::from_millis(300));
@@ -3583,70 +3745,65 @@ mod tests {
         );
     }
 
-    fn early_reject_peers() -> (LnMakerConn, TcpStream) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        (maker_conn(socket), listener.accept().unwrap().0)
-    }
-
-    /// The first byte arrives late, then the peer stalls in the prefix or body.
+    /// The first byte arrives late, then the peer stalls in the length
+    /// prefix or the packet body.
     #[test]
     fn early_reject_window_is_not_stretched_by_a_slow_reply() {
-        use std::io::Write as _;
-
         let window = Duration::from_millis(400);
-        for partial in [&[0, 0][..], &[0, 0, 0, 8, 1]] {
-            let (mut conn, mut peer) = early_reject_peers();
+        for partial in [2, 5] {
+            let (socket, mut peer) = loopback_pair(None);
+            let mut conn = maker_conn(socket);
             let (start_tx, start_rx) = std::sync::mpsc::channel();
             let sender = std::thread::spawn(move || {
                 start_rx.recv().unwrap();
                 std::thread::sleep(Duration::from_millis(250));
-                peer.write_all(partial).unwrap();
+                peer.send_partial_for_test(partial);
                 peer
             });
             let start = Instant::now();
             start_tx.send(()).unwrap();
             let early = conn.check_no_early_reject(window);
             let took = start.elapsed();
-            let mut peer = sender.join().unwrap();
+            let _peer = sender.join().unwrap();
             assert!(early.is_ok(), "{:?}", early);
             assert!(
                 took >= window && took < window + Duration::from_millis(150),
                 "took {:?}",
                 took
             );
-            assert_eq!(conn.socket.read_timeout().unwrap(), None);
-
-            // The consumed prefix/body is gone. The next byte on maker 1's
-            // stream is a continuation, so the route cannot read another frame.
-            peer.write_all(&[7]).unwrap();
-            let mut next = [0];
-            assert_eq!(conn.socket.peek(&mut next).unwrap(), 1);
-            assert_eq!(next, [7]);
         }
     }
 
     #[test]
     fn early_reject_silence_and_complete_rejection() {
-        let (mut conn, _silent_peer) = early_reject_peers();
-        let previous = Some(Duration::from_secs(2));
-        conn.socket.set_read_timeout(previous).unwrap();
+        let (socket, mut peer) = loopback_pair(Some(Duration::from_secs(2)));
+        let mut conn = maker_conn(socket);
         let window = Duration::from_millis(100);
         let start = Instant::now();
         conn.check_no_early_reject(window).unwrap();
         assert!(start.elapsed() >= window);
-        assert_eq!(conn.socket.read_timeout().unwrap(), previous);
+        let complete = LightningMakerMessage::SwapOutComplete(
+            crate::protocol::lightning_messages::LnSwapOutComplete {
+                swap_id: long_swap_id(),
+            },
+        );
+        peer.send_message(&MakerToTakerMessage::Lightning(Box::new(complete)))
+            .unwrap();
+        assert!(matches!(
+            conn.read_ln().unwrap(),
+            LightningMakerMessage::SwapOutComplete(_)
+        ));
 
-        let (mut conn, mut peer) = early_reject_peers();
-        conn.socket.set_read_timeout(previous).unwrap();
+        let (socket, mut peer) = loopback_pair(Some(Duration::from_secs(2)));
+        let mut conn = maker_conn(socket);
         let reject = LightningMakerMessage::Reject(crate::protocol::lightning_messages::LnReject {
             swap_id: long_swap_id(),
             reason: "funding refused".into(),
         });
-        send_message(&mut peer, &MakerToTakerMessage::Lightning(Box::new(reject))).unwrap();
+        peer.send_message(&MakerToTakerMessage::Lightning(Box::new(reject)))
+            .unwrap();
         let err = conn.check_no_early_reject(window).unwrap_err();
         assert!(format!("{err:?}").contains("maker rejected swap: funding refused"));
-        assert_eq!(conn.socket.read_timeout().unwrap(), previous);
     }
 
     /// An offer reply sent one byte at a time, each inside the read timeout,
@@ -3656,7 +3813,7 @@ mod tests {
     #[test]
     fn offer_sent_slowly_fails_within_the_assembly_limit() {
         let assembly = MESSAGE_ASSEMBLY_TIMEOUT;
-        let (mut socket, peer) = slow_peer(&MakerToTakerMessage::Lightning(Box::new(
+        let (socket, peer) = slow_peer(MakerToTakerMessage::Lightning(Box::new(
             LightningMakerMessage::SwapOutComplete(
                 crate::protocol::lightning_messages::LnSwapOutComplete {
                     swap_id: long_swap_id(),
@@ -3664,12 +3821,13 @@ mod tests {
             ),
         )));
         let start = Instant::now();
+        let mut socket = PeerStream::from(socket);
         let offer = read_offer(&mut socket);
         let took = start.elapsed();
         drop(socket);
         peer.join().unwrap();
         let error = format!("{:?}", offer.unwrap_err());
-        assert!(error.contains("TimedOut"), "{}", error);
+        assert!(error.contains("ReadDeadlineExpired"), "{}", error);
         assert!(
             took >= assembly && took < assembly + Duration::from_secs(10),
             "took {:?}",

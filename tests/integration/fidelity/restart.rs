@@ -45,14 +45,24 @@ fn wait_for_bond_broadcast(log_path: &str) -> Txid {
         .unwrap_or_else(|| panic!("could not parse bond txid from log line: {}", line))
 }
 
+/// The arguments `spawn_replacement_bitcoind` adds to the `bitcoind` crate defaults.
+fn replacement_args(extra_args: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "-txindex=1".to_string(),
+        "-deprecatedrpc=warnings".to_string(),
+    ];
+    args.extend(RPC_BIND_ARGS.iter().map(|arg| arg.to_string()));
+    args.extend(extra_args.iter().map(|arg| arg.to_string()));
+    args
+}
+
 /// Spawn a replacement bitcoind on an existing datadir. The old node releases
 /// the datadir lock and ZMQ ports asynchronously, so retry until the
 /// replacement can take them over.
 fn spawn_replacement_bitcoind(staticdir: PathBuf, extra_args: &[&str]) -> bitcoind::BitcoinD {
+    let args = replacement_args(extra_args);
     let mut conf = bitcoind::Conf::default();
-    conf.args.push("-txindex=1");
-    conf.args.push("-deprecatedrpc=warnings");
-    conf.args.extend_from_slice(extra_args);
+    conf.args.extend(args.iter().map(String::as_str));
     conf.p2p = bitcoind::P2P::Yes;
     conf.staticdir = Some(staticdir);
 
@@ -835,4 +845,15 @@ fn evicted_bond_rebroadcast_on_restart_electrum(world: &mut World) {
     // replacement node; the framework's original node is already down.
     drop(new_electrsd);
     let _ = new_bitcoind.client.stop();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replacement_args;
+    use crate::test_framework::assert_exits_when_rpc_port_taken;
+
+    #[test]
+    fn replacement_bitcoind_exits_when_its_rpc_port_is_taken() {
+        assert_exits_when_rpc_port_taken(&replacement_args(&[]));
+    }
 }

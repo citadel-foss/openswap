@@ -790,6 +790,7 @@ impl ThreadPool {
 
 /// Latches the server stop request while allowing its backend abort arm to reset
 /// after every owned thread has joined.
+#[cfg_attr(test, derive(Clone))]
 pub struct ShutdownSignal {
     requested: Arc<AtomicBool>,
     backend: Arc<AtomicBool>,
@@ -868,6 +869,8 @@ pub struct MakerServer {
     pub(crate) setting_up: AtomicBool,
     /// Highest fidelity proof.
     pub highest_fidelity_proof: RwLock<Option<FidelityProof>>,
+    /// Signs each connection's BIP324 session id for its Hello.
+    session_signer: crate::bip324_stream::SessionSigner,
     /// Ongoing swap states by swap_id.
     ongoing_swaps: Mutex<HashMap<String, SwapState>>,
     /// Set by `maker-cli stop`: when the drain gives up on the swaps still
@@ -1083,8 +1086,13 @@ impl MakerServer {
         // Take the passphrase out of the config: the wallet keeps the derived
         // key material, so the cleartext passphrase must not linger in the
         // long-lived server config.
-        let mut wallet =
-            Wallet::load_or_init_with_lock(&wallet_path, blockchain, password.take(), wallet_lock)?;
+        let mut wallet = Wallet::load_or_init_with_lock(
+            &wallet_path,
+            blockchain,
+            password.take(),
+            wallet_lock,
+            &shutdown,
+        )?;
         refuse_unserved_ln_swaps(
             wallet.store.ln_maker_swaps.len(),
             cfg!(feature = "lightning"),
@@ -1199,8 +1207,11 @@ impl MakerServer {
             None => {}
         }
 
+        let session_signer =
+            crate::bip324_stream::SessionSigner::new(wallet.get_tweakable_keypair()?.0);
         Ok(MakerServer {
             config: config.clone(),
+            session_signer,
             wallet: Arc::new(RwLock::new(wallet)),
             backend,
             shutdown,
@@ -2905,6 +2916,13 @@ impl MakerTrait for MakerServer {
         let wallet = lock_debug!(self.wallet.read())
             .map_err(|_| MakerError::General("Failed to lock wallet"))?;
         wallet.get_tweakable_keypair().map_err(MakerError::Wallet)
+    }
+
+    fn sign_session_id(
+        &self,
+        session_id: &bip324::SessionId,
+    ) -> bitcoin::secp256k1::ecdsa::Signature {
+        self.session_signer.sign(session_id)
     }
 
     fn get_fidelity_proof(&self) -> Result<FidelityProof, MakerError> {
@@ -5786,6 +5804,9 @@ pub(crate) mod tests {
         let mut wallet = test_wallet(&path.join("wallet"));
         wallet._in_use = Some(WalletInUse::owner(&path.join("wallet")).unwrap());
         Arc::new(MakerServer {
+            session_signer: crate::bip324_stream::SessionSigner::new(
+                wallet.get_tweakable_keypair().unwrap().0,
+            ),
             backend: BackendConnector::new(config.backend.clone(), shutdown.backend_flag()),
             wallet: Arc::new(RwLock::new(wallet)),
             shutdown,

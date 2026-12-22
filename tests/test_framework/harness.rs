@@ -31,8 +31,8 @@ use openswap::lightning::LightningBackend;
 use openswap::{
     maker::{MakerBehavior, MakerServer},
     taker::{
-        error::TakerError, BanReason, BanRecord, MakerState, SwapParams, SwapSummary, Taker,
-        TakerBehavior,
+        error::TakerError, BanReason, BanRecord, MakerOfferCandidate, MakerState, SwapParams,
+        SwapSummary, Taker, TakerBehavior,
     },
     utill::NO_SHUTDOWN,
     wallet::{AddressType, Balances, TakerReport},
@@ -283,6 +283,12 @@ impl World {
     /// Maker `index`'s standing in the first taker's offerbook.
     #[track_caller]
     pub fn maker_standing(&self, index: usize) -> MakerState {
+        self.maker_record(index).state
+    }
+
+    /// The first taker's offerbook record of maker `index`.
+    #[track_caller]
+    pub fn maker_record(&self, index: usize) -> MakerOfferCandidate {
         let address = self.makers[index].address();
         self.taker()
             .inner()
@@ -292,7 +298,6 @@ impl World {
             .into_iter()
             .find(|maker| maker.address.to_string() == address)
             .unwrap_or_else(|| panic!("maker {} ({}) is not in the offerbook", index, address))
-            .state
     }
 
     /// Why the first taker banned maker `index`, or `None` if it is not banned.
@@ -722,6 +727,13 @@ impl TakerHandle {
     #[cfg(feature = "lightning")]
     pub fn inner_mut(&mut self) -> &mut Taker {
         &mut self.taker
+    }
+
+    /// Makes the taker insist on `required`, as `require_features` in its
+    /// config.toml would.
+    pub fn require_features(&mut self, required: &[&str]) {
+        self.taker
+            .test_set_require_features(required.iter().map(|name| name.to_string()).collect());
     }
 
     /// Sets the taker's test behavior for its next swap.

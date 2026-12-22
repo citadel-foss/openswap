@@ -43,40 +43,11 @@ pub(crate) fn verify_taproot_contract_data(
         ));
     }
 
+    // Only the size-checked leaf: a preimage of another length would let the
+    // taker claim our outgoing coin while we can't learn it to claim this one.
     let _hash = extract_hash_from_hashlock(&data.hashlock_script).map_err(|e| {
         MakerError::General(format!("Taproot hashlock script is invalid: {:?}", e).leak())
     })?;
-
-    let hashlock_instructions = data
-        .hashlock_script
-        .instructions()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            MakerError::General(format!("Taproot hashlock script parse error: {:?}", e).leak())
-        })?;
-    if hashlock_instructions.len() != 5 {
-        return Err(MakerError::General(
-            format!(
-                "Taproot hashlock script has {} instructions, expected 5",
-                hashlock_instructions.len()
-            )
-            .leak(),
-        ));
-    }
-    if !matches!(
-        hashlock_instructions.as_slice(),
-        [
-            bitcoin::script::Instruction::Op(bitcoin::opcodes::all::OP_SHA256),
-            bitcoin::script::Instruction::PushBytes(hash),
-            bitcoin::script::Instruction::Op(bitcoin::opcodes::all::OP_EQUALVERIFY),
-            bitcoin::script::Instruction::PushBytes(pubkey),
-            bitcoin::script::Instruction::Op(bitcoin::opcodes::all::OP_CHECKSIG),
-        ] if hash.len() == 32 && pubkey.len() == 32
-    ) {
-        return Err(MakerError::General(
-            "Taproot hashlock script has unexpected template",
-        ));
-    }
 
     // Per-contract vectors must all line up with contract_txs; the loop below
     // indexes them by position, so mismatched lengths would otherwise panic.
@@ -474,6 +445,25 @@ mod tests {
         let script_key = XOnlyPublicKey::from_keypair(&keypair(2)).0;
         data.hashlock_script = script::Builder::new()
             .push_opcode(OP_DUP)
+            .push_slice([7u8; 32])
+            .push_opcode(OP_EQUALVERIFY)
+            .push_x_only_key(&script_key)
+            .push_opcode(OP_CHECKSIG)
+            .into_script();
+        refresh_output_script(&mut data);
+        let maker_pubkey = PublicKey::new(SecpPublicKey::from_keypair(&keypair(3)));
+
+        assert!(verify_taproot_contract_data(&data, &maker_pubkey, MAKER_TIMELOCK, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_hashlock_script_without_preimage_size_check() {
+        // The leaf of earlier releases opens for a preimage of any length,
+        // so a taker could claim our outgoing coin with one we never learn.
+        let mut data = valid_contract_data();
+        let script_key = XOnlyPublicKey::from_keypair(&keypair(2)).0;
+        data.hashlock_script = script::Builder::new()
+            .push_opcode(bitcoin::opcodes::all::OP_SHA256)
             .push_slice([7u8; 32])
             .push_opcode(OP_EQUALVERIFY)
             .push_x_only_key(&script_key)

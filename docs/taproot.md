@@ -22,10 +22,18 @@ Each contract transaction uses P2TR with this structure:
 P2TR Output:
 ├── Internal Key: MuSig2_KeyAgg(party1_pubkey, party2_pubkey)
 ├── Script Tree:
-│   ├── Hashlock Script: "OP_SHA256 <hash> OP_EQUALVERIFY <receiver_pubkey> OP_CHECKSIG"
+│   ├── Hashlock Script: "OP_SIZE 32 OP_EQUALVERIFY OP_SHA256 <hash> OP_EQUALVERIFY <receiver_pubkey> OP_CHECKSIG"
 │   └── Timelock Script: "<locktime> OP_CLTV OP_DROP <sender_pubkey> OP_CHECKSIG"
 └── Tap Tweak: Derived from script tree merkle root
 ```
+
+The hashlock leaf only opens for a 32-byte preimage. The maker whose coin it
+releases learns the preimage from that spend's witness, and stores and claims
+with exactly 32 bytes; a leaf that took any length would let a taker claim with
+a longer preimage and leave the maker unable to claim its own incoming coin.
+Builds from before this check use a leaf without it and do not list the
+`taproot-sized-hashlock` feature. Every Taproot swap requires that feature, so
+those peers are refused for Taproot and can still swap over Legacy.
 
 ## Complete Message Flow (1 Taker + 2 Makers)
 

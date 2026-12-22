@@ -875,9 +875,38 @@ pub fn chain_name_for(net: bitcoin::Network) -> &'static str {
     }
 }
 
+/// The network a Bitcoin Core chain name stands for, the inverse of
+/// [`chain_name_for`].
+pub(crate) fn network_for_chain_name(name: &str) -> Option<bitcoin::Network> {
+    [
+        bitcoin::Network::Bitcoin,
+        bitcoin::Network::Testnet,
+        bitcoin::Network::Testnet4,
+        bitcoin::Network::Signet,
+        bitcoin::Network::Regtest,
+    ]
+    .iter()
+    .copied()
+    .find(|net| chain_name_for(*net) == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_for_chain_name_inverts_chain_name_for() {
+        for net in [
+            bitcoin::Network::Bitcoin,
+            bitcoin::Network::Testnet,
+            bitcoin::Network::Testnet4,
+            bitcoin::Network::Signet,
+            bitcoin::Network::Regtest,
+        ] {
+            assert_eq!(network_for_chain_name(chain_name_for(net)), Some(net));
+        }
+        assert_eq!(network_for_chain_name("mainnet"), None);
+    }
 
     fn electrum_cfg(socks5: Option<&str>) -> ElectrumConfig {
         ElectrumConfig {
