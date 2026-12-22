@@ -781,22 +781,7 @@ impl RelayDialer {
                     let (hub, keys, done) = (hub.clone(), keys.clone(), done.clone());
                     thread::Builder::new()
                         .name("nostr-session-feed".to_string())
-                        .spawn(move || loop {
-                            match hub.inbound.recv_timeout(Duration::from_millis(500)) {
-                                Ok(event) if event.pubkey == maker => {
-                                    let frame = unseal(&keys, &event)
-                                        .filter(|frame| frame.session == session);
-                                    if let Some(frame) = frame {
-                                        if frames_tx.send(frame).is_err() {
-                                            return;
-                                        }
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(RecvTimeoutError::Timeout) if !done.load(Ordering::SeqCst) => {}
-                                Err(_) => return,
-                            }
-                        })
+                        .spawn(move || feed(&hub.inbound, &keys, maker, session, &frames_tx, &done))
                 };
                 if feeder.is_ok() {
                     run_session(
@@ -817,6 +802,34 @@ impl RelayDialer {
                 }
             })?;
         Ok(local)
+    }
+}
+
+/// Hands a taker session the frames `maker` sends it among the relays'
+/// `inbound` events, until `done` is set or the session stops taking them.
+/// `done` is checked between events too, so a relay that never falls quiet
+/// cannot keep the feed, and with it the session's relay links, alive.
+fn feed(
+    inbound: &Receiver<Event>,
+    keys: &Keys,
+    maker: PublicKey,
+    session: SessionId,
+    frames: &Sender<Frame>,
+    done: &AtomicBool,
+) {
+    while !done.load(Ordering::SeqCst) {
+        match inbound.recv_timeout(Duration::from_millis(500)) {
+            Ok(event) if event.pubkey == maker => {
+                let frame = unseal(keys, &event).filter(|frame| frame.session == session);
+                if let Some(frame) = frame {
+                    if frames.send(frame).is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
     }
 }
 
@@ -1419,6 +1432,51 @@ mod tests {
                 bytes: BIP324_PREAMBLE.to_vec(),
             },
         }
+    }
+
+    #[test]
+    fn a_session_feed_ends_while_a_relay_keeps_sending() {
+        let (events_tx, events) = bounded(16);
+        let stranger = Keys::generate();
+        let noise = EventBuilder::new(Kind::Custom(1), "noise")
+            .sign_with_keys(&stranger)
+            .unwrap();
+        let flooding = Arc::new(AtomicBool::new(true));
+        let flood = {
+            let flooding = flooding.clone();
+            thread::spawn(move || {
+                while flooding.load(Ordering::SeqCst) {
+                    if events_tx
+                        .send_timeout(noise.clone(), Duration::from_millis(50))
+                        .is_err()
+                        && !flooding.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                }
+            })
+        };
+        let (frames, _taken) = unbounded();
+        let done = Arc::new(AtomicBool::new(false));
+        let (ended_tx, ended) = unbounded();
+        {
+            let done = done.clone();
+            let keys = Keys::generate();
+            let maker = Keys::generate().public_key();
+            thread::spawn(move || {
+                feed(&events, &keys, maker, [7; 16], &frames, &done);
+                let _ = ended_tx.send(());
+            });
+        }
+        thread::sleep(Duration::from_millis(200));
+        done.store(true, Ordering::SeqCst);
+        let stopped = ended.recv_timeout(Duration::from_secs(2)).is_ok();
+        flooding.store(false, Ordering::SeqCst);
+        flood.join().unwrap();
+        assert!(
+            stopped,
+            "the feed outlived its session while a relay kept sending"
+        );
     }
 
     #[test]

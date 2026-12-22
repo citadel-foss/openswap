@@ -208,6 +208,7 @@ openswap nostr_tunnel::tests::a_frame_ahead_of_the_session_opening_waits_for_it
 openswap nostr_tunnel::tests::a_local_socket_that_stops_reading_resets_the_session
 openswap nostr_tunnel::tests::a_refused_session_stays_refused
 openswap nostr_tunnel::tests::a_relay_that_stops_reading_is_reconnected
+openswap nostr_tunnel::tests::a_session_feed_ends_while_a_relay_keeps_sending
 openswap nostr_tunnel::tests::a_session_opens_only_as_bip324
 openswap nostr_tunnel::tests::a_session_whose_peer_acknowledges_blindly_ends_soon_after_its_local_socket
 openswap nostr_tunnel::tests::a_session_whose_peer_never_answers_ends_with_its_local_socket
@@ -373,6 +374,8 @@ openswap taker::offers::tests::a_ban_is_terminal_and_persists
 openswap taker::offers::tests::a_ban_is_visible_by_address_wherever_it_sits
 openswap taker::offers::tests::a_banned_maker_keeps_its_identity
 openswap taker::offers::tests::a_bip324_record_that_failed_to_save_is_saved_by_the_next_hello
+openswap taker::offers::tests::a_bond_offered_for_an_npub_must_announce_it
+openswap taker::offers::tests::a_clearnet_run_keeps_onion_makers_for_a_return_to_tor
 openswap taker::offers::tests::a_corrupt_offerbook_stops_the_taker_and_is_never_overwritten
 openswap taker::offers::tests::a_disputed_maker_is_tied_to_the_bond_it_proves
 openswap taker::offers::tests::a_forged_bond_claim_cannot_remove_an_authenticated_maker

@@ -41,7 +41,10 @@ use crate::{
         blockchain::network_for_chain_name, verify_fidelity_checks, AnyBlockchain, Blockchain,
         FidelityBond, FidelityError, WalletError,
     },
-    watch_tower::{registry_storage::FileRegistry, utils::is_valid_maker_address},
+    watch_tower::{
+        registry_storage::FileRegistry,
+        utils::{clearnet_identity, is_valid_maker_address, process_fidelity},
+    },
 };
 
 /// Maximum number of attempts to connect to a maker.
@@ -474,9 +477,54 @@ pub struct OfferBookHandle {
     is_syncing: Arc<AtomicBool>,
     last_sync_ts: Arc<AtomicU64>,
     bip324_required: Arc<AtomicBool>,
+    reach: Arc<RwLock<Reach>>,
+}
+
+/// Which makers a taker can reach, as [`can_reach`] decides. Makers out of
+/// reach stay in the offerbook with their offers and keys, so a taker that
+/// returns to a route reaching them still checks them against what it knew,
+/// but no listing, route or poll uses them meanwhile.
+#[derive(Debug, Clone, Copy)]
+struct Reach {
+    connection_type: ConnectionType,
+    relays: bool,
+}
+
+impl Default for Reach {
+    fn default() -> Self {
+        Self {
+            connection_type: ConnectionType::Tor,
+            relays: false,
+        }
+    }
+}
+
+impl Reach {
+    fn admits(&self, address: &MakerAddress) -> bool {
+        can_reach(self.connection_type, self.relays, &address.0)
+    }
+
+    /// Whether `maker` shows in listings: reachable, or banned, as a ban is
+    /// shown wherever its maker is.
+    fn shows(&self, address: &MakerAddress, state: &MakerState) -> bool {
+        matches!(state, MakerState::Banned(_)) || self.admits(address)
+    }
 }
 
 impl OfferBookHandle {
+    fn reach(&self) -> Reach {
+        self.reach.read().map(|reach| *reach).unwrap_or_default()
+    }
+
+    fn set_reach(&self, connection_type: ConnectionType, relays: bool) {
+        if let Ok(mut reach) = self.reach.write() {
+            *reach = Reach {
+                connection_type,
+                relays,
+            };
+        }
+    }
+
     /// Returns true if the offerbook sync is currently running.
     pub fn is_syncing(&self) -> bool {
         self.is_syncing.load(Ordering::Relaxed)
@@ -493,6 +541,10 @@ impl OfferBookHandle {
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
             .clone();
         snapshot.retain_valid_addresses();
+        let reach = self.reach();
+        snapshot
+            .makers
+            .retain(|maker| reach.shows(&maker.address, &maker.state));
         Ok(snapshot)
     }
 
@@ -528,16 +580,22 @@ impl OfferBookHandle {
         &self,
         protocol: &MakerProtocol,
     ) -> Result<Vec<OfferAndAddress>, TakerError> {
-        Ok(lock_debug!(self.inner.read())
+        let reach = self.reach();
+        let mut makers = lock_debug!(self.inner.read())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
-            .active_makers(protocol))
+            .active_makers(protocol);
+        makers.retain(|maker| reach.admits(&maker.address));
+        Ok(makers)
     }
 
     /// Fetch all good makers
     pub fn good_makers(&self) -> Result<Vec<OfferAndAddress>, TakerError> {
-        Ok(lock_debug!(self.inner.read())
+        let reach = self.reach();
+        let mut makers = lock_debug!(self.inner.read())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
-            .good_makers())
+            .good_makers();
+        makers.retain(|maker| reach.admits(&maker.address));
+        Ok(makers)
     }
 
     /// All banned makers
@@ -568,9 +626,12 @@ impl OfferBookHandle {
 
     /// Fetch all makers, whatever state they are in
     pub fn all_makers(&self) -> Result<Vec<MakerOfferCandidate>, TakerError> {
-        Ok(lock_debug!(self.inner.read())
+        let reach = self.reach();
+        let mut makers = lock_debug!(self.inner.read())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
-            .all_makers())
+            .all_makers();
+        makers.retain(|maker| reach.shows(&maker.address, &maker.state));
+        Ok(makers)
     }
 
     /// The tweakable key of `address`'s stored offer, whatever state the
@@ -699,6 +760,7 @@ impl OfferBookHandle {
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
             bip324_required: Arc::new(AtomicBool::new(false)),
+            reach: Arc::new(RwLock::new(Reach::default())),
         })
     }
 }
@@ -924,12 +986,13 @@ impl OfferSyncService {
     ) -> Self {
         self.connection_type = connection_type;
         self.relays = Some(relays);
+        self.offerbook.set_reach(connection_type, true);
         self
     }
 
     /// Whether this taker can reach `address` at all.
     fn can_reach(&self, address: &MakerAddress) -> bool {
-        can_reach(self.connection_type, self.relays.is_some(), &address.0)
+        self.offerbook.reach().admits(address)
     }
 
     /// How a fetch on `network` reaches makers.
@@ -1020,17 +1083,13 @@ impl OfferSyncService {
                 // must not take the ban with it.
                 book.makers.retain(|maker| {
                     matches!(maker.state, MakerState::Banned(_))
+                        || !self.can_reach(&maker.address)
                         || maker.fidelity_outpoint.is_none_or(|outpoint| {
                             registry_candidates.contains(&(maker.address.clone(), outpoint))
                         })
                 });
                 changed |= book.makers.len() != before;
             }
-            let before = book.makers.len();
-            book.makers.retain(|maker| {
-                matches!(maker.state, MakerState::Banned(_)) || self.can_reach(&maker.address)
-            });
-            changed |= book.makers.len() != before;
             for outpoint in spent_outpoints {
                 changed |= book.remove_fidelity_outpoint(outpoint);
             }
@@ -1043,9 +1102,10 @@ impl OfferSyncService {
             }
         }
 
-        let to_poll = lock_debug!(self.offerbook.inner.read())
+        let mut to_poll = lock_debug!(self.offerbook.inner.read())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
             .makers_to_poll(now, &live_candidates);
+        to_poll.retain(|address| self.can_reach(address));
 
         match network {
             _ if to_poll.is_empty() => {}
@@ -1508,6 +1568,33 @@ fn ensure_announced_outpoint_matches(
     Ok(())
 }
 
+/// Checks that the bond of a maker known by its `npub` announces that `npub`.
+/// Discovery finds such a maker only through that announcement, but a maker
+/// polled by hand has none to match, and its certificate alone binds the bond
+/// to whatever identity it names. Onion makers keep the base rule, as older
+/// onion bonds may carry no announcement.
+fn ensure_bond_announces_npub(
+    transaction: &bitcoin::Transaction,
+    confirmation_height: u32,
+    address: &str,
+) -> Result<(), OfferCheckError> {
+    if clearnet_identity(address).is_none() {
+        return Ok(());
+    }
+    let announced =
+        process_fidelity(transaction, confirmation_height.into()).map(|found| found.onion);
+    if announced.as_deref() == Some(address) {
+        return Ok(());
+    }
+    Err(OfferCheckError::Lifecycle(
+        UnavailableReason::BondUnverified,
+        TakerError::General(format!(
+            "Fidelity bond {} announces {announced:?}, not the npub {address} it was offered for",
+            transaction.compute_txid()
+        )),
+    ))
+}
+
 /// Verifies a fidelity proof against the blockchain, returning the height our
 /// own backend confirmed the bond at.
 fn verify_fidelity_with_backend(
@@ -1545,6 +1632,7 @@ fn verify_fidelity_with_backend(
                 )),
             )
         })? as u32;
+    ensure_bond_announces_npub(&transaction, confirmation_height, onion_addr)?;
 
     verify_fidelity_checks(
         proof,
@@ -3183,6 +3271,127 @@ pub(crate) mod tests {
         assert!(OfferBook::read_from_disk(&path).unwrap().makers.is_empty());
     }
 
+    fn bond_announcing(announced: &str, lock: u32) -> bitcoin::Transaction {
+        use bitcoin::{
+            absolute::{Height, LockTime},
+            script::PushBytesBuf,
+            transaction::Version,
+            Amount, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
+        };
+        let expiry = lock + crate::wallet::MIN_FIDELITY_TIMELOCK;
+        let payload = PushBytesBuf::try_from(format!("{announced}#{expiry}").into_bytes()).unwrap();
+        let mut bond = vec![0x00, 0x20];
+        bond.extend_from_slice(&[1u8; 32]);
+        Transaction {
+            version: Version(2),
+            lock_time: LockTime::Blocks(Height::from_consensus(lock).unwrap()),
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ZERO,
+                witness: Witness::new(),
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(crate::wallet::MIN_FIDELITY_BOND_AMOUNT_SATS),
+                    script_pubkey: bond.into(),
+                },
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: ScriptBuf::new_op_return(payload),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_bond_offered_for_an_npub_must_announce_it() {
+        use nostr::nips::nip19::ToBech32;
+        let npub = |byte: u8| {
+            nostr::Keys::new(nostr::SecretKey::from_slice(&[byte; 32]).unwrap())
+                .public_key()
+                .to_bech32()
+                .unwrap()
+        };
+        let (ours, theirs) = (npub(3), npub(4));
+        let lock = 500;
+        assert!(ensure_bond_announces_npub(&bond_announcing(&ours, lock), lock, &ours).is_ok());
+        assert!(matches!(
+            ensure_bond_announces_npub(&bond_announcing(&theirs, lock), lock, &ours),
+            Err(OfferCheckError::Lifecycle(
+                UnavailableReason::BondUnverified,
+                _
+            ))
+        ));
+        let onion = addr("6116").to_string();
+        assert!(ensure_bond_announces_npub(&bond_announcing(&theirs, lock), lock, &onion).is_ok());
+    }
+
+    #[test]
+    fn a_clearnet_run_keeps_onion_makers_for_a_return_to_tor() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let address = addr("6115");
+        let offer = dummy_offer(&address.to_string());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let book = OfferBook {
+            makers: vec![MakerOfferCandidate {
+                address: address.clone(),
+                fidelity_outpoint: Some(offer.fidelity.bond.outpoint),
+                fidelity_expiry_height: Some(1_000),
+                offer: Some(offer.clone()),
+                state: MakerState::Good,
+                legacy_proven_violation: false,
+                protocol: Some(MakerProtocol::Taproot),
+                features: Vec::new(),
+                last_offer_update_ts: Some(now),
+                first_seen_ts: Some(now),
+                backend_retry_pending: false,
+                next_offer_check_ts: None,
+            }],
+            ..Default::default()
+        };
+        book.write_to_disk(&path).unwrap();
+        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let config = CoreRpcConfig {
+            url: "127.0.0.1:0".to_string(),
+            ..CoreRpcConfig::default()
+        };
+        let service = OfferSyncService::new(
+            handle.clone(),
+            FileRegistry::new(),
+            0,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .reach_with(
+            ConnectionType::Clearnet,
+            Arc::new(crate::nostr_tunnel::RelayDialer::new(
+                Vec::new(),
+                crate::maker::nostr::NostrRoute::Direct,
+                bitcoin::Network::Regtest,
+            )),
+        );
+
+        service.run_once().unwrap();
+        assert!(handle.all_makers().unwrap().is_empty());
+        assert!(handle.good_makers().unwrap().is_empty());
+        assert!(handle.snapshot().unwrap().makers.is_empty());
+        let stored = OfferBook::read_from_disk(&path).unwrap();
+        assert_eq!(stored.makers.len(), 1, "the onion maker left the offerbook");
+        assert_eq!(stored.makers[0].offer, Some(offer.clone()));
+
+        handle.set_reach(ConnectionType::Tor, true);
+        let back = handle.all_makers().unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].offer, Some(offer));
+        assert_eq!(handle.good_makers().unwrap().len(), 1);
+    }
+
     #[test]
     fn sync_removes_cached_fidelity_without_exact_registry_match() {
         let dir = tempdir().unwrap();
@@ -3231,6 +3440,7 @@ pub(crate) mod tests {
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
             bip324_required: Arc::new(AtomicBool::new(false)),
+            reach: Arc::new(RwLock::new(Reach::default())),
         };
         let config = CoreRpcConfig {
             url: "127.0.0.1:0".to_string(),
@@ -4415,6 +4625,7 @@ pub(crate) mod tests {
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
             bip324_required: Arc::new(AtomicBool::new(false)),
+            reach: Arc::new(RwLock::new(Reach::default())),
         };
 
         assert!(handle.good_makers().unwrap().is_empty());
@@ -4443,6 +4654,7 @@ pub(crate) mod tests {
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
             bip324_required: Arc::new(AtomicBool::new(false)),
+            reach: Arc::new(RwLock::new(Reach::default())),
         };
         let config = CoreRpcConfig {
             url: "127.0.0.1:0".to_string(),

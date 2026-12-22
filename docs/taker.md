@@ -678,7 +678,7 @@ check_blocklist = false
 - `control_port`: The Tor Control Port. Check the [tor doc](tor.md) for more details.
 - `socks_port`: The Tor Socks Port. Check the [tor doc](tor.md) for more details.
 - `tor_auth_password`: Optional password for Tor control authentication; empty by default.
-- `connection_type`: `tor` (the default) or `clearnet`. A clearnet Taker needs no Tor. It uses only makers known by their `npub`, reached over the Nostr relays, and drops onion makers from its offerbook. `--clearnet` sets it for one run.
+- `connection_type`: `tor` (the default) or `clearnet`. A clearnet Taker needs no Tor. It uses only makers known by their `npub`, reached over the Nostr relays, and leaves onion makers out of its listings, routes and polls. It keeps them in its offerbook, so a return to Tor still checks them against the offers it knew. `--clearnet` sets it for one run.
 - `check_blocklist`: Set to `true` to refuse swaps funded from a listed address. Off by default. See the [blocklist doc](blocklist.md).
 - `ldk_server_url`, `ldk_api_key_path`, `ldk_tls_cert_path`: Optional keys that connect the taker to a Lightning node. They are absent by default. See the [Lightning doc](lightning.md).
 
