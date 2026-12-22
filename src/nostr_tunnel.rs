@@ -1436,26 +1436,21 @@ mod tests {
 
     #[test]
     fn a_session_feed_ends_while_a_relay_keeps_sending() {
-        let (events_tx, events) = bounded(16);
+        let (events_tx, events) = bounded(1);
         let stranger = Keys::generate();
         let noise = EventBuilder::new(Kind::Custom(1), "noise")
             .sign_with_keys(&stranger)
             .unwrap();
-        let flooding = Arc::new(AtomicBool::new(true));
-        let flood = {
-            let flooding = flooding.clone();
-            thread::spawn(move || {
-                while flooding.load(Ordering::SeqCst) {
-                    if events_tx
-                        .send_timeout(noise.clone(), Duration::from_millis(50))
-                        .is_err()
-                        && !flooding.load(Ordering::SeqCst)
-                    {
-                        return;
-                    }
-                }
-            })
-        };
+        let flood = thread::spawn(move || {
+            let mut last = Instant::now();
+            let mut longest_gap = Duration::ZERO;
+            while events_tx.send(noise.clone()).is_ok() {
+                let now = Instant::now();
+                longest_gap = longest_gap.max(now - last);
+                last = now;
+            }
+            longest_gap
+        });
         let (frames, _taken) = unbounded();
         let done = Arc::new(AtomicBool::new(false));
         let (ended_tx, ended) = unbounded();
@@ -1470,12 +1465,15 @@ mod tests {
         }
         thread::sleep(Duration::from_millis(200));
         done.store(true, Ordering::SeqCst);
-        let stopped = ended.recv_timeout(Duration::from_secs(2)).is_ok();
-        flooding.store(false, Ordering::SeqCst);
-        flood.join().unwrap();
         assert!(
-            stopped,
+            ended.recv_timeout(Duration::from_secs(2)).is_ok(),
             "the feed outlived its session while a relay kept sending"
+        );
+        let longest_gap = flood.join().unwrap();
+        assert!(
+            longest_gap < Duration::from_millis(400),
+            "the relay paused {:?}, long enough for a feed that checks only when idle to end",
+            longest_gap
         );
     }
 

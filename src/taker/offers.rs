@@ -198,7 +198,9 @@ pub struct MakerOfferCandidate {
     #[serde(default)]
     pub first_seen_ts: Option<u64>,
 
-    /// Whether a local backend failure is awaiting a non-penalizing retry.
+    /// Whether a poll the taker could not make for a reason of its own, a
+    /// backend failure or the maker being out of its reach, is awaiting a
+    /// non-penalizing retry. Such a maker does not go stale meanwhile.
     #[serde(default)]
     pub backend_retry_pending: bool,
 
@@ -1072,9 +1074,10 @@ impl OfferSyncService {
         {
             let mut book = lock_debug!(self.offerbook.inner.write())
                 .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+            let deferred = book.defer_unreachable(|address| self.can_reach(address));
             let pruned = book.prune_stale_makers(now);
             let expired_suppressions = book.prune_expired_suppressions(height);
-            let mut changed = pruned > 0 || expired_suppressions > 0;
+            let mut changed = deferred || pruned > 0 || expired_suppressions > 0;
             // The registry is memory-only and starts empty. Until Nostr's initial
             // snapshot completes, absence from it does not invalidate a saved offer.
             if self.initial_sync_complete.load(Ordering::SeqCst) {
@@ -1934,6 +1937,23 @@ impl OfferBook {
             backend_retry_pending: false,
             next_offer_check_ts: None,
         });
+    }
+
+    /// Marks every maker `reachable` rejects as owed a non-penalizing poll, so
+    /// staleness takes neither its offer nor its key while it is out of
+    /// reach, nor when it comes back before a poll has reached it.
+    fn defer_unreachable(&mut self, reachable: impl Fn(&MakerAddress) -> bool) -> bool {
+        let mut changed = false;
+        for maker in &mut self.makers {
+            if !maker.backend_retry_pending
+                && !matches!(maker.state, MakerState::Banned(_))
+                && !reachable(&maker.address)
+            {
+                maker.backend_retry_pending = true;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Removes makers whose last successful offer is at least two days old.
@@ -3337,6 +3357,7 @@ pub(crate) mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        let refreshed = now - STALE_MAKER_AGE.as_secs() - 1;
         let book = OfferBook {
             makers: vec![MakerOfferCandidate {
                 address: address.clone(),
@@ -3347,8 +3368,8 @@ pub(crate) mod tests {
                 legacy_proven_violation: false,
                 protocol: Some(MakerProtocol::Taproot),
                 features: Vec::new(),
-                last_offer_update_ts: Some(now),
-                first_seen_ts: Some(now),
+                last_offer_update_ts: Some(refreshed),
+                first_seen_ts: Some(refreshed),
                 backend_retry_pending: false,
                 next_offer_check_ts: None,
             }],
@@ -3381,9 +3402,14 @@ pub(crate) mod tests {
         assert!(handle.all_makers().unwrap().is_empty());
         assert!(handle.good_makers().unwrap().is_empty());
         assert!(handle.snapshot().unwrap().makers.is_empty());
-        let stored = OfferBook::read_from_disk(&path).unwrap();
+        let mut stored = OfferBook::read_from_disk(&path).unwrap();
         assert_eq!(stored.makers.len(), 1, "the onion maker left the offerbook");
         assert_eq!(stored.makers[0].offer, Some(offer.clone()));
+        assert_eq!(
+            stored.prune_stale_makers(now + STALE_MAKER_AGE.as_secs()),
+            0,
+            "back on Tor, the maker went stale before a poll could reach it"
+        );
 
         handle.set_reach(ConnectionType::Tor, true);
         let back = handle.all_makers().unwrap();
