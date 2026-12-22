@@ -2327,6 +2327,10 @@ fn watchdog_resolve_swap_out(
                 }
             }
 
+            // Read the tip first: on Electrum this drops a tip and script
+            // answers cached before a reorg, which the read below would
+            // otherwise count confirmations from.
+            let tip = maker.get_current_height()?;
             // One mempool-aware UTXO read proves both liveness and CSV
             // maturity. A funding with `locktime` confirmations can be
             // refunded in the next block. Recording the refund disables
@@ -2335,11 +2339,8 @@ fn watchdog_resolve_swap_out(
                 // The saved height is an estimate, so it only picks the log
                 // level: a funding that has not reached this node, or left
                 // its mempool, would otherwise warn on every pass.
-                let may_be_due = funding_height.is_none_or(|height| {
-                    maker.get_current_height().map_or(true, |tip| {
-                        tip >= height.saturating_add(u32::from(swap.locktime))
-                    })
-                });
+                let may_be_due = funding_height
+                    .is_none_or(|height| tip >= height.saturating_add(u32::from(swap.locktime)));
                 let level = if may_be_due {
                     log::Level::Warn
                 } else {
@@ -2356,8 +2357,7 @@ fn watchdog_resolve_swap_out(
             if confirmations == 0 || confirmations < u32::from(swap.locktime) {
                 return Ok(());
             }
-            let current = maker.get_current_height()?;
-            send_swap_out_refund(maker, swap_id, swap.clone(), outpoint, value, current)
+            send_swap_out_refund(maker, swap_id, swap.clone(), outpoint, value, tip)
         }
     }
 }
@@ -2374,8 +2374,9 @@ fn watchdog_resolve_swap_out(
 /// BIP125 increment and towards [`refund_feerate_cap`] as the budget runs
 /// out (see [`refund_feerate`]).
 ///
-/// Called only while the HTLC has no confirmed spend and the refund can be
-/// valid at `tip`.
+/// Called only while the HTLC has no confirmed spend, and either once its
+/// output has `locktime` confirmations, so the refund is valid in the next
+/// block, or to send again a refund recorded at that point.
 fn send_swap_out_refund(
     maker: &Arc<MakerServer>,
     swap_id: &str,
@@ -4172,6 +4173,29 @@ mod tests {
             };
             let id = swap.payment_hash.to_string();
             maker.store_ln_swap(&id, swap.clone()).unwrap();
+
+            if utxo == Utxo::Unspent {
+                // The cached tip 69 gives the output its 60 confirmations,
+                // but the chain is now one block shorter: not mature.
+                let mut header =
+                    bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header;
+                server.set_tip(69, &header);
+                maker.get_current_height().unwrap();
+                assert_eq!(
+                    maker.htlc_output_confirmations(&outpoint).unwrap(),
+                    Some(60)
+                );
+                header.nonce += 1;
+                server.set_tip(68, &header);
+                watchdog_resolve_swap_out(&maker, &ctx, &id, &swap).unwrap();
+                assert_eq!(
+                    maker.get_ln_swap(&id).unwrap().unwrap().refund_txid,
+                    None,
+                    "a refund was recorded from a tip cached before the reorg"
+                );
+                header.nonce += 1;
+                server.set_tip(100, &header);
+            }
 
             let result = watchdog_resolve_swap_out(&maker, &ctx, &id, &swap);
 
