@@ -135,6 +135,7 @@ openswap maker::handlers::tests::funding_guard_admits_one_handler_per_swap
 openswap maker::handlers::tests::incoming_must_match_the_declared_swap_amount
 openswap maker::handlers::tests::legacy_refund_deadline_counts_from_funding_confirmation
 openswap maker::handlers::tests::legacy_without_funding_confirmation_has_no_deadline
+openswap maker::handlers::tests::maker_without_confirmation_lookup_can_hand_over_legacy_keys
 openswap maker::handlers::tests::maker_without_confirmation_lookup_fails_closed
 openswap maker::handlers::tests::mismatched_swap_id_is_rejected
 openswap maker::handlers::tests::offset_below_reaction_time_is_rejected

@@ -1124,8 +1124,9 @@ pub(super) fn refuse_if_breached(maker: &impl Maker, swap_id: &str) -> Result<()
 }
 
 /// Ask the backend directly before we give up funds: the watchtower misses a
-/// spend whose ZMQ notification was dropped.
-fn verify_incoming_funding(
+/// spend whose ZMQ notification was dropped. With no depth `required`, only the
+/// unspent lookup is asked for, so a `Maker` without a depth lookup still works.
+pub(super) fn verify_incoming_funding(
     maker: &impl Maker,
     state: &ConnectionState,
     swap_id: &str,
@@ -1135,7 +1136,12 @@ fn verify_incoming_funding(
         let (outpoint, _) = funding_watch(incoming).ok_or(MakerError::General(
             "Incoming swapcoin has no funding watch",
         ))?;
-        let Some(confirmations) = maker.contract_output_confirmations(&outpoint)? else {
+        let confirmations = if required == 0 {
+            maker.contract_output_unspent(&outpoint)?.then_some(0)
+        } else {
+            maker.contract_output_confirmations(&outpoint)?
+        };
+        let Some(confirmations) = confirmations else {
             return Err(MakerError::ContractBroadcast {
                 swap_id: swap_id.to_string(),
                 spending_txid: None,

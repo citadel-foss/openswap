@@ -2108,4 +2108,33 @@ mod tests {
         assert!(OldMaker.contract_output_unspent(&outpoint).unwrap());
         assert!(OldMaker.contract_output_confirmations(&outpoint).is_err());
     }
+
+    /// A Legacy handover needs the funding unspent, not a depth, so it works
+    /// for that same maker. The final broadcast needs a depth and is refused.
+    #[test]
+    fn maker_without_confirmation_lookup_can_hand_over_legacy_keys() {
+        use crate::{maker::legacy_handlers::verify_incoming_funding, utill::generate_keypair};
+
+        let (other_pubkey, privkey) = generate_keypair();
+        let contract_tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![],
+        };
+        let state = ConnectionState {
+            incoming_swapcoins: vec![IncomingSwapCoin::new_legacy(
+                privkey,
+                other_pubkey,
+                contract_tx,
+                bitcoin::ScriptBuf::new(),
+                privkey,
+                Amount::from_sat(50_000),
+                1,
+            )],
+            ..Default::default()
+        };
+        verify_incoming_funding(&OldMaker, &state, "swap", 0).unwrap();
+        assert!(verify_incoming_funding(&OldMaker, &state, "swap", 1).is_err());
+    }
 }
