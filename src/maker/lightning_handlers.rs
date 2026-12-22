@@ -174,10 +174,10 @@ pub struct LnMakerSwap {
     pub payout_script: Option<bitcoin::ScriptBuf>,
     /// The confirmed/broadcast HTLC funding output, once known.
     pub funding: Option<(OutPoint, Amount)>,
-    /// Refund timing. Swap-in: the block that confirmed the funding, where the
-    /// taker's CSV refund window starts. Swap-out: the chain tip when the
-    /// maker broadcast its funding, or, if that read failed, the block that
-    /// confirmed it.
+    /// For swap-ins, the block that confirmed the funding and started the
+    /// taker's CSV refund window. For swap-outs, the tip at funding broadcast
+    /// or the confirmation height if recovered later. Swap-out refund timing
+    /// uses the funding output's live confirmations.
     pub funding_height: Option<u32>,
     /// Swap-out only: the height by which the held payment must be settled,
     /// as the node reported it. Gates the release of `auth_secret`.
@@ -1994,8 +1994,10 @@ fn watchdog_finish_swap_in(
     let funded_at = match swap.funding_height {
         Some(height) => height,
         None => match recover_funding_height(maker, swap_id, swap, LnMakerPhase::InPaid)? {
-            Some(height) => height,
-            None => return Ok(()),
+            FundingHeightRecovery::Saved(height) => height,
+            FundingHeightRecovery::Unavailable | FundingHeightRecovery::SwapChanged => {
+                return Ok(())
+            }
         },
     };
     if let Ok(tip) = maker.get_current_height() {
@@ -2067,33 +2069,31 @@ fn swap_in_htlc_refunded(maker: &Arc<MakerServer>, swap: &LnMakerSwap) -> Result
     maker.is_htlc_spend_confirmed(&outpoint, &spk)
 }
 
-/// Recovers the funding height of a swap stored in `phase` without one, as a
-/// handler whose height lookup failed stores it. The watchdog cannot time
-/// the refund window without it. Returns the height once it is stored;
-/// `None` leaves the swap for a later pass, because the funding has no
-/// confirmation height yet or the swap has changed since `swap` was read.
-/// A failed lookup is an error, and the swap is kept.
+enum FundingHeightRecovery {
+    Saved(u32),
+    Unavailable,
+    SwapChanged,
+}
+
+/// Fills a missing funding height while the phase and outpoint still match.
 fn recover_funding_height(
     maker: &Arc<MakerServer>,
     swap_id: &str,
     swap: &LnMakerSwap,
     phase: LnMakerPhase,
-) -> Result<Option<u32>, MakerError> {
+) -> Result<FundingHeightRecovery, MakerError> {
     let Some((outpoint, _)) = swap.funding else {
-        return Ok(None);
+        return Ok(FundingHeightRecovery::Unavailable);
     };
     let Some(height) = maker.tx_confirmation_height(&outpoint.txid)? else {
-        log::warn!(
-            "Swap {swap_id}: funding {outpoint} has no confirmation height; keeping the swap \
-             until it does"
-        );
-        return Ok(None);
+        log::warn!("Swap {swap_id}: funding {outpoint} has no confirmation height");
+        return Ok(FundingHeightRecovery::Unavailable);
     };
     if !maker.fill_ln_funding_height(swap_id, phase, outpoint, height)? {
-        return Ok(None);
+        return Ok(FundingHeightRecovery::SwapChanged);
     }
     log::info!("Swap {swap_id}: recovered funding height {height} from the chain");
-    Ok(Some(height))
+    Ok(FundingHeightRecovery::Saved(height))
 }
 
 /// Runs the watchdog's pass over an InPaid swap-in on a snapshot the test
@@ -2313,53 +2313,51 @@ fn watchdog_resolve_swap_out(
             Ok(())
         }
         HtlcWatch::Unspent => {
-            // Unspent: refund once the CSV window has passed. An early
-            // attempt fails non-BIP68-final harmlessly and is retried. A
-            // swap stored without its height gets the funding's.
-            let funded_at = match swap.funding_height {
-                Some(height) => height,
-                None => {
-                    match recover_funding_height(maker, swap_id, swap, LnMakerPhase::OutFunded)? {
-                        Some(height) => height,
-                        None => return Ok(()),
+            let mut funding_height = swap.funding_height;
+            if funding_height.is_none() {
+                match recover_funding_height(maker, swap_id, swap, LnMakerPhase::OutFunded) {
+                    Ok(FundingHeightRecovery::SwapChanged) => return Ok(()),
+                    Ok(FundingHeightRecovery::Saved(height)) => funding_height = Some(height),
+                    Ok(FundingHeightRecovery::Unavailable) => {}
+                    // The refund does not need the height, but a failed
+                    // lookup or wallet save is still the operator's to see.
+                    Err(e) => {
+                        log::warn!("Swap-out {swap_id}: funding height recovery failed: {e:?}")
                     }
                 }
-            };
-            let current = maker.get_current_height()?;
-            let refundable = current >= funded_at.saturating_add(swap.locktime as u32);
-            let unspent_on_chain = || {
-                maker
-                    .htlc_unspent_and_age(&outpoint)
-                    .map(|(unspent, _)| unspent)
-            };
-            match UnspentHtlc::decide(refundable, unspent_on_chain)? {
-                UnspentHtlc::Wait => return Ok(()),
-                UnspentHtlc::SpentUnseen => {
-                    log::warn!(
-                        "Swap-out {swap_id}: HTLC is spent on chain but the watcher has no \
-                         spend on record and direct lookup has no transaction; preimage \
-                         recovery is urgent before the held Lightning payment expires"
-                    );
-                    return Ok(());
-                }
-                UnspentHtlc::Refund => {}
             }
-            // `funding_height` is the tip when the funding was broadcast, but
-            // the CSV counts from its confirmation, which can come up to
-            // FUNDING_CONF_BUDGET blocks later. The record written below
-            // makes the swap refuse to authorize its claim, so it must not be
-            // written for a refund that cannot be valid yet: with a short
-            // locktime and a late confirmation that would refuse a swap the
-            // authorization checks allow. Only the record is gated here; the
-            // decision above, and its unseen-spend warning, are unchanged.
-            if !refund_can_be_valid(maker, &outpoint, current, swap.locktime) {
+
+            // One mempool-aware UTXO read proves both liveness and CSV
+            // maturity. A funding with `locktime` confirmations can be
+            // refunded in the next block. Recording the refund disables
+            // claim authorization, so wait until the chain shows it is due.
+            let Some(confirmations) = maker.htlc_output_confirmations(&outpoint)? else {
+                // The saved height is an estimate, so it only picks the log
+                // level: a funding that has not reached this node, or left
+                // its mempool, would otherwise warn on every pass.
+                let may_be_due = funding_height.is_none_or(|height| {
+                    maker.get_current_height().map_or(true, |tip| {
+                        tip >= height.saturating_add(u32::from(swap.locktime))
+                    })
+                });
+                let level = if may_be_due {
+                    log::Level::Warn
+                } else {
+                    log::Level::Debug
+                };
+                log::log!(
+                    level,
+                    "Swap-out {swap_id}: HTLC {outpoint} is not an unspent output and no spend \
+                     of it was found: its funding may be missing from the chain and mempool, or \
+                     a claim not visible yet; not refunding, checking again next pass"
+                );
+                return Ok(());
+            };
+            if confirmations == 0 || confirmations < u32::from(swap.locktime) {
                 return Ok(());
             }
-            let mut swap = swap.clone();
-            // Stored below with the refund, so it must not carry the
-            // snapshot's missing height over the one just recovered.
-            swap.funding_height = Some(funded_at);
-            send_swap_out_refund(maker, swap_id, swap, outpoint, value, current)
+            let current = maker.get_current_height()?;
+            send_swap_out_refund(maker, swap_id, swap.clone(), outpoint, value, current)
         }
     }
 }
@@ -2751,70 +2749,10 @@ enum HtlcWatch {
     Unwatched,
 }
 
-/// What the watchdog may do with a swap-out HTLC the watcher reports unspent.
-#[derive(Debug, PartialEq)]
-enum UnspentHtlc {
-    /// The CSV window has not passed yet.
-    Wait,
-    /// The chain has a spend the watcher has not recorded yet.
-    SpentUnseen,
-    /// Unspent on chain, mempool included, past the CSV window.
-    Refund,
-}
-
-/// Whether a CSV refund of the swap-out HTLC at `outpoint` can be valid at
-/// `tip`: its funding has `locktime` confirmations.
-///
-/// Read from the funding's confirmation height where the backend knows it,
-/// and otherwise from the output's own confirmation count (`gettxout`),
-/// which a Core without the transaction index still answers. When neither
-/// read gives an answer the refund waits: the swap stays recoverable, and no
-/// record is written for a refund that might not be valid yet.
-fn refund_can_be_valid<M: Maker>(
-    maker: &Arc<M>,
-    outpoint: &OutPoint,
-    tip: u32,
-    locktime: u16,
-) -> bool {
-    let locktime = locktime as u32;
-    if let Ok(Some(confirmed_at)) = maker.tx_confirmation_height(&outpoint.txid) {
-        return tip >= confirmed_at.saturating_add(locktime);
-    }
-    match maker.htlc_output_confirmations(outpoint) {
-        Ok(Some(confirmations)) => confirmations >= locktime,
-        Ok(None) => false,
-        Err(e) => {
-            log::debug!("swap-out refund maturity unreadable for {outpoint}: {e:?}");
-            false
-        }
-    }
-}
-
-impl UnspentHtlc {
-    /// The watcher's "no spend" is not authoritative: it also answers that
-    /// while a Core re-check after lost notifications is still pending
-    /// (#1176). The refund cannot be undone, so it waits for the chain to say
-    /// the output is still unspent. The chain is read only once the CSV
-    /// window has passed, and a failed read is an error, never "unspent".
-    fn decide(
-        refundable: bool,
-        unspent_on_chain: impl FnOnce() -> Result<bool, MakerError>,
-    ) -> Result<Self, MakerError> {
-        if !refundable {
-            return Ok(Self::Wait);
-        }
-        Ok(if unspent_on_chain()? {
-            Self::Refund
-        } else {
-            Self::SpentUnseen
-        })
-    }
-}
-
 impl HtlcWatch {
     /// `UtxoSpent` names the spend whenever one is on record, so one without
     /// it is unspent as far as the watcher knows; the refund still asks the
-    /// chain (`UnspentHtlc`). An answer the watcher could not give is an error.
+    /// chain. An answer the watcher could not give is an error.
     fn from_answer(answer: WatcherEvent) -> Result<Self, MakerError> {
         match answer {
             WatcherEvent::UtxoSpent {
@@ -3044,27 +2982,6 @@ mod tests {
         // Refunding on an answer the watcher could not give would race a
         // claim it never saw.
         assert!(HtlcWatch::from_answer(WatcherEvent::Error("not subscribed".into())).is_err());
-    }
-
-    /// Past the CSV window, a refund goes out only if the chain still has the
-    /// HTLC unspent. The watcher's "no spend" can be an unfinished re-check,
-    /// and a chain that cannot answer is no answer either.
-    #[test]
-    fn refund_waits_for_the_chain_to_say_unspent() {
-        let unread = || -> Result<bool, MakerError> { panic!("chain read before the CSV passed") };
-        assert_eq!(
-            UnspentHtlc::decide(false, unread).unwrap(),
-            UnspentHtlc::Wait
-        );
-        assert_eq!(
-            UnspentHtlc::decide(true, || Ok(true)).unwrap(),
-            UnspentHtlc::Refund
-        );
-        assert_eq!(
-            UnspentHtlc::decide(true, || Ok(false)).unwrap(),
-            UnspentHtlc::SpentUnseen
-        );
-        assert!(UnspentHtlc::decide(true, || Err(MakerError::General("rpc down"))).is_err());
     }
 
     /// A spend on record is served as spent; the chain check never sees it.
@@ -3762,23 +3679,27 @@ mod tests {
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let mut maker = compat_test_maker(dir.path(), vec![]);
         let mut swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
-        swap.funding_height = Some(1);
+        swap.funding_height = None;
         swap.payout_script = Some(ScriptBuf::new());
         let id = swap.payment_hash.to_string();
+        let (outpoint, _) = swap.funding.unwrap();
         let holder = Arc::new(Mutex::new(None::<Weak<MakerServer>>));
         let closed = Arc::new(AtomicBool::new(false));
         let (url, _) = mock_core_rpc({
             let holder = holder.clone();
             let closed = closed.clone();
             let id = id.clone();
-            move |method, _| match method {
+            move |method, params| match method {
                 "gettxspendingprevout" if old_core => {
                     Err(json!({"code": -32601, "message": "Method not found"}))
                 }
                 "gettxspendingprevout" => Ok(json!([])),
-                "gettxout" => Ok(json!({"bestblock": "00".repeat(32), "confirmations": 100,
-                    "value": 0.0004, "scriptPubKey": {"asm": "", "hex": "", "type": "nonstandard"},
-                    "coinbase": false})),
+                "gettxout" => {
+                    assert_eq!(params, &json!([outpoint.txid, outpoint.vout, true]));
+                    Ok(json!({"bestblock": "00".repeat(32), "confirmations": 100,
+                        "value": 0.0004, "scriptPubKey": {"asm": "", "hex": "", "type": "nonstandard"},
+                        "coinbase": false}))
+                }
                 "getrawtransaction" => Err(json!({"code": -5, "message": "not indexed"})),
                 "getblockcount" => {
                     // After the new guard, another handler can close the map

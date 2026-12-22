@@ -263,8 +263,10 @@ Lightning swap state lives in your wallet file. A build without Lightning refuse
   are refused so the hold still fits a default route budget. That delta
   assumes the maker's refund confirms within 12 blocks of its branch opening
   (`CLAIM_CONF_BUDGET`) and then reaches 6 confirmations before the held
-  payment must settle. The maker enforces this by fee-bumping its refund: the
-  refund signals BIP125 replaceability, and each block it misses unconfirmed
+  payment must settle. The watchdog starts the refund when the live, unspent
+  HTLC output has at least `locktime` confirmations, which makes the refund
+  eligible for the next block even if the stored funding height is stale or
+  missing. The refund signals BIP125 replaceability. For each block it misses,
   the maker replaces it at a higher feerate (at least the replacement
   increment, and the backend's urgent estimate where it has one), escalating
   towards its cap, half the HTLC value and never a dust output, by the end

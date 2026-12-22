@@ -502,9 +502,10 @@ pub struct LnMakerSwapRecord {
     pub funding_outpoint: Option<OutPoint>,
     /// The HTLC funding value, once known.
     pub funding_value: Option<bitcoin::Amount>,
-    /// Refund timing. Swap-in: the block that confirmed the funding, where the
-    /// taker's CSV refund window starts. Swap-out: the chain tip when the
-    /// maker broadcast its funding.
+    /// For swap-ins, the block that confirmed the funding and started the
+    /// taker's CSV refund window. For swap-outs, the tip at funding broadcast
+    /// or the confirmation height if recovered later. Swap-out refund timing
+    /// uses the funding output's live confirmations.
     pub funding_height: Option<u32>,
     /// Swap-out only: the block height by which the held Lightning payment
     /// must be settled, as the node reported when the payment arrived.
