@@ -207,6 +207,7 @@ openswap maker::taproot_verification::tests::rejects_timelock_script_with_wrong_
 openswap nostr_tunnel::tests::a_frame_ahead_of_the_session_opening_waits_for_it
 openswap nostr_tunnel::tests::a_local_socket_that_stops_reading_resets_the_session
 openswap nostr_tunnel::tests::a_refused_session_stays_refused
+openswap nostr_tunnel::tests::a_relay_gone_silent_is_reconnected_and_one_answering_pings_is_kept
 openswap nostr_tunnel::tests::a_relay_that_stops_reading_is_reconnected
 openswap nostr_tunnel::tests::a_session_feed_ends_while_a_relay_keeps_sending
 openswap nostr_tunnel::tests::a_session_opens_only_as_bip324

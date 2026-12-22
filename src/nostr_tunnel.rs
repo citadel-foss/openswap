@@ -67,6 +67,12 @@ const RELAY_POLL: Duration = Duration::from_millis(50);
 /// How long a write to a relay may make no progress before the link drops and
 /// reconnects.
 const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a relay may stay silent before the link pings it.
+const RELAY_PING_AFTER: Duration = Duration::from_secs(20);
+/// How long a relay may stay silent, pinged or not, before the link takes the
+/// connection for dead and reconnects: a connection left half-open delivers
+/// no error to a link with nothing to send.
+const RELAY_SILENCE: Duration = Duration::from_secs(50);
 /// Events dated further back are ignored. Wide enough for the clocks of a
 /// taker and a maker to disagree; a replayed frame changes nothing.
 const MAX_EVENT_AGE_SECS: u64 = 600;
@@ -650,23 +656,42 @@ impl RelayLink {
         socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
         counted: &mut bool,
     ) -> tungstenite::Result<()> {
+        let mut heard = Instant::now();
+        let mut pinged = false;
         while !self.shutdown.load(Ordering::SeqCst) {
             while let Ok(json) = self.outbound.try_recv() {
                 socket.send(Message::Text(json.into()))?;
             }
-            let text = match socket.read() {
-                Ok(Message::Text(text)) => text,
-                Ok(Message::Close(_)) => return Err(tungstenite::Error::ConnectionClosed),
-                Ok(_) => continue,
+            let message = match socket.read() {
+                Ok(message) => message,
                 Err(tungstenite::Error::Io(e))
                     if matches!(
                         e.kind(),
                         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
                     ) =>
                 {
-                    continue
+                    let silent = heard.elapsed();
+                    if silent >= RELAY_SILENCE {
+                        return Err(io::Error::new(
+                            ErrorKind::TimedOut,
+                            format!("relay silent for {}s", silent.as_secs()),
+                        )
+                        .into());
+                    }
+                    if !pinged && silent >= RELAY_PING_AFTER {
+                        socket.send(Message::Ping(Default::default()))?;
+                        pinged = true;
+                    }
+                    continue;
                 }
                 Err(e) => return Err(e),
+            };
+            heard = Instant::now();
+            pinged = false;
+            let text = match message {
+                Message::Text(text) => text,
+                Message::Close(_) => return Err(tungstenite::Error::ConnectionClosed),
+                _ => continue,
             };
             match RelayMessage::from_json(text.as_str()) {
                 Ok(RelayMessage::Event { event, .. }) => {
@@ -1599,6 +1624,58 @@ mod tests {
                 .recv_timeout(4 * RELAY_WRITE_TIMEOUT + Duration::from_secs(30))
                 .is_ok(),
             "the link stayed on a relay that stopped reading"
+        );
+    }
+
+    #[test]
+    fn a_relay_gone_silent_is_reconnected_and_one_answering_pings_is_kept() {
+        let relay = |answers_pings: bool| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (accepted_tx, accepted) = unbounded();
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { return };
+                    let Ok(mut socket) = tungstenite::accept(stream) else {
+                        return;
+                    };
+                    if accepted_tx.send(()).is_err() {
+                        return;
+                    }
+                    if answers_pings {
+                        thread::spawn(move || while socket.read().is_ok() {});
+                    } else {
+                        thread::spawn(move || {
+                            let _held = socket;
+                            thread::sleep(Duration::from_secs(600));
+                        });
+                    }
+                }
+            });
+            (url, accepted)
+        };
+        let (silent, silent_accepted) = relay(false);
+        let (answering, answering_accepted) = relay(true);
+        let _hub = RelayHub::start(
+            &[silent, answering],
+            &NostrRoute::Direct,
+            Filter::new(),
+            Duration::from_secs(5),
+        );
+        let timeout = Duration::from_secs(10);
+        silent_accepted.recv_timeout(timeout).unwrap();
+        answering_accepted.recv_timeout(timeout).unwrap();
+        assert!(
+            silent_accepted
+                .recv_timeout(RELAY_SILENCE + Duration::from_secs(30))
+                .is_ok(),
+            "the link stayed on a relay that went silent"
+        );
+        assert!(
+            answering_accepted
+                .recv_timeout(Duration::from_secs(5))
+                .is_err(),
+            "the link dropped a relay that answered its pings"
         );
     }
 
