@@ -2152,7 +2152,7 @@ impl Taker {
         // The record stays until the claim confirms; see `LnPendingSwap::claim`.
         let waited = self.await_swap_out_claim(&swap_id)?;
         self.run_ln_recovery("after a swap-out claim");
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_wallet_once()?;
         let claim_txid = match waited {
             ClaimWait::Confirmed(txid) => txid,
             ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
@@ -2460,7 +2460,7 @@ impl Taker {
             self.remove_pending_swap(&in_key)?;
         }
         self.run_ln_recovery("after a swap-out claim");
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_wallet_once()?;
         let claim_txid = match waited {
             ClaimWait::Confirmed(txid) => txid,
             ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
@@ -2571,7 +2571,7 @@ impl Taker {
         let (outcomes, failed) = recover_each(&records, |swap_id, record| {
             Ok(self.recover_ln_record(&chain, swap_id, record)?.0)
         });
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_wallet_once()?;
         if failed > 0 {
             return Err(general(format!(
                 "Lightning recovery failed for {failed} of {} record(s); every record was \
@@ -3108,6 +3108,57 @@ mod tests {
         let record = &wallet.store.ln_pending_swaps["s"];
         assert!(record.claim.is_none(), "an unsaved claim stayed in memory");
         assert_eq!(record.locktime, 31, "the saved change must stay");
+    }
+
+    /// The wallet sync that ends a recovery pass is best-effort. With the
+    /// wallet's server down the pass must still return what it did and leave
+    /// the wallet unlocked, not retry under the write lock until the server
+    /// is back.
+    #[test]
+    fn recovery_returns_while_the_wallet_backend_is_down() {
+        use crate::wallet::{
+            blockchain::{mock_electrum, BackendConnector},
+            BackendConfig, Electrum, ElectrumConfig,
+        };
+        let config = |url: &str| ElectrumConfig {
+            url: url.to_string(),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let unused = |method: &str, _: &serde_json::Value| {
+            Err(serde_json::json!({ "code": -32601, "message": format!("unexpected {method}") }))
+        };
+        let (recovery_server, wallet_server) = (mock_electrum(unused), mock_electrum(unused));
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = crate::wallet::test_wallet(&dir.path().join("w"));
+        wallet.blockchain =
+            AnyBlockchain::Electrum(Electrum::new(&config(&wallet_server.url)).unwrap());
+        // Nothing on chain to resolve, so the pass goes straight to the sync.
+        let record = LnPendingSwap {
+            outpoint: None,
+            ..sample_swap_out()
+        };
+        wallet.store.ln_pending_swaps.insert("s".into(), record);
+        let mut taker = Taker::for_test(wallet, dir.path());
+        taker.backend = BackendConnector::new(
+            BackendConfig::Electrum(config(&recovery_server.url)),
+            Default::default(),
+        );
+        wallet_server.set_down(true);
+
+        let wallet = taker.wallet.clone();
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcomes = taker.recover_lightning_swaps();
+            // The taker comes back too: dropping it takes the wallet lock.
+            let _ = done.send((outcomes, taker));
+        });
+        let (outcomes, _taker) = returned
+            .recv_timeout(Duration::from_secs(30))
+            .expect("recovery is still retrying the wallet sync");
+        assert_eq!(outcomes.unwrap(), ["s: no on-chain commitment; forgotten"]);
+        assert!(wallet.try_write().is_ok(), "the wallet is still locked");
     }
 
     /// One record's failure must not cost the others their pass: each still

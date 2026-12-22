@@ -770,6 +770,19 @@ impl OfferSyncClient {
 }
 
 impl OfferSyncHandle {
+    /// A handle with no sync thread behind it; see [`Taker::for_test`].
+    ///
+    /// [`Taker::for_test`]: super::api::Taker::for_test
+    #[cfg(all(test, feature = "lightning-core"))]
+    pub(crate) fn idle(offerbook: OfferBookHandle) -> Self {
+        Self {
+            shutdown: Arc::new(AtomicBool::new(false)),
+            join: None,
+            cmd_tx: mpsc::channel().0,
+            offerbook,
+        }
+    }
+
     /// Test hook: stop offer synchronization only, leaving the taker's shared
     /// shutdown flag (and so the watcher and backends) running. Returns once
     /// no sync is in progress or will start.

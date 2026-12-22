@@ -4805,13 +4805,33 @@ impl Wallet {
         &mut self,
         shutdown: &std::sync::atomic::AtomicBool,
     ) -> Result<(), WalletError> {
+        self.sync_and_save_with(shutdown, Self::sync_no_fail)
+    }
+
+    /// [`Self::sync_and_save`] with a single sync attempt, for callers that
+    /// can go on without a fresh sync. A failed attempt is returned before
+    /// anything is saved. The attempt still waits for its own backend calls,
+    /// which on Core can include a descriptor rescan.
+    #[cfg(feature = "lightning-core")]
+    pub(crate) fn sync_and_save_once(
+        &mut self,
+        shutdown: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), WalletError> {
+        self.sync_and_save_with(shutdown, Self::sync)
+    }
+
+    fn sync_and_save_with(
+        &mut self,
+        shutdown: &std::sync::atomic::AtomicBool,
+        sync: fn(&mut Self, &std::sync::atomic::AtomicBool) -> Result<(), WalletError>,
+    ) -> Result<(), WalletError> {
         log::info!("Sync Started for {:?}", self.store.file_name);
-        self.sync_no_fail(shutdown)?;
+        sync(self, shutdown)?;
         // A seed carries no bond records. Rebuild them, then rescan from the
         // birthday so Core finds their coins.
         if self.store.pending_restore.is_some() && self.recover_fidelity_bonds()? {
             self.store.last_synced_height = None;
-            self.sync_no_fail(shutdown)?;
+            sync(self, shutdown)?;
         }
         self.store.pending_restore = None;
         let pending_core_rescan = if self.blockchain.is_electrum() {
