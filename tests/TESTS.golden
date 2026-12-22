@@ -330,6 +330,9 @@ openswap taker::lightning_swap::tests::claim_replacements_double_up_to_the_cap
 openswap taker::lightning_swap::tests::cltv_delta_above_u16_is_rejected_not_truncated
 openswap taker::lightning_swap::tests::early_reject_silence_and_complete_rejection
 openswap taker::lightning_swap::tests::early_reject_window_is_not_stretched_by_a_slow_reply
+openswap taker::lightning_swap::tests::final_sync::recovery_returns_while_the_wallet_backend_is_down
+openswap taker::lightning_swap::tests::final_sync::routed_swap_returns_while_the_wallet_backend_is_down
+openswap taker::lightning_swap::tests::final_sync::swap_out_returns_while_the_wallet_backend_is_down
 openswap taker::lightning_swap::tests::first_claim_check_reads_the_tip_after_the_funding_height
 openswap taker::lightning_swap::tests::first_claim_needs_the_refund_beyond_the_headroom
 openswap taker::lightning_swap::tests::ln_reply_sent_slowly_fails_within_the_assembly_limit
@@ -337,7 +340,6 @@ openswap taker::lightning_swap::tests::offer_sent_slowly_fails_within_the_assemb
 openswap taker::lightning_swap::tests::one_failing_record_does_not_stop_the_others
 openswap taker::lightning_swap::tests::oversized_amounts_are_rejected_not_wrapped
 openswap taker::lightning_swap::tests::preimage_matters_only_while_our_payment_can_still_settle
-openswap taker::lightning_swap::tests::recovery_returns_while_the_wallet_backend_is_down
 openswap taker::lightning_swap::tests::routed_auto_pick_checks_the_first_hop_against_the_second_makers_fee
 openswap taker::lightning_swap::tests::routed_auto_pick_leaves_the_only_swap_in_maker_for_the_first_hop
 openswap taker::lightning_swap::tests::routed_auto_pick_skips_the_caller_chosen_maker

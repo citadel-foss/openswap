@@ -773,7 +773,7 @@ impl OfferSyncHandle {
     /// A handle with no sync thread behind it; see [`Taker::for_test`].
     ///
     /// [`Taker::for_test`]: super::api::Taker::for_test
-    #[cfg(all(test, feature = "lightning-core"))]
+    #[cfg(all(test, feature = "lightning"))]
     pub(crate) fn idle(offerbook: OfferBookHandle) -> Self {
         Self {
             shutdown: Arc::new(AtomicBool::new(false)),

@@ -1115,10 +1115,13 @@ impl Taker {
 
     /// A taker over `wallet` with no background services, whose watcher
     /// reports every outpoint as unwatched.
-    #[cfg(all(test, feature = "lightning-core"))]
+    #[cfg(all(test, feature = "lightning"))]
     pub(crate) fn for_test(wallet: Wallet, data_dir: &std::path::Path) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let config = TakerInitConfig::default();
+        let config = TakerInitConfig {
+            connection_type: ConnectionType::Clearnet,
+            ..Default::default()
+        };
         let offerbook = OfferBookHandle::load_or_create(data_dir).expect("empty offerbook");
         Taker {
             backend: BackendConnector::new(config.backend.clone(), shutdown.clone()),
@@ -1136,7 +1139,6 @@ impl Taker {
             live_swap: Arc::new(Mutex::new(None)),
             recovery_loop: None,
             breach_detector: None,
-            #[cfg(feature = "lightning")]
             lightning: None,
             #[cfg(feature = "integration-test")]
             behavior: TakerBehavior::Normal,
