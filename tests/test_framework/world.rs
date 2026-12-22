@@ -64,7 +64,8 @@ pub struct TestFramework {
     shutdown: AtomicBool,
     /// Set by the first teardown, so `stop()` followed by `Drop` tears down once.
     torn_down: AtomicBool,
-    block_gen_paused: AtomicBool,
+    /// Held while the miner mines, so a pause waits out a tick in flight.
+    block_gen_paused: Mutex<bool>,
     nostr_relay: Mutex<Option<Child>>,
 }
 
@@ -274,7 +275,7 @@ impl TestFramework {
             check_blocklist,
             shutdown: AtomicBool::new(false),
             torn_down: AtomicBool::new(false),
-            block_gen_paused: AtomicBool::new(false),
+            block_gen_paused: Mutex::new(false),
             nostr_relay: Mutex::new(nostr_relay.0.take()),
         });
         let (blocks_per_tick, block_tick_interval) = B::block_cadence();
@@ -294,7 +295,8 @@ impl TestFramework {
                 log::info!("Ending block generation thread");
                 return;
             }
-            if !tf.block_gen_paused.load(Relaxed) {
+            let paused = tf.block_gen_paused.lock().unwrap();
+            if !*paused {
                 // Never panic here: teardown stops bitcoind while this thread
                 // may be mid-call, and some tests restart the node themselves.
                 if let Err(e) = try_generate_blocks(&tf.bitcoind, blocks_per_tick) {
@@ -367,9 +369,10 @@ impl TestFramework {
     }
 
     /// Pause or resume the periodic mining loop, e.g. to hold a mempool tx
-    /// unconfirmed while a test asserts on that state.
+    /// unconfirmed while a test asserts on that state. Once this returns, a
+    /// paused loop mines nothing more.
     pub fn set_block_gen_paused(&self, paused: bool) {
-        self.block_gen_paused.store(paused, Relaxed);
+        *self.block_gen_paused.lock().unwrap() = paused;
     }
 
     /// Terminate the per-test nostr relay child process, if still running.
