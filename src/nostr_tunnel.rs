@@ -56,6 +56,10 @@ const RETRANSMIT_FIRST: Duration = Duration::from_secs(1);
 const RETRANSMIT_MAX: Duration = Duration::from_secs(8);
 /// How long a frame may go unacknowledged before its session is reset.
 pub(crate) const GIVE_UP: Duration = Duration::from_secs(120);
+/// How long a session outlives the end of this side's stream: time for its
+/// last frames to be acknowledged, short of [`GIVE_UP`], so a peer cannot hold
+/// a maker's session slot long after the maker has closed the connection.
+const LINGER: Duration = Duration::from_secs(20);
 /// How often a session looks for frames due again.
 const TICK: Duration = Duration::from_millis(250);
 /// How long a relay link waits on its socket before sending what is queued.
@@ -303,19 +307,20 @@ impl Reliable {
         Some(oldest.body.clone())
     }
 
-    /// Whether a frame has gone unacknowledged for [`GIVE_UP`], or the peer
-    /// has not ended its stream within [`GIVE_UP`] of this side ending its own.
+    /// Whether a frame has gone unacknowledged for [`GIVE_UP`], or the
+    /// session has not finished within [`LINGER`] of this side ending its
+    /// stream, whatever the peer has acknowledged.
     fn stalled(&self, now: Instant) -> bool {
         let unacked = self
             .unacked
             .values()
             .next()
             .is_some_and(|oldest| now.saturating_duration_since(oldest.first_sent) >= GIVE_UP);
-        let unanswered = !self.fin_received
+        let lingered = !self.finished()
             && self
                 .fin_sent
-                .is_some_and(|at| now.saturating_duration_since(at) >= GIVE_UP);
-        unacked || unanswered
+                .is_some_and(|at| now.saturating_duration_since(at) >= LINGER);
+        unacked || lingered
     }
 
     fn window_open(&self) -> bool {
@@ -1158,8 +1163,8 @@ mod tests {
         });
         assert!(link.unacked.is_empty());
         assert!(!link.finished());
-        assert!(!link.stalled(start + GIVE_UP - Duration::from_millis(1)));
-        assert!(link.stalled(start + GIVE_UP));
+        assert!(!link.stalled(start + LINGER - Duration::from_millis(1)));
+        assert!(link.stalled(start + LINGER));
 
         link.receive(Frame {
             session: [7; 16],
@@ -1257,6 +1262,45 @@ mod tests {
         assert!(
             done.recv_timeout(Duration::from_secs(5)).is_ok(),
             "the session outlived its local socket though the peer never answered"
+        );
+        assert!(sent.try_iter().any(|f| f.body == Body::Reset));
+        drop(frames_tx);
+    }
+
+    #[test]
+    fn a_session_whose_peer_acknowledges_blindly_ends_soon_after_its_local_socket() {
+        let (local, bridge) = loopback_pair().unwrap();
+        let (frames_tx, frames) = unbounded::<Frame>();
+        let (sent_tx, sent) = unbounded();
+        let (done_tx, done) = unbounded();
+        let session = [7; 16];
+        thread::spawn(move || {
+            run_session(
+                bridge,
+                session,
+                frames,
+                |f| {
+                    let _ = sent_tx.send(f);
+                },
+                LOCAL_WRITE_TIMEOUT,
+            );
+            let _ = done_tx.send(());
+        });
+        (&local).write_all(&BIP324_PREAMBLE).unwrap();
+        let first = sent.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(first.body, Body::Data { seq: 0, .. }));
+        frames_tx
+            .send(Frame {
+                session,
+                ack: 1,
+                body: Body::Ack,
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        drop(local);
+        assert!(
+            done.recv_timeout(LINGER + Duration::from_secs(5)).is_ok(),
+            "a blind acknowledgement kept the session past its linger"
         );
         assert!(sent.try_iter().any(|f| f.body == Body::Reset));
         drop(frames_tx);
