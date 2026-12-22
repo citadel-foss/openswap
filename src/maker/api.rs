@@ -852,6 +852,13 @@ impl std::ops::Deref for ShutdownSignal {
     }
 }
 
+/// How and when a shared wallet sync ended, for the handlers waiting on it.
+#[derive(Debug)]
+struct FundingScanResult {
+    completed_at: Instant,
+    outcome: Result<(), String>,
+}
+
 /// Maker server implementing the swap protocols and their background services.
 pub struct MakerServer {
     /// Configuration.
@@ -887,7 +894,7 @@ pub struct MakerServer {
     /// Swaps whose funding step a handler is running.
     funding_in_progress: Mutex<HashSet<String>>,
     /// One shared wallet sync for funding handlers waiting on a Core scan.
-    funding_scan: Mutex<Weak<OnceLock<Result<(), String>>>>,
+    funding_scan: Mutex<Weak<OnceLock<FundingScanResult>>>,
     #[cfg(test)]
     pub(super) funding_scan_clock: Mutex<Option<Instant>>,
     /// Recently completed handovers, retained for exact retry replay.
@@ -2651,8 +2658,12 @@ impl MakerServer {
                 let worker = thread::Builder::new()
                     .name("funding-wallet-sync".into())
                     .spawn(move || {
-                        let completed = Wallet::sync_and_save_shared(&wallet, &shutdown);
-                        let _ = result.set(completed.map_err(|error| error.to_string()));
+                        let outcome = Wallet::sync_and_save_shared(&wallet, &shutdown)
+                            .map_err(|error| error.to_string());
+                        let _ = result.set(FundingScanResult {
+                            completed_at: Instant::now(),
+                            outcome,
+                        });
                     })?;
                 self.thread_pool
                     .add_thread(worker)
@@ -2668,9 +2679,13 @@ impl MakerServer {
             let now = self.funding_scan_now();
             live(now)?;
             // A result first: one published while this slept may be seen
-            // only after the deadline, but the scan still finished in time.
+            // only after the deadline. What counts is when the scan finished.
             if let Some(result) = sync.get() {
+                if result.completed_at >= scan_deadline {
+                    return Err(WalletError::CoreScanTimeout);
+                }
                 return result
+                    .outcome
                     .as_ref()
                     .map(|_| ())
                     .map_err(|error| WalletError::General(error.clone()));
@@ -5327,23 +5342,21 @@ pub(crate) mod tests {
         check_funding_during_scan(DuringScan::SharedWorker);
     }
 
-    /// A scan that finished in time is not a timeout, even when the waiter
-    /// first looks after the deadline.
-    #[test]
-    fn funding_scan_wait_takes_a_result_published_in_time() {
-        use super::FUNDING_SCAN_WAIT_TIMEOUT;
-
+    /// What a waiter gets when it first looks after its deadline and finds a
+    /// scan that finished at `deadline + completed`, or that much before it.
+    fn funding_scan_result_seen_late(completed: Duration, before: bool) -> Result<(), WalletError> {
         let dir = tempfile::tempdir().unwrap();
         let maker = compat_test_maker(dir.path(), Vec::new());
         let start = Instant::now();
-        let deadline = start + FUNDING_SCAN_WAIT_TIMEOUT;
+        let deadline = start + super::FUNDING_SCAN_WAIT_TIMEOUT;
+        let seen_at = deadline + Duration::from_secs(2);
         *maker.funding_scan_clock.lock().unwrap() = Some(start);
         maker.ongoing_swaps.lock().unwrap().insert(
             "swap".into(),
             SwapState {
                 swap_start_time: start,
-                // Still live at the deadline.
-                last_activity: start + Duration::from_secs(1),
+                // Still live when the waiter looks.
+                last_activity: seen_at,
                 ..Default::default()
             },
         );
@@ -5360,14 +5373,43 @@ pub(crate) mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
-        // The result lands, and the next look comes at the deadline.
+        // The result lands, and the next look comes after the deadline.
         let mut clock = maker.funding_scan_clock.lock().unwrap();
-        sync.set(Ok(())).unwrap();
-        *clock = Some(deadline);
+        sync.set(super::FundingScanResult {
+            completed_at: if before {
+                deadline - completed
+            } else {
+                deadline + completed
+            },
+            outcome: Ok(()),
+        })
+        .unwrap();
+        *clock = Some(seen_at);
         drop(clock);
+        waiter.join().unwrap()
+    }
 
-        let waited = waiter.join().unwrap();
+    /// A scan that finished in time is not a timeout, even when the waiter
+    /// first looks after the deadline.
+    #[test]
+    fn funding_scan_wait_takes_a_result_published_in_time() {
+        let waited = funding_scan_result_seen_late(Duration::from_secs(1), true);
         assert!(matches!(waited, Ok(())), "{:?}", waited);
+    }
+
+    /// A scan that finished at the deadline or later is a timeout, even when
+    /// the waiter finds its result before noticing the deadline.
+    #[test]
+    fn funding_scan_wait_rejects_a_result_at_or_after_the_deadline() {
+        for late in [0, 1].iter().copied().map(Duration::from_secs) {
+            let waited = funding_scan_result_seen_late(late, false);
+            assert!(
+                matches!(waited, Err(WalletError::CoreScanTimeout)),
+                "{:?} late: {:?}",
+                late,
+                waited
+            );
+        }
     }
 
     enum DuringScan {
@@ -5652,7 +5694,7 @@ pub(crate) mod tests {
         funding.join().unwrap();
         maker.thread_pool.join_all_threads().unwrap();
         if let Some(sync) = continuing_scan {
-            assert!(matches!(sync.get(), Some(Ok(()))));
+            assert!(sync.get().unwrap().outcome.is_ok());
         }
         if let Some((handler, result)) = second_handler {
             let (txs, _, _) = result
