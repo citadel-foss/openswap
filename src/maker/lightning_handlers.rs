@@ -885,6 +885,12 @@ fn handle_swap_in_funded<M: Maker>(
         );
         return refuse_swap_in(maker, &funded.swap_id, "funding refused");
     }
+    // Choose where the sweep pays before paying the invoice. Allocation waits
+    // out a pending wallet scan, and after the payment that wait would run down
+    // the taker's refund window. The checks below read the chain after it.
+    if swap.payout_script.is_none() {
+        swap.payout_script = Some(maker.get_receive_address()?.script_pubkey());
+    }
     // Value and script are not enough. The taker chose this outpoint, so it
     // may be one whose refund is already spendable — or already spent. Paying
     // against either loses the Lightning amount outright.
@@ -4281,6 +4287,153 @@ mod tests {
                 assert_eq!(sent.len(), 1);
                 assert_eq!(sent[0].input[0].previous_output, coin);
                 assert_eq!(swap.unwrap().phase, LnMakerPhase::OutFunded);
+            }
+        }
+    }
+
+    /// A funded swap-in takes its payout address, and so waits out a pending
+    /// scan, before it checks the refund window and pays. Taken only at the
+    /// sweep, the wait would use up that window after the money is gone. A
+    /// window that closes during the scan is refused unpaid.
+    #[test]
+    fn funded_swap_in_waits_out_a_pending_core_scan_before_paying() {
+        use crate::{
+            lightning::MockLightningBackend,
+            wallet::{
+                blockchain::BackendConnector, pend_core_import_with_rpc, BackendConfig,
+                CoreRpcConfig,
+            },
+            watch_tower::watcher::tests::mock_core_rpc,
+        };
+        use bitcoin::{consensus::encode::serialize_hex, hashes::Hash, BlockHash};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // The funding confirmed at height 10 with a 60-block refund window.
+        for (tip_after_scan, paid) in [(10, true), (50, false)].iter().copied() {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let mut maker = compat_test_maker(dir.path(), vec![]);
+            let mut swap = sample_swap(LnDirection::SwapIn, LnMakerPhase::InAccepted);
+            swap.preimage = None;
+            swap.funding = None;
+            swap.funding_height = None;
+            swap.min_confirmations = 0;
+            let id = swap.payment_hash.to_string();
+            let value = swap.amount + swap.fee;
+            let tx = bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![bitcoin::TxIn::default()],
+                output: vec![bitcoin::TxOut {
+                    value,
+                    script_pubkey: swap.htlc.script_pubkey().unwrap(),
+                }],
+            };
+            let outpoint = OutPoint::new(tx.compute_txid(), 0);
+            // The funding is fetched on a connection of its own, not through
+            // the wallet, so it needs no scan.
+            let funding = serialize_hex(&tx);
+            let (url, _) = mock_core_rpc(move |method, _| match method {
+                "getrawtransaction" => Ok(json!(funding)),
+                other => Err(json!({ "code": -32601, "message": format!("unexpected {}", other) })),
+            });
+            Arc::get_mut(&mut maker).unwrap().backend = BackendConnector::new(
+                BackendConfig::CoreRpc(CoreRpcConfig {
+                    url,
+                    ..Default::default()
+                }),
+                Arc::new(AtomicBool::new(false)),
+            );
+            maker.store_ln_swap(&id, swap).unwrap();
+
+            let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen = calls.clone();
+            let scanned = AtomicBool::new(false);
+            let block = BlockHash::from_byte_array([7; 32]);
+            pend_core_import_with_rpc(&mut maker.wallet.write().unwrap(), move |method, params| {
+                seen.lock().unwrap().push(method.to_string());
+                match method {
+                    "importdescriptors" => {
+                        scanned.store(true, Ordering::SeqCst);
+                        None
+                    }
+                    "getblockcount" if scanned.load(Ordering::SeqCst) => {
+                        Some(json!(tip_after_scan))
+                    }
+                    "getblockcount" => Some(json!(10)),
+                    "gettxout" => Some(json!({
+                        "bestblock": block, "confirmations": 1, "value": value.to_btc(),
+                        "scriptPubKey": {"asm": "", "hex": "", "type": "nonstandard"},
+                        "coinbase": false,
+                    })),
+                    "getrawtransaction" if params[1] == json!(true) => Some(json!({
+                        "hex": serialize_hex(&tx), "txid": tx.compute_txid(),
+                        "hash": tx.compute_wtxid(), "size": tx.total_size(),
+                        "vsize": tx.vsize(), "version": 2, "locktime": 0,
+                        "vin": [], "vout": [], "blockhash": block, "confirmations": 1,
+                    })),
+                    "getrawtransaction" => Some(json!(serialize_hex(&tx))),
+                    "getblockheader" if params[1] == json!(true) => Some(json!({
+                        "hash": block, "confirmations": 1, "height": 10,
+                        "version": 0x2000_0000, "merkleroot": tx.compute_txid(),
+                        "time": 0, "mediantime": 0, "nonce": 0, "bits": "207fffff",
+                        "difficulty": 1.0, "chainwork": "00", "nTx": 1,
+                    })),
+                    _ => None,
+                }
+            });
+            let ln = Arc::new(MockLightningBackend::new());
+            let ctx = LnContext {
+                ln: ln.clone(),
+                router: LnEventRouter::new(ln.clone()),
+            };
+
+            let outcome = handle_swap_in_funded(
+                &maker,
+                &ctx,
+                LnHtlcFunded {
+                    swap_id: id.clone(),
+                    outpoint,
+                    value,
+                },
+            );
+            let stored = maker.get_ln_swap(&id).unwrap();
+            maker.watch_service.shutdown();
+
+            let calls = calls.lock().unwrap();
+            let call = |name: &str| calls.iter().position(|method| method == name);
+            assert!(
+                call("importdescriptors").is_some() && call("importdescriptors") < call("gettxout"),
+                "the scan must end before the HTLC is checked: {:?}, {:?}",
+                calls,
+                outcome
+            );
+            // The mock node does not know the invoice, so the payment itself
+            // fails; its recorded bound shows whether it was attempted.
+            if paid {
+                assert!(
+                    matches!(outcome, Err(MakerError::General("pay_invoice failed"))),
+                    "{:?}",
+                    outcome
+                );
+                assert_eq!(
+                    ln.last_pay_cltv_bound(),
+                    Some(60 - CLTV_SAFETY_MARGIN as u32)
+                );
+                let stored = stored.unwrap();
+                assert_eq!(stored.phase, LnMakerPhase::InPaid);
+                assert!(stored.payout_script.is_some(), "paid without a payout");
+            } else {
+                match outcome.unwrap() {
+                    Some(MakerToTakerMessage::Lightning(reply)) => assert!(
+                        matches!(*reply, LightningMakerMessage::Reject(_)),
+                        "expected a rejection, got {}",
+                        reply
+                    ),
+                    other => panic!("expected a Lightning reply, got {:?}", other),
+                }
+                assert_eq!(ln.last_pay_cltv_bound(), None, "paid a closing window");
+                assert!(stored.is_none());
             }
         }
     }
