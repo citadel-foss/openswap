@@ -205,6 +205,14 @@ pub fn spawn_fund_channel(
         .node_id
         .parse()
         .map_err(|_| MakerError::General("node id"))?;
+    // `Amount::add` panics on overflow in release builds too, and this runs
+    // on the one thread that answers `ping` and `stop`.
+    let swap_amount = request
+        .capacity
+        .checked_add(request.headroom)
+        .ok_or(MakerError::General(
+            "the capacity and its headroom are more bitcoin than there is",
+        ))?;
     let ln = maker
         .lightning
         .clone()
@@ -212,7 +220,6 @@ pub fn spawn_fund_channel(
     let funding_address = ln
         .new_onchain_address()
         .map_err(|e| general(format!("{e:?}")))?;
-    let swap_amount = request.capacity + request.headroom;
     let (client, client_shutdown) = maker.swap_client(request.connection_type)?;
 
     // The client holds a shutdown flag of its own, so that dropping it closes
@@ -242,6 +249,7 @@ pub fn spawn_fund_channel(
             node_pubkey,
             &worker_address,
             &request,
+            swap_amount,
         );
         finished.store(true, Ordering::Relaxed);
         match outcome {
@@ -273,19 +281,16 @@ fn fund_channel_with_swap(
     node_pubkey: bitcoin::secp256k1::PublicKey,
     funding_address: &bitcoin::Address,
     request: &FundChannelRequest,
+    swap_amount: Amount,
 ) -> Result<ChannelId, MakerError> {
     log::info!(
         "fund-channel: swapping {} to {} for a {} channel with {}",
-        request.capacity + request.headroom,
+        swap_amount,
         funding_address,
         request.capacity,
         request.node_id
     );
-    let mut params = SwapParams::new(
-        request.protocol,
-        request.capacity + request.headroom,
-        request.makers.len(),
-    );
+    let mut params = SwapParams::new(request.protocol, swap_amount, request.makers.len());
     params.preferred_makers = Some(request.makers.clone());
     params.payment_address = Some(funding_address.as_unchecked().clone());
 
@@ -432,6 +437,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{:?}", bad_id).contains("node id"), "{:?}", bad_id);
+
+        // Checked before the node is asked for anything, so an amount that
+        // cannot be swapped for is refused rather than added up.
+        let overflow = spawn_fund_channel(
+            &maker,
+            FundChannelRequest {
+                capacity: Amount::from_sat(u64::MAX),
+                headroom: Amount::from_sat(10_000),
+                makers: vec!["maker.onion:6102".to_string()],
+                ..request.clone()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{:?}", overflow).contains("more bitcoin than there is"),
+            "{:?}",
+            overflow
+        );
 
         // This maker has no node, which the reply must say rather than
         // leaving the operator to wonder where the swap went.
