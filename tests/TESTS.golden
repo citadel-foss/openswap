@@ -932,6 +932,7 @@ openswap::integration lightning::e2e::lightning_swap_in_refuses_blocklisted_fund
 openswap::integration lightning::e2e::lightning_swap_in_requiring_bip324_completes_over_bip324
 openswap::integration lightning::e2e::lightning_swap_in_requiring_bip324_refuses_a_plaintext_maker
 openswap::integration lightning::e2e::lightning_swap_in_requiring_bip324_refuses_a_plaintext_session
+openswap::integration lightning::e2e::lightning_swap_out_completes_without_the_makers_last_word
 openswap::integration lightning::e2e::lightning_swap_out_refuses_blocklisted_funding
 openswap::integration lightning::e2e::lightning_swap_out_retries_an_ask_again_refusal
 openswap::integration lightning::e2e::lightning_swap_out_retries_an_ask_again_refusal_over_bip324

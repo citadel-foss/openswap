@@ -1234,6 +1234,67 @@ fn lightning_taker_recovery_raises_a_lingering_unsent_claim(world: &mut World) {
     framework.set_block_gen_paused(false);
 }
 
+/// The maker's closing notice is a courtesy and its Lightning settlement is
+/// its own business: the claim's outcome is settled on-chain, so a maker
+/// that goes quiet after the claim must cost the swap nothing. Here the
+/// maker takes the claim notice and answers nothing — no completion message
+/// and no settlement — and the swap-out must still finish with its claim
+/// confirmed and its record cleared.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
+    maker_behaviors = [SilentAfterSwapOutClaim],
+    takers = [Normal],
+    maker_lightning = [maker_ln],
+    taker_lightning = [taker_ln],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_swap_out_completes_without_the_makers_last_word(world: &mut World) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker_address = world.makers()[0].address();
+    let taker = world.taker_mut().inner_mut();
+    let report = taker
+        .lightning_swap_out(LnSwapParams {
+            amount: Amount::from_sat(40_000),
+            maker_address: Some(maker_address),
+            locktime: Some(60),
+            min_confirmations: 1,
+        })
+        .expect("the claim's outcome is on-chain, so the swap must finish");
+    let claim_txid = report.claim_txid.expect("a claim confirmed");
+    assert!(
+        taker.list_lightning_swaps().unwrap().is_empty(),
+        "the record outlived a confirmed claim"
+    );
+
+    // What this holds the code to: a maker that says nothing after the claim
+    // costs the swap neither its claim nor its record. The bounded closing
+    // read is what makes that true — unbound it and this test hangs, on a
+    // connection that stays open with nothing ever coming back on it.
+    //
+    // It does not pin the order of the claim wait and the settlement wait.
+    // Under continuous mining the claim confirms on its own during the
+    // settlement's full `LN_STEP_TIMEOUT`, so it is buried by the time the
+    // call returns whichever of the two ran first; separating them needs a
+    // claim that cannot confirm without being bumped.
+    let confirmations = bitcoind
+        .client
+        .get_raw_transaction_info(&claim_txid, None)
+        .unwrap()
+        .confirmations
+        .unwrap_or(0);
+    assert!(
+        confirmations >= 1,
+        "the reported claim never confirmed: {} confirmations",
+        confirmations
+    );
+}
+
 /// Recording a claim takes the wallet lock, and a block mined while it is
 /// held closes the refund-proximity window on a claim the gate admitted. The
 /// check between persistence and submission is what catches that, so here

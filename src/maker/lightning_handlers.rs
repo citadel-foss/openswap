@@ -1828,6 +1828,13 @@ fn handle_swap_out_claimed<M: Maker>(
     swap_id: &str,
     claim_txid: bitcoin::Txid,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
+    // Before the settlement and the reply both, so neither reaches the
+    // taker: the connection stays open and nothing comes back on it.
+    #[cfg(feature = "integration-test")]
+    if maker.behavior() == super::handlers::MakerBehavior::SilentAfterSwapOutClaim {
+        log::warn!("Test behavior: answering nothing after swap-out {swap_id}'s claim");
+        return Ok(None);
+    }
     let swap = match maker.get_ln_swap(swap_id)? {
         Some(swap) if swap.phase == LnMakerPhase::OutFunded => swap,
         Some(_) => return Err(MakerError::General("swap-out not awaiting claim")),
