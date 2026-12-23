@@ -179,6 +179,9 @@ impl MakerServer {
                 wallet: self.wallet.clone(),
                 // Confirmed against the wallet when the server started.
                 network: self.config.network,
+                // The maker's wallet: its own swaps are in there, live, and
+                // this client's recovery must leave them to it.
+                shared_wallet: true,
                 backend,
                 shutdown: shutdown.clone(),
                 watch_service,
