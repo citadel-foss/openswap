@@ -1,5 +1,8 @@
 openswap atomic_file::tests::compat_wallet_lock_is_exclusive_until_its_process_exits
 openswap atomic_file::tests::compat_wallet_lock_survives_atomic_wallet_replacement
+openswap bip324_stream::tests::a_capped_read_ends_at_its_deadline_however_the_frame_is_paced
+openswap bip324_stream::tests::a_capped_read_ends_at_once_when_the_client_closes
+openswap bip324_stream::tests::a_capped_read_refuses_a_frame_over_its_cap_from_the_length_alone
 openswap bip324_stream::tests::a_connection_that_is_neither_plaintext_nor_bip324_is_refused
 openswap bip324_stream::tests::a_late_decoy_does_not_restart_the_idle_window
 openswap bip324_stream::tests::a_silent_connection_is_refused_at_the_accept_deadline
@@ -168,6 +171,10 @@ openswap maker::lightning_handlers::tests::wallet_caps_only_the_swap_out_directi
 openswap maker::lightning_handlers::tests::watched_htlc_without_a_spend_is_unspent
 openswap maker::nostr::tests::compat_nostr_kinds_are_frozen_and_separate_from_v023
 openswap maker::rpc::messages::tests::no_rpc_variant_carries_the_seed
+openswap maker::rpc::server::tests::a_request_in_pieces_at_the_size_limit_is_answered
+openswap maker::rpc::server::tests::a_request_one_byte_over_the_size_limit_is_refused
+openswap maker::rpc::server::tests::a_trickling_client_is_cut_off_and_the_next_one_is_served
+openswap maker::rpc::server::tests::an_oversized_length_is_refused_without_waiting_for_the_body
 openswap maker::rpc::server::tests::compat_rpc_old_requests_and_future_envelope_fields_keep_working
 openswap maker::rpc::server::tests::compat_rpc_unknown_bodies_authenticate_before_request_decode
 openswap maker::rpc::server::tests::lightning_commands_explain_themselves_without_a_backend
