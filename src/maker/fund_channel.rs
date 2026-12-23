@@ -78,7 +78,10 @@ const SWAP_CLIENT_DIR: &str = "swap-client";
 const FUNDING_CONFIRM_WAIT: Duration = Duration::from_secs(1800);
 
 /// How often to ask the node whether the payment has become spendable.
-const FUNDING_POLL_INTERVAL: Duration = Duration::from_secs(10);
+///
+/// Public so a test can wait out a few of these and show the open did not
+/// happen in that window.
+pub const FUNDING_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How often the bridge thread checks whether the maker is stopping.
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -260,6 +263,20 @@ pub fn spawn_fund_channel(
     let funding_address = ln
         .new_onchain_address()
         .map_err(|e| general(format!("{e:?}")))?;
+    // What the node holds before the swap pays it. The wait for the payment
+    // is a wait for this to rise by the whole amount: a node that already
+    // held the capacity would otherwise satisfy a bare `>= capacity` check
+    // straight away, and the open would then draw on a balance with nothing
+    // left for its own fee.
+    let spendable_before = ln
+        .balances()
+        .map_err(|e| general(format!("{e:?}")))?
+        .spendable_onchain;
+    let awaited = spendable_before
+        .checked_add(swap_amount)
+        .ok_or(MakerError::General(
+            "the node's balance and this swap are more bitcoin than there is",
+        ))?;
 
     // The client holds a shutdown flag of its own, so that dropping it closes
     // its connections and not the maker's. Nothing propagates into it, and the
@@ -300,6 +317,7 @@ pub fn spawn_fund_channel(
                     &worker_address,
                     &request,
                     swap_amount,
+                    awaited,
                 )
             });
         finished.store(true, Ordering::Relaxed);
@@ -334,6 +352,7 @@ fn fund_channel_with_swap(
     funding_address: &bitcoin::Address,
     request: &FundChannelRequest,
     swap_amount: Amount,
+    awaited: Amount,
 ) -> Result<ChannelId, MakerError> {
     log::info!(
         "fund-channel: swapping {} to {} for a {} channel with {}",
@@ -411,7 +430,7 @@ fn fund_channel_with_swap(
         .lightning
         .clone()
         .ok_or(MakerError::General("no Lightning backend configured"))?;
-    await_spendable(maker, request.capacity)?;
+    await_spendable(maker, awaited)?;
     ln.open_channel(OpenChannelRequest {
         node_pubkey,
         address: request.peer_address.clone(),
@@ -438,14 +457,21 @@ fn swap_resolved(wallet: &std::sync::RwLock<crate::wallet::Wallet>, swap_id: &st
     }
 }
 
-/// Waits until the node counts `capacity` as spendable on-chain.
+/// Waits until the node counts `awaited` as spendable on-chain: what it held
+/// before the swap, plus everything the swap was to pay it.
 ///
 /// The node's own definition is what settles it: `spendable_onchain` is
 /// confirmed funds less the anchor-channel reserve, which is exactly what a
 /// channel open can draw on. Polling it needs no guess at a confirmation
 /// count, and a swap that paid too little to cover the funding fee and the
 /// new channel's reserve fails here rather than inside the sidecar.
-fn await_spendable(maker: &Arc<MakerServer>, capacity: Amount) -> Result<(), MakerError> {
+///
+/// The open that follows is attempted once. A failed open is not retried
+/// here, because a reply that never arrived is not the same as an open that
+/// did not happen: the funds are in the node's wallet either way, and
+/// `ln-open-channel` finishes the job under an operator's eye rather than
+/// risking a second channel.
+fn await_spendable(maker: &Arc<MakerServer>, awaited: Amount) -> Result<(), MakerError> {
     let ln = maker
         .lightning
         .as_ref()
@@ -454,14 +480,14 @@ fn await_spendable(maker: &Arc<MakerServer>, capacity: Amount) -> Result<(), Mak
     let mut last = Amount::ZERO;
     while Instant::now() < deadline && !maker.shutdown.load(Ordering::Relaxed) {
         let balances = ln.balances().map_err(|e| general(format!("{e:?}")))?;
-        if balances.spendable_onchain >= capacity {
+        if balances.spendable_onchain >= awaited {
             return Ok(());
         }
         if balances.spendable_onchain != last {
             log::info!(
                 "fund-channel: node holds {} spendable, waiting for {}",
                 balances.spendable_onchain,
-                capacity
+                awaited
             );
             last = balances.spendable_onchain;
         }

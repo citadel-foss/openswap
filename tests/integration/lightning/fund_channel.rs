@@ -17,7 +17,7 @@ use bitcoin::{Address, Amount, Network};
 use bitcoind::bitcoincore_rpc::{json::ScanTxOutRequest, RpcApi};
 use openswap::{
     lightning::{LightningBackend, MockLightningBackend},
-    maker::fund_channel::{spawn_fund_channel, FundChannelRequest},
+    maker::fund_channel::{spawn_fund_channel, FundChannelRequest, FUNDING_POLL_INTERVAL},
     protocol::common_messages::ProtocolVersion,
     taker::api::ConnectionType,
     wallet::AddressType,
@@ -67,11 +67,11 @@ fn lightning_maker_funds_a_channel_with_a_swap(
     let capacity = Amount::from_sat(300_000);
     let headroom = Amount::from_sat(50_000);
 
-    assert_eq!(
-        maker_ln.balances().unwrap().spendable_onchain,
-        Amount::ZERO,
-        "the node must start with nothing to open a channel from"
-    );
+    // The node already holds the capacity, from whatever it was doing
+    // before. A wait that only asked for `capacity` would be satisfied the
+    // moment it started and open the channel from these coins, before the
+    // swap had paid anything and with nothing left for the funding fee.
+    maker_ln.set_onchain_balance(capacity);
 
     let started = spawn_fund_channel(
         &funder,
@@ -111,8 +111,18 @@ fn lightning_maker_funds_a_channel_with_a_swap(
         "the settlement is for the exact amount asked for, no more"
     );
 
+    // Give the worker a few poll intervals past the settlement: it reaches
+    // the wait as the swap ends, and a wait that asked only for `capacity`
+    // would be satisfied by the balance the node started with and open the
+    // channel in this window.
+    std::thread::sleep(FUNDING_POLL_INTERVAL * 3);
+    assert!(
+        maker_ln.list_channels().unwrap().is_empty(),
+        "the channel opened before the node had seen the swap's payment"
+    );
+
     // What the node's own wallet scan would do next.
-    maker_ln.set_onchain_balance(started.swap_amount);
+    maker_ln.set_onchain_balance(capacity + started.swap_amount);
 
     wait_until!(
         Duration::from_secs(120),
@@ -127,7 +137,7 @@ fn lightning_maker_funds_a_channel_with_a_swap(
     assert_eq!(channels[0].counterparty, peer, "{:?}", channels[0]);
     assert_eq!(
         maker_ln.balances().unwrap().spendable_onchain,
-        headroom,
-        "the channel must draw the capacity and leave the headroom behind"
+        capacity + headroom,
+        "the channel must draw its capacity once and leave the rest behind"
     );
 }
