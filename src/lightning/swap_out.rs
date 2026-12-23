@@ -120,10 +120,15 @@ pub const FUNDING_CONF_BUDGET: u32 = 24;
 /// bitcoind relays by default. For a 0.1 BTC HTLC, half the value would
 /// allow far more, so 8,500 sat/vB is the ceiling the replacements climb
 /// towards. It is a cap, not the rate the refund is built at: a refund pays
-/// the higher of the market estimate and the budget's ramp, held to the cap.
-/// A first refund can already be priced at it, with no replacement at all:
-/// when the estimate stands above the cap, or when the budget is nearly
-/// spent by the time the refund is built and the ramp has reached it.
+/// the highest of its own floor, the market estimate and the budget's ramp,
+/// held to the cap. That floor is what makes a replacement cost more than
+/// either of the others on its own — BIP125's increment over the rate the
+/// refund it replaces paid, and a multiple of that rate besides — so a
+/// replacement of a 10 sat/vB refund pays well above a 5 sat/vB estimate.
+/// For a first refund the floor is the ordinary spend rate. A first refund
+/// can already be priced at the cap, with no replacement at all: when the
+/// estimate stands above it, or when the budget is nearly spent by the time
+/// the refund is built and the ramp has reached it.
 ///
 /// What remains is a fee spike beyond that cap, or a miner ignoring the
 /// refund, holding it out for the whole budget; like `REFUND_MINING_BUDGET`
