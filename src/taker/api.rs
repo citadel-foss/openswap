@@ -4168,7 +4168,18 @@ impl Taker {
         );
 
         report.print();
-        if let Err(e) = report.save_to_wallet(&mut *self.write_wallet()?) {
+        // The figures above are the wallet's, not this swap's: inputs and
+        // change are a before/after difference over every coin in it. On a
+        // wallet shared with a host that swaps too, a swap running alongside
+        // this one would have its principal booked here as this swap's fees,
+        // and saving that would carry it into the history's totals. The
+        // caller still gets the report; the wallet does not.
+        if self.shared_wallet {
+            log::info!(
+                "swap report not saved: this client shares a wallet, so its wallet-wide \
+                 figures are not this swap's to record"
+            );
+        } else if let Err(e) = report.save_to_wallet(&mut *self.write_wallet()?) {
             log::warn!("Failed to save taker swap report: {:?}", e);
         }
 
