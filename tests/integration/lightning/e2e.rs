@@ -993,6 +993,10 @@ fn lightning_taker_first_claim_is_priced_at_the_estimate(world: &mut World) {
     taker.recover_lightning_swaps().unwrap();
     let first = record(taker).claim.expect("the claim is on record");
     assert_eq!(first.fee_rate, 10.0);
+    assert!(bitcoind
+        .client
+        .get_mempool_entry(&first.tx.compute_txid())
+        .is_ok());
     let destination = first.tx.output[0].script_pubkey.clone();
     assert_eq!(
         first.tx,
@@ -1039,6 +1043,10 @@ fn lightning_taker_first_claim_stays_under_the_replacement_caps(world: &mut Worl
         .claim
         .expect("the claim is on record");
     assert_eq!(claim.fee_rate, 500.0);
+    assert!(bitcoind
+        .client
+        .get_mempool_entry(&claim.tx.compute_txid())
+        .is_ok());
     assert_eq!(
         claim.tx,
         authorized_claim_at(
@@ -1053,6 +1061,10 @@ fn lightning_taker_first_claim_stays_under_the_replacement_caps(world: &mut Worl
     taker.recover_lightning_swaps().unwrap();
     let claim = record(taker, "half").claim.expect("the claim is on record");
     assert_eq!(claim.fee_rate, 133.3);
+    assert!(bitcoind
+        .client
+        .get_mempool_entry(&claim.tx.compute_txid())
+        .is_ok());
     assert_eq!(
         claim.tx,
         authorized_claim_at(
