@@ -129,16 +129,19 @@ impl MakerServer {
         }
     }
 
-    /// A swap client over the maker's wallet.
+    /// A swap client over the maker's wallet, stopped by `shutdown`.
     ///
-    /// Returns the client and the flag that stops it. Dropping the client
-    /// trips that flag, which closes the backend connections built from it
-    /// and stops the offer service; the maker's own flag is never handed
-    /// over, so its connections survive the swap.
+    /// Dropping the client trips that flag, which closes the backend
+    /// connections built from it and stops the offer service; the maker's own
+    /// flag is never handed over, so its connections survive the swap. The
+    /// caller owns the flag because this connects to the backend as it
+    /// builds, which on a stalled server takes longer than an operator will
+    /// wait: whoever can cancel it must be watching first.
     pub(crate) fn swap_client(
         &self,
         connection_type: ConnectionType,
-    ) -> Result<(Taker, Arc<AtomicBool>), MakerError> {
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<Taker, MakerError> {
         let config = self.swap_client_config(connection_type);
         let data_dir = config
             .data_dir
@@ -146,7 +149,6 @@ impl MakerServer {
             .ok_or_else(|| MakerError::General("swap client without a data directory"))?;
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| general(format!("swap client directory: {e}")))?;
-        let shutdown = Arc::new(AtomicBool::new(false));
         // Its own watcher: the maker's is shut down when its owner drops, and
         // the swap client's drop must not reach it.
         let (watch_service, registry, initial_sync) =
@@ -186,7 +188,7 @@ impl MakerServer {
                 lightning: None,
             },
         );
-        Ok((client, shutdown))
+        Ok(client)
     }
 }
 
@@ -202,11 +204,13 @@ pub struct FundChannelStarted {
 
 /// Starts the swap on a worker and answers with where its payment will land.
 ///
-/// What can fail quickly fails here, so a missing backend, an unparseable
-/// node id or an unreachable wallet reaches the operator in the reply rather
-/// than only in the log. The swap, the wait for its payment to confirm and
-/// the channel open each take minutes, and the maker answers `ping` and
-/// `stop` on one RPC thread, so those run on the worker.
+/// What can be judged without opening a connection is judged here, so an
+/// unnamed route, an unparseable node id, an amount that does not add up or
+/// a maker with no node reaches the operator in the reply rather than only
+/// in the log. Everything that waits on something else is the worker's: the
+/// maker answers `ping` and `stop` on one RPC thread, and the swap client
+/// connects to the backend as it is built, which a stalled server can hold
+/// past the reply deadline the CLI gives this command.
 ///
 /// The address in the reply is also the handle for finishing the job by
 /// hand: a worker that dies after the swap settles leaves the funds in the
@@ -240,12 +244,14 @@ pub fn spawn_fund_channel(
     let funding_address = ln
         .new_onchain_address()
         .map_err(|e| general(format!("{e:?}")))?;
-    let (client, client_shutdown) = maker.swap_client(request.connection_type)?;
 
     // The client holds a shutdown flag of its own, so that dropping it closes
     // its connections and not the maker's. Nothing propagates into it, and the
     // swap it is running does not return to check: this hands `maker-cli stop`
-    // a way in, and retires once the worker is done either way.
+    // a way in, and retires once the worker is done either way. It is watching
+    // before the client is built, because building one connects.
+    let client_shutdown = Arc::new(AtomicBool::new(false));
+    let bridge_shutdown = client_shutdown.clone();
     let finished = Arc::new(AtomicBool::new(false));
     let bridge_finished = finished.clone();
     let bridge_maker = maker.clone();
@@ -253,7 +259,7 @@ pub fn spawn_fund_channel(
         while !bridge_finished.load(Ordering::Relaxed) {
             if bridge_maker.shutdown.load(Ordering::Relaxed) {
                 log::info!("fund-channel: the maker is stopping, so is the swap");
-                client_shutdown.store(true, Ordering::Relaxed);
+                bridge_shutdown.store(true, Ordering::Relaxed);
                 return;
             }
             std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
@@ -263,14 +269,18 @@ pub fn spawn_fund_channel(
     let worker_maker = maker.clone();
     let worker_address = funding_address.clone();
     std::thread::spawn(move || {
-        let outcome = fund_channel_with_swap(
-            &worker_maker,
-            client,
-            node_pubkey,
-            &worker_address,
-            &request,
-            swap_amount,
-        );
+        let outcome = worker_maker
+            .swap_client(request.connection_type, client_shutdown)
+            .and_then(|client| {
+                fund_channel_with_swap(
+                    &worker_maker,
+                    client,
+                    node_pubkey,
+                    &worker_address,
+                    &request,
+                    swap_amount,
+                )
+            });
         finished.store(true, Ordering::Relaxed);
         match outcome {
             Ok(channel) => log::info!(
