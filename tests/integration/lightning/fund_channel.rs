@@ -11,7 +11,10 @@
 //! output on regtest paying the node's own address, and the channel open
 //! draws on that balance or fails.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bitcoin::{Address, Amount, Network};
 use bitcoind::bitcoincore_rpc::{json::ScanTxOutRequest, RpcApi};
@@ -140,4 +143,94 @@ fn lightning_maker_funds_a_channel_with_a_swap(
         capacity + headroom,
         "the channel must draw its capacity once and leave the rest behind"
     );
+}
+
+/// `maker-cli stop` must not stop a server in the middle of a swap it is
+/// running itself. The drain counts the swaps a maker serves, and this one
+/// is served for nobody, so the worker says so for as long as it runs.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [(maker_ln, peer_ln) = MockLightningBackend::new_pair()],
+    maker_behaviors = [Normal, Normal],
+    takers = [Normal],
+    maker_lightning = [maker_ln.clone()],
+    setup = [
+        fund_taker(3, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH),
+        start_makers(120),
+    ],
+)]
+fn lightning_a_drain_waits_for_a_funding_swap(
+    world: &mut World,
+    maker_ln: Arc<MockLightningBackend>,
+    peer_ln: Arc<MockLightningBackend>,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let funder = world.makers()[0].inner().clone();
+    let route = world.makers()[1].address();
+    let peer = peer_ln.node_info().unwrap().node_id;
+    let capacity = Amount::from_sat(300_000);
+    let headroom = Amount::from_sat(50_000);
+
+    let started = spawn_fund_channel(
+        &funder,
+        FundChannelRequest {
+            node_id: peer.to_string(),
+            peer_address: "127.0.0.1:19736".to_string(),
+            capacity,
+            headroom,
+            makers: vec![route],
+            push_msat: None,
+            announce: false,
+            connection_type: ConnectionType::Clearnet,
+            protocol: ProtocolVersion::Taproot,
+        },
+    )
+    .expect("the request must be accepted");
+    let funding_address = started
+        .funding_address
+        .parse::<Address<_>>()
+        .unwrap()
+        .require_network(Network::Regtest)
+        .unwrap();
+
+    // Stop asked for while the swap is still going. Nothing the maker serves
+    // is in progress, so without the worker's own claim on the drain this
+    // server would decide it was idle and shut down on its next pass.
+    funder.start_drain();
+    let holding = Instant::now();
+    while holding.elapsed() < FUNDING_POLL_INTERVAL * 2 {
+        assert!(
+            !funder.shutdown.load(Relaxed),
+            "the drain stopped the server while its own swap was running"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // Let the funding finish: the node sees the payment, the channel opens.
+    wait_until!(
+        Duration::from_secs(600),
+        every Duration::from_secs(2),
+        "the swap to settle at the node's funding address",
+        received(bitcoind, &funding_address) >= started.swap_amount
+    );
+    maker_ln.set_onchain_balance(started.swap_amount);
+    wait_until!(
+        Duration::from_secs(120),
+        every Duration::from_secs(2),
+        "the channel to open from what the swap delivered",
+        !maker_ln.list_channels().unwrap().is_empty()
+    );
+
+    // With the worker done, the drain has nothing left to wait for.
+    wait_until!(
+        Duration::from_secs(60),
+        every Duration::from_secs(1),
+        "the drain to finish once the funding swap is done",
+        funder.shutdown.load(Relaxed)
+    );
+    world.shutdown_makers();
 }
