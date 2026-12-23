@@ -58,9 +58,15 @@ fn general(message: String) -> MakerError {
     MakerError::General(message.leak())
 }
 
-/// Where the swap client keeps the little state of its own it has, under the
-/// maker's data directory: the offer book its polls fill, and the taker
-/// config it derives.
+/// Where the swap client keeps the little state of its own it has: the offer
+/// book its polls fill, and the taker config it derives.
+///
+/// Beside the maker's own directory, not inside it, because
+/// [`blocklist_path`](crate::blocklist::blocklist_path) resolves the
+/// blocklist in the *parent* of a role's data directory — that is how the
+/// list is shared between roles. A client one level deeper would look for it
+/// in the maker's directory instead, find nothing, and screen funding
+/// against an empty list while faithfully carrying `check_blocklist: true`.
 const SWAP_CLIENT_DIR: &str = "swap-client";
 
 /// How long to wait for the swap's payment to become spendable at the node
@@ -111,7 +117,13 @@ impl MakerServer {
     /// swap funds a channel, it does not route over one.
     pub(crate) fn swap_client_config(&self, connection_type: ConnectionType) -> TakerInitConfig {
         TakerInitConfig {
-            data_dir: Some(self.config.data_dir.join(SWAP_CLIENT_DIR)),
+            data_dir: Some(
+                self.config
+                    .data_dir
+                    .parent()
+                    .unwrap_or(&self.config.data_dir)
+                    .join(SWAP_CLIENT_DIR),
+            ),
             backend: self.config.backend.clone(),
             wallet_name: self.config.wallet_name.clone(),
             control_port: Some(self.config.control_port),
@@ -471,9 +483,21 @@ mod tests {
         let maker = compat_test_maker(dir.path(), Vec::new());
         let config = maker.swap_client_config(ConnectionType::Tor);
 
+        let data_dir = config.data_dir.clone().unwrap();
         assert_eq!(
-            config.data_dir,
-            Some(maker.config.data_dir.join(SWAP_CLIENT_DIR))
+            data_dir,
+            maker
+                .config
+                .data_dir
+                .parent()
+                .unwrap()
+                .join(SWAP_CLIENT_DIR)
+        );
+        // The point of that placement: screening reads the maker's list.
+        assert_eq!(
+            crate::blocklist::blocklist_path(&data_dir),
+            crate::blocklist::blocklist_path(&maker.config.data_dir),
+            "the swap client must screen funding against the maker's own blocklist"
         );
         assert_eq!(config.wallet_name, maker.config.wallet_name);
         assert_eq!(config.socks_port, maker.config.socks_port);

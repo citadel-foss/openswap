@@ -3,6 +3,7 @@
 
 mod draining_maker;
 mod e2e;
+mod fund_channel;
 mod live_ldk;
 mod maker_restart;
 mod offer_limits;
