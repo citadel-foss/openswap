@@ -438,21 +438,32 @@ const RPC_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 /// and broadcast, with its result never reaching the operator.
 const LN_RECOVER_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// How long `ln-fund-channel` may take to answer. makerd asks its node for
-/// an address before it replies — the swap has to know where to pay — and a
-/// unary backend call is allowed `DEFAULT_TIMEOUT_SECS` of its own, which
-/// already exceeds the ordinary reply budget. Giving up sooner would report
-/// a failure while the daemon went on to accept the request, and an operator
-/// retrying it would start a second swap and a second channel.
+/// A backend call's own timeout, as `lightning::config::DEFAULT_TIMEOUT_SECS`
+/// sets it. Spelled out rather than imported: this binary is built without
+/// the Lightning backend module, while `ln-fund-channel` and its request
+/// variant exist in every build. The assertion below keeps the two in step
+/// wherever the module is there to compare against.
+const LDK_CALL_TIMEOUT_SECS: u64 = 30;
+
 #[cfg(feature = "lightning")]
+const _: () = assert!(LDK_CALL_TIMEOUT_SECS == openswap::lightning::DEFAULT_TIMEOUT_SECS);
+
+/// How long `ln-fund-channel` may take to answer. Before replying, makerd
+/// asks its node for an address and then for its balance — the swap has to
+/// know where to pay, and what the node holds decides when the channel can
+/// be opened — and each call is allowed a backend timeout of its own. The
+/// budget covers both, plus the ordinary reply allowance.
+///
+/// Giving up sooner would report a failure for a request the daemon went on
+/// to accept, and an operator retrying it would start a second swap and open
+/// a second channel: nothing guards against a duplicate request.
 const LN_FUND_CHANNEL_REPLY_TIMEOUT: Duration =
-    Duration::from_secs(openswap::lightning::DEFAULT_TIMEOUT_SECS + RPC_REPLY_TIMEOUT.as_secs());
+    Duration::from_secs(2 * LDK_CALL_TIMEOUT_SECS + RPC_REPLY_TIMEOUT.as_secs());
 
 /// How long `request` may take to answer.
 fn reply_timeout(request: &RpcMsgReq) -> Duration {
     match request {
         RpcMsgReq::LnRecover => LN_RECOVER_REPLY_TIMEOUT,
-        #[cfg(feature = "lightning")]
         RpcMsgReq::LnFundChannel { .. } => LN_FUND_CHANNEL_REPLY_TIMEOUT,
         _ => RPC_REPLY_TIMEOUT,
     }
