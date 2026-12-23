@@ -979,8 +979,10 @@ pub(crate) struct SettlingSwap<'a> {
 /// started it. Counting it keeps `maker-cli stop` from deciding the server
 /// is idle while the swap holds funded contracts; the drain deadline still
 /// applies, so a stop is delayed, never refused.
+#[cfg(feature = "lightning")]
 pub(crate) struct OwnedDrainWork(Arc<MakerServer>);
 
+#[cfg(feature = "lightning")]
 impl Drop for OwnedDrainWork {
     fn drop(&mut self) {
         self.0.settling_swaps.fetch_sub(1, Ordering::SeqCst);
@@ -2097,6 +2099,7 @@ impl MakerServer {
 
     /// Counts a swap the server runs itself as drain work until the returned
     /// guard drops; see [`OwnedDrainWork`].
+    #[cfg(feature = "lightning")]
     pub(crate) fn begin_owned_drain_work(self: &Arc<Self>) -> OwnedDrainWork {
         self.settling_swaps.fetch_add(1, Ordering::SeqCst);
         OwnedDrainWork(self.clone())
@@ -5178,6 +5181,7 @@ pub(crate) mod tests {
     /// `ongoing_swaps` nor the settling count unless it says so, and a drain
     /// that found both empty would stop the server while the swap held
     /// funded contracts.
+    #[cfg(feature = "lightning")]
     #[test]
     fn drain_waits_for_a_swap_the_maker_runs_itself() {
         let dir = tempfile::tempdir().unwrap();
