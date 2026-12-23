@@ -438,10 +438,22 @@ const RPC_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 /// and broadcast, with its result never reaching the operator.
 const LN_RECOVER_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// How long `ln-fund-channel` may take to answer. makerd asks its node for
+/// an address before it replies — the swap has to know where to pay — and a
+/// unary backend call is allowed `DEFAULT_TIMEOUT_SECS` of its own, which
+/// already exceeds the ordinary reply budget. Giving up sooner would report
+/// a failure while the daemon went on to accept the request, and an operator
+/// retrying it would start a second swap and a second channel.
+#[cfg(feature = "lightning")]
+const LN_FUND_CHANNEL_REPLY_TIMEOUT: Duration =
+    Duration::from_secs(openswap::lightning::DEFAULT_TIMEOUT_SECS + RPC_REPLY_TIMEOUT.as_secs());
+
 /// How long `request` may take to answer.
 fn reply_timeout(request: &RpcMsgReq) -> Duration {
     match request {
         RpcMsgReq::LnRecover => LN_RECOVER_REPLY_TIMEOUT,
+        #[cfg(feature = "lightning")]
+        RpcMsgReq::LnFundChannel { .. } => LN_FUND_CHANNEL_REPLY_TIMEOUT,
         _ => RPC_REPLY_TIMEOUT,
     }
 }
