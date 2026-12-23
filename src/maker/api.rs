@@ -5063,6 +5063,24 @@ pub(crate) mod tests {
         path: &Path,
         require_features: Vec<String>,
     ) -> Arc<MakerServer> {
+        Arc::new(compat_test_server(path, require_features))
+    }
+
+    /// [`compat_test_maker`] with a Lightning node attached, for the paths
+    /// that ask one for a balance or an address.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn compat_test_maker_with_node(
+        path: &Path,
+        node: Arc<dyn crate::lightning::LightningBackend>,
+    ) -> Arc<MakerServer> {
+        let mut server = compat_test_server(path, Vec::new());
+        server.set_lightning_backend(node);
+        Arc::new(server)
+    }
+
+    /// The server itself, before it is shared, so a caller can still take it
+    /// by value.
+    pub(crate) fn compat_test_server(path: &Path, require_features: Vec<String>) -> MakerServer {
         let config = MakerServerConfig {
             data_dir: path.to_path_buf(),
             require_features,
@@ -5082,7 +5100,7 @@ pub(crate) mod tests {
         .unwrap();
         let mut wallet = test_wallet(&path.join("wallet"));
         wallet._in_use = Some(WalletInUse::owner(&path.join("wallet")).unwrap());
-        Arc::new(MakerServer {
+        MakerServer {
             session_signer: crate::bip324_stream::SessionSigner::new(
                 wallet.get_tweakable_keypair().unwrap().0,
             ),
@@ -5124,7 +5142,7 @@ pub(crate) mod tests {
             reserved_network_listener: Mutex::new(None),
             #[cfg(feature = "integration-test")]
             reserved_rpc_listener: Mutex::new(None),
-        })
+        }
     }
 
     #[test]

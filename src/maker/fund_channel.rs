@@ -442,7 +442,7 @@ fn fund_channel_with_swap(
         .lightning
         .clone()
         .ok_or(MakerError::General("no Lightning backend configured"))?;
-    await_spendable(maker, awaited)?;
+    await_spendable(maker, request.capacity, swap_amount, awaited)?;
     ln.open_channel(OpenChannelRequest {
         node_pubkey,
         address: request.peer_address.clone(),
@@ -469,39 +469,65 @@ fn swap_resolved(wallet: &std::sync::RwLock<crate::wallet::Wallet>, swap_id: &st
     }
 }
 
-/// Waits until the node counts `awaited` as spendable on-chain: what it held
-/// before the swap, plus everything the swap was to pay it.
+/// Waits until the node can fund the channel from what the swap paid it.
 ///
-/// The node's own definition is what settles it: `spendable_onchain` is
-/// confirmed funds less the anchor-channel reserve, which is exactly what a
-/// channel open can draw on. Polling it needs no guess at a confirmation
-/// count, and a swap that paid too little to cover the funding fee and the
-/// new channel's reserve fails here rather than inside the sidecar.
+/// Two things have to hold, and neither on its own is enough. The node must
+/// count at least `capacity` as spendable — its own definition settles that:
+/// `spendable_onchain` is confirmed funds less the anchor-channel reserve,
+/// which is exactly what a channel open draws on, so polling it needs no
+/// guess at a confirmation count. And the swap's payment must have been
+/// credited, or a node that already held the capacity would satisfy the
+/// first condition the moment the swap ended, before it had seen the
+/// payment, and open the channel with nothing set aside for its own fee.
+///
+/// The credit shows either as the balance reaching `awaited` — what the node
+/// held before the swap plus everything the swap pays it — or as a rise of
+/// the swap amount above the lowest balance seen while waiting. The second
+/// is what covers a node spending elsewhere in the meantime: `ln-open-channel`
+/// run by hand, say, which lowers the floor the rise is measured from instead
+/// of putting `awaited` out of reach for good.
 ///
 /// The open that follows is attempted once. A failed open is not retried
 /// here, because a reply that never arrived is not the same as an open that
 /// did not happen: the funds are in the node's wallet either way, and
 /// `ln-open-channel` finishes the job under an operator's eye rather than
 /// risking a second channel.
-fn await_spendable(maker: &Arc<MakerServer>, awaited: Amount) -> Result<(), MakerError> {
+fn await_spendable(
+    maker: &Arc<MakerServer>,
+    capacity: Amount,
+    swap_amount: Amount,
+    awaited: Amount,
+) -> Result<(), MakerError> {
     let ln = maker
         .lightning
         .as_ref()
         .ok_or(MakerError::General("no Lightning backend configured"))?;
     let deadline = Instant::now() + FUNDING_CONFIRM_WAIT;
-    let mut last = Amount::ZERO;
+    let mut floor: Option<Amount> = None;
+    let mut last = None;
     while Instant::now() < deadline && !maker.shutdown.load(Ordering::Relaxed) {
-        let balances = ln.balances().map_err(|e| general(format!("{e:?}")))?;
-        if balances.spendable_onchain >= awaited {
+        let spendable = ln
+            .balances()
+            .map_err(|e| general(format!("{e:?}")))?
+            .spendable_onchain;
+        let floor = {
+            let seen = floor.get_or_insert(spendable);
+            *seen = (*seen).min(spendable);
+            *seen
+        };
+        let risen = spendable.checked_sub(floor).unwrap_or(Amount::ZERO);
+        let credited = spendable >= awaited || risen >= swap_amount;
+        if spendable >= capacity && credited {
             return Ok(());
         }
-        if balances.spendable_onchain != last {
+        if last != Some(spendable) {
             log::info!(
-                "fund-channel: node holds {} spendable, waiting for {}",
-                balances.spendable_onchain,
-                awaited
+                "fund-channel: node holds {} spendable, needs {} and the swap's {}",
+                spendable,
+                capacity,
+                swap_amount
             );
-            last = balances.spendable_onchain;
+            last = Some(spendable);
         }
         std::thread::sleep(FUNDING_POLL_INTERVAL);
     }
@@ -559,6 +585,48 @@ mod tests {
         );
         assert!(config.ldk_api_key_path.is_none());
         assert!(config.ldk_tls_cert_path.is_none());
+    }
+
+    /// The wait needs the swap's credit *and* a balance that covers the
+    /// channel, and it must not insist the node return to what it held
+    /// before: an `ln-open-channel` run alongside the swap spends from the
+    /// same wallet, and requiring the earlier level back would leave this
+    /// waiting out its whole bound over a channel it could already fund.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn the_wait_takes_a_credit_from_a_lowered_balance() {
+        use crate::lightning::MockLightningBackend;
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(MockLightningBackend::new());
+        // As if the node held 1,000,000 before the swap and something spent
+        // 300,000 of it while the swap ran.
+        node.set_onchain_balance(Amount::from_sat(700_000));
+        let maker = crate::maker::api::tests::compat_test_maker_with_node(
+            dir.path(),
+            node.clone() as Arc<dyn crate::lightning::LightningBackend>,
+        );
+
+        let crediting = node.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            // The swap's 350,000 lands.
+            crediting.set_onchain_balance(Amount::from_sat(1_050_000));
+        });
+
+        let started = Instant::now();
+        await_spendable(
+            &maker,
+            Amount::from_sat(300_000),
+            Amount::from_sat(350_000),
+            // What it held before, plus the swap: never reached again here.
+            Amount::from_sat(1_350_000),
+        )
+        .expect("a credited balance that covers the channel is enough");
+        assert!(
+            started.elapsed() >= FUNDING_POLL_INTERVAL,
+            "it returned on the balance already there, without the credit"
+        );
     }
 
     /// A request that cannot be served is refused in the reply, not on the
