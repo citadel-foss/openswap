@@ -38,7 +38,10 @@ use bitcoin::Amount;
 
 use crate::{
     lightning::{ChannelId, OpenChannelRequest},
-    maker::{api::MakerServer, error::MakerError},
+    maker::{
+        api::{MakerServer, OwnedDrainWork},
+        error::MakerError,
+    },
     protocol::common_messages::ProtocolVersion,
     taker::{
         api::{ConnectionType, TakerParts},
@@ -306,12 +309,13 @@ pub fn spawn_fund_channel(
         // serves, and this one is served for nobody: without saying so, a
         // `maker-cli stop` arriving after the funding is broadcast would see
         // an idle server and stop it mid-swap.
-        let _drain_work = worker_maker.begin_owned_drain_work();
+        let mut drain_work = worker_maker.begin_owned_drain_work();
         let outcome = worker_maker
             .swap_client(request.connection_type, client_shutdown)
             .and_then(|client| {
                 fund_channel_with_swap(
                     &worker_maker,
+                    &mut drain_work,
                     client,
                     node_pubkey,
                     &worker_address,
@@ -345,8 +349,12 @@ pub fn spawn_fund_channel(
 ///
 /// The worker's body: minutes long from end to end, and longer than that
 /// when a failed swap leaves a refund to wait out.
+// The worker's whole argument list: the request, the two amounts derived
+// from it on the RPC thread, and the three things it works through.
+#[allow(clippy::too_many_arguments)]
 fn fund_channel_with_swap(
     maker: &Arc<MakerServer>,
+    drain_work: &mut OwnedDrainWork,
     mut client: Taker,
     node_pubkey: bitcoin::secp256k1::PublicKey,
     funding_address: &bitcoin::Address,
@@ -373,6 +381,10 @@ fn fund_channel_with_swap(
         summary.swap_id,
         summary.send_amount
     );
+    // Named before the swap starts, which is before its id reaches any maker
+    // on the route: an inbound swap admitted under this id would share the
+    // reservations this one holds in the wallet they both use.
+    drain_work.covers(&summary.swap_id);
     if let Err(e) = client.start_swap(&summary.swap_id) {
         // A swap that fails after its funding is broadcast hands itself to
         // `recover_active_swap`, which leaves a recovery loop running on this
