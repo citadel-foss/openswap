@@ -636,13 +636,13 @@ pub(crate) struct TakerParts {
     pub(crate) shutdown: Arc<AtomicBool>,
     /// Watches the swap's contracts.
     pub(crate) watch_service: WatchService,
-    /// Offers to choose makers from. A swap with `preferred_makers` set never
-    /// reads it, so a host that names its makers can pass an empty book.
+    /// Offers to choose makers from. A host that names its makers can pass an
+    /// empty book: nothing selects from it, and the poll that prices a named
+    /// route writes each maker's offer into it as it verifies them.
     pub(crate) offerbook: OfferBookHandle,
-    /// Keeps the offer book current. `None` for a client whose makers are
-    /// named for it: there is nothing to discover, and a host that has no
-    /// discovery of its own cannot start the service.
-    pub(crate) offer_sync_handle: Option<OfferSyncHandle>,
+    /// Keeps the offer book current, and polls a single maker for the offer
+    /// a named route is priced from.
+    pub(crate) offer_sync_handle: OfferSyncHandle,
     /// Lightning backend for submarine swaps, when configured.
     #[cfg(feature = "lightning")]
     pub(crate) lightning: Option<Arc<dyn crate::lightning::LightningBackend>>,
@@ -666,9 +666,8 @@ pub struct Taker {
     pub(crate) offerbook: OfferBookHandle,
     /// Watch service for transaction monitoring.
     pub(crate) watch_service: WatchService,
-    /// Handle for offer sync background service, absent when the client's
-    /// makers are named rather than discovered.
-    offer_sync_handle: Option<OfferSyncHandle>,
+    /// Handle for offer sync background service.
+    offer_sync_handle: OfferSyncHandle,
     /// Ongoing swap state (`None` when no swap is active).
     pub(crate) ongoing_swap: Option<OngoingSwapState>,
     /// Excludes the active swap from wallet recovery.
@@ -705,9 +704,7 @@ impl Drop for Taker {
             detector.stop();
         }
         log::info!("Shutting down offer sync background job");
-        if let Some(offer_sync) = self.offer_sync_handle.as_mut() {
-            offer_sync.shutdown();
-        }
+        self.offer_sync_handle.shutdown();
         log::info!("Shutting down watch service background job");
         self.watch_service.shutdown();
         log::info!(
@@ -882,7 +879,7 @@ impl Taker {
                 shutdown,
                 watch_service,
                 offerbook,
-                offer_sync_handle: Some(offer_sync_handle),
+                offer_sync_handle,
                 #[cfg(feature = "lightning")]
                 lightning,
             },
@@ -1145,7 +1142,7 @@ impl Taker {
     }
 
     /// Start the background offer sync service.
-    fn init_offer_sync(
+    pub(crate) fn init_offer_sync(
         offerbook: &OfferBookHandle,
         registry: FileRegistry,
         socks_port: u16,
@@ -4264,15 +4261,6 @@ impl Taker {
         self.offerbook.snapshot()
     }
 
-    /// The offer sync service, or an error for a client built without one.
-    fn offer_sync(&self) -> Result<&OfferSyncHandle, TakerError> {
-        self.offer_sync_handle.as_ref().ok_or_else(|| {
-            TakerError::General(
-                "this swap client discovers no makers: name the makers to swap with".to_string(),
-            )
-        })
-    }
-
     /// Test hook: insist on `required`, as `require_features` in config.toml
     /// would.
     #[cfg(feature = "integration-test")]
@@ -4291,7 +4279,7 @@ impl Taker {
         address: &str,
         point: PublicKey,
     ) -> Result<bool, TakerError> {
-        self.offer_sync()?.stop_sync_for_test()?;
+        self.offer_sync_handle.stop_sync_for_test()?;
         self.offerbook.set_tweakable_point(address, point)
     }
 
@@ -4306,7 +4294,7 @@ impl Taker {
 
     /// Triggers a manual offerbook sync and blocks until it completes.
     pub fn sync_offerbook_and_wait(&self) -> Result<(), TakerError> {
-        self.offer_sync()?.sync_and_wait()
+        self.offer_sync_handle.sync_and_wait()
     }
 
     /// Returns a clone-able client for triggering offer sync operations from
@@ -4314,7 +4302,7 @@ impl Taker {
     /// `Taker` itself. Useful for callers that want to run a manual sync off
     /// the main thread while leaving the `Taker` free for concurrent reads.
     pub fn offer_sync_client(&self) -> Result<OfferSyncClient, TakerError> {
-        Ok(self.offer_sync()?.client())
+        Ok(self.offer_sync_handle.client())
     }
 
     /// Fetches the offer from a single maker, verifies its fidelity proof, and
@@ -4324,7 +4312,7 @@ impl Taker {
     pub fn poll_maker(&self, address: String) -> Result<MakerOfferCandidate, TakerError> {
         let parsed = MakerAddress::try_from(address)
             .map_err(|e| TakerError::General(format!("Invalid maker address: {e}")))?;
-        self.offer_sync()?.poll_maker(parsed)
+        self.offer_sync_handle.poll_maker(parsed)
     }
 
     /// Removes a maker from the offerbook by address. Returns `true` if an
@@ -4332,7 +4320,7 @@ impl Taker {
     pub fn remove_maker(&self, address: String) -> Result<bool, TakerError> {
         let parsed = MakerAddress::try_from(address)
             .map_err(|e| TakerError::General(format!("Invalid maker address: {e}")))?;
-        self.offer_sync()?.remove_maker(parsed)
+        self.offer_sync_handle.remove_maker(parsed)
     }
 
     /// Add a funding-source address to the shared blocklist, or update its label.
