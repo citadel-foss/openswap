@@ -42,6 +42,7 @@ use crate::{
     protocol::common_messages::ProtocolVersion,
     taker::{
         api::{ConnectionType, TakerParts},
+        error::TakerError,
         offers::OfferBookHandle,
         SwapParams, Taker, TakerInitConfig,
     },
@@ -349,12 +350,31 @@ fn fund_channel_with_swap(
             summary.swap_id,
             e
         );
-        let resolved = client.wait_for_recovery();
+        // That handover can fail before the loop exists — a wallet that will
+        // not save, a poisoned lock — and then nothing is resolving the
+        // contracts at all. The worker is the last thing that can, so it
+        // asks again rather than return on the first refusal.
+        if !client.recovery_in_progress() {
+            match client.recover_active_swap() {
+                Ok(()) => log::info!("fund-channel: swap {}: recovery restarted", summary.swap_id),
+                Err(TakerError::NothingToRecover) => log::info!(
+                    "fund-channel: swap {} left nothing to recover",
+                    summary.swap_id
+                ),
+                Err(again) => log::error!(
+                    "fund-channel: swap {}: recovery would not start, {:?}; `taker recover` on \
+                     this wallet is what finishes its contracts",
+                    summary.swap_id,
+                    again
+                ),
+            }
+        }
+        client.wait_for_recovery();
         return Err(general(format!(
             "swap {} failed: {:?}; its recovery {}",
             summary.swap_id,
             e,
-            if resolved {
+            if swap_resolved(client.get_wallet(), &summary.swap_id) {
                 "resolved every contract"
             } else {
                 "left contracts unresolved, and `taker recover` on this wallet is what \
@@ -383,6 +403,22 @@ fn fund_channel_with_swap(
         announce_channel: request.announce,
     })
     .map_err(|e| general(format!("{e:?}")))
+}
+
+/// Whether `swap_id` has no unresolved contracts left in the wallet.
+///
+/// Asking the wallet whether *anything* is unresolved would answer for the
+/// maker's own swaps as well, which share it and are none of this swap's
+/// business: a maker serving one would make every funding swap report
+/// contracts it never had.
+fn swap_resolved(wallet: &std::sync::RwLock<crate::wallet::Wallet>, swap_id: &str) -> bool {
+    match wallet.read() {
+        Ok(wallet) => !wallet.onchain_swap_ids().contains(swap_id),
+        Err(e) => {
+            log::error!("fund-channel: wallet lock poisoned reading recovery state: {e}");
+            false
+        }
+    }
 }
 
 /// Waits until the node counts `capacity` as spendable on-chain.

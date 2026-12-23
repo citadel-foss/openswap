@@ -1192,6 +1192,15 @@ impl Taker {
         }
     }
 
+    /// Whether a background recovery loop is running.
+    ///
+    /// A host that waits one out needs to know the difference between a loop
+    /// that has finished and one that was never started, which a failed
+    /// handover in [`Self::recover_active_swap`] leaves behind.
+    pub fn recovery_in_progress(&self) -> bool {
+        self.recovery_loop.is_some()
+    }
+
     /// Check whether the background recovery loop has completed.
     /// Returns `true` if no recovery is needed or if all contracts are resolved.
     pub fn is_recovery_complete(&self) -> bool {
