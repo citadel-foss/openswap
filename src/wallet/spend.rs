@@ -125,8 +125,11 @@ impl Wallet {
     }
 
     /// Redeem a Fidelity Bond.
-    /// This function creates a spending transaction from the fidelity bond, signs and broadcasts it.
-    /// Returns the txid of the spending tx, and mark the bond as spent.
+    /// This function creates a spending transaction from the fidelity bond, signs and broadcasts it,
+    /// and marks the bond as spent.
+    ///
+    /// A bond missing from the wallet's UTXO list is not redeemed. It is marked as spent only if
+    /// the backend shows a confirmed spend, and otherwise left for a later call.
     pub fn redeem_fidelity(
         &mut self,
         idx: u32,
@@ -145,9 +148,6 @@ impl Wallet {
             input_value: bond.amount,
         };
 
-        let change_addr = &self.get_next_internal_addresses(1, destination_address_type)?[0];
-        let destination = Destination::Sweep(change_addr.clone());
-
         // Find utxo corresponding to expired fidelity bond.
         let utxo = self
             .list_fidelity_spend_info()
@@ -158,17 +158,35 @@ impl Wallet {
         let utxo = match utxo {
             Some(utxo) => utxo,
             None => {
-                // If no UTXO is found for the expired fidelity bond, it means the bond was already spent,
-                // but its `redeemed` flag was never updated. This is a known issue where the redemption
-                // transaction was broadcasted, but the flag remained unset.
-                // As a temporary fix, we mark the bond as redeemed and exit gracefully.
-                log::info!("Fidelity bond already spent.");
-
-                self.fidelity_bond_mut(idx)?.is_spent = true;
+                // The cached UTXO list can be stale, so only a confirmed spend marks the
+                // bond. A lookup error is only logged, because returning it would stop
+                // `redeem_expired_fidelity_bonds` before the other expired bonds.
+                let outpoint = bond.outpoint;
+                match self
+                    .blockchain
+                    .is_confirmed_spend(&outpoint, &bond.script_pub_key())
+                {
+                    Ok(true) => {
+                        log::info!("Fidelity bond already spent.");
+                        self.fidelity_bond_mut(idx)?.is_spent = true;
+                    }
+                    Ok(false) => log::warn!(
+                        "Fidelity bond {} is not in the UTXO list and has no confirmed spend",
+                        outpoint
+                    ),
+                    Err(e) => log::warn!(
+                        "Could not check whether fidelity bond {} is spent: {:?}",
+                        outpoint,
+                        e
+                    ),
+                }
 
                 return Ok(());
             }
         };
+
+        let change_addr = &self.get_next_internal_addresses(1, destination_address_type)?[0];
+        let destination = Destination::Sweep(change_addr.clone());
 
         let tx = self.spend_coins(&[(utxo, expired_fidelity_spend_info)], destination, feerate)?;
         let txid = self.send_tx(&tx)?;

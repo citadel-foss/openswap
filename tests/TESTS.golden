@@ -473,6 +473,7 @@ openswap wallet::api::mempool_deferral_tests::a_bond_is_saved_before_it_is_broad
 openswap wallet::api::mempool_deferral_tests::a_bond_refused_as_already_known_is_kept
 openswap wallet::api::mempool_deferral_tests::a_bond_with_an_unknown_outcome_is_kept_and_reported
 openswap wallet::api::mempool_deferral_tests::a_broadcast_bond_is_saved_with_its_transaction
+openswap wallet::api::mempool_deferral_tests::a_failed_lookup_leaves_an_unlisted_bond_unspent_until_it_answers
 openswap wallet::api::mempool_deferral_tests::a_kept_refused_bond_is_reported_unbroadcastable_on_restart
 openswap wallet::api::mempool_deferral_tests::a_rebroadcast_taken_despite_an_error_reply_is_not_refused
 openswap wallet::api::mempool_deferral_tests::a_refused_bond_retried_with_one_change_address_keeps_the_internal_index
@@ -480,6 +481,12 @@ openswap wallet::api::mempool_deferral_tests::a_refused_unknown_bond_is_dropped
 openswap wallet::api::mempool_deferral_tests::a_replacement_bond_conflicts_with_every_viable_refused_bond
 openswap wallet::api::mempool_deferral_tests::a_replacement_tops_up_swept_conflicts_from_seed_coins
 openswap wallet::api::mempool_deferral_tests::an_unclear_rebroadcast_failure_stays_retryable
+openswap wallet::api::mempool_deferral_tests::an_undecided_bond_does_not_stop_the_other_expired_bonds
+openswap wallet::api::mempool_deferral_tests::an_unlisted_bond_waits_for_its_redeem_to_be_mined
+openswap wallet::api::mempool_deferral_tests::an_unlisted_bond_with_a_mined_spend_is_recorded_as_spent
+openswap wallet::api::mempool_deferral_tests::an_unlisted_bond_with_unknown_funding_stays_unspent
+openswap wallet::api::mempool_deferral_tests::an_unlisted_unspent_bond_is_never_recorded_as_spent
+openswap wallet::api::mempool_deferral_tests::an_unlisted_unspent_bond_is_redeemed_after_a_sync_lists_it
 openswap wallet::api::mempool_deferral_tests::committed_legacy_resends_unknown_funding_before_its_contract
 openswap wallet::api::mempool_deferral_tests::compat_committed_taproot_survives_absence_until_confirmation
 openswap wallet::api::mempool_deferral_tests::compat_failed_recovery_save_rolls_back_then_retries
@@ -657,6 +664,11 @@ openswap wallet::ffi::tests::the_floor_and_the_default_clear_the_rate_check
 openswap wallet::ffi::tests::unusable_fee_rates_are_refused
 openswap wallet::fidelity::test::a_forged_proof_is_named_as_forgery
 openswap wallet::fidelity::test::a_stale_advertised_confirmation_height_still_verifies
+openswap wallet::fidelity::test::core_leaves_an_unlisted_bond_unspent_when_the_lookup_fails
+openswap wallet::fidelity::test::core_leaves_an_unlisted_bond_with_unknown_funding_unspent
+openswap wallet::fidelity::test::core_never_records_an_unlisted_unspent_bond_as_spent
+openswap wallet::fidelity::test::core_records_an_unlisted_bond_with_a_mined_spend_as_spent
+openswap wallet::fidelity::test::core_waits_for_the_redeem_of_an_unlisted_bond_to_be_mined
 openswap wallet::fidelity::test::listing_marks_an_expired_bond_instead_of_failing
 openswap wallet::fidelity::test::listing_shows_an_expired_bond
 openswap wallet::fidelity::test::listing_shows_an_unconfirmed_bond
