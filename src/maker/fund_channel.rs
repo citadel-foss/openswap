@@ -16,9 +16,15 @@
 //! The swap runs on the maker's wallet through `Taker::from_parts`, not on a
 //! wallet of its own, since the coins have to be the maker's. Everything the
 //! swap client needs besides that wallet it gets fresh: its own watcher, its
-//! own backend connections and its own shutdown flag, because dropping it
-//! trips that flag and shuts those down, and the maker's must outlive the
-//! swap.
+//! own offer service, its own backend connections and its own shutdown flag,
+//! because dropping it trips that flag and shuts those down, and the maker's
+//! must outlive the swap.
+//!
+//! The makers are named, not discovered, but naming them is not the same as
+//! knowing what they charge: the route is priced from each one's offer, which
+//! the client polls for and verifies the fidelity proof of. That is the offer
+//! service's work, so the client runs one even though it selects no maker
+//! from the book it fills.
 
 use std::{
     sync::{
@@ -52,8 +58,8 @@ fn general(message: String) -> MakerError {
 }
 
 /// Where the swap client keeps the little state of its own it has, under the
-/// maker's data directory: an offer book it never reads when the makers are
-/// named for it, and the taker config it derives.
+/// maker's data directory: the offer book its polls fill, and the taker
+/// config it derives.
 const SWAP_CLIENT_DIR: &str = "swap-client";
 
 /// How long to wait for the swap's payment to become spendable at the node
@@ -84,7 +90,7 @@ pub struct FundChannelRequest {
     /// on-chain wallet.
     pub headroom: Amount,
     /// Makers to swap through, in route order. Named rather than discovered:
-    /// the maker runs no offer book of its own.
+    /// the maker keeps no offer book of its own to choose from.
     pub makers: Vec<String>,
     /// Millisatoshis to push to the peer at open time.
     pub push_msat: Option<u64>,
@@ -126,9 +132,9 @@ impl MakerServer {
     /// A swap client over the maker's wallet.
     ///
     /// Returns the client and the flag that stops it. Dropping the client
-    /// trips that flag, which closes the backend connections built from it;
-    /// the maker's own flag is never handed over, so its connections survive
-    /// the swap.
+    /// trips that flag, which closes the backend connections built from it
+    /// and stops the offer service; the maker's own flag is never handed
+    /// over, so its connections survive the swap.
     pub(crate) fn swap_client(
         &self,
         connection_type: ConnectionType,
@@ -143,11 +149,25 @@ impl MakerServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         // Its own watcher: the maker's is shut down when its owner drops, and
         // the swap client's drop must not reach it.
-        let (watch_service, _registry, _initial_sync) =
+        let (watch_service, registry, initial_sync) =
             Taker::init_watch_service(&config, &self.config.backend, shutdown.clone())
                 .map_err(|e| general(format!("{e:?}")))?;
         let offerbook =
             OfferBookHandle::load_or_create(&data_dir).map_err(|e| general(format!("{e:?}")))?;
+        let backend = BackendConnector::new(self.config.backend.clone(), shutdown.clone());
+        // A named route still needs the offer it is priced from: the makers
+        // are not discovered, so nothing has filled the book, and the route
+        // solver polls each of them for a fidelity-proved offer. That poll is
+        // this service's, so the client gets one of its own.
+        let offer_sync_handle = Taker::init_offer_sync(
+            &offerbook,
+            registry,
+            config.socks_port,
+            Arc::new(backend.connect().map_err(|e| general(format!("{e:?}")))?),
+            initial_sync,
+            shutdown.clone(),
+        )
+        .map_err(|e| general(format!("{e:?}")))?;
         let client = Taker::from_parts(
             config,
             // The maker's `require_features` are what it demands of takers,
@@ -157,11 +177,11 @@ impl MakerServer {
                 wallet: self.wallet.clone(),
                 // Confirmed against the wallet when the server started.
                 network: self.config.network,
-                backend: BackendConnector::new(self.config.backend.clone(), shutdown.clone()),
+                backend,
                 shutdown: shutdown.clone(),
                 watch_service,
                 offerbook,
-                offer_sync_handle: None,
+                offer_sync_handle,
                 #[cfg(feature = "lightning")]
                 lightning: None,
             },
@@ -402,8 +422,8 @@ mod tests {
     }
 
     /// A request that cannot be served is refused in the reply, not on the
-    /// worker where only the log would show it. The maker keeps no offer
-    /// book, so a route it was given no makers for has nowhere to go.
+    /// worker where only the log would show it. The maker selects from no
+    /// offer book, so a route it was given no makers for has nowhere to go.
     #[test]
     fn a_request_that_cannot_be_served_is_refused_before_the_worker() {
         let dir = tempfile::tempdir().unwrap();
