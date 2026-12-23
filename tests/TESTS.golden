@@ -97,6 +97,7 @@ openswap maker::api::tests::compat_maker_reservations_and_readmission_use_saved_
 openswap maker::api::tests::drain_gives_up_at_the_deadline_and_asking_again_does_not_extend_it
 openswap maker::api::tests::drain_keeps_a_replay_window_after_the_last_swap_settles
 openswap maker::api::tests::drain_refuses_new_swaps_and_lets_known_ones_resume
+openswap maker::api::tests::drain_waits_for_a_swap_the_maker_runs_itself
 openswap maker::api::tests::drain_waits_through_settling_and_a_failed_sweep
 openswap maker::api::tests::drain_with_no_swaps_stops_at_once
 openswap maker::api::tests::electrum_refund_depth_ignores_a_height_from_before_a_reorg
@@ -945,6 +946,7 @@ openswap::integration lightning::e2e::lightning_taker_recovery_raises_a_lingerin
 openswap::integration lightning::e2e::lightning_taker_recovery_withholds_a_claim_near_the_refund
 openswap::integration lightning::e2e::lightning_taker_recovery_withholds_a_claim_the_window_closes_on
 openswap::integration lightning::e2e::lightning_taker_recovery_withholds_an_unsent_claim_near_the_refund
+openswap::integration lightning::fund_channel::lightning_maker_funds_a_channel_with_a_swap
 openswap::integration lightning::live_ldk::lightning_routed_swap_against_live_ldk_servers
 openswap::integration lightning::live_ldk::maker_lightning_commands_report_a_live_node
 openswap::integration lightning::maker_restart::conditional_paid_store_refuses_stale_copy

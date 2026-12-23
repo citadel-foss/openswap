@@ -285,6 +285,11 @@ pub fn spawn_fund_channel(
     let worker_maker = maker.clone();
     let worker_address = funding_address.clone();
     std::thread::spawn(move || {
+        // A drain asks what work is left by counting the swaps the maker
+        // serves, and this one is served for nobody: without saying so, a
+        // `maker-cli stop` arriving after the funding is broadcast would see
+        // an idle server and stop it mid-swap.
+        let _drain_work = worker_maker.begin_owned_drain_work();
         let outcome = worker_maker
             .swap_client(request.connection_type, client_shutdown)
             .and_then(|client| {

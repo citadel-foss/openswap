@@ -971,6 +971,22 @@ pub(crate) struct SettlingSwap<'a> {
     last_settled: &'a Mutex<Option<Instant>>,
 }
 
+/// Work a drain must wait for that no `ongoing_swaps` entry covers: a swap
+/// the server runs itself, on a worker of its own, rather than one it serves
+/// for a taker.
+///
+/// Owned rather than borrowed, because the worker outlives the call that
+/// started it. Counting it keeps `maker-cli stop` from deciding the server
+/// is idle while the swap holds funded contracts; the drain deadline still
+/// applies, so a stop is delayed, never refused.
+pub(crate) struct OwnedDrainWork(Arc<MakerServer>);
+
+impl Drop for OwnedDrainWork {
+    fn drop(&mut self) {
+        self.0.settling_swaps.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Drop for SettlingSwap<'_> {
     fn drop(&mut self) {
         if let Ok(mut last) = self.last_settled.lock() {
@@ -2077,6 +2093,13 @@ impl MakerServer {
         };
         self.release_swap_reservation(swap_id)?;
         Ok(settling)
+    }
+
+    /// Counts a swap the server runs itself as drain work until the returned
+    /// guard drops; see [`OwnedDrainWork`].
+    pub(crate) fn begin_owned_drain_work(self: &Arc<Self>) -> OwnedDrainWork {
+        self.settling_swaps.fetch_add(1, Ordering::SeqCst);
+        OwnedDrainWork(self.clone())
     }
 
     /// The swap is over; any reservation it still holds ends with it.
@@ -5149,6 +5172,35 @@ pub(crate) mod tests {
 
         maker.store_connection_state("live", &state, true).unwrap();
         assert!(!maker.shutdown.load(Ordering::SeqCst));
+    }
+
+    /// A swap the maker runs itself — funding a channel — is in neither
+    /// `ongoing_swaps` nor the settling count unless it says so, and a drain
+    /// that found both empty would stop the server while the swap held
+    /// funded contracts.
+    #[test]
+    fn drain_waits_for_a_swap_the_maker_runs_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let work = maker.begin_owned_drain_work();
+
+        maker.start_drain();
+        maker.stop_if_drained().unwrap();
+        assert!(
+            !maker.shutdown.load(Ordering::SeqCst),
+            "the drain stopped a server whose own swap was still running"
+        );
+        assert!(
+            maker.ongoing_swaps.lock().unwrap().is_empty(),
+            "the swap is served for nobody, so it belongs to no connection"
+        );
+
+        drop(work);
+        maker.stop_if_drained().unwrap();
+        assert!(
+            maker.shutdown.load(Ordering::SeqCst),
+            "nothing is left, so the drain must finish"
+        );
     }
 
     /// The drain waits for the swap, and for the sweep after the swap has left
