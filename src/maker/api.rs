@@ -876,6 +876,13 @@ pub struct MakerServer {
     /// Completed swaps that have left `ongoing_swaps` but are still sweeping
     /// or finalizing. A drain waits for them too.
     settling_swaps: AtomicUsize,
+    /// Swap ids this server is running as a *client* — funding a channel —
+    /// which are neither in `ongoing_swaps` nor yet among the wallet's
+    /// swapcoins. Admission refuses them: a maker on the route learns the id
+    /// from `SwapDetails`, and an inbound swap admitted under the same one
+    /// would share this wallet's reservation key with it.
+    #[cfg(feature = "lightning")]
+    hosted_swaps: Mutex<HashSet<String>>,
     /// When the last swap finished settling, for the drain's replay grace.
     last_settled: Mutex<Option<Instant>>,
     /// Serializes funding claims, so two passes for one swap cannot both claim.
@@ -980,12 +987,33 @@ pub(crate) struct SettlingSwap<'a> {
 /// is idle while the swap holds funded contracts; the drain deadline still
 /// applies, so a stop is delayed, never refused.
 #[cfg(feature = "lightning")]
-pub(crate) struct OwnedDrainWork(Arc<MakerServer>);
+pub(crate) struct OwnedDrainWork {
+    maker: Arc<MakerServer>,
+    /// The swap's id, once it has one. Named here so admission can refuse an
+    /// inbound swap carrying it, and released with the guard.
+    swap_id: Option<String>,
+}
+
+#[cfg(feature = "lightning")]
+impl OwnedDrainWork {
+    /// Names the swap this work is for, so no inbound swap is admitted under
+    /// its id while it runs. Called as soon as the id exists, which is before
+    /// it reaches any maker on the route.
+    pub(crate) fn covers(&mut self, swap_id: &str) {
+        if let Ok(mut hosted) = self.maker.hosted_swaps.lock() {
+            hosted.insert(swap_id.to_string());
+        }
+        self.swap_id = Some(swap_id.to_string());
+    }
+}
 
 #[cfg(feature = "lightning")]
 impl Drop for OwnedDrainWork {
     fn drop(&mut self) {
-        self.0.settling_swaps.fetch_sub(1, Ordering::SeqCst);
+        if let (Some(swap_id), Ok(mut hosted)) = (&self.swap_id, self.maker.hosted_swaps.lock()) {
+            hosted.remove(swap_id);
+        }
+        self.maker.settling_swaps.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1244,6 +1272,8 @@ impl MakerServer {
             ongoing_swaps: Mutex::new(HashMap::new()),
             drain_deadline: OnceLock::new(),
             settling_swaps: AtomicUsize::new(0),
+            #[cfg(feature = "lightning")]
+            hosted_swaps: Mutex::new(HashSet::new()),
             last_settled: Mutex::new(None),
             funding_claims: Mutex::new(()),
             funding_in_progress: Mutex::new(HashSet::new()),
@@ -2102,7 +2132,10 @@ impl MakerServer {
     #[cfg(feature = "lightning")]
     pub(crate) fn begin_owned_drain_work(self: &Arc<Self>) -> OwnedDrainWork {
         self.settling_swaps.fetch_add(1, Ordering::SeqCst);
-        OwnedDrainWork(self.clone())
+        OwnedDrainWork {
+            maker: self.clone(),
+            swap_id: None,
+        }
     }
 
     /// The swap is over; any reservation it still holds ends with it.
@@ -3367,6 +3400,20 @@ impl MakerTrait for MakerServer {
                         swap_id,
                     );
                     return Err(MakerError::General("Swap id belongs to an unfinished swap"));
+                }
+                // A swap of our own, running as a client. Its reservations are
+                // under this id in the same wallet, so admitting an inbound
+                // swap here would hand a maker on its route a key to them.
+                #[cfg(feature = "lightning")]
+                if lock_debug!(self.hosted_swaps.lock())?.contains(swap_id) {
+                    log::warn!(
+                        "[{}] Rejecting SwapDetails for {}: this server is running that swap itself",
+                        self.config.network_port,
+                        swap_id,
+                    );
+                    return Err(MakerError::General(
+                        "Swap id belongs to this server's own swap",
+                    ));
                 }
                 let counts = LiveSwapCounts::of(&*lock_debug!(self.ongoing_swaps.lock())?);
                 if counts.at_cap() {
@@ -5048,6 +5095,8 @@ pub(crate) mod tests {
             ongoing_swaps: Mutex::new(HashMap::new()),
             drain_deadline: OnceLock::new(),
             settling_swaps: AtomicUsize::new(0),
+            #[cfg(feature = "lightning")]
+            hosted_swaps: Mutex::new(HashSet::new()),
             last_settled: Mutex::new(None),
             funding_claims: Mutex::new(()),
             funding_in_progress: Mutex::new(HashSet::new()),
@@ -5175,6 +5224,45 @@ pub(crate) mod tests {
 
         maker.store_connection_state("live", &state, true).unwrap();
         assert!(!maker.shutdown.load(Ordering::SeqCst));
+    }
+
+    /// A maker on the route for a swap this server is running learns that
+    /// swap's id from `SwapDetails`. Connecting back with the same id must
+    /// not get it admitted: the two would share this wallet's reservation
+    /// key, and the maker's own release at settlement would free the coins
+    /// the running swap is spending.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn admission_refuses_an_id_the_server_is_swapping_under_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let state = ConnectionState::new(ProtocolVersion::Legacy);
+        let mut work = maker.begin_owned_drain_work();
+        work.covers("ours");
+
+        let refused = maker
+            .store_connection_state("ours", &state, true)
+            .expect_err("an inbound swap under our own id must be refused");
+        assert!(
+            format!("{:?}", refused).contains("this server's own swap"),
+            "{:?}",
+            refused
+        );
+        assert!(
+            !maker.ongoing_swaps.lock().unwrap().contains_key("ours"),
+            "the refused swap must leave no state behind"
+        );
+
+        // The id is free again once the swap that held it is done. Planning
+        // an unfunded wallet fails for want of coins, which is a different
+        // refusal entirely — what matters is that it is not ours any more.
+        drop(work);
+        let other = maker.store_connection_state("ours", &state, true);
+        assert!(
+            !format!("{:?}", other).contains("this server's own swap"),
+            "{:?}",
+            other
+        );
     }
 
     /// A swap the maker runs itself — funding a channel — is in neither
