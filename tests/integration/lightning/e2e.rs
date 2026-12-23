@@ -1660,10 +1660,14 @@ fn lightning_taker_recovery_raises_a_lingering_unsent_claim(world: &mut World) {
 
 /// The maker's closing notice is a courtesy and its Lightning settlement is
 /// its own business: the claim's outcome is settled on-chain, so a maker
-/// that goes quiet after the claim must cost the swap nothing. Here the
-/// maker takes the claim notice and answers nothing — no completion message
-/// and no settlement — and the swap-out must still finish with its claim
-/// confirmed and its record cleared.
+/// that goes quiet after the claim must cost the swap nothing. Here its
+/// handler answers nothing — no completion message, and no settlement of
+/// the held payment from that path — and the swap-out must still finish
+/// with its claim confirmed and its record cleared.
+///
+/// What the handler withholds is what this pins. The watchdog settles from
+/// a spend it finds on-chain whether or not the notice was answered, which
+/// is its job, so nothing here requires the payment to stay unsettled.
 #[world_test(
     backend = BitcoindBackend,
     bind = [(maker_ln, taker_ln) = maker_and_taker_nodes()],
@@ -1678,6 +1682,8 @@ fn lightning_taker_recovery_raises_a_lingering_unsent_claim(world: &mut World) {
     ],
 )]
 fn lightning_swap_out_completes_without_the_makers_last_word(world: &mut World) {
+    use openswap::maker::lightning_handlers::SILENT_AFTER_CLAIM;
+
     let framework = world.framework().clone();
     let bitcoind = &framework.bitcoind;
     let maker_address = world.makers()[0].address();
@@ -1695,6 +1701,13 @@ fn lightning_swap_out_completes_without_the_makers_last_word(world: &mut World) 
         taker.list_lightning_swaps().unwrap().is_empty(),
         "the record outlived a confirmed claim"
     );
+    // Without this the test would pass against a maker that answered
+    // normally, and prove nothing about a silent one.
+    assert!(
+        SILENT_AFTER_CLAIM.is_on_for(&report.swap_id),
+        "the maker answered the claim notice, so nothing was withheld"
+    );
+    SILENT_AFTER_CLAIM.turn_off(&report.swap_id);
 
     // What this holds the code to: a maker that says nothing after the claim
     // costs the swap neither its claim nor its record. The bounded closing

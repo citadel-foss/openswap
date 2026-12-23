@@ -2145,6 +2145,7 @@ fn handle_swap_out_claimed<M: Maker>(
     #[cfg(feature = "integration-test")]
     if maker.behavior() == super::handlers::MakerBehavior::SilentAfterSwapOutClaim {
         log::warn!("Test behavior: answering nothing after swap-out {swap_id}'s claim");
+        SILENT_AFTER_CLAIM.turn_on(swap_id);
         return Ok(None);
     }
     let swap = match maker.get_ln_swap(swap_id)? {
@@ -3161,6 +3162,13 @@ pub static FAIL_REFUND_FAMILY_LOOKUP: SwapSwitch = SwapSwitch::new();
 /// The swaps a maker with `AskAgainOnFirstSwapOutAuth` has told to ask again.
 #[cfg(feature = "integration-test")]
 pub static ASKED_AGAIN: SwapSwitch = SwapSwitch::new();
+
+/// The swaps a maker with `SilentAfterSwapOutClaim` has answered nothing
+/// for: no completion message, and no settlement from the handler. The
+/// watchdog may still settle one later from the spend it finds on-chain,
+/// which is its job, so this records only what the handler withheld.
+#[cfg(feature = "integration-test")]
+pub static SILENT_AFTER_CLAIM: SwapSwitch = SwapSwitch::new();
 
 /// Whether `spend` is a refund this swap built: the current one or one it
 /// replaced. Lacking the preimage does not make a spend ours; only the
