@@ -501,3 +501,115 @@ fn maker_lightning_commands_report_a_live_node(world: &mut World) {
     maker.shutdown.store(true, Relaxed);
     maker.watch_service.shutdown();
 }
+
+/// Funding a channel with a swap, against real sidecars.
+///
+/// The mock cannot answer the one question this flow turns on: whether a
+/// node counts a payment someone else made to an address it handed out as
+/// spendable, and opens a channel from it. `MockLightningBackend` scans no
+/// chain, so the end-to-end test credits its balance by hand. Here nothing
+/// is credited — the swap pays the node's address, and the node's own scan
+/// is what the maker waits for.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal, Normal],
+    takers = [Normal],
+    setup = [fund_makers(4, Amount::from_btc(0.05).unwrap(), AddressType::P2WPKH)],
+)]
+fn lightning_maker_funds_a_channel_against_a_live_ldk_server(world: &mut World) {
+    use openswap::{
+        maker::fund_channel::{spawn_fund_channel, FundChannelRequest},
+        protocol::common_messages::ProtocolVersion,
+        taker::api::ConnectionType,
+    };
+
+    let Some(exe) = ldk_server_exe() else {
+        log::warn!("LDK_SERVER_EXEC is unset; skipping the live channel-funding test");
+        return;
+    };
+
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let temp_dir = world.temp_dir().to_path_buf();
+
+    // The funding maker's node, and the peer it opens towards. Neither is
+    // funded here: paying the first one is the swap's job.
+    let sidecar = spawn_ldk_sidecar(&exe, bitcoind, &temp_dir, "funder");
+    let peer = spawn_ldk_sidecar(&exe, bitcoind, &temp_dir, "peer");
+    let ln = sidecar.backend();
+    let peer_ln = peer.backend();
+    assert_eq!(
+        ln.balances().unwrap().spendable_onchain,
+        Amount::ZERO,
+        "the funding node starts with nothing, so the channel can only come \
+         from what the swap pays it"
+    );
+
+    // Rebuild both makers, the first carrying the live node. The second is
+    // the route: the funding maker selects from no offer book of its own, so
+    // its swap client is given this one and polls it for the offer.
+    let configs: Vec<_> = world
+        .makers()
+        .iter()
+        .map(|maker| {
+            let mut config = maker.inner().config.clone();
+            config.password = Some("integration-test".to_string());
+            config
+        })
+        .collect();
+    world.drop_makers();
+    let servers: Vec<_> = configs
+        .into_iter()
+        .enumerate()
+        .map(|(i, config)| {
+            let mut server = MakerServer::init(config).expect("maker rebuilds");
+            if i == 0 {
+                server.set_lightning_backend(ln.clone() as Arc<dyn LightningBackend>);
+            }
+            Arc::new(server)
+        })
+        .collect();
+    world.adopt_makers(servers);
+    world.start_makers(120);
+
+    let funder = world.makers()[0].inner().clone();
+    let route = world.makers()[1].address();
+    let peer_id = peer_ln.node_info().unwrap().node_id;
+    let capacity = Amount::from_sat(300_000);
+    // Covers the funding transaction's fee and any anchor reserve the node
+    // holds back once the channel exists.
+    let headroom = Amount::from_sat(100_000);
+
+    let started = spawn_fund_channel(
+        &funder,
+        FundChannelRequest {
+            node_id: peer_id.to_string(),
+            peer_address: peer.ln_address().to_string(),
+            capacity,
+            headroom,
+            makers: vec![route],
+            push_msat: None,
+            announce: false,
+            connection_type: ConnectionType::Clearnet,
+            protocol: ProtocolVersion::Taproot,
+        },
+    )
+    .expect("the request must be accepted");
+    assert_eq!(started.swap_amount, capacity + headroom);
+
+    // Nothing credits the node here. The swap settles to the address it gave
+    // out, the node finds that payment itself, and the maker opens the
+    // channel from it.
+    wait_until!(
+        Duration::from_secs(900),
+        every Duration::from_secs(5),
+        "the live node to see the swap's payment and the channel to open",
+        !ln.list_channels().unwrap().is_empty()
+    );
+
+    let channels = ln.list_channels().unwrap();
+    assert_eq!(channels.len(), 1, "{:?}", channels);
+    assert_eq!(channels[0].value, capacity, "{:?}", channels[0]);
+    assert_eq!(channels[0].counterparty, peer_id, "{:?}", channels[0]);
+    wait_for_usable_channel(bitcoind, ln.as_ref(), &peer_id);
+}
