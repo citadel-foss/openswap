@@ -22,6 +22,7 @@ use super::messages::RpcMsgReq;
 #[cfg(not(feature = "integration-test"))]
 use crate::utill::TorError;
 use crate::{
+    bip324_stream::PlaintextStream,
     blocklist::AddressBlocklist,
     lock_debug,
     maker::{
@@ -29,18 +30,20 @@ use crate::{
         error::MakerError,
         rpc::messages::RpcMsgResp,
     },
-    utill::{
-        is_unusable_fee_rate, parse_checked_address, read_message, send_message,
-        HEART_BEAT_INTERVAL, UTXO,
-    },
+    utill::{is_unusable_fee_rate, parse_checked_address, send_message, HEART_BEAT_INTERVAL, UTXO},
     wallet::{infer_address_type, AddressType, Destination, Wallet},
 };
 use std::{path::Path, sync::RwLock};
 
 const RPC_COOKIE_FILE: &str = "rpc_cookie";
 
-/// How long a client may stay silent, or a reply may stay unsent.
+/// How long a client may stay silent, how long its whole request may then take
+/// to arrive, and how long a reply may stay unsent.
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Largest request a client may send. The server reads and decodes a request
+/// before it can check the cookie in it.
+const MAX_RPC_REQUEST_SIZE: usize = 1024 * 1024;
 
 /// Waits for the client's first byte in one-second slices, so an idle client
 /// cannot hold off shutdown. `Ok(false)`: shutdown came first.
@@ -56,8 +59,8 @@ fn wait_for_request(stream: &TcpStream, shutdown: &AtomicBool) -> std::io::Resul
             return Ok(false);
         }
         match stream.peek(&mut [0; 1]) {
-            // Data or EOF: `read_message` takes it from here.
-            Ok(_) => break,
+            // Data or EOF: `handle_request` takes it from here.
+            Ok(_) => return Ok(true),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if Instant::now() >= deadline {
                     return Err(e);
@@ -67,8 +70,6 @@ fn wait_for_request(stream: &TcpStream, shutdown: &AtomicBool) -> std::io::Resul
             Err(e) => return Err(e),
         }
     }
-    stream.set_read_timeout(Some(RPC_IO_TIMEOUT))?;
-    Ok(true)
 }
 
 /// Parks `stream` where shutdown can close it; `None` clears the slot.
@@ -201,7 +202,9 @@ fn handle_request<M: MakerRpc>(
     socket: &mut TcpStream,
     rpc_cookie: &str,
 ) -> Result<(), MakerError> {
-    let msg_bytes = read_message(socket)?;
+    let deadline = Instant::now() + RPC_IO_TIMEOUT;
+    let mut reader = PlaintextStream::new(socket.try_clone()?)?;
+    let msg_bytes = reader.read_frame_capped(Some(deadline), MAX_RPC_REQUEST_SIZE)?;
     let envelope = match serde_cbor::from_slice::<RawRpcRequest>(&msg_bytes) {
         Ok(envelope) if cookie_matches(&envelope.token, rpc_cookie) => envelope,
         _ => {
@@ -465,6 +468,9 @@ pub(crate) fn start_rpc_server<M: MakerRpc>(maker: Arc<M>) -> Result<(), MakerEr
         match listener.accept() {
             Ok((mut stream, addr)) => {
                 log::info!("Got RPC request from: {addr}");
+                // On some systems, macOS for one, an accepted socket inherits the
+                // listener's mode, and a read would fail between two packets.
+                stream.set_nonblocking(false)?;
                 stream.set_write_timeout(Some(RPC_IO_TIMEOUT))?;
                 park_client(&*maker, Some(stream.try_clone()?));
                 let served = serve_client(&maker, &mut stream, &rpc_cookie);
@@ -498,7 +504,11 @@ pub(crate) fn start_rpc_server<M: MakerRpc>(maker: Arc<M>) -> Result<(), MakerEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{maker::rpc::messages::AuthenticatedRpcRequest, utill::MIN_RELAY_FEE_RATE};
+    use crate::{
+        error::NetError,
+        maker::rpc::messages::AuthenticatedRpcRequest,
+        utill::{read_message, MIN_RELAY_FEE_RATE},
+    };
     use serde::Serialize;
     use std::collections::BTreeMap;
 
@@ -552,12 +562,7 @@ mod tests {
 
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let cookie = write_rpc_cookie(dir.path()).unwrap();
-        let double = Arc::new(GuardDouble {
-            config: MakerServerConfig::default(),
-            data_dir: dir.path().to_path_buf(),
-            shutdown: ShutdownSignal::new(),
-            draining: AtomicBool::new(false),
-        });
+        let double = guard_double(dir.path(), MakerServerConfig::default().rpc_port);
 
         send_message(&mut client, &envelope(&cookie)).unwrap();
         let reply = handle_request(&double, &mut server, &cookie)
@@ -846,6 +851,159 @@ mod tests {
             }
             other => panic!("expected a ServerError, got {:?}", other),
         }
+    }
+
+    /// A double with its data in `data_dir` and `rpc_port` configured.
+    fn guard_double(data_dir: &Path, rpc_port: u16) -> Arc<GuardDouble> {
+        Arc::new(GuardDouble {
+            config: MakerServerConfig {
+                rpc_port,
+                ..MakerServerConfig::default()
+            },
+            data_dir: data_dir.to_path_buf(),
+            shutdown: ShutdownSignal::new(),
+            draining: AtomicBool::new(false),
+        })
+    }
+
+    /// The client's and the server's end of one connection. The client's reads
+    /// and both ends' writes give up after 10 s.
+    fn rpc_socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        for end in [&client, &server] {
+            end.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            end.set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+        }
+        (client, server)
+    }
+
+    /// Hands the handler a valid `Ping` padded to `len` bytes, which the client
+    /// sends in three pieces 100 ms apart, and returns the reply.
+    fn padded_ping(len: usize) -> Result<RpcMsgResp, MakerError> {
+        let encode = |padding: usize| {
+            serde_cbor::to_vec(&Value::Map(BTreeMap::from([
+                (Value::Text("token".into()), Value::Text("cookie".into())),
+                (Value::Text("request".into()), Value::Text("Ping".into())),
+                (
+                    Value::Text("future_field".into()),
+                    Value::Bytes(vec![0; padding]),
+                ),
+            ])))
+            .unwrap()
+        };
+        // From 64 KiB up, CBOR writes the padding's length in 4 bytes.
+        let padding = 64 * 1024;
+        let request = encode(padding + len - encode(padding).len());
+        assert_eq!(request.len(), len);
+        let mut frame = (len as u32).to_be_bytes().to_vec();
+        frame.extend(request);
+
+        let (mut client, mut server) = rpc_socket_pair();
+        let sender = std::thread::spawn(move || {
+            for piece in [&frame[..2], &frame[2..100], &frame[100..]] {
+                // A refused request is cut off while it is still being sent.
+                if client.write_all(piece).is_err() {
+                    break;
+                }
+                sleep(Duration::from_millis(100));
+            }
+            read_message(&mut client).ok()
+        });
+        let result = handle_request(&guard_double(Path::new("."), 0), &mut server, "cookie");
+        drop(server);
+        let reply = sender.join().unwrap();
+        result.map(|()| serde_cbor::from_slice(&reply.unwrap()).unwrap())
+    }
+
+    /// An honest request of exactly 1 MiB that arrives in three pieces is
+    /// answered.
+    #[test]
+    fn a_request_in_pieces_at_the_size_limit_is_answered() {
+        let reply = padded_ping(1024 * 1024).unwrap();
+        assert!(matches!(reply, RpcMsgResp::Pong), "{:?}", reply);
+    }
+
+    /// The same request at 1 MiB + 1 byte is refused even with a valid cookie.
+    #[test]
+    fn a_request_one_byte_over_the_size_limit_is_refused() {
+        let result = padded_ping(1024 * 1024 + 1);
+        assert!(
+            matches!(result, Err(MakerError::Net(NetError::MessageTooLarge))),
+            "{:?}",
+            result
+        );
+    }
+
+    /// Lengths of 1 MiB + 1 and `u32::MAX` are refused on their own. The client
+    /// sends no body and closes its sending side, so a handler that looked for
+    /// one would report the close instead.
+    #[test]
+    fn an_oversized_length_is_refused_without_waiting_for_the_body() {
+        for len in [MAX_RPC_REQUEST_SIZE as u32 + 1, u32::MAX] {
+            let (mut client, mut server) = rpc_socket_pair();
+            client.write_all(&len.to_be_bytes()).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let result = handle_request(&guard_double(Path::new("."), 0), &mut server, "cookie");
+            assert!(
+                matches!(result, Err(MakerError::Net(NetError::MessageTooLarge))),
+                "{:?}",
+                result
+            );
+        }
+    }
+
+    /// The first client announces 1024 bytes and sends one a second, never
+    /// silent for long. It is cut off no sooner than 20 s in, and the second
+    /// client's `Stop`, already waiting in its socket, is answered within two
+    /// request deadlines (40 s) and ends the server. This runs for about 30 s,
+    /// since it waits out the server's real 20 s deadline.
+    #[test]
+    fn a_trickling_client_is_cut_off_and_the_next_one_is_served() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let double = guard_double(dir.path(), port);
+        let maker = double.clone();
+        let server = std::thread::spawn(move || start_rpc_server(maker).unwrap());
+
+        // The server listens before it writes its 64 character cookie.
+        let give_up = Instant::now() + Duration::from_secs(10);
+        let cookie = loop {
+            match fs::read_to_string(dir.path().join(RPC_COOKIE_FILE)) {
+                Ok(cookie) if cookie.len() == 64 => break cookie,
+                _ => assert!(Instant::now() < give_up, "no RPC cookie after 10 s"),
+            }
+            sleep(Duration::from_millis(50));
+        };
+
+        let started = Instant::now();
+        let mut first = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        first.write_all(&1024_u32.to_be_bytes()).unwrap();
+        std::thread::spawn(move || {
+            while first.write_all(&[0]).is_ok() {
+                sleep(Duration::from_secs(1));
+            }
+        });
+
+        let mut second = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        second.set_read_timeout(Some(RPC_IO_TIMEOUT * 2)).unwrap();
+        let stop = AuthenticatedRpcRequest {
+            token: cookie,
+            request: RpcMsgReq::Stop,
+        };
+        send_message(&mut second, &stop).unwrap();
+        let reply: RpcMsgResp =
+            serde_cbor::from_slice(&read_message(&mut second).unwrap()).unwrap();
+        assert!(matches!(reply, RpcMsgResp::Shutdown), "{:?}", reply);
+        assert!(started.elapsed() >= RPC_IO_TIMEOUT, "cut off early");
+        assert!(double.shutdown.load(Relaxed));
+        server.join().unwrap();
     }
 }
 
