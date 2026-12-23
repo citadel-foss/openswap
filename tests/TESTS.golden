@@ -177,6 +177,7 @@ openswap maker::rpc::messages::tests::no_rpc_variant_carries_the_seed
 openswap maker::rpc::server::tests::compat_rpc_old_requests_and_future_envelope_fields_keep_working
 openswap maker::rpc::server::tests::compat_rpc_unknown_bodies_authenticate_before_request_decode
 openswap maker::rpc::server::tests::lightning_commands_explain_themselves_without_a_backend
+openswap maker::rpc::server::tests::ln_fund_channel_waits_for_the_fidelity_bond_at_startup
 openswap maker::rpc::server::tests::ln_swaps_reports_an_unreadable_inventory_as_an_error
 openswap maker::rpc::server::tests::rpc_checks_the_token_before_the_request
 openswap maker::rpc::server::tests::rpc_cookie_is_random_and_authenticated

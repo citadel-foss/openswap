@@ -549,6 +549,8 @@ mod tests {
         /// Set when a drain was asked for, so a test can tell the request
         /// reached `start_drain` and not `shutdown`.
         draining: AtomicBool,
+        /// What `refuses_spends` answers: a maker still setting up its bond.
+        setting_up: bool,
     }
 
     impl MakerRpc for GuardDouble {
@@ -567,6 +569,9 @@ mod tests {
         fn start_drain(&self) {
             self.draining.store(true, Relaxed);
         }
+        fn refuses_spends(&self) -> bool {
+            self.setting_up
+        }
         #[cfg(not(feature = "integration-test"))]
         fn get_tor_hostname(&self) -> Result<String, TorError> {
             unreachable!("no request in these tests asks for the hostname")
@@ -578,6 +583,48 @@ mod tests {
         envelope: impl FnOnce(&str) -> T,
     ) -> Result<RpcMsgResp, MakerError> {
         rpc_round_trip_with_double(envelope).0
+    }
+
+    /// Funding a channel spends the maker's coins, so it waits for the bond
+    /// that is competing for them, exactly as `SendToAddress` does.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn ln_fund_channel_waits_for_the_fidelity_bond_at_startup() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let double = |setting_up| {
+            Arc::new(GuardDouble {
+                config: MakerServerConfig::default(),
+                data_dir: dir.path().to_path_buf(),
+                shutdown: ShutdownSignal::new(),
+                draining: AtomicBool::new(false),
+                setting_up,
+            })
+        };
+        let call = |maker: Arc<GuardDouble>| {
+            ln_fund_channel(
+                &maker,
+                "02".repeat(33),
+                "127.0.0.1:9735".to_string(),
+                100_000,
+                10_000,
+                vec!["maker.onion:6102".to_string()],
+                None,
+                false,
+                crate::protocol::common_messages::ProtocolVersion::Taproot,
+                false,
+            )
+        };
+
+        match call(double(true)) {
+            RpcMsgResp::ServerError(e) => assert!(e.contains("fidelity bond"), "{}", e),
+            other => panic!("a spend during setup must be refused: {:?}", other),
+        }
+        // Past the gate the request is served, and this double has no node,
+        // which is a different refusal entirely.
+        match call(double(false)) {
+            RpcMsgResp::ServerError(e) => assert!(e.contains("no Lightning node"), "{}", e),
+            other => panic!("{:?}", other),
+        }
     }
 
     /// [`rpc_round_trip`], also returning the double so a test can check it.
@@ -595,6 +642,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             shutdown: ShutdownSignal::new(),
             draining: AtomicBool::new(false),
+            setting_up: false,
         });
 
         send_message(&mut client, &envelope(&cookie)).unwrap();
@@ -1052,6 +1100,17 @@ mod lightning_rpc {
         protocol: ProtocolVersion,
         tor: bool,
     ) -> RpcMsgResp {
+        // The swap spends the maker's coins, so it races the fidelity bond
+        // for them exactly as `SendToAddress` would: the bond can take the
+        // inputs the swap planned on, and the swap can take the ones the bond
+        // is waiting for, leaving startup asking for another deposit.
+        if maker.refuses_spends() {
+            return RpcMsgResp::ServerError(
+                "makerd is still setting up its fidelity bond; ln-fund-channel works once that \
+                 is done"
+                    .to_string(),
+            );
+        }
         let request = FundChannelRequest {
             node_id,
             peer_address,
