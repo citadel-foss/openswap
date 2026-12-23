@@ -651,7 +651,15 @@ pub(crate) struct TakerParts {
     /// Lightning backend for submarine swaps, when configured.
     #[cfg(feature = "lightning")]
     pub(crate) lightning: Option<Arc<dyn crate::lightning::LightningBackend>>,
+    /// Called with each swap's id as it is minted; see [`SwapIdHook`].
+    pub(crate) announce_swap_id: Option<SwapIdHook>,
 }
+
+/// Called with a swap's id the moment it is minted, before anything sends
+/// it. A host that shares its wallet registers it here: it has to refuse an
+/// inbound swap carrying that id, and negotiation puts the id on the wire
+/// before `prepare_swap` returns.
+pub(crate) type SwapIdHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Taker client.
 pub struct Taker {
@@ -682,6 +690,8 @@ pub struct Taker {
     /// Whether the wallet is shared with a host that recovers its own swaps;
     /// see [`TakerParts::shared_wallet`].
     shared_wallet: bool,
+    /// Called with each swap's id as it is minted; see [`SwapIdHook`].
+    announce_swap_id: Option<SwapIdHook>,
     /// Breach detector for legacy swaps (monitors funding outpoints for adversarial contract broadcasts).
     pub(crate) breach_detector: Option<BreachDetector>,
     /// Lightning backend for submarine swaps, when configured.
@@ -884,6 +894,7 @@ impl Taker {
                 wallet: Arc::new(RwLock::new(wallet)),
                 network,
                 shared_wallet: false,
+                announce_swap_id: None,
                 backend: connector,
                 shutdown,
                 watch_service,
@@ -939,6 +950,7 @@ impl Taker {
             live_swap: Arc::new(Mutex::new(None)),
             recovery_loop: None,
             shared_wallet: parts.shared_wallet,
+            announce_swap_id: parts.announce_swap_id,
             breach_detector: None,
             #[cfg(feature = "lightning")]
             lightning: parts.lightning,
@@ -1319,6 +1331,12 @@ impl Taker {
 
         let swap_id = format!("{:016x}", OsRng.next_u64());
         log::info!("Preparing openswap with id: {}", swap_id);
+        // Before negotiation below puts it on the wire. A host sharing this
+        // wallet refuses inbound swaps under its own ids, and it can only do
+        // that for an id it has been told about.
+        if let Some(announce) = &self.announce_swap_id {
+            announce(&swap_id);
+        }
 
         let maker_count = params.maker_count;
         let should_sync_offerbook = params.preferred_makers.is_none();

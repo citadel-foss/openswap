@@ -989,29 +989,43 @@ pub(crate) struct SettlingSwap<'a> {
 #[cfg(feature = "lightning")]
 pub(crate) struct OwnedDrainWork {
     maker: Arc<MakerServer>,
-    /// The swap's id, once it has one. Named here so admission can refuse an
-    /// inbound swap carrying it, and released with the guard.
-    swap_id: Option<String>,
+    /// The swap's id, once it has one. Written by the hook this hands the
+    /// swap client, so admission can refuse an inbound swap carrying it, and
+    /// released with the guard.
+    swap_id: Arc<Mutex<Option<String>>>,
 }
 
 #[cfg(feature = "lightning")]
 impl OwnedDrainWork {
-    /// Names the swap this work is for, so no inbound swap is admitted under
-    /// its id while it runs. Called as soon as the id exists, which is before
-    /// it reaches any maker on the route.
-    pub(crate) fn covers(&mut self, swap_id: &str) {
-        if let Ok(mut hosted) = self.maker.hosted_swaps.lock() {
-            hosted.insert(swap_id.to_string());
-        }
-        self.swap_id = Some(swap_id.to_string());
+    /// A hook that names the swap this work is for, so no inbound swap is
+    /// admitted under its id while it runs.
+    ///
+    /// Handed to the swap client, which calls it the moment the id is minted
+    /// — before negotiation sends it to every maker on the route. Naming the
+    /// swap only once the client returns would leave the whole negotiation
+    /// open to a route maker racing an inbound swap under the same id.
+    pub(crate) fn namer(&self) -> crate::taker::api::SwapIdHook {
+        let maker = self.maker.clone();
+        let slot = self.swap_id.clone();
+        Arc::new(move |swap_id: &str| {
+            if let Ok(mut hosted) = maker.hosted_swaps.lock() {
+                hosted.insert(swap_id.to_string());
+            }
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(swap_id.to_string());
+            }
+        })
     }
 }
 
 #[cfg(feature = "lightning")]
 impl Drop for OwnedDrainWork {
     fn drop(&mut self) {
-        if let (Some(swap_id), Ok(mut hosted)) = (&self.swap_id, self.maker.hosted_swaps.lock()) {
-            hosted.remove(swap_id);
+        if let Ok(slot) = self.swap_id.lock() {
+            if let (Some(swap_id), Ok(mut hosted)) = (slot.as_ref(), self.maker.hosted_swaps.lock())
+            {
+                hosted.remove(swap_id);
+            }
         }
         self.maker.settling_swaps.fetch_sub(1, Ordering::SeqCst);
     }
@@ -2134,7 +2148,7 @@ impl MakerServer {
         self.settling_swaps.fetch_add(1, Ordering::SeqCst);
         OwnedDrainWork {
             maker: self.clone(),
-            swap_id: None,
+            swap_id: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -5255,8 +5269,8 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let maker = compat_test_maker(dir.path(), Vec::new());
         let state = ConnectionState::new(ProtocolVersion::Legacy);
-        let mut work = maker.begin_owned_drain_work();
-        work.covers("ours");
+        let work = maker.begin_owned_drain_work();
+        (work.namer())("ours");
 
         let refused = maker
             .store_connection_state("ours", &state, true)
