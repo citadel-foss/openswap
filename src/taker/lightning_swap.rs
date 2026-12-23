@@ -22,6 +22,8 @@
 //! and replaces it at a higher fee if it lingers, since an evicted claim
 //! would leave the maker free to refund after the preimage was revealed.
 
+#[cfg(feature = "integration-test")]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bitcoin::{
@@ -741,6 +743,29 @@ fn replacement_claim(
         // preimage may already be public whether or not this one goes out.
         sent: true,
     }
+}
+
+/// The swap-out whose recorded claim the taker is holding before it sends,
+/// under `TakerBehavior::HoldRecordedClaimBeforeSending`. Published once the
+/// claim is on record, so a test can move the chain rather than guess.
+#[cfg(feature = "integration-test")]
+static HELD_RECORDED_CLAIM: Mutex<Option<String>> = Mutex::new(None);
+
+/// The swap-out whose recorded claim is held right now, if any.
+#[cfg(feature = "integration-test")]
+pub fn held_recorded_claim() -> Option<String> {
+    HELD_RECORDED_CLAIM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Lets a held claim go on to the check that precedes its send.
+#[cfg(feature = "integration-test")]
+pub fn release_recorded_claim() {
+    *HELD_RECORDED_CLAIM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// Like [`replacement_claim`], for a claim the backend never accepted: the
@@ -1673,6 +1698,26 @@ impl Taker {
     ///
     /// This narrows the window to one backend read; it cannot close it,
     /// since the node accepts a claim at whatever height it arrives.
+    /// Under `TakerBehavior::HoldRecordedClaimBeforeSending`, publishes
+    /// `swap_id` as held and waits for a test to release it, bounded so a
+    /// test that never does cannot wedge the pass. The claim is already on
+    /// record: only what happens next waits, which is the window check and
+    /// the send.
+    #[cfg(feature = "integration-test")]
+    fn hold_recorded_claim(&self, swap_id: &str) {
+        if self.behavior != super::api::TakerBehavior::HoldRecordedClaimBeforeSending {
+            return;
+        }
+        log::warn!("{swap_id}: test behavior, holding a recorded claim before its send");
+        *HELD_RECORDED_CLAIM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(swap_id.to_string());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while held_recorded_claim().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn withheld_after_recording(
         &self,
         chain: &AnyBlockchain,
@@ -1743,6 +1788,8 @@ impl Taker {
                     // that reaches the network unrecorded would read as the
                     // maker's refund.
                     self.store_claim(swap_id, raised_first_claim(claim, tx.clone(), rate, tip))?;
+                    #[cfg(feature = "integration-test")]
+                    self.hold_recorded_claim(swap_id);
                     if let Some(reason) =
                         self.withheld_after_recording(chain, swap_id, record, &funding.0)?
                     {
@@ -1763,6 +1810,8 @@ impl Taker {
         // admitted this pass read the tip before the claim was derived, and
         // the reads above take the wallet lock, so a block mined meanwhile
         // can have closed the window on this claim too.
+        #[cfg(feature = "integration-test")]
+        self.hold_recorded_claim(swap_id);
         if let Some(reason) = self.withheld_after_recording(chain, swap_id, record, &funding.0)? {
             return Ok(SpendStep::Withheld(reason));
         }

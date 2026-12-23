@@ -10,7 +10,7 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bitcoin::{hashes::sha256, Amount, Network, TxOut};
@@ -1230,6 +1230,109 @@ fn lightning_taker_recovery_raises_a_lingering_unsent_claim(world: &mut World) {
     assert!(
         bitcoind.client.get_mempool_entry(&refused).is_err(),
         "the claim the node had refused reached the network"
+    );
+    framework.set_block_gen_paused(false);
+}
+
+/// Recording a claim takes the wallet lock, and a block mined while it is
+/// held closes the refund-proximity window on a claim the gate admitted. The
+/// check between persistence and submission is what catches that, so here
+/// the chain moves in exactly that gap: the raised claim must stay on
+/// record, unsent, with nothing handed to the backend.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [HoldRecordedClaimBeforeSending],
+)]
+fn lightning_taker_recovery_withholds_a_claim_the_window_closes_on(world: &mut World) {
+    use openswap::{
+        taker::lightning_swap::{held_recorded_claim, release_recorded_claim},
+        wallet::LnClaimBroadcast,
+    };
+
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    framework.set_block_gen_paused(true);
+    let amount = Amount::from_sat(50_000);
+    let taker = world.taker_mut().inner_mut();
+    // Locktime 60: the window is open when the pass starts, and forty-five
+    // blocks close it without opening the refund at F+60.
+    let outpoint = plant_authorized_swap_out(bitcoind, taker, "mid-send", 60, amount);
+    let mut record = taker.pending_swap_record("mid-send").unwrap().unwrap();
+    let tx = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime)
+        .create_authorized_hashlock_spend_at(
+            outpoint,
+            amount,
+            &record.privkey,
+            &Preimage(record.preimage.unwrap()),
+            &record.auth_secret.unwrap(),
+            miner_spk(bitcoind),
+            2.0,
+        )
+        .unwrap();
+    let first = tx.compute_txid();
+    let tip = bitcoind.client.get_block_count().unwrap();
+    // Three blocks old, so this pass raises the fee and records the raise:
+    // the hold lands between that record and the send.
+    record.claim = Some(LnClaimBroadcast {
+        tx,
+        fee_rate: 2.0,
+        broadcast_height: tip - 3,
+        replaced: Vec::new(),
+        attempted: None,
+        unrecognized_spend_at: None,
+        sent: false,
+    });
+    taker.plant_pending_swap("mid-send", record).unwrap();
+
+    let miner = framework.clone();
+    let moved_chain = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if held_recorded_claim().is_some() {
+                generate_blocks(&miner.bitcoind, 45);
+                release_recorded_claim();
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    });
+
+    let outcomes = taker.recover_lightning_swaps().unwrap();
+    assert!(
+        moved_chain.join().unwrap(),
+        "the taker never held the recorded claim, so the chain never moved"
+    );
+    assert!(
+        outcomes.len() == 1 && outcomes[0].contains("claim withheld"),
+        "{:?}",
+        outcomes
+    );
+    assert_eq!(
+        taker.ln_recovery_submissions(),
+        0,
+        "a claim went out after the window closed on it"
+    );
+
+    let claim = taker
+        .pending_swap_record("mid-send")
+        .unwrap()
+        .expect("the record is kept")
+        .claim
+        .expect("the claim stays on record");
+    assert!(claim.fee_rate > 2.0, "the raise was not recorded first");
+    assert!(!claim.sent, "the withheld claim is marked accepted");
+    assert!(
+        bitcoind
+            .client
+            .get_mempool_entry(&claim.tx.compute_txid())
+            .is_err(),
+        "the raised claim reached the network"
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(&first).is_err(),
+        "the first claim reached the network"
     );
     framework.set_block_gen_paused(false);
 }

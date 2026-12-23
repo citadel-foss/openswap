@@ -4559,6 +4559,11 @@ pub enum TakerBehavior {
     BroadcastHandedOutFunding,
     /// Stop the watcher immediately before the taker's funding gate.
     StopWatcherBeforeSwap,
+    /// Hold a swap-out claim that is recorded and about to be sent, until a
+    /// test releases it, so the chain can move into the refund-proximity
+    /// window between the two. Arms a test of the recheck that stands
+    /// between persisting a claim and submitting it.
+    HoldRecordedClaimBeforeSending,
     /// Stop the watcher after Legacy breach sentinels are armed.
     StopWatcherAfterSentinels,
     /// Replace the validated amount before sending SwapDetails.

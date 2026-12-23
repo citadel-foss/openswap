@@ -942,6 +942,7 @@ openswap::integration lightning::e2e::lightning_taker_recovers_swaps_on_startup
 openswap::integration lightning::e2e::lightning_taker_recovery_never_claims_without_authorization
 openswap::integration lightning::e2e::lightning_taker_recovery_raises_a_lingering_unsent_claim
 openswap::integration lightning::e2e::lightning_taker_recovery_withholds_a_claim_near_the_refund
+openswap::integration lightning::e2e::lightning_taker_recovery_withholds_a_claim_the_window_closes_on
 openswap::integration lightning::e2e::lightning_taker_recovery_withholds_an_unsent_claim_near_the_refund
 openswap::integration lightning::live_ldk::lightning_routed_swap_against_live_ldk_servers
 openswap::integration lightning::live_ldk::maker_lightning_commands_report_a_live_node
