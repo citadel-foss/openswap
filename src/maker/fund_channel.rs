@@ -307,7 +307,8 @@ pub fn spawn_fund_channel(
 
 /// Swaps to `funding_address` and opens the channel with what arrives.
 ///
-/// The worker's body: minutes long from end to end.
+/// The worker's body: minutes long from end to end, and longer than that
+/// when a failed swap leaves a refund to wait out.
 fn fund_channel_with_swap(
     maker: &Arc<MakerServer>,
     mut client: Taker,
@@ -335,9 +336,32 @@ fn fund_channel_with_swap(
         summary.swap_id,
         summary.send_amount
     );
-    client
-        .start_swap(&summary.swap_id)
-        .map_err(|e| general(format!("{e:?}")))?;
+    if let Err(e) = client.start_swap(&summary.swap_id) {
+        // A swap that fails after its funding is broadcast hands itself to
+        // `recover_active_swap`, which leaves a recovery loop running on this
+        // client — and dropping the client stops that loop. Nothing else
+        // would take the contracts over: the maker's own idle recovery reads
+        // the swaps it is serving, and this one is not among them. So the
+        // worker waits the recovery out, which for a refund means waiting out
+        // its timelock.
+        log::error!(
+            "fund-channel: swap {} failed: {:?}; waiting out its recovery",
+            summary.swap_id,
+            e
+        );
+        let resolved = client.wait_for_recovery();
+        return Err(general(format!(
+            "swap {} failed: {:?}; its recovery {}",
+            summary.swap_id,
+            e,
+            if resolved {
+                "resolved every contract"
+            } else {
+                "left contracts unresolved, and `taker recover` on this wallet is what \
+                 finishes them"
+            }
+        )));
+    }
     log::info!(
         "fund-channel: swap {} settled to {}",
         summary.swap_id,
