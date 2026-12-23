@@ -468,6 +468,9 @@ pub(crate) fn start_rpc_server<M: MakerRpc>(maker: Arc<M>) -> Result<(), MakerEr
         match listener.accept() {
             Ok((mut stream, addr)) => {
                 log::info!("Got RPC request from: {addr}");
+                // On some systems, macOS for one, an accepted socket inherits the
+                // listener's mode, and a read would fail between two packets.
+                stream.set_nonblocking(false)?;
                 stream.set_write_timeout(Some(RPC_IO_TIMEOUT))?;
                 park_client(&*maker, Some(stream.try_clone()?));
                 let served = serve_client(&maker, &mut stream, &rpc_cookie);
@@ -953,10 +956,10 @@ mod tests {
     }
 
     /// The first client announces 1024 bytes and sends one a second, never
-    /// silent for long. It is cut off, and the second client's `Stop`, already
-    /// waiting in its socket, is answered within two request deadlines (40 s)
-    /// and ends the server. This runs for about 30 s, since it waits out the
-    /// server's real 20 s deadline.
+    /// silent for long. It is cut off no sooner than 20 s in, and the second
+    /// client's `Stop`, already waiting in its socket, is answered within two
+    /// request deadlines (40 s) and ends the server. This runs for about 30 s,
+    /// since it waits out the server's real 20 s deadline.
     #[test]
     fn a_trickling_client_is_cut_off_and_the_next_one_is_served() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
@@ -979,6 +982,7 @@ mod tests {
             sleep(Duration::from_millis(50));
         };
 
+        let started = Instant::now();
         let mut first = TcpStream::connect(("127.0.0.1", port)).unwrap();
         first.write_all(&1024_u32.to_be_bytes()).unwrap();
         std::thread::spawn(move || {
@@ -997,6 +1001,7 @@ mod tests {
         let reply: RpcMsgResp =
             serde_cbor::from_slice(&read_message(&mut second).unwrap()).unwrap();
         assert!(matches!(reply, RpcMsgResp::Shutdown), "{:?}", reply);
+        assert!(started.elapsed() >= RPC_IO_TIMEOUT, "cut off early");
         assert!(double.shutdown.load(Relaxed));
         server.join().unwrap();
     }
