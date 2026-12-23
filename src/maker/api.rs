@@ -5068,7 +5068,7 @@ pub(crate) mod tests {
 
     /// [`compat_test_maker`] with a Lightning node attached, for the paths
     /// that ask one for a balance or an address.
-    #[cfg(feature = "lightning")]
+    #[cfg(all(feature = "integration-test", feature = "lightning"))]
     pub(crate) fn compat_test_maker_with_node(
         path: &Path,
         node: Arc<dyn crate::lightning::LightningBackend>,
