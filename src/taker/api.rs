@@ -4175,10 +4175,16 @@ impl Taker {
         // and saving that would carry it into the history's totals. The
         // caller still gets the report; the wallet does not.
         if self.shared_wallet {
+            // The proof is this swap's alone, and nothing else records it:
+            // without it `verify-deniability` has nothing to check for a swap
+            // that did happen.
             log::info!(
                 "swap report not saved: this client shares a wallet, so its wallet-wide \
-                 figures are not this swap's to record"
+                 figures are not this swap's to record; keeping its proof"
             );
+            if let Err(e) = report.save_proof_to_wallet(&mut *self.write_wallet()?) {
+                log::warn!("Failed to save the swap's deniability proof: {:?}", e);
+            }
         } else if let Err(e) = report.save_to_wallet(&mut *self.write_wallet()?) {
             log::warn!("Failed to save taker swap report: {:?}", e);
         }
