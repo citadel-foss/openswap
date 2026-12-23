@@ -948,6 +948,7 @@ openswap::integration lightning::e2e::lightning_taker_recovery_withholds_a_claim
 openswap::integration lightning::e2e::lightning_taker_recovery_withholds_a_claim_the_window_closes_on
 openswap::integration lightning::e2e::lightning_taker_recovery_withholds_an_unsent_claim_near_the_refund
 openswap::integration lightning::fund_channel::lightning_maker_funds_a_channel_with_a_swap
+openswap::integration lightning::live_ldk::lightning_maker_funds_a_channel_against_a_live_ldk_server
 openswap::integration lightning::live_ldk::lightning_routed_swap_against_live_ldk_servers
 openswap::integration lightning::live_ldk::maker_lightning_commands_report_a_live_node
 openswap::integration lightning::maker_restart::conditional_paid_store_refuses_stale_copy
