@@ -1694,9 +1694,12 @@ impl Taker {
     /// resent unchanged on every pass: it never becomes `sent`, so it never
     /// reaches [`Self::keep_claim_alive`] and its fee never rises, and once
     /// the cutoff closes the rule withholds it for good. The raise is a
-    /// first claim too, so it stays unsent and is judged by that rule again
-    /// — including once more after it is recorded, since recording it takes
-    /// the wallet lock and a block mined meanwhile can close the window; see
+    /// first claim too, so it stays unsent and is judged by that rule again.
+    ///
+    /// Either claim is checked against the window once more immediately
+    /// before it is sent: the gate that admitted this pass read the tip
+    /// before the claim was derived, and the reads here take the wallet
+    /// lock, so a block mined meanwhile can close the window; see
     /// [`Self::withheld_after_recording`].
     ///
     /// An error on the way is the send's: the caller reports it as a claim
@@ -1754,6 +1757,14 @@ impl Taker {
                 ),
                 Err(e) => log::warn!("{swap_id}: could not raise the first claim: {e:?}"),
             }
+        }
+        // Reached by a claim too young to raise, one no raise fits under the
+        // fee ceiling, and one whose raise could not be built. The gate that
+        // admitted this pass read the tip before the claim was derived, and
+        // the reads above take the wallet lock, so a block mined meanwhile
+        // can have closed the window on this claim too.
+        if let Some(reason) = self.withheld_after_recording(chain, swap_id, record, &funding.0)? {
+            return Ok(SpendStep::Withheld(reason));
         }
         Ok(SpendStep::Sent(
             self.send_first_claim(chain, swap_id, &claim.tx),
