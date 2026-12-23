@@ -940,6 +940,7 @@ openswap::integration lightning::e2e::lightning_swap_out_withholds_a_claim_autho
 openswap::integration lightning::e2e::lightning_taker_keeps_a_swap_out_claim_alive_until_it_confirms
 openswap::integration lightning::e2e::lightning_taker_recovers_swaps_on_startup
 openswap::integration lightning::e2e::lightning_taker_recovery_never_claims_without_authorization
+openswap::integration lightning::e2e::lightning_taker_recovery_raises_a_lingering_unsent_claim
 openswap::integration lightning::e2e::lightning_taker_recovery_withholds_a_claim_near_the_refund
 openswap::integration lightning::e2e::lightning_taker_recovery_withholds_an_unsent_claim_near_the_refund
 openswap::integration lightning::live_ldk::lightning_routed_swap_against_live_ldk_servers

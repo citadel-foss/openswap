@@ -1151,6 +1151,89 @@ fn lightning_taker_recovery_withholds_an_unsent_claim_near_the_refund(world: &mu
     framework.set_block_gen_paused(false);
 }
 
+/// A first claim the backend never accepted and that has sat unmined for
+/// `CLAIM_BUMP_INTERVAL` blocks is raised by recovery, not sent again at the
+/// rate the node already refused. Without the raise it would never become
+/// `sent`, so `keep_claim_alive` would never reach it, its fee would never
+/// move, and the window would eventually close on it for good.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+)]
+fn lightning_taker_recovery_raises_a_lingering_unsent_claim(world: &mut World) {
+    use openswap::wallet::LnClaimBroadcast;
+
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    framework.set_block_gen_paused(true);
+    let amount = Amount::from_sat(50_000);
+    let taker = world.taker_mut().inner_mut();
+    // Locktime 60: the refund opens far outside the claim headroom, so the
+    // rule admits this claim and the fee is all the test is watching.
+    let outpoint = plant_authorized_swap_out(bitcoind, taker, "lingering", 60, amount);
+    let mut record = taker.pending_swap_record("lingering").unwrap().unwrap();
+    let tx = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime)
+        .create_authorized_hashlock_spend_at(
+            outpoint,
+            amount,
+            &record.privkey,
+            &Preimage(record.preimage.unwrap()),
+            &record.auth_secret.unwrap(),
+            miner_spk(bitcoind),
+            2.0,
+        )
+        .unwrap();
+    let refused = tx.compute_txid();
+    let tip = bitcoind.client.get_block_count().unwrap();
+    record.claim = Some(LnClaimBroadcast {
+        tx,
+        fee_rate: 2.0,
+        // Three blocks old: `CLAIM_BUMP_INTERVAL`, the wait before a claim
+        // the backend never took is offered at a higher rate.
+        broadcast_height: tip - 3,
+        replaced: Vec::new(),
+        attempted: None,
+        unrecognized_spend_at: None,
+        sent: false,
+    });
+    taker.plant_pending_swap("lingering", record).unwrap();
+
+    taker.recover_lightning_swaps().unwrap();
+
+    let claim = taker
+        .pending_swap_record("lingering")
+        .unwrap()
+        .expect("the record is kept")
+        .claim
+        .expect("a claim stays on record");
+    assert!(
+        claim.fee_rate > 2.0,
+        "the claim was sent again at the refused rate: {:?}",
+        claim.fee_rate
+    );
+    let raised = claim.tx.compute_txid();
+    assert_ne!(raised, refused, "the same transaction was sent again");
+    assert!(
+        claim.replaced.contains(&refused),
+        "the refused txid left the record: {:?}",
+        claim.replaced
+    );
+    assert!(
+        claim.sent,
+        "the raised claim is not marked accepted, so the node refused it"
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(&raised).is_ok(),
+        "the node did not take the raised claim"
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(&refused).is_err(),
+        "the claim the node had refused reached the network"
+    );
+    framework.set_block_gen_paused(false);
+}
+
 /// A maker that releases its secret only once its refund is close leaves a
 /// claim racing that refund with the preimage already public. The taker
 /// must refuse to claim, keep the record and the secret, and reveal
