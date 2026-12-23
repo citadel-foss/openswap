@@ -628,6 +628,11 @@ pub(crate) struct TakerParts {
     pub(crate) wallet: Arc<RwLock<Wallet>>,
     /// That wallet's network, which also sets the BIP324 network magic.
     pub(crate) network: bitcoin::Network,
+    /// The wallet holds swaps this client did not start — the host's own —
+    /// so its recovery is confined to the swap it is running. Recovery here
+    /// reads every unresolved swap in the wallet and acts on it, which on a
+    /// host's live swap would fight the handler still settling it.
+    pub(crate) shared_wallet: bool,
     /// Opens backend connections without taking the wallet lock.
     pub(crate) backend: BackendConnector,
     /// Stops the swap and every backend connection it owns. A host that keeps
@@ -674,6 +679,9 @@ pub struct Taker {
     pub(crate) live_swap: Arc<Mutex<Option<String>>>,
     /// Background recovery loop (active when incomplete swap recovery is in progress).
     recovery_loop: Option<RecoveryLoop>,
+    /// Whether the wallet is shared with a host that recovers its own swaps;
+    /// see [`TakerParts::shared_wallet`].
+    shared_wallet: bool,
     /// Breach detector for legacy swaps (monitors funding outpoints for adversarial contract broadcasts).
     pub(crate) breach_detector: Option<BreachDetector>,
     /// Lightning backend for submarine swaps, when configured.
@@ -875,6 +883,7 @@ impl Taker {
             TakerParts {
                 wallet: Arc::new(RwLock::new(wallet)),
                 network,
+                shared_wallet: false,
                 backend: connector,
                 shutdown,
                 watch_service,
@@ -929,6 +938,7 @@ impl Taker {
             ongoing_swap: None,
             live_swap: Arc::new(Mutex::new(None)),
             recovery_loop: None,
+            shared_wallet: parts.shared_wallet,
             breach_detector: None,
             #[cfg(feature = "lightning")]
             lightning: parts.lightning,
@@ -970,7 +980,9 @@ impl Taker {
     fn init_recover_wallet(&mut self) {
         log::info!("Checking wallet for unresolved swap contracts...");
 
-        let scope = RecoveryLoop::scope(&self.live_swap, &self.wallet)
+        // Startup recovery runs for a client that owns its wallet, so every
+        // unresolved swap in it is this client's to finish.
+        let scope = RecoveryLoop::scope(&self.live_swap, &self.wallet, None)
             .inspect_err(|e| log::warn!("Startup recovery: scope: {e}"))
             .ok();
         if scope
@@ -1019,6 +1031,7 @@ impl Taker {
             self.backend.clone(),
             self.live_swap.clone(),
             self.watch_service.clone(),
+            None,
         ) {
             Ok(rl) => self.recovery_loop = Some(rl),
             // Without the loop, remaining contracts are never swept.
@@ -4237,11 +4250,16 @@ impl Taker {
             drop(recovery);
         }
         log::info!("Spawning recovery loop for swap {}", swap_id);
+        // On a shared wallet only this swap is ours to resolve: every other
+        // unresolved swap in it belongs to the host, which is still running
+        // and recovers its own.
+        let only = self.shared_wallet.then(|| HashSet::from([swap_id.clone()]));
         self.recovery_loop = Some(RecoveryLoop::start(
             self.wallet.clone(),
             self.backend.clone(),
             self.live_swap.clone(),
             self.watch_service.clone(),
+            only,
         )?);
 
         Ok(())
