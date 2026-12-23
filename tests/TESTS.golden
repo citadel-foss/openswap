@@ -143,6 +143,7 @@ openswap maker::lightning_handlers::tests::a_bump_tying_the_pending_spend_in_sat
 openswap maker::lightning_handlers::tests::a_draining_maker_refuses_new_lightning_swaps
 openswap maker::lightning_handlers::tests::a_fallback_spend_records_the_floor_it_pays
 openswap maker::lightning_handlers::tests::a_first_sweep_over_half_the_htlc_goes_out_within_half
+openswap maker::lightning_handlers::tests::a_held_recorded_sweep_replaces_an_older_one_by_its_real_size
 openswap maker::lightning_handlers::tests::a_held_sweep_that_replaces_the_refund_is_kept
 openswap maker::lightning_handlers::tests::a_held_sweep_tying_the_refund_in_sat_per_kvb_gives_way_to_the_bid
 openswap maker::lightning_handlers::tests::a_pending_spend_is_bumped_past_the_step_while_its_output_is_unspent

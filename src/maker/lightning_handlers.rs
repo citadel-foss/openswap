@@ -1283,7 +1283,7 @@ fn watchdog_finish_sweep<M: Maker>(
             if let Some((sweep, _)) = &outbid {
                 let output = OutPoint::new(recorded, 0);
                 if sweep.compute_txid() != recorded && !hold.take(&output) {
-                    if replaces_refund(
+                    if replaces_spend(
                         &recorded_sweep,
                         value,
                         increment,
@@ -1296,7 +1296,7 @@ fn watchdog_finish_sweep<M: Maker>(
                         hold.displace(&output);
                     }
                 }
-            } else if replaces_refund(
+            } else if replaces_spend(
                 &recorded_sweep,
                 value,
                 increment,
@@ -3171,21 +3171,21 @@ pub(crate) fn outbid_refund<E>(
     Ok(None)
 }
 
-/// Whether `sweep` replaces the taker's `refund`, which pays `refund_paid`
-/// and, with what spends from it, `to_beat`, as the node decides: it pays
-/// `to_beat` plus `increment` for its own size, and more per vbyte than the
-/// refund in [`sat_per_kvb`].
-fn replaces_refund(
+/// Whether `sweep` replaces `pending`, the taker's refund or an older sweep,
+/// which pays `pending_paid` and, with what spends from it, `to_beat`, as the
+/// node decides: it pays `to_beat` plus `increment` for its own size, and
+/// more per vbyte than `pending` in [`sat_per_kvb`].
+fn replaces_spend(
     sweep: &bitcoin::Transaction,
     value: Amount,
     increment: f64,
-    refund: &bitcoin::Transaction,
-    refund_paid: Amount,
+    pending: &bitcoin::Transaction,
+    pending_paid: Amount,
     to_beat: Amount,
 ) -> bool {
     let fee = fee_paid(sweep, value);
     fee.to_sat() as f64 >= to_beat.to_sat() as f64 + increment * sweep.vsize() as f64
-        && sat_per_kvb(fee, sweep.vsize()) > sat_per_kvb(refund_paid, refund.vsize())
+        && sat_per_kvb(fee, sweep.vsize()) > sat_per_kvb(pending_paid, pending.vsize())
 }
 
 /// A feerate in sat/kvB rounded down, as Bitcoin Core up to 29 compares a
@@ -3199,7 +3199,7 @@ fn sat_per_kvb(fee: Amount, vsize: usize) -> u64 {
 /// Whether `recorded`, our spend of an HTLC, goes out to replace `pending`,
 /// an older spend of ours the node holds instead, as after a bump the node
 /// took and later dropped: when a swap holds the recorded spend's output and
-/// the recorded one pays more than the older by the replacement step. The
+/// the recorded one replaces the older by the node's rules. The
 /// older one's output is then held like any replaced output, settled once
 /// the recorded spend is sent, and must be unspent. Checked before
 /// `plan_spend`. `None` when that last lookup fails: the record must not
@@ -3211,8 +3211,9 @@ fn replaces_for_a_holder<M: Maker>(
     pending: &bitcoin::Transaction,
     value: Amount,
 ) -> Option<bool> {
-    let rate = |tx| fee_paid(tx, value).to_sat() as f64 / SPEND_TX_VSIZE as f64;
-    if rate(recorded) < rate(pending) + maker.htlc_replacement_increment()
+    let paid = fee_paid(pending, value);
+    let increment = maker.htlc_replacement_increment();
+    if !replaces_spend(recorded, value, increment, pending, paid, paid)
         || hold.take(&OutPoint::new(recorded.compute_txid(), 0))
     {
         return Some(false);
@@ -5049,6 +5050,83 @@ mod tests {
         assert!(wallet.retired_outputs.contains(&output));
         assert!(wallet.is_swap_reserved(&output));
         drop(wallet);
+        maker.watch_service.shutdown();
+    }
+
+    /// An older sweep pending in place of a recorded one a swap builds on is
+    /// replaced by the node's rules at the real sizes, not at the 150 vB
+    /// model: 149 sat more pays the 1 sat/vB step of a 149 vB sweep, and 150
+    /// sat more does not help one that is larger and pays less per vbyte.
+    #[test]
+    fn a_held_recorded_sweep_replaces_an_older_one_by_its_real_size() {
+        use crate::watch_tower::watcher::tests::mock_core_rpc;
+        use serde_json::json;
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let p2tr = ScriptBuf::from_bytes([&[0x51, 0x20][..], &[0x07; 32]].concat());
+        let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
+        let (mut maker, swap, _, _) =
+            contested_sweep(dir.path(), p2tr.clone(), None, SPEND_FEE_RATE, None, true);
+        let (url, _) = mock_core_rpc(|method, _| match method {
+            "gettxout" => Ok(json!({
+                "bestblock": "00".repeat(32),
+                "confirmations": 0,
+                "value": 0.0003,
+                "scriptPubKey": { "asm": "", "hex": "", "type": "nonstandard" },
+                "coinbase": false,
+            })),
+            _ => Err(json!({"code": -5, "message": "No such mempool or blockchain transaction"})),
+        });
+        let config = crate::wallet::CoreRpcConfig {
+            url,
+            ..Default::default()
+        };
+        Arc::get_mut(&mut maker)
+            .unwrap()
+            .wallet
+            .write()
+            .unwrap()
+            .blockchain =
+            crate::wallet::AnyBlockchain::CoreRPC(crate::wallet::CoreRPC::new(&config).unwrap());
+        assert_eq!(maker.htlc_replacement_increment(), 1.0);
+        let (_, value) = swap.funding.unwrap();
+        // The recorded sweep, the older one, their fees, and whether the
+        // node takes the first over the second.
+        let cases = [
+            (
+                sweep_to(&swap, value, p2tr.clone(), 20.0),
+                sweep_to(&swap, value, p2tr.clone(), 2_851.0 / 150.0),
+                (3_000, 2_851),
+                true,
+            ),
+            (
+                sweep_to(&swap, value, p2tr, 141.0),
+                sweep_to(&swap, value, p2wpkh, 140.0),
+                (21_150, 21_000),
+                false,
+            ),
+        ];
+        for (recorded, older, fees, taken) in cases {
+            assert_eq!(
+                (
+                    fee_paid(&recorded, value).to_sat(),
+                    fee_paid(&older, value).to_sat()
+                ),
+                fees
+            );
+            maker
+                .wallet
+                .write()
+                .unwrap()
+                .reserve_swap_locks("a-coinswap", &[OutPoint::new(recorded.compute_txid(), 0)]);
+            let mut hold = ReplacementHold::new(&maker, "a-sweep");
+            assert_eq!(
+                replaces_for_a_holder(&maker, &mut hold, &recorded, &older, value),
+                Some(taken),
+                "{:?}",
+                (fees, recorded.vsize(), older.vsize())
+            );
+        }
         maker.watch_service.shutdown();
     }
 
