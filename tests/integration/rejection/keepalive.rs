@@ -12,6 +12,7 @@ use openswap::{
         legacy_messages::ProofOfFunding,
     },
     taker::SwapParams,
+    wallet::{SwapStatus, Wallet},
 };
 
 use crate::test_framework::*;
@@ -104,6 +105,7 @@ fn keepalive_naming_unseen_funding_is_refused(world: &mut World) {
 
     // The swap runs on its own thread, so the taker leaves the world here.
     let mut taker = world.take_taker();
+    let report_id = swap_id.clone();
     let swap_thread = thread::spawn(move || taker.start(&swap_id));
 
     // The maker claimed the withheld txids and waits for a tx that will never
@@ -126,6 +128,25 @@ fn keepalive_naming_unseen_funding_is_refused(world: &mut World) {
         .join()
         .unwrap()
         .expect_err("the swap must fail: the maker never answers withheld funding");
+
+    // The signed funding never left the wallet.
+    let wallet = Wallet::open_offline(
+        &world.temp_dir().join("taker1/wallets/taker1"),
+        zeroize::Zeroizing::new("integration-test".to_string()),
+    )
+    .unwrap();
+    let reports = wallet.swap_reports();
+    let report = reports
+        .taker
+        .iter()
+        .find(|r| r.swap_id == report_id)
+        .unwrap();
+    assert!(matches!(report.status, SwapStatus::Failed));
+    assert!(report.output_change_amounts.is_empty());
+    assert!(report.input_utxos.is_empty());
+    assert!(report.outgoing_utxos.is_empty());
+    assert!(report.output_change_utxos.is_empty());
+    assert_eq!(report.fee_paid, 0);
 
     assert_log!(log_path, since claim_offset; {
         // A post-claim keepalive was refused ...

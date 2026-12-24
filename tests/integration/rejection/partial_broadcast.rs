@@ -276,6 +276,20 @@ fn run_taker_recovers_partial_broadcast_with_spare_maker(
         world.taker().inner().reserved_inputs().unwrap() > 0,
         "a failed broadcast must keep its inputs claimed"
     );
+    // The failure report is saved before recovery. Only the accepted split
+    // spent an input and returned change.
+    let reports = world
+        .taker()
+        .inner()
+        .get_wallet()
+        .read()
+        .unwrap()
+        .swap_reports();
+    let report = reports.taker.iter().find(|r| r.swap_id == swap_id).unwrap();
+    assert_eq!(report.input_utxos, [5_000_000]);
+    assert_eq!(report.outgoing_utxos.len(), 1);
+    assert_eq!(report.outgoing_utxos[0].value, 5_000_000);
+    assert_eq!(report.output_change_amounts, [4_750_000]);
 
     // Recovery drops the unsent split without sending it and reclaims the
     // on-chain split once its timelock matures.

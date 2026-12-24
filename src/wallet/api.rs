@@ -1479,7 +1479,9 @@ impl Wallet {
 
     /// The tx our own wallet sends for this coin: Legacy's funding tx, or
     /// Taproot's contract tx, which is its funding.
-    fn own_funding(swapcoin: &super::swapcoin::OutgoingSwapCoin) -> Option<&Transaction> {
+    pub(crate) fn own_funding(
+        swapcoin: &super::swapcoin::OutgoingSwapCoin,
+    ) -> Option<&Transaction> {
         match swapcoin.protocol {
             ProtocolVersion::Taproot => Some(&swapcoin.contract_tx),
             ProtocolVersion::Legacy => swapcoin.funding_tx.as_ref(),
@@ -10324,6 +10326,29 @@ mod legacy_recovery_tests {
         sc.funding_tx = funding_tx;
         sc.others_contract_sig = None;
         sc
+    }
+
+    #[test]
+    fn accepted_funding_releases_only_its_inputs_even_if_saving_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wallet = crate::wallet::test_wallet(&dir.path().join("wallet"));
+        let accepted = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+        let pending = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+        let funding = tx(accepted, 50_000, ScriptBuf::from_bytes(vec![0x51]));
+        let mut coin = make_legacy_outgoing_swapcoin(Some(funding.clone()));
+        coin.committed = false;
+        wallet.reserve_swap_locks("swap", &[accepted, pending]);
+        wallet.wallet_file_path = dir.path().to_path_buf();
+
+        assert!(
+            crate::taker::api::commit_sent_swapcoin(&mut wallet, "swap", &coin, &funding).is_err()
+        );
+        assert!(wallet.locked_utxos.contains(&accepted));
+        assert!(!wallet.is_swap_reserved(&accepted));
+        assert!(wallet.is_swap_reserved(&pending));
+        assert!(
+            wallet.store.outgoing_swapcoins[&coin.contract_tx.compute_txid().to_string()].committed
+        );
     }
 
     #[test]
