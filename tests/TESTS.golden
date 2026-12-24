@@ -924,6 +924,8 @@ openswap::integration lightning::e2e::lightning_taker_keeps_a_swap_out_claim_ali
 openswap::integration lightning::e2e::lightning_taker_recovers_swaps_on_startup
 openswap::integration lightning::e2e::lightning_taker_recovery_never_claims_without_authorization
 openswap::integration lightning::e2e::lightning_taker_recovery_withholds_a_claim_near_the_refund
+openswap::integration lightning::live_ldk::a_maker_fails_a_held_payment_back_once_its_refund_is_final
+openswap::integration lightning::live_ldk::an_unclaimed_held_payment_fails_back_at_its_claim_deadline
 openswap::integration lightning::live_ldk::lightning_routed_swap_against_live_ldk_servers
 openswap::integration lightning::live_ldk::maker_lightning_commands_report_a_live_node
 openswap::integration lightning::maker_restart::conditional_paid_store_refuses_stale_copy

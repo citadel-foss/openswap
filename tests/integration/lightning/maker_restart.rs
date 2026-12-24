@@ -43,7 +43,7 @@ use openswap::{
         common_messages::{Hello, MakerToTakerMessage, TakerToMakerMessage},
         lightning_messages::{
             LightningMakerMessage, LightningTakerMessage, LnHtlcFunded, LnSwapInRequest,
-            LnSwapOutAuthRequest, LnSwapOutPaid, LnSwapOutRequest,
+            LnSwapOutAccept, LnSwapOutAuthRequest, LnSwapOutPaid, LnSwapOutRequest,
         },
     },
     utill::{read_message, send_message},
@@ -113,27 +113,40 @@ fn pay_swap_out(
     amount: Amount,
     locktime: u16,
 ) -> LightningMakerMessage {
-    let swap_id = payment_hash.to_string();
+    let mut state = ConnectionState::default();
+    let accept = request_swap_out(maker, &mut state, payment_hash, amount, locktime);
+
+    // The taker's payment lands at the maker and is routed to its mailbox.
+    ln.simulate_htlc_arrival(payment_hash, (amount + accept.fee).to_sat() * 1000);
+    assert_eq!(
+        maker.ln_router.as_ref().unwrap().pump_once(),
+        1,
+        "the held payment must reach the swap's mailbox"
+    );
+    send_swap_out_paid(maker, &mut state, payment_hash)
+}
+
+/// Requests a swap-out for `payment_hash` over a new connection `state` and
+/// returns the terms the maker accepts it on.
+pub(super) fn request_swap_out(
+    maker: &Arc<MakerServer>,
+    state: &mut ConnectionState,
+    payment_hash: sha256::Hash,
+    amount: Amount,
+    locktime: u16,
+) -> LnSwapOutAccept {
     let taker_hashlock_pubkey = PublicKey::new(
         SecretKey::from_slice(&[0x31; 32])
             .unwrap()
             .public_key(&Secp256k1::new()),
     );
-
-    let mut state = ConnectionState::default();
-    handle_message(
-        maker,
-        &mut state,
-        TakerToMakerMessage::Hello(Hello::default()),
-    )
-    .unwrap();
-
-    let accept = match expect_ln(
+    handle_message(maker, state, TakerToMakerMessage::Hello(Hello::default())).unwrap();
+    match expect_ln(
         handle_message(
             maker,
-            &mut state,
+            state,
             ln_message(LightningTakerMessage::SwapOutRequest(LnSwapOutRequest {
-                swap_id: swap_id.clone(),
+                swap_id: payment_hash.to_string(),
                 payment_hash,
                 amount,
                 locktime,
@@ -145,23 +158,23 @@ fn pay_swap_out(
         .unwrap(),
     ) {
         LightningMakerMessage::SwapOutAccept(accept) => accept,
-        other => panic!("expected SwapOutAccept, got {}", other),
-    };
+        other => panic!("expected SwapOutAccept, got {:?}", other),
+    }
+}
 
-    // The taker's payment lands at the maker and is routed to its mailbox.
-    ln.simulate_htlc_arrival(payment_hash, (amount + accept.fee).to_sat() * 1000);
-    assert_eq!(
-        maker.ln_router.as_ref().unwrap().pump_once(),
-        1,
-        "the held payment must reach the swap's mailbox"
-    );
-
+/// Tells the maker the swap-out's invoice is paid and returns its reply.
+pub(super) fn send_swap_out_paid(
+    maker: &Arc<MakerServer>,
+    state: &mut ConnectionState,
+    payment_hash: sha256::Hash,
+) -> LightningMakerMessage {
+    let swap_id = payment_hash.to_string();
     expect_ln(
         handle_message(
             maker,
-            &mut state,
+            state,
             ln_message(LightningTakerMessage::SwapOutPaid(LnSwapOutPaid {
-                swap_id: swap_id.clone(),
+                swap_id,
             })),
         )
         .unwrap(),
@@ -3846,7 +3859,7 @@ const REFUND_GRACE_BLOCKS: u64 = 12;
 
 /// Stops the framework's block generation and waits out a round that may
 /// already be mining, so the heights a test reads stay put.
-fn pause_block_generation(framework: &TestFramework) {
+pub(super) fn pause_block_generation(framework: &TestFramework) {
     framework.set_block_gen_paused(true);
     let bitcoind = &framework.bitcoind;
     let mut height = bitcoind.client.get_block_count().unwrap();
@@ -3866,7 +3879,7 @@ fn pause_block_generation(framework: &TestFramework) {
 /// read exact heights (a boundary, a block either side of it), and an
 /// off-by-N tip would make them test the wrong thing without failing. A test
 /// that leaves the framework's miner running uses [`mine_to_at_least`].
-fn mine_to(bitcoind: &BitcoinD, height: u64) {
+pub(super) fn mine_to(bitcoind: &BitcoinD, height: u64) {
     let tip = bitcoind.client.get_block_count().unwrap();
     assert!(tip <= height, "the chain is already past height {}", height);
     if tip < height {

@@ -241,14 +241,15 @@ Lightning swap state lives in your wallet file. A build without Lightning refuse
   `MockLightningBackend`. The mock shares a ledger between its nodes and
   emits real signed bolt11, so the protocol and verification code run for
   real, but it never routes a payment. The `live_ldk` integration tests
-  drive `LdkServerBackend` against real `ldk-server` sidecars (a routed swap
-  and the `maker-cli` Lightning commands), but only when `LDK_SERVER_EXEC`
-  names a sidecar built from the patched branch; unset, they skip, and CI
-  does not build one yet:
+  drive `LdkServerBackend` against real `ldk-server` sidecars: a routed swap,
+  a held payment nobody claims, a swap-out the maker refunds, and the
+  `maker-cli` Lightning commands. They run only when `LDK_SERVER_EXEC` names a
+  sidecar built from the patched branch; unset, they skip, and CI does not
+  build one yet. `tests/build_ldk_server.sh` builds it from pinned sources:
 
   ```bash
-  LDK_SERVER_EXEC=/path/to/ldk-server \
-    cargo nextest run --all-features --test integration -E 'test(live_ldk)'
+  export LDK_SERVER_EXEC="$(tests/build_ldk_server.sh)"
+  cargo nextest run --all-features --test integration -E 'test(live_ldk)'
   ```
 
   The construction that could cost a maker the swap amount on late funding
