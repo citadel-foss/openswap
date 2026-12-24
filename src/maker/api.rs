@@ -1399,8 +1399,9 @@ impl MakerServer {
     /// the maker create a second bond and doubly lock funds. Finalizing it
     /// here prevents that. Pending bonds are checked together, and once any
     /// bond is live the rest get one check each; the renewal loop checks again.
-    /// A bond at its lock height can never be advertised, so it gets one check
-    /// too and is not waited for. Its record stays unspent.
+    /// An unconfirmed bond at its lock height is of no use any more, so it is
+    /// not waited for, sent again or replaced. Its record stays unspent, and if
+    /// it confirms after all, `redeem_expired_fidelity_bonds` redeems it.
     ///
     /// Returns the indices of the bonds the backend refused, which a new bond
     /// must replace.
@@ -1450,7 +1451,24 @@ impl MakerServer {
             });
             let mut unconfirmed = Vec::new();
             for (index, txid, lock_height) in pending {
-                let expired = tip >= u64::from(lock_height);
+                if tip >= u64::from(lock_height) {
+                    log::warn!(
+                        "[{}] Fidelity bond {} expired before it confirmed, not waiting for it",
+                        self.config.network_port,
+                        txid
+                    );
+                    // An evicted one keeps its coins out of Core's coin list
+                    // until it is abandoned. One the node holds is left as is.
+                    if let Err(e) = chain.abandon_transaction(&txid) {
+                        log::warn!(
+                            "[{}] Could not abandon fidelity bond {}: {:?}",
+                            self.config.network_port,
+                            txid,
+                            e
+                        );
+                    }
+                    continue;
+                }
                 match self.check_bond_confirmation(index, &chain) {
                     Ok(Some(conf_height)) => {
                         lock_debug!(self.wallet.write())
@@ -1463,13 +1481,8 @@ impl MakerServer {
                             txid,
                             conf_height
                         );
-                        live_bond |= !expired;
+                        live_bond = true;
                     }
-                    Ok(None) if expired => log::warn!(
-                        "[{}] Fidelity bond {} expired before it confirmed, not waiting for it",
-                        self.config.network_port,
-                        txid
-                    ),
                     Ok(None) => unconfirmed.push((index, txid, lock_height)),
                     // The bond was evicted with no stored transaction to
                     // rebroadcast, or the backend refuses the stored one: this
@@ -5629,10 +5642,9 @@ pub(crate) mod tests {
     }
 
     /// What the backend says about a bond's funding transaction.
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy)]
     enum Funding {
         Unconfirmed,
-        Mined,
         /// Unknown, and refused when sent again.
         Refused,
     }
@@ -5640,11 +5652,12 @@ pub(crate) mod tests {
     /// A maker with one unconfirmed bond on record per entry of `bonds`, each
     /// a lock height and the state of its funding. Each tip read gives the
     /// next of `tips`, then the last one again, or fails when there are none.
+    /// Also gives the methods the backend was asked.
     fn maker_with_pending_bonds(
         path: &Path,
         bonds: &[(u32, Funding)],
         tips: &'static [u64],
-    ) -> Arc<MakerServer> {
+    ) -> (Arc<MakerServer>, Arc<Mutex<Vec<String>>>) {
         use crate::{
             wallet::{BackendConfig, CoreRpcConfig, FidelityBond},
             watch_tower::watcher::tests::{mock_core_rpc, Node},
@@ -5690,7 +5703,7 @@ pub(crate) mod tests {
         node.mine(vec![]);
         node.mine(fundings);
         let reads = AtomicUsize::new(0);
-        let (url, _) = mock_core_rpc(move |method, params| match method {
+        let (url, calls) = mock_core_rpc(move |method, params| match method {
             "getblockcount" => {
                 let read = reads.fetch_add(1, Ordering::Relaxed);
                 tips.get(read)
@@ -5699,7 +5712,6 @@ pub(crate) mod tests {
                     .ok_or_else(|| json!({"code": -1, "message": "backend failed"}))
             }
             "getrawtransaction" => match states[&params[0].to_string()] {
-                Funding::Mined => node.answer(method, params),
                 // The transaction as Core gives it before it is mined.
                 Funding::Unconfirmed => node.answer(method, params).map(|mut info| {
                     let fields = info.as_object_mut().unwrap();
@@ -5713,6 +5725,7 @@ pub(crate) mod tests {
                 })),
             },
             "getmempoolentry" => Ok(json!({})),
+            "abandontransaction" => Ok(json!(null)),
             "sendrawtransaction" => Err(json!({"code": -26, "message": "min relay fee not met"})),
             _ => node.answer(method, params),
         });
@@ -5726,34 +5739,42 @@ pub(crate) mod tests {
             Arc::new(AtomicBool::new(false)),
         );
         inner.wallet.write().unwrap().store.fidelity_bond = records;
-        maker
+        (maker, calls)
     }
 
     /// Setup waits for an unconfirmed bond while it is locked, at tip 699, and
     /// when the tip cannot be read, but not at its lock height, 700. A refused
-    /// bond is reported at 700 too, so its coins go to the new bond. A bond
-    /// that confirmed but expired is not a live one: the wait for another bond
-    /// goes on. The maker is already shutting down, so a wait returns
-    /// `Shutdown` instead of blocking.
+    /// bond is sent again and reported for replacement only while locked. An
+    /// expired one is abandoned, and does not end the wait for another bond.
+    /// The maker is already shutting down, so a wait returns `Shutdown` instead
+    /// of blocking.
     #[test]
     fn setup_does_not_wait_for_an_expired_unconfirmed_bond() {
-        use Funding::{Mined, Refused, Unconfirmed};
-        // The bonds, the tips, and the refused bonds or `None` for a wait.
+        use Funding::{Refused, Unconfirmed};
+        // The bonds, the tips, the refused bonds or `None` for a wait, and
+        // whether a bond is sent again and abandoned.
         type Case = (
             &'static [(u32, Funding)],
             &'static [u64],
             Option<&'static [u32]>,
+            (bool, bool),
         );
-        let cases: [Case; 5] = [
-            (&[(700, Unconfirmed)], &[699], None),
-            (&[(700, Unconfirmed)], &[], None),
-            (&[(700, Unconfirmed)], &[700], Some(&[])),
-            (&[(700, Refused)], &[700], Some(&[0])),
-            (&[(700, Mined), (800, Unconfirmed)], &[700], None),
+        let cases: [Case; 6] = [
+            (&[(700, Unconfirmed)], &[699], None, (false, false)),
+            (&[(700, Unconfirmed)], &[], None, (false, false)),
+            (&[(700, Unconfirmed)], &[700], Some(&[]), (false, true)),
+            (&[(700, Refused)], &[699], Some(&[0]), (true, false)),
+            (&[(700, Refused)], &[700], Some(&[]), (false, true)),
+            (
+                &[(700, Refused), (800, Unconfirmed)],
+                &[700],
+                None,
+                (false, true),
+            ),
         ];
-        for (case, (bonds, tips, refused)) in cases.iter().enumerate() {
+        for (case, (bonds, tips, refused, asked)) in cases.iter().enumerate() {
             let dir = tempfile::tempdir().unwrap();
-            let maker = maker_with_pending_bonds(dir.path(), bonds, tips);
+            let (maker, calls) = maker_with_pending_bonds(dir.path(), bonds, tips);
             maker.shutdown.store(true, Ordering::Relaxed);
             let result = maker.finalize_pending_fidelity_bonds(false);
             match refused {
@@ -5765,17 +5786,16 @@ pub(crate) mod tests {
                     result
                 ),
             }
-            for (bond, (_, state)) in maker
-                .wallet
-                .read()
-                .unwrap()
-                .store
-                .fidelity_bond
-                .iter()
-                .zip(*bonds)
-            {
-                let height = (*state == Mined).then_some(1);
-                assert_eq!((bond.is_spent, bond.conf_height), (false, height));
+            let calls = calls.lock().unwrap();
+            let called = |name: &str| calls.iter().any(|method| method == name);
+            assert_eq!(
+                (called("sendrawtransaction"), called("abandontransaction")),
+                *asked,
+                "case {}",
+                case
+            );
+            for bond in &maker.wallet.read().unwrap().store.fidelity_bond {
+                assert_eq!((bond.is_spent, bond.conf_height), (false, None));
             }
             maker.watch_service.shutdown();
         }
@@ -5787,7 +5807,7 @@ pub(crate) mod tests {
     #[test]
     fn a_bond_expiring_during_the_setup_wait_ends_it() {
         let dir = tempfile::tempdir().unwrap();
-        let maker =
+        let (maker, _) =
             maker_with_pending_bonds(dir.path(), &[(700, Funding::Unconfirmed)], &[699, 700]);
         let waiting = maker.clone();
         thread::spawn(move || {
