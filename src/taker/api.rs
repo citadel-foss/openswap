@@ -4329,23 +4329,26 @@ static REPLAY_POF_CACHE: std::sync::Mutex<
     Vec<(String, crate::protocol::legacy_messages::ProofOfFunding)>,
 > = std::sync::Mutex::new(Vec::new());
 
-/// Commit an outgoing coin once its funding send is accepted, and save it
-/// before the next send can fail. A crash in between leaves it to recovery,
-/// which keeps a coin whose funding the backend has seen.
+/// Record an accepted split before the next send. The failure report reads
+/// the in-memory reservations even if this split's save fails.
 pub(crate) fn commit_sent_swapcoin(
     wallet: &mut Wallet,
+    swap_id: &str,
     swapcoin: &OutgoingSwapCoin,
+    funding_tx: &bitcoin::Transaction,
 ) -> Result<(), TakerError> {
+    let inputs: Vec<_> = funding_tx
+        .input
+        .iter()
+        .map(|input| input.previous_output)
+        .collect();
+    wallet.lock_utxos(&inputs);
+    wallet.release_swap_locks(swap_id, Some(&inputs));
     let mut sent = swapcoin.clone();
     sent.committed = true;
     wallet.add_outgoing_swapcoin(&sent);
     wallet.save_to_disk()?;
     Ok(())
-}
-
-/// The outpoints `tx` spends.
-pub(crate) fn spent_inputs(tx: &bitcoin::Transaction) -> Vec<OutPoint> {
-    tx.input.iter().map(|input| input.previous_output).collect()
 }
 
 /// Fund every destination of the taker's own hop from the plan negotiated

@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{
-    api::{commit_sent_swapcoin, fund_all_or_nothing, spent_inputs, Hop0Plan, Taker},
+    api::{commit_sent_swapcoin, fund_all_or_nothing, Hop0Plan, Taker},
     error::{breach_or_wallet_error, TakerError},
 };
 
@@ -763,18 +763,10 @@ impl Taker {
             // Recovery refunds the tx if it landed anyway, and otherwise drops
             // the coin without sending it.
             let txid = wallet.send_tx(&swapcoin.contract_tx).map_err(|e| {
-                TakerError::General(format!("Failed to broadcast contract tx: {:?}", e))
+                TakerError::General(format!("Failed to broadcast contract tx: {:?}. Funding status is unresolved until recovery", e))
             })?;
-            commit_sent_swapcoin(&mut wallet, swapcoin)?;
-
+            commit_sent_swapcoin(&mut wallet, &swap_id, swapcoin, &swapcoin.contract_tx)?;
             log::info!("Broadcast contract tx: {}", txid);
-            // Its inputs are spent now, but the coin cache only learns that
-            // at the next sync; until then a new swap must not plan them. The
-            // lock is in memory only: once synced the coins are gone anyway.
-            wallet.lock_utxos(&spent_inputs(&swapcoin.contract_tx));
-            // Accepted, so this tx's inputs need no claim. The save after the
-            // loop persists the release.
-            wallet.release_swap_locks(&swap_id, Some(&spent_inputs(&swapcoin.contract_tx)));
 
             let vout = swapcoin
                 .contract_tx

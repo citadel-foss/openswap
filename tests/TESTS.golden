@@ -454,6 +454,7 @@ openswap utill::tests::tor_reply_line_length_is_capped
 openswap utill::tests::tor_silent_control_port_times_out
 openswap utill::tests::tor_trickling_reply_hits_command_deadline
 openswap wallet::api::coin_select_cap_tests::coin_select_rejects_amounts_above_the_cap
+openswap wallet::api::legacy_recovery_tests::accepted_funding_releases_only_its_inputs_even_if_saving_fails
 openswap wallet::api::legacy_recovery_tests::compat_funding_inputs_distinguish_confirmed_conflicts_from_own_funding
 openswap wallet::api::legacy_recovery_tests::compat_legacy_contract_funding_output_requires_a_confirmed_conflict
 openswap wallet::api::legacy_recovery_tests::test_electrum_tx_block_height_rejects_mismatched_txid
