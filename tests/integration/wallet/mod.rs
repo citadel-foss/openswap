@@ -7,4 +7,6 @@ mod broadcast_idempotency;
 mod core_sync;
 mod electrum_transport;
 mod list_transactions;
+#[cfg(unix)]
+mod send_max;
 mod utxo_behavior;

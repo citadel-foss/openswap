@@ -105,6 +105,8 @@ pub struct Wallet {
     pub(crate) store_enc_material: KeyMaterial,
     /// Wallet-side set of outpoints excluded from coin selection.
     pub(crate) locked_utxos: HashSet<OutPoint>,
+    /// Refresh the loaded coin cache or recover from an uncertain sweep before spending.
+    pub(super) sweep_needs_sync: bool,
     /// Validated transaction classes for the last Electrum UTXO snapshot.
     pub(super) electrum_coinbase: HashMap<OutPoint, bool>,
     /// Shared for library wallets, exclusive for daemons, held for the
@@ -179,6 +181,9 @@ impl KeychainKind {
         }
     }
 }
+
+/// Coins with the info needed to spend them.
+pub(crate) type CoinPool = Vec<(ListUnspentResultEntry, UTXOSpendInfo)>;
 
 /// Enum representing additional data needed to spend a UTXO, in addition to `ListUnspentResultEntry`.
 // data needed to find information  in addition to ListUnspentResultEntry
@@ -526,6 +531,7 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
+            sweep_needs_sync: false,
             electrum_coinbase: Default::default(),
             _in_use: Some(in_use),
         })
@@ -654,6 +660,7 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
+            sweep_needs_sync: true,
             electrum_coinbase: Default::default(),
             _in_use: Some(in_use),
         };
@@ -2982,12 +2989,17 @@ impl Wallet {
     pub(super) fn find_hd_next_index(&self, keychain: KeychainKind) -> Result<u32, WalletError> {
         let mut max_index: i32 = -1;
 
-        let mut utxos = self.list_descriptor_utxo_spend_info();
-        let mut swap_coin_utxo = self.list_swap_coin_utxo_spend_info();
-        utxos.append(&mut swap_coin_utxo);
-
         let target = keychain.index_num();
-        for (utxo, _) in utxos {
+        for (utxo, spend) in self.store.utxo_cache.values() {
+            if !matches!(
+                spend,
+                UTXOSpendInfo::SeedCoin { .. }
+                    | UTXOSpendInfo::SweptCoin { .. }
+                    | UTXOSpendInfo::IncomingSwapCoin { .. }
+                    | UTXOSpendInfo::OutgoingSwapCoin { .. }
+            ) {
+                continue;
+            }
             // The HD path comes from the UTXO's descriptor string on Bitcoin Core;
             // Electrum attaches no descriptor, so fall back to the backend's
             // script -> HdOrigin map populated by `watch_wallet_scripts`.
@@ -3176,6 +3188,95 @@ impl Wallet {
             child.private_key.non_secure_erase();
             Ok(result)
         })
+    }
+
+    /// Find a sweep destination within the wallet's locally known HD window.
+    /// Use the same child derivation as the watch set, without a backend call.
+    pub(super) fn sweep_output_path(
+        &self,
+        script: &Script,
+    ) -> Result<Option<(AddressType, KeychainKind, u32)>, WalletError> {
+        let address_type = match (script.is_p2tr(), script.is_p2wpkh()) {
+            (true, _) => AddressType::P2TR,
+            (_, true) => AddressType::P2WPKH,
+            _ => return Ok(None),
+        };
+        let secp = crate::utill::global_secp();
+        let account =
+            self.with_account_key(address_type, |account| Ok(Xpub::from_priv(secp, account)))?;
+        let gap = self
+            .store
+            .pending_restore
+            .as_ref()
+            .map_or(ADDRESS_IMPORT_COUNT, |restore| restore.address_gap);
+        for (keychain, next) in [
+            (KeychainKind::External, self.store.external_index),
+            (KeychainKind::Internal, self.store.internal_index),
+        ] {
+            // The restore cap bounds discovery. For ownership, search all
+            // issued addresses, with lookahead up to the first hardened index.
+            let end = next.saturating_add(gap).min(1 << 31);
+            for index in (0..end).rev() {
+                if derive_child_script(&account, address_type, keychain, index)?.as_script()
+                    == script
+                {
+                    return Ok(Some((address_type, keychain, index)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Cache a locally derived HD output after its sweep was broadcast.
+    pub(super) fn cache_sweep_output(
+        &mut self,
+        txid: Txid,
+        address: Address,
+        amount: Amount,
+        (address_type, keychain, index): (AddressType, KeychainKind, u32),
+    ) {
+        let next = match keychain {
+            KeychainKind::External => &mut self.store.external_index,
+            KeychainKind::Internal => &mut self.store.internal_index,
+        };
+        *next = (*next).max(index + 1);
+        let script_pub_key = address.script_pubkey();
+        let path = format!("m/{}/{index}", keychain.index_num());
+        let spend_info = if self
+            .store
+            .swept_incoming_swapcoins
+            .contains(&script_pub_key)
+        {
+            UTXOSpendInfo::SweptCoin {
+                path,
+                input_value: amount,
+                address_type,
+            }
+        } else {
+            UTXOSpendInfo::SeedCoin {
+                path,
+                input_value: amount,
+                address_type,
+            }
+        };
+        let utxo = ListUnspentResultEntry {
+            txid,
+            vout: 0,
+            address: Some(address.into_unchecked()),
+            label: None,
+            redeem_script: None,
+            witness_script: None,
+            script_pub_key,
+            amount,
+            confirmations: 0,
+            spendable: true,
+            solvable: true,
+            descriptor: None,
+            safe: true,
+        };
+        self.store
+            .utxo_cache
+            .insert(OutPoint::new(txid, 0), (utxo, spend_info));
     }
 
     /// Refreshes the UTXO cache by adding only new UTXOs while preserving existing ones.
@@ -3479,6 +3580,29 @@ impl Wallet {
         Ok(())
     }
 
+    /// The coins a direct spend may use, as `(regular, swap)` pools: seed coins
+    /// and swept swap coins. Locked coins, coins a swap has reserved and
+    /// `excluded` ones are left out. The pools stay apart so a spend never links
+    /// a swap's coins to the rest of the wallet.
+    pub(crate) fn spendable_pools(&self, excluded: &HashSet<OutPoint>) -> (CoinPool, CoinPool) {
+        let locked_utxos = self.list_lock_unspent();
+        let filter_locked = |utxos: CoinPool| {
+            utxos
+                .into_iter()
+                .filter(|(utxo, _)| {
+                    let outpoint = OutPoint::new(utxo.txid, utxo.vout);
+                    !locked_utxos.contains(&outpoint)
+                        && !excluded.contains(&outpoint)
+                        && !self.is_swap_reserved(&outpoint)
+                })
+                .collect::<Vec<_>>()
+        };
+        (
+            filter_locked(self.list_descriptor_utxo_spend_info()),
+            filter_locked(self.list_swept_incoming_swap_utxos()),
+        )
+    }
+
     /// Performs coin selection to choose UTXOs that sum to a target amount.
     ///
     /// Uses the rust-coinselect library to implement Bitcoin Core's coin selection algorithm.
@@ -3547,24 +3671,10 @@ impl Wallet {
         let change_output_weight = (Amount::SIZE as u64 + 1 + 34u64) * 4;
 
         // 1. Drop locked, swap-reserved, and explicitly excluded UTXOs.
-        let locked_utxos = self.list_lock_unspent();
+        // 2. Segregate spendable UTXOs into two pools: regular and swap.
         let excluded: std::collections::HashSet<OutPoint> =
             excluded_outpoints.unwrap_or_default().into_iter().collect();
-        let filter_locked = |utxos: Vec<(ListUnspentResultEntry, UTXOSpendInfo)>| {
-            utxos
-                .into_iter()
-                .filter(|(utxo, _)| {
-                    let outpoint = OutPoint::new(utxo.txid, utxo.vout);
-                    !locked_utxos.contains(&outpoint)
-                        && !excluded.contains(&outpoint)
-                        && !self.is_swap_reserved(&outpoint)
-                })
-                .collect::<Vec<_>>()
-        };
-
-        // 2. Segregate spendable UTXOs into two pools: regular and swap.
-        let available_regular_utxos = filter_locked(self.list_descriptor_utxo_spend_info());
-        let available_swap_utxos = filter_locked(self.list_swept_incoming_swap_utxos());
+        let (available_regular_utxos, available_swap_utxos) = self.spendable_pools(&excluded);
 
         // Assert that no non-spendable UTXOs are included after filtering
         debug_assert!(
@@ -4829,6 +4939,25 @@ impl Wallet {
         Ok(())
     }
 
+    /// A prior sweep may have reached the network despite a failed reply or
+    /// cache write. Require a fresh view of the coins before another spend.
+    pub(super) fn sync_before_spend(&mut self) -> Result<(), WalletError> {
+        if !self.sweep_needs_sync {
+            return Ok(());
+        }
+        // Bound the whole Core scan, including imports and subsequent polls.
+        // A timeout leaves the wallet marked for refresh and Core can finish
+        // the scan in the background.
+        if let AnyBlockchain::CoreRPC(core) = &mut self.blockchain {
+            core.scan_deadline = Some(Instant::now() + Duration::from_secs(30));
+        }
+        let result = self.sync(&crate::utill::NO_SHUTDOWN);
+        if let AnyBlockchain::CoreRPC(core) = &mut self.blockchain {
+            core.scan_deadline = None;
+        }
+        result
+    }
+
     /// Get all utxos tracked by the backend.
     ///
     /// Returns the full unspent set; coin locking is applied wallet-side at
@@ -4973,7 +5102,10 @@ impl Wallet {
             && self.store.pending_restore.is_none()
             && self.store.pending_core_rescan.is_none()
         {
-            // Nothing new to import, but the chain may have moved: refresh state.
+            // A previous timed-out import can still be scanning in Core.
+            if self.sweep_needs_sync {
+                self.wait_for_core_scan(shutdown)?;
+            }
             Self::check_shutdown(shutdown)?;
             self.update_utxo_cache(self.get_all_utxo_from_blockchain()?)?;
             return self.post_sync_updates(shutdown);
@@ -5026,29 +5158,30 @@ impl Wallet {
                 w.import_descriptors(&descriptors_to_import, Some(time), None)?;
             }
 
-            // Returns when the scanning is completed.
-            loop {
-                Self::check_shutdown(shutdown)?;
-                match w.blockchain.wallet_scanning_status()? {
-                    Some(ScanningDetails::Scanning { duration, .. }) => {
-                        // Todo: Show scan progress
-                        log::info!("Scanning for {}s", duration);
-                        Self::wait_for_shutdown(shutdown, HEART_BEAT_INTERVAL)?;
-                        continue;
-                    }
-                    Some(ScanningDetails::NotScanning(_)) => {
-                        log::info!("Scanning completed");
-                        break;
-                    }
-                    None => {
-                        log::info!("No scan is in progress or Scanning completed");
-                        break;
-                    }
-                }
-            }
+            w.wait_for_core_scan(shutdown)?;
             Ok(())
         })?;
         self.post_sync_updates(shutdown)
+    }
+
+    fn wait_for_core_scan(
+        &self,
+        shutdown: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), WalletError> {
+        let AnyBlockchain::CoreRPC(core) = &self.blockchain else {
+            return Ok(());
+        };
+        loop {
+            Self::check_shutdown(shutdown)?;
+            let wait = core.scan_wait(HEART_BEAT_INTERVAL)?;
+            match core.wallet_scanning_status()? {
+                Some(ScanningDetails::Scanning { duration, .. }) => {
+                    log::info!("Scanning for {}s", duration);
+                    Self::wait_for_shutdown(shutdown, wait)?;
+                }
+                _ => return Ok(()),
+            }
+        }
     }
 
     /// Electrum-style sync: register every wallet-owned script client-side, then
@@ -5082,7 +5215,9 @@ impl Wallet {
         Self::check_shutdown(shutdown)?;
         let max_internal_index = self.find_hd_next_index(KeychainKind::Internal)?;
         self.store.internal_index = max_internal_index.max(self.store.internal_index);
-        self.refresh_offer_maxsize_cache()
+        self.refresh_offer_maxsize_cache()?;
+        self.sweep_needs_sync = false;
+        Ok(())
     }
 
     /// Retry sync until it succeeds; handles transient backend errors.
@@ -5413,6 +5548,7 @@ pub(crate) mod test_support {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            sweep_needs_sync: false,
             electrum_coinbase: Default::default(),
             _in_use: None,
         }
@@ -5569,6 +5705,331 @@ mod swap_reservation_tests {
             "a refused claim reserves nothing"
         );
         assert!(!wallet.store.swap_locks.contains_key("swap-b"));
+    }
+}
+
+#[cfg(test)]
+mod spendable_pool_tests {
+    use super::{test_support::test_wallet, *};
+    use bitcoin::hashes::Hash;
+    use bitcoind::tempfile::tempdir;
+
+    fn outpoint(n: u8) -> OutPoint {
+        OutPoint::new(Txid::from_slice(&[n; 32]).unwrap(), 0)
+    }
+
+    fn add(wallet: &mut Wallet, n: u8, spend_info: UTXOSpendInfo) {
+        let coin = outpoint(n);
+        wallet.store.utxo_cache.insert(
+            coin,
+            (
+                ListUnspentResultEntry {
+                    txid: coin.txid,
+                    vout: coin.vout,
+                    address: None,
+                    label: None,
+                    redeem_script: None,
+                    witness_script: None,
+                    script_pub_key: ScriptBuf::from_bytes(vec![0x51]),
+                    amount: Amount::from_sat(10_000),
+                    confirmations: 1,
+                    spendable: true,
+                    solvable: true,
+                    descriptor: None,
+                    safe: true,
+                },
+                spend_info,
+            ),
+        );
+    }
+
+    fn seed() -> UTXOSpendInfo {
+        UTXOSpendInfo::SeedCoin {
+            path: "m/0/0".into(),
+            input_value: Amount::from_sat(10_000),
+            address_type: AddressType::P2TR,
+        }
+    }
+
+    fn swept() -> UTXOSpendInfo {
+        UTXOSpendInfo::SweptCoin {
+            path: "m/0/1".into(),
+            input_value: Amount::from_sat(10_000),
+            address_type: AddressType::P2TR,
+        }
+    }
+
+    fn outpoints(pool: &[(ListUnspentResultEntry, UTXOSpendInfo)]) -> HashSet<OutPoint> {
+        pool.iter()
+            .map(|(utxo, _)| OutPoint::new(utxo.txid, utxo.vout))
+            .collect()
+    }
+
+    #[test]
+    fn pools_keep_seed_and_swept_coins_apart() {
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet.cbor"));
+        add(&mut wallet, 1, seed());
+        add(&mut wallet, 2, swept());
+        // A fidelity bond is never a direct-spend coin.
+        add(
+            &mut wallet,
+            3,
+            UTXOSpendInfo::FidelityBondCoin {
+                index: 0,
+                input_value: Amount::from_sat(10_000),
+            },
+        );
+
+        let (regular, swap) = wallet.spendable_pools(&HashSet::new());
+        assert_eq!(outpoints(&regular), HashSet::from([outpoint(1)]));
+        assert_eq!(outpoints(&swap), HashSet::from([outpoint(2)]));
+    }
+
+    #[test]
+    fn a_swap_self_sweep_stays_in_the_swap_pool() {
+        check_sweep_recovery(false);
+    }
+
+    #[test]
+    fn a_swap_self_sweep_recovers_its_index_after_a_failed_save() {
+        check_sweep_recovery(true);
+    }
+
+    fn check_sweep_recovery(fail_save: bool) {
+        use crate::{
+            wallet::blockchain::{BackendConfig, CoreRpcConfig},
+            watch_tower::watcher::tests::mock_core_rpc,
+        };
+        use bitcoin::consensus::encode::deserialize_hex;
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wallet.cbor");
+        let mut wallet = test_wallet(&path);
+        let secp = crate::utill::global_secp();
+        let account = wallet
+            .with_account_key(AddressType::P2TR, |key| Ok(Xpub::from_priv(secp, key)))
+            .unwrap();
+        let address_at = |index| {
+            let script =
+                derive_child_script(&account, AddressType::P2TR, KeychainKind::External, index)
+                    .unwrap();
+            Address::from_script(&script, bitcoin::Network::Regtest).unwrap()
+        };
+
+        let issued = address_at(4).to_string();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let checkpoint = path.clone();
+        let (url, calls) = mock_core_rpc({
+            let sent = Arc::clone(&sent);
+            move |method, params| match method {
+                "getblockcount" => Ok(serde_json::json!(101)),
+                "deriveaddresses" => {
+                    assert_eq!(params[1], serde_json::json!([4, 4]));
+                    Ok(serde_json::json!([issued]))
+                }
+                "getnetworkinfo" => {
+                    Err(serde_json::json!({"code": -32603, "message": "refresh unavailable"}))
+                }
+                "sendrawtransaction" => {
+                    let tx: Transaction = deserialize_hex(params[0].as_str().unwrap()).unwrap();
+                    let (saved, _) =
+                        WalletStore::read_from_disk(&checkpoint, Some("test-password".to_string()))
+                            .unwrap();
+                    assert!(saved
+                        .swept_incoming_swapcoins
+                        .contains(&tx.output[0].script_pubkey));
+                    let txid = tx.compute_txid();
+                    let mut sent = sent.lock().unwrap();
+                    sent.push(tx);
+                    match sent.len() {
+                        2 if fail_save => {
+                            // Keep the pre-broadcast checkpoint, but make the
+                            // atomic rename of the updated wallet fail.
+                            std::fs::rename(&checkpoint, checkpoint.with_extension("saved"))
+                                .unwrap();
+                            std::fs::create_dir(&checkpoint).unwrap();
+                            Ok(serde_json::json!(txid))
+                        }
+                        2 => Err(serde_json::json!({"code": -32603, "message": "reply lost"})),
+                        6 => {
+                            Err(serde_json::json!({"code": -26, "message": "transaction refused"}))
+                        }
+                        _ => Ok(serde_json::json!(txid)),
+                    }
+                }
+                _ => panic!("unexpected Core RPC method: {}", method),
+            }
+        });
+        wallet.blockchain = AnyBlockchain::from_config(&BackendConfig::CoreRpc(CoreRpcConfig {
+            url,
+            ..Default::default()
+        }))
+        .unwrap();
+
+        let regular = outpoint(1);
+        let swap = outpoint(2);
+        let swap_address = address_at(1);
+        wallet
+            .store
+            .swept_incoming_swapcoins
+            .insert(swap_address.script_pubkey());
+        for (coin, address, amount, index) in [
+            (regular, address_at(0), 1_440, 0),
+            (swap, swap_address, 100_000, 1),
+        ] {
+            wallet.cache_sweep_output(
+                coin.txid,
+                address,
+                Amount::from_sat(amount),
+                (AddressType::P2TR, KeychainKind::External, index),
+            );
+        }
+
+        // At 20 sat/vB the regular coin cannot fund a non-dust output alone.
+        let destination = address_at(2);
+        let blocked_path = dir.path().join("blocked");
+        std::fs::create_dir(&blocked_path).unwrap();
+        wallet.wallet_file_path = blocked_path;
+        assert!(wallet
+            .sweep_to_address(destination.to_string(), Some(20.0))
+            .is_err());
+        wallet.wallet_file_path = path.clone();
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "sendrawtransaction"));
+        assert!(!wallet
+            .store
+            .swept_incoming_swapcoins
+            .contains(&destination.script_pubkey()));
+
+        let sweep = wallet
+            .sweep_to_address(destination.to_string(), Some(20.0))
+            .unwrap();
+        let output = OutPoint::new(sweep.txid, 0);
+        let (regular_pool, swap_pool) = wallet.spendable_pools(&HashSet::new());
+        assert_eq!(outpoints(&regular_pool), HashSet::from([regular]));
+        assert_eq!(outpoints(&swap_pool), HashSet::from([output]));
+
+        let (saved, _) =
+            WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
+        assert!(saved
+            .swept_incoming_swapcoins
+            .contains(&destination.script_pubkey()));
+
+        let ambiguous_destination = address_at(3);
+        let result = wallet.sweep_to_address(ambiguous_destination.to_string(), Some(20.0));
+        if fail_save {
+            assert_eq!(result.unwrap().txid, sent.lock().unwrap()[1].compute_txid());
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(path.with_extension("saved"), &path).unwrap();
+        } else {
+            assert!(result.is_err());
+            // A retry must stop when it cannot refresh its spent inputs.
+            let retry = address_at(4).to_string();
+            let error = wallet
+                .sweep_to_address(retry.clone(), Some(20.0))
+                .unwrap_err();
+            assert!(error.to_string().contains("refresh unavailable"));
+            let error = wallet
+                .send_to_address(10_000, retry, Some(20.0), None)
+                .unwrap_err();
+            assert!(error.to_string().contains("refresh unavailable"));
+            assert_eq!(sent.lock().unwrap().len(), 2);
+        }
+
+        // Reopen the pre-broadcast checkpoint and refresh the cache with
+        // the output that reached the chain.
+        let (checkpoint, _) =
+            WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
+        wallet.store = checkpoint;
+        let tx = sent.lock().unwrap()[1].clone();
+        let recovered = OutPoint::new(tx.compute_txid(), 0);
+        let (mut entry, _) = wallet.store.utxo_cache[&output].clone();
+        entry.txid = recovered.txid;
+        entry.amount = tx.output[0].value;
+        entry.script_pub_key = tx.output[0].script_pubkey.clone();
+        entry.address = Some(ambiguous_destination.into_unchecked());
+        entry.descriptor = Some(format!(
+            "tr([{}/0/3]{})",
+            account.fingerprint(),
+            account.public_key.x_only_public_key().0,
+        ));
+        let regular_entry = wallet.store.utxo_cache[&regular].0.clone();
+        wallet
+            .update_utxo_cache(vec![regular_entry, entry])
+            .unwrap();
+        let (regular_pool, swap_pool) = wallet.spendable_pools(&HashSet::new());
+        assert_eq!(outpoints(&regular_pool), HashSet::from([regular]));
+        assert_eq!(outpoints(&swap_pool), HashSet::from([recovered]));
+
+        wallet
+            .post_sync_updates(&crate::utill::NO_SHUTDOWN)
+            .unwrap();
+        // The checkpoint predates the sweep to index 3. The recovered
+        // swept output must advance the next address past that index.
+        let issued = wallet.get_next_external_address(AddressType::P2TR).unwrap();
+        assert_eq!(issued, address_at(4));
+        let next = wallet
+            .sweep_to_address(issued.to_string(), Some(20.0))
+            .unwrap();
+        assert_eq!(next.inputs, 1);
+        assert!(wallet.store.utxo_cache.contains_key(&regular));
+        assert!(!wallet.store.utxo_cache.contains_key(&recovered));
+
+        // Both addresses were already issued, even though one is past the
+        // seed restore watch-window cap.
+        wallet.store.external_index = MAX_WATCH_WINDOW + 2;
+        for index in [MAX_WATCH_WINDOW, MAX_WATCH_WINDOW + 1] {
+            let destination = address_at(index);
+            let sweep = wallet
+                .sweep_to_address(destination.to_string(), Some(20.0))
+                .unwrap();
+            let (regular_pool, swap_pool) = wallet.spendable_pools(&HashSet::new());
+            assert_eq!(outpoints(&regular_pool), HashSet::from([regular]));
+            assert_eq!(
+                outpoints(&swap_pool),
+                HashSet::from([OutPoint::new(sweep.txid, 0)])
+            );
+            let (saved, _) =
+                WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
+            assert!(saved
+                .swept_incoming_swapcoins
+                .contains(&destination.script_pubkey()));
+        }
+
+        let refused_destination = address_at(MAX_WATCH_WINDOW + 2);
+        let error = wallet
+            .sweep_to_address(refused_destination.to_string(), Some(20.0))
+            .unwrap_err();
+        assert!(error.to_string().contains("transaction refused"));
+        let (saved, _) =
+            WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
+        assert!(saved
+            .swept_incoming_swapcoins
+            .contains(&refused_destination.script_pubkey()));
+    }
+
+    #[test]
+    fn pools_leave_out_locked_reserved_and_excluded_coins() {
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet.cbor"));
+        for n in 1..=5 {
+            add(&mut wallet, n, seed());
+        }
+        wallet.store.swap_locks.entry("swap-a".into()).or_default();
+        wallet.reserve_swap_locks("swap-a", &[outpoint(2)]);
+        wallet.locked_utxos.insert(outpoint(3));
+
+        let (regular, swap) = wallet.spendable_pools(&HashSet::from([outpoint(4)]));
+        assert_eq!(
+            outpoints(&regular),
+            HashSet::from([outpoint(1), outpoint(5)])
+        );
+        assert!(swap.is_empty());
     }
 }
 
@@ -5790,6 +6251,7 @@ mod restore_history_probe_tests {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            sweep_needs_sync: false,
             electrum_coinbase: Default::default(),
             _in_use: None,
         }
@@ -6996,6 +7458,7 @@ mod timelock_reconcile_tests {
             store,
             store_enc_material: enc_material,
             locked_utxos: HashSet::new(),
+            sweep_needs_sync: false,
             electrum_coinbase: Default::default(),
             _in_use: None,
         }
