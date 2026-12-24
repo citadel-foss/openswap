@@ -9658,6 +9658,245 @@ mod mempool_deferral_tests {
         assert_eq!(in_memory, vec![txid]);
         assert_eq!(on_disk, vec![txid]);
     }
+
+    /// Gives `wallet` a bond at `index`, expired at `TIP`, that its UTXO cache
+    /// does not list. `chain` has its funding at height 50 and, with
+    /// `spent_at`, a tx spending it at that height. Returns the spender's txid.
+    fn add_unlisted_bond(
+        wallet: &mut Wallet,
+        chain: &Mutex<StubChain>,
+        index: u32,
+        spent_at: Option<i64>,
+    ) -> Txid {
+        let bond_key = wallet
+            .with_fidelity_keypair(index, |keypair| Ok(keypair.public_key()))
+            .unwrap();
+        let mut bond = FidelityBond {
+            outpoint: OutPoint::null(),
+            amount: Amount::from_sat(50_000),
+            lock_time: LockTime::from_height(500).unwrap(),
+            pubkey: PublicKey::new(bond_key),
+            conf_height: Some(50),
+            is_spent: false,
+            bond_index: index,
+            tx: None,
+            extra: BTreeMap::new(),
+        };
+        let funding = tx(
+            OutPoint::new(Txid::from_byte_array([40; 32]), index),
+            50_000,
+            bond.script_pub_key(),
+        );
+        bond.outpoint = OutPoint::new(funding.compute_txid(), 0);
+        let spend = tx(bond.outpoint, 49_000, ScriptBuf::new());
+        let spend_txid = spend.compute_txid();
+
+        let mut chain = chain.lock().unwrap();
+        chain.txs.insert(bond.outpoint.txid, (funding, 50));
+        if let Some(height) = spent_at {
+            chain.txs.insert(spend_txid, (spend, height));
+        }
+        wallet.store.fidelity_bond.push(bond);
+        spend_txid
+    }
+
+    /// Redeems bond 0, which must succeed. Returns whether its record is spent
+    /// and the next internal address index, 0 in a wallet that handed out none.
+    fn redeem_first_bond(wallet: &mut Wallet) -> (bool, u32) {
+        wallet
+            .redeem_fidelity(0, MIN_RELAY_FEE_RATE, AddressType::P2TR)
+            .unwrap();
+        (
+            wallet.store.fidelity_bond[0].is_spent,
+            wallet.store.internal_index,
+        )
+    }
+
+    /// A bond funded at height 50 and never spent, but missing from the UTXO
+    /// cache, stays unspent through 3 redeems. They send nothing and use up no
+    /// internal address.
+    #[test]
+    fn an_unlisted_unspent_bond_is_never_recorded_as_spent() {
+        let chain = StubChain::with(&[]);
+        let url = start_electrum_stub(chain.clone());
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = stub_wallet(&temp_dir.path().join("wallet.cbor"), electrum(&url));
+        add_unlisted_bond(&mut wallet, &chain, 0, None);
+
+        for _ in 0..3 {
+            assert_eq!(redeem_first_bond(&mut wallet), (false, 0));
+        }
+        assert!(chain.lock().unwrap().broadcast.is_empty());
+    }
+
+    /// A bond spent by a tx mined at height 60 is recorded as spent, and a
+    /// second redeem leaves it so. Neither uses up an internal address.
+    #[test]
+    fn an_unlisted_bond_with_a_mined_spend_is_recorded_as_spent() {
+        let chain = StubChain::with(&[]);
+        let url = start_electrum_stub(chain.clone());
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = stub_wallet(&temp_dir.path().join("wallet.cbor"), electrum(&url));
+        add_unlisted_bond(&mut wallet, &chain, 0, Some(60));
+
+        assert_eq!(redeem_first_bond(&mut wallet), (true, 0));
+        assert_eq!(redeem_first_bond(&mut wallet), (true, 0));
+        assert!(chain.lock().unwrap().broadcast.is_empty());
+    }
+
+    /// A spend at height 0, the mempool, can still be evicted, so the bond
+    /// stays unspent. It is recorded as spent once that tx is mined at 600.
+    #[test]
+    fn an_unlisted_bond_waits_for_its_redeem_to_be_mined() {
+        let chain = StubChain::with(&[]);
+        let url = start_electrum_stub(chain.clone());
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = stub_wallet(&temp_dir.path().join("wallet.cbor"), electrum(&url));
+        let redeem = add_unlisted_bond(&mut wallet, &chain, 0, Some(0));
+
+        assert_eq!(redeem_first_bond(&mut wallet), (false, 0));
+
+        chain.lock().unwrap().txs.get_mut(&redeem).unwrap().1 = TIP;
+        // The backend reuses the bond's script history until then.
+        thread::sleep(SCRIPT_CACHE_TTL);
+        assert_eq!(redeem_first_bond(&mut wallet), (true, 0));
+        assert!(chain.lock().unwrap().broadcast.is_empty());
+    }
+
+    /// The bond's spend is mined at height 60, but the server fails to serve
+    /// that tx. The redeem returns Ok with the bond unspent, and records it as
+    /// spent once the server answers.
+    #[test]
+    fn a_failed_lookup_leaves_an_unlisted_bond_unspent_until_it_answers() {
+        let chain = StubChain::with(&[]);
+        let url = start_electrum_stub(chain.clone());
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = stub_wallet(&temp_dir.path().join("wallet.cbor"), electrum(&url));
+        let spend = add_unlisted_bond(&mut wallet, &chain, 0, Some(60));
+        chain.lock().unwrap().fail_lookups.insert(spend);
+
+        assert_eq!(redeem_first_bond(&mut wallet), (false, 0));
+
+        chain.lock().unwrap().fail_lookups.clear();
+        assert_eq!(redeem_first_bond(&mut wallet), (true, 0));
+        assert!(chain.lock().unwrap().broadcast.is_empty());
+    }
+
+    /// A reorg dropped the bond's funding, so its script has no history at
+    /// all. That is no proof of a spend, and the bond stays unspent.
+    #[test]
+    fn an_unlisted_bond_with_unknown_funding_stays_unspent() {
+        let chain = StubChain::with(&[]);
+        let url = start_electrum_stub(chain.clone());
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = stub_wallet(&temp_dir.path().join("wallet.cbor"), electrum(&url));
+        add_unlisted_bond(&mut wallet, &chain, 0, None);
+        chain.lock().unwrap().txs.clear();
+
+        assert_eq!(redeem_first_bond(&mut wallet), (false, 0));
+        assert!(chain.lock().unwrap().broadcast.is_empty());
+    }
+
+    /// Of 3 expired bonds, the lookup of bond 0 fails, bond 1 is unspent, and
+    /// bond 2 was spent at height 60. One pass over all of them succeeds and
+    /// records only bond 2 as spent.
+    #[test]
+    fn an_undecided_bond_does_not_stop_the_other_expired_bonds() {
+        let chain = StubChain::with(&[]);
+        let url = start_electrum_stub(chain.clone());
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = stub_wallet(&temp_dir.path().join("wallet.cbor"), electrum(&url));
+        let unserved = add_unlisted_bond(&mut wallet, &chain, 0, Some(60));
+        add_unlisted_bond(&mut wallet, &chain, 1, None);
+        add_unlisted_bond(&mut wallet, &chain, 2, Some(60));
+        chain.lock().unwrap().fail_lookups.insert(unserved);
+
+        wallet
+            .redeem_expired_fidelity_bonds(MIN_RELAY_FEE_RATE, AddressType::P2TR)
+            .unwrap();
+
+        let spent: Vec<bool> = wallet
+            .store
+            .fidelity_bond
+            .iter()
+            .map(|bond| bond.is_spent)
+            .collect();
+        assert_eq!(spent, [false, false, true]);
+        assert_eq!(wallet.store.internal_index, 0);
+        assert!(chain.lock().unwrap().broadcast.is_empty());
+    }
+
+    /// A bond funded at height 50 but not yet in the UTXO cache is left alone.
+    /// Once a sync lists it, the redeem sends one tx, moving it to internal
+    /// address 0, and records it as spent. It has its own mock because
+    /// `start_electrum_stub` answers `scripthash.subscribe` with null, which a
+    /// sync reads as a script with no coins.
+    #[test]
+    fn an_unlisted_unspent_bond_is_redeemed_after_a_sync_lists_it() {
+        use crate::wallet::blockchain::mock_electrum;
+        let chain = StubChain::with(&[]);
+        let server = mock_electrum({
+            let chain = chain.clone();
+            move |method, params| {
+                let param = params[0].as_str().unwrap_or_default();
+                let mut chain = chain.lock().unwrap();
+                match method {
+                    // Any status makes the wallet ask for the script's coins.
+                    "blockchain.scripthash.subscribe" => Ok(json!("aa".repeat(32))),
+                    "blockchain.scripthash.get_history" => Ok(chain.history(param)),
+                    "blockchain.scripthash.listunspent" => Ok(chain.unspent(param)),
+                    "blockchain.transaction.get" => {
+                        let txid: Txid = param.parse().unwrap();
+                        Ok(json!(serialize_hex(&chain.txs[&txid].0)))
+                    }
+                    "blockchain.transaction.broadcast" => {
+                        let sent: Transaction = deserialize_hex(param).unwrap();
+                        let txid = sent.compute_txid();
+                        chain.txs.insert(txid, (sent, 0));
+                        chain.broadcast.push(txid);
+                        Ok(json!(txid))
+                    }
+                    other => Err(json!({"code": -32601, "message": format!("unexpected {other}")})),
+                }
+            }
+        });
+        server.set_tip(
+            TIP as u64,
+            &bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header,
+        );
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("wallet.cbor");
+        let mut wallet = stub_wallet(&path, electrum(&server.url));
+        let first_address = wallet
+            .get_next_internal_addresses(1, AddressType::P2TR)
+            .unwrap()
+            .remove(0);
+        wallet.store.internal_index = 0;
+        add_unlisted_bond(&mut wallet, &chain, 0, None);
+
+        assert_eq!(redeem_first_bond(&mut wallet), (false, 0));
+        assert!(chain.lock().unwrap().broadcast.is_empty());
+
+        wallet.sync_and_save(&shutdown_after(60)).unwrap();
+        assert_eq!(wallet.list_fidelity_spend_info().len(), 1);
+        assert_eq!(redeem_first_bond(&mut wallet), (true, 1));
+
+        let chain = chain.lock().unwrap();
+        let [redeem] = chain.broadcast[..] else {
+            panic!("expected one redeem, got {:?}", chain.broadcast);
+        };
+        let redeem = &chain.txs[&redeem].0;
+        assert_eq!(redeem.input.len(), 1);
+        assert_eq!(
+            redeem.input[0].previous_output,
+            wallet.store.fidelity_bond[0].outpoint
+        );
+        assert_eq!(redeem.output.len(), 1);
+        assert_eq!(
+            redeem.output[0].script_pubkey,
+            first_address.script_pubkey()
+        );
+    }
 }
 
 #[cfg(test)]
