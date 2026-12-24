@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bitcoin::{
@@ -232,6 +232,8 @@ pub struct CoreRPC {
     zmq: ZmqSubscriber,
     /// Set by the owner to stop waiting for a pending rescan.
     shutdown: Arc<AtomicBool>,
+    /// Only set while the wallet is refreshing its coins before a spend.
+    pub(crate) scan_deadline: Option<Instant>,
 }
 
 #[derive(Deserialize)]
@@ -281,6 +283,7 @@ impl CoreRPC {
             config: config.clone(),
             zmq: ZmqSubscriber::new(config.zmq_addr.clone()),
             shutdown,
+            scan_deadline: None,
         })
     }
 
@@ -302,6 +305,19 @@ impl CoreRPC {
         Self::with_shutdown_flag(&self.config, shutdown)
     }
 
+    pub(crate) fn scan_wait(&self, interval: Duration) -> Result<Duration, WalletError> {
+        let Some(deadline) = self.scan_deadline else {
+            return Ok(interval);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(WalletError::Interrupted(
+                "Core rescan timed out before spending",
+            ));
+        }
+        Ok(interval.min(remaining))
+    }
+
     /// Run a call Core answers only when its rescan ends. A shutdown requested
     /// while it waits stops the wait, not the scan: Core finishes it either way,
     /// so no imported range is left unscanned, and no RPC has to succeed for the
@@ -312,6 +328,7 @@ impl CoreRPC {
         method: &'static str,
         params: Vec<Value>,
     ) -> Result<T, WalletError> {
+        self.scan_wait(Duration::ZERO)?;
         let stopping = self.shutdown.load(Ordering::SeqCst);
         let client = Arc::clone(&self.rescan_rpc);
         let (reply, replied) = mpsc::channel();
@@ -322,7 +339,7 @@ impl CoreRPC {
             })
             .map_err(WalletError::IO)?;
         loop {
-            match replied.recv_timeout(Duration::from_millis(500)) {
+            match replied.recv_timeout(self.scan_wait(Duration::from_millis(500))?) {
                 Ok(result) => return Ok(result?),
                 Err(RecvTimeoutError::Timeout)
                     if !stopping && self.shutdown.load(Ordering::SeqCst) =>
@@ -947,7 +964,11 @@ impl Blockchain for CoreRPC {
         }
         // Parse only the field we need so upstream schema changes (e.g. v30
         // balance-field removals) do not break deserialization.
-        let info: WalletInfoScanningOnly = self.rpc.call("getwalletinfo", &[])?;
+        let info: WalletInfoScanningOnly = if self.scan_deadline.is_some() {
+            self.rescan_call("getwalletinfo", vec![])?
+        } else {
+            self.rpc.call("getwalletinfo", &[])?
+        };
         Ok(info.scanning)
     }
 
@@ -1580,6 +1601,40 @@ pub(crate) mod tests {
         let core = CoreRPC::with_shutdown_flag(&config, Arc::clone(&shutdown)).unwrap();
         assert_shutdown_stops_the_wait(&core, shutdown);
         assert_eq!(*methods.lock().unwrap(), ["importdescriptors"]);
+    }
+
+    #[test]
+    fn pre_spend_deadline_bounds_a_blocking_core_import() {
+        let (config, methods) = slow_core(Duration::from_secs(10));
+        let mut core = CoreRPC::new(&config).unwrap();
+        let start = Instant::now();
+        core.scan_deadline = Some(start + Duration::from_millis(250));
+        let result = core.import_descriptors(&[json!({"desc": "raw(51)", "timestamp": 0})]);
+        assert!(matches!(
+            result,
+            Err(WalletError::Interrupted(
+                "Core rescan timed out before spending"
+            ))
+        ));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(*methods.lock().unwrap(), ["importdescriptors"]);
+        assert!(core.scan_wait(Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn pre_spend_deadline_bounds_a_blocking_core_scan_status() {
+        let (config, methods) = slow_core(Duration::from_secs(10));
+        let mut core = CoreRPC::new(&config).unwrap();
+        let start = Instant::now();
+        core.scan_deadline = Some(start + Duration::from_millis(250));
+        assert!(matches!(
+            core.wallet_scanning_status(),
+            Err(WalletError::Interrupted(
+                "Core rescan timed out before spending"
+            ))
+        ));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(*methods.lock().unwrap(), ["getwalletinfo"]);
     }
 
     /// Recovery sweeps and final syncs run after their owner's shutdown, so a

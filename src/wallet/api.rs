@@ -2989,12 +2989,17 @@ impl Wallet {
     pub(super) fn find_hd_next_index(&self, keychain: KeychainKind) -> Result<u32, WalletError> {
         let mut max_index: i32 = -1;
 
-        let mut utxos = self.list_descriptor_utxo_spend_info();
-        let mut swap_coin_utxo = self.list_swap_coin_utxo_spend_info();
-        utxos.append(&mut swap_coin_utxo);
-
         let target = keychain.index_num();
-        for (utxo, _) in utxos {
+        for (utxo, spend) in self.store.utxo_cache.values() {
+            if !matches!(
+                spend,
+                UTXOSpendInfo::SeedCoin { .. }
+                    | UTXOSpendInfo::SweptCoin { .. }
+                    | UTXOSpendInfo::IncomingSwapCoin { .. }
+                    | UTXOSpendInfo::OutgoingSwapCoin { .. }
+            ) {
+                continue;
+            }
             // The HD path comes from the UTXO's descriptor string on Bitcoin Core;
             // Electrum attaches no descriptor, so fall back to the backend's
             // script -> HdOrigin map populated by `watch_wallet_scripts`.
@@ -4937,10 +4942,20 @@ impl Wallet {
     /// A prior sweep may have reached the network despite a failed reply or
     /// cache write. Require a fresh view of the coins before another spend.
     pub(super) fn sync_before_spend(&mut self) -> Result<(), WalletError> {
-        if self.sweep_needs_sync {
-            self.sync(&crate::utill::NO_SHUTDOWN)?;
+        if !self.sweep_needs_sync {
+            return Ok(());
         }
-        Ok(())
+        // Bound the whole Core scan, including imports and subsequent polls.
+        // A timeout leaves the wallet marked for refresh and Core can finish
+        // the scan in the background.
+        if let AnyBlockchain::CoreRPC(core) = &mut self.blockchain {
+            core.scan_deadline = Some(Instant::now() + Duration::from_secs(30));
+        }
+        let result = self.sync(&crate::utill::NO_SHUTDOWN);
+        if let AnyBlockchain::CoreRPC(core) = &mut self.blockchain {
+            core.scan_deadline = None;
+        }
+        result
     }
 
     /// Get all utxos tracked by the backend.
@@ -5087,7 +5102,10 @@ impl Wallet {
             && self.store.pending_restore.is_none()
             && self.store.pending_core_rescan.is_none()
         {
-            // Nothing new to import, but the chain may have moved: refresh state.
+            // A previous timed-out import can still be scanning in Core.
+            if self.sweep_needs_sync {
+                self.wait_for_core_scan(shutdown)?;
+            }
             Self::check_shutdown(shutdown)?;
             self.update_utxo_cache(self.get_all_utxo_from_blockchain()?)?;
             return self.post_sync_updates(shutdown);
@@ -5140,29 +5158,30 @@ impl Wallet {
                 w.import_descriptors(&descriptors_to_import, Some(time), None)?;
             }
 
-            // Returns when the scanning is completed.
-            loop {
-                Self::check_shutdown(shutdown)?;
-                match w.blockchain.wallet_scanning_status()? {
-                    Some(ScanningDetails::Scanning { duration, .. }) => {
-                        // Todo: Show scan progress
-                        log::info!("Scanning for {}s", duration);
-                        Self::wait_for_shutdown(shutdown, HEART_BEAT_INTERVAL)?;
-                        continue;
-                    }
-                    Some(ScanningDetails::NotScanning(_)) => {
-                        log::info!("Scanning completed");
-                        break;
-                    }
-                    None => {
-                        log::info!("No scan is in progress or Scanning completed");
-                        break;
-                    }
-                }
-            }
+            w.wait_for_core_scan(shutdown)?;
             Ok(())
         })?;
         self.post_sync_updates(shutdown)
+    }
+
+    fn wait_for_core_scan(
+        &self,
+        shutdown: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), WalletError> {
+        let AnyBlockchain::CoreRPC(core) = &self.blockchain else {
+            return Ok(());
+        };
+        loop {
+            Self::check_shutdown(shutdown)?;
+            let wait = core.scan_wait(HEART_BEAT_INTERVAL)?;
+            match core.wallet_scanning_status()? {
+                Some(ScanningDetails::Scanning { duration, .. }) => {
+                    log::info!("Scanning for {}s", duration);
+                    Self::wait_for_shutdown(shutdown, wait)?;
+                }
+                _ => return Ok(()),
+            }
+        }
     }
 
     /// Electrum-style sync: register every wallet-owned script client-side, then
@@ -5769,6 +5788,15 @@ mod spendable_pool_tests {
 
     #[test]
     fn a_swap_self_sweep_stays_in_the_swap_pool() {
+        check_sweep_recovery(false);
+    }
+
+    #[test]
+    fn a_swap_self_sweep_recovers_its_index_after_a_failed_save() {
+        check_sweep_recovery(true);
+    }
+
+    fn check_sweep_recovery(fail_save: bool) {
         use crate::{
             wallet::blockchain::{BackendConfig, CoreRpcConfig},
             watch_tower::watcher::tests::mock_core_rpc,
@@ -5779,12 +5807,28 @@ mod spendable_pool_tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("wallet.cbor");
         let mut wallet = test_wallet(&path);
+        let secp = crate::utill::global_secp();
+        let account = wallet
+            .with_account_key(AddressType::P2TR, |key| Ok(Xpub::from_priv(secp, key)))
+            .unwrap();
+        let address_at = |index| {
+            let script =
+                derive_child_script(&account, AddressType::P2TR, KeychainKind::External, index)
+                    .unwrap();
+            Address::from_script(&script, bitcoin::Network::Regtest).unwrap()
+        };
+
+        let issued = address_at(4).to_string();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let checkpoint = path.clone();
         let (url, calls) = mock_core_rpc({
             let sent = Arc::clone(&sent);
             move |method, params| match method {
                 "getblockcount" => Ok(serde_json::json!(101)),
+                "deriveaddresses" => {
+                    assert_eq!(params[1], serde_json::json!([4, 4]));
+                    Ok(serde_json::json!([issued]))
+                }
                 "getnetworkinfo" => {
                     Err(serde_json::json!({"code": -32603, "message": "refresh unavailable"}))
                 }
@@ -5800,6 +5844,14 @@ mod spendable_pool_tests {
                     let mut sent = sent.lock().unwrap();
                     sent.push(tx);
                     match sent.len() {
+                        2 if fail_save => {
+                            // Keep the pre-broadcast checkpoint, but make the
+                            // atomic rename of the updated wallet fail.
+                            std::fs::rename(&checkpoint, checkpoint.with_extension("saved"))
+                                .unwrap();
+                            std::fs::create_dir(&checkpoint).unwrap();
+                            Ok(serde_json::json!(txid))
+                        }
                         2 => Err(serde_json::json!({"code": -32603, "message": "reply lost"})),
                         6 => {
                             Err(serde_json::json!({"code": -26, "message": "transaction refused"}))
@@ -5815,17 +5867,6 @@ mod spendable_pool_tests {
             ..Default::default()
         }))
         .unwrap();
-
-        let secp = crate::utill::global_secp();
-        let account = wallet
-            .with_account_key(AddressType::P2TR, |key| Ok(Xpub::from_priv(secp, key)))
-            .unwrap();
-        let address_at = |index| {
-            let script =
-                derive_child_script(&account, AddressType::P2TR, KeychainKind::External, index)
-                    .unwrap();
-            Address::from_script(&script, bitcoin::Network::Regtest).unwrap()
-        };
 
         let regular = outpoint(1);
         let swap = outpoint(2);
@@ -5880,24 +5921,28 @@ mod spendable_pool_tests {
             .contains(&destination.script_pubkey()));
 
         let ambiguous_destination = address_at(3);
-        assert!(wallet
-            .sweep_to_address(ambiguous_destination.to_string(), Some(20.0))
-            .is_err());
+        let result = wallet.sweep_to_address(ambiguous_destination.to_string(), Some(20.0));
+        if fail_save {
+            assert_eq!(result.unwrap().txid, sent.lock().unwrap()[1].compute_txid());
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(path.with_extension("saved"), &path).unwrap();
+        } else {
+            assert!(result.is_err());
+            // A retry must stop when it cannot refresh its spent inputs.
+            let retry = address_at(4).to_string();
+            let error = wallet
+                .sweep_to_address(retry.clone(), Some(20.0))
+                .unwrap_err();
+            assert!(error.to_string().contains("refresh unavailable"));
+            let error = wallet
+                .send_to_address(10_000, retry, Some(20.0), None)
+                .unwrap_err();
+            assert!(error.to_string().contains("refresh unavailable"));
+            assert_eq!(sent.lock().unwrap().len(), 2);
+        }
 
-        // A retry must stop when it cannot refresh its spent inputs.
-        let retry = address_at(4).to_string();
-        let error = wallet
-            .sweep_to_address(retry.clone(), Some(20.0))
-            .unwrap_err();
-        assert!(error.to_string().contains("refresh unavailable"));
-        let error = wallet
-            .send_to_address(10_000, retry, Some(20.0), None)
-            .unwrap_err();
-        assert!(error.to_string().contains("refresh unavailable"));
-        assert_eq!(sent.lock().unwrap().len(), 2);
-
-        // Reopen the checkpoint from before the lost reply and refresh the
-        // cache with the output that reached the chain.
+        // Reopen the pre-broadcast checkpoint and refresh the cache with
+        // the output that reached the chain.
         let (checkpoint, _) =
             WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
         wallet.store = checkpoint;
@@ -5924,8 +5969,12 @@ mod spendable_pool_tests {
         wallet
             .post_sync_updates(&crate::utill::NO_SHUTDOWN)
             .unwrap();
+        // The checkpoint predates the sweep to index 3. The recovered
+        // swept output must advance the next address past that index.
+        let issued = wallet.get_next_external_address(AddressType::P2TR).unwrap();
+        assert_eq!(issued, address_at(4));
         let next = wallet
-            .sweep_to_address(address_at(4).to_string(), Some(20.0))
+            .sweep_to_address(issued.to_string(), Some(20.0))
             .unwrap();
         assert_eq!(next.inputs, 1);
         assert!(wallet.store.utxo_cache.contains_key(&regular));
