@@ -8,20 +8,28 @@
 //! maker has funded the on-chain HTLC.
 
 use std::{
+    collections::HashMap,
     sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
 
 use bitcoin::{
-    hashes::sha256,
+    hashes::{sha256, Hash},
     secp256k1::{Secp256k1, SecretKey},
-    Amount, Network, OutPoint, PublicKey, Txid,
+    Amount, Network, OutPoint, PublicKey, ScriptBuf, Transaction, Txid,
 };
-use bitcoind::{bitcoincore_rpc::RpcApi, BitcoinD};
+use bitcoind::{
+    bitcoincore_rpc::{
+        json::{CreateRawTransactionInput, SignRawTransactionInput},
+        RpcApi,
+    },
+    BitcoinD,
+};
 use openswap::{
     lightning::{
         invoice::verify_invoice,
+        swap::{SPEND_FEERATE_ENV, SPEND_FEE_RATE},
         swap_out::{
             hold_cltv_delta, AUTH_FUNDING_DEPTH, CLAIM_CONF_BUDGET, CLAIM_REFUND_HEADROOM,
             POST_REFUND_SETTLE_WINDOW,
@@ -35,7 +43,7 @@ use openswap::{
             ln_watchdog_tick_now, refuse_swap_in_after_wait, watchdog_expire_swap_in_snapshot,
             watchdog_finish_swap_in_snapshot, watchdog_resolve_swap_out_snapshot, LnDirection,
             LnMakerPhase, LnMakerSwap, SwapOutAuthorization, SwapOutChainView, SwapSwitch,
-            HIDE_HTLC_SPENDS,
+            FAIL_PENDING_SPEND_LOOKUP, FAIL_REFUND_FAMILY_LOOKUP, HIDE_HTLC_SPENDS,
         },
         AuthenticatedRpcRequest, MakerBehavior, MakerError, MakerServer, RpcMsgReq, RpcMsgResp,
     },
@@ -3233,6 +3241,7 @@ fn accepted_swap_in_with_locktime(preimage: &Preimage, locktime: u16) -> LnMaker
         preimage: None,
         refund_txid: None,
         refund_bump: None,
+        sweep_feerate: None,
         accepted_height: None,
         payout_script: None,
         funding: None,
@@ -5348,4 +5357,1109 @@ fn swap_in_request_fails_when_payment_record_lookup_fails(
 
     maker.shutdown.store(true, Relaxed);
     maker.watch_service.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Swap-in sweep pricing: the sweep is priced from the market, bumped while it
+// is pending, and outbids a taker refund racing it.
+// ---------------------------------------------------------------------------
+
+/// Names the market feerate HTLC spends see, and clears it on drop so it
+/// cannot leak into another test in this process.
+pub(super) struct SpendFeerate;
+
+impl SpendFeerate {
+    pub(super) fn set(rate: f64) -> Self {
+        let guard = SpendFeerate;
+        guard.set_rate(rate);
+        guard
+    }
+
+    pub(super) fn set_rate(&self, rate: f64) {
+        std::env::set_var(SPEND_FEERATE_ENV, rate.to_string());
+    }
+}
+
+impl Drop for SpendFeerate {
+    fn drop(&mut self) {
+        std::env::remove_var(SPEND_FEERATE_ENV);
+    }
+}
+
+/// Pauses block generation and returns the framework and the first maker.
+fn paused_maker(world: &World) -> (Arc<TestFramework>, Arc<MakerServer>) {
+    let framework = world.framework().clone();
+    let maker = world.makers()[0].inner().clone();
+    pause_block_generation(&framework);
+    (framework, maker)
+}
+
+/// Resumes block generation and shuts `maker` down.
+fn finish(framework: &TestFramework, maker: &MakerServer) {
+    framework.set_block_gen_paused(false);
+    maker.shutdown.store(true, Relaxed);
+    maker.watch_service.shutdown();
+}
+
+/// Stops `maker` and starts it again from its wallet store on `ln`.
+fn restart_maker(
+    world: &mut World,
+    maker: Arc<MakerServer>,
+    ln: &Arc<MockLightningBackend>,
+) -> Arc<MakerServer> {
+    let mut config = maker.config.clone();
+    // `init` consumes the passphrase, so a restart has to supply it again.
+    config.password = Some("integration-test".to_string());
+    maker.shutdown.store(true, Relaxed);
+    maker.watch_service.shutdown();
+    drop(maker);
+    world.drop_makers();
+    let mut restarted = MakerServer::init(config).expect("maker restarts");
+    restarted.set_lightning_backend(ln.clone() as Arc<dyn LightningBackend>);
+    world.adopt_makers([Arc::new(restarted)]);
+    world.makers()[0].inner().clone()
+}
+
+/// The mempool transaction spending `outpoint`, if any.
+fn mempool_spend_of(bitcoind: &BitcoinD, outpoint: OutPoint) -> Option<Transaction> {
+    bitcoind
+        .client
+        .get_raw_mempool()
+        .unwrap()
+        .into_iter()
+        .filter_map(|txid| bitcoind.client.get_raw_transaction(&txid, None).ok())
+        .find(|tx| {
+            tx.input
+                .iter()
+                .any(|input| input.previous_output == outpoint)
+        })
+}
+
+/// A swept swap-in whose sweep never reached the mempool, or was evicted
+/// from it, goes out again at the market rate once that has risen past
+/// the recorded one. Nothing is pending, so nothing is replaced. While the
+/// lookup of what spends the HTLC fails, nothing goes out.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [pair = MockLightningBackend::new_pair(), ln = pair.0.clone()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn swap_in_sweep_never_sent_goes_out_at_the_market_rate(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let _ = &ln;
+    let (framework, maker) = paused_maker(world);
+    let bitcoind = &framework.bitcoind;
+    let _market = SpendFeerate::set(20.0);
+
+    let preimage = Preimage([0xb2; 32]);
+    let id = preimage.payment_hash().to_string();
+    let swap = accepted_swap_in(&preimage);
+    let funding = fund_htlc(bitcoind, &swap);
+    generate_blocks(bitcoind, 1);
+    let mut swept = paid_without_height(&swap, funding);
+    swept.funding_height = Some(confirmation_height(bitcoind, &funding.txid) as u32);
+    swept.phase = LnMakerPhase::InSwept;
+    swept.preimage = Some(preimage);
+    swept.sweep_feerate = Some(5.0);
+    maker.store_ln_swap(&id, swept).unwrap();
+
+    {
+        let _failing = SwapOn::on(&FAIL_PENDING_SPEND_LOOKUP, &id);
+        ln_watchdog_tick_now(&maker);
+    }
+    assert!(
+        bitcoind
+            .client
+            .get_tx_out(&funding.txid, funding.vout, Some(true))
+            .unwrap()
+            .is_some(),
+        "a failed lookup must send nothing"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(5.0)
+    );
+
+    ln_watchdog_tick_now(&maker);
+    let value = swap.amount + swap.fee;
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(3_000),
+        "the sweep must go out at the market rate, 20 sat/vB for 150 vB"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(20.0),
+        "the new rate must be recorded"
+    );
+
+    finish(&framework, &maker);
+}
+
+/// A swept swap-in whose sweep was saved at 20 sat/vB keeps that rate
+/// through a restart. The sweep is not in the mempool, as after an
+/// eviction, and the market falls to 5 sat/vB while the maker is down: the
+/// restarted maker sends it at 20 sat/vB, not at the market rate or the
+/// 2 sat/vB floor a lost record would read as.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [pair = MockLightningBackend::new_pair(), ln = pair.0.clone()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn swap_in_sweep_keeps_its_rate_across_a_restart(world: &mut World, ln: Arc<MockLightningBackend>) {
+    let (framework, maker) = paused_maker(world);
+    let bitcoind = &framework.bitcoind;
+    let market = SpendFeerate::set(20.0);
+
+    let preimage = Preimage([0xb3; 32]);
+    let id = preimage.payment_hash().to_string();
+    let swap = accepted_swap_in(&preimage);
+    let funding = fund_htlc(bitcoind, &swap);
+    generate_blocks(bitcoind, 1);
+    let mut swept = paid_without_height(&swap, funding);
+    swept.funding_height = Some(confirmation_height(bitcoind, &funding.txid) as u32);
+    swept.phase = LnMakerPhase::InSwept;
+    swept.preimage = Some(preimage);
+    swept.sweep_feerate = Some(20.0);
+    maker.store_ln_swap(&id, swept).unwrap();
+
+    let maker = restart_maker(world, maker, &ln);
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(20.0),
+        "the saved sweep rate must survive the reload"
+    );
+
+    market.set_rate(5.0);
+    ln_watchdog_tick_now(&maker);
+    let value = swap.amount + swap.fee;
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(3_000),
+        "the sweep must keep the 20 sat/vB it was built at, not the 5 sat/vB market"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(20.0)
+    );
+
+    finish(&framework, &maker);
+}
+
+/// When what spends from the taker's refund cannot be read, the sweep still
+/// contests it, bidding against the refund alone. The rate is recorded before
+/// the sweep is sent, so a rebuild gives the same transaction.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [pair = MockLightningBackend::new_pair(), ln = pair.0.clone()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn watchdog_contests_a_taker_refund_whose_family_it_cannot_read(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let _ = &ln;
+    let (framework, maker) = paused_maker(world);
+    let bitcoind = &framework.bitcoind;
+    let _market = SpendFeerate::set(SPEND_FEE_RATE);
+
+    let preimage = Preimage([0xb8; 32]);
+    let id = preimage.payment_hash().to_string();
+    let (swap, funding) = swept_past_its_refund_window(bitcoind, &maker, &preimage);
+    let recorded = maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate;
+    let refund = broadcast_taker_refund(bitcoind, &swap, funding);
+    let value = swap.amount + swap.fee;
+    // Observed on CI: the sweep that replaces the 300 sat refund pays 502 sat
+    // and is recorded at 3.34375 sat/vB.
+    let fee = Amount::from_sat(502);
+
+    {
+        let _unread = SwapOn::on(&FAIL_REFUND_FAMILY_LOOKUP, &id);
+        ln_watchdog_tick_now(&maker);
+    }
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        fee,
+        "the sweep must outbid the refund alone"
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(&refund).is_err(),
+        "the taker's refund must be out of the mempool"
+    );
+    let taken = maker
+        .get_ln_swap(&id)
+        .unwrap()
+        .unwrap()
+        .sweep_feerate
+        .expect("a sweep rate is on record");
+    assert_ne!(Some(taken), recorded, "the accepted bid must be recorded");
+    assert_eq!(
+        taken, 3.34375,
+        "the recorded rate must rebuild the sweep the node took"
+    );
+    // The pending spend is now our sweep: the next pass resends it.
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(mempool_spend_fee(bitcoind, funding, value), fee);
+
+    finish(&framework, &maker);
+}
+
+/// The taker's refund of a swept swap-in can reach the mempool first. The
+/// invoice is already paid, so the watchdog contests it: the sweep pays
+/// what the refund pays plus the replacement step, at a higher feerate than
+/// the refund's own. Here the market sits at the same 2 sat/vB floor the
+/// refund pays, where a sweep at the market rate would only tie it and be
+/// rejected.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [pair = MockLightningBackend::new_pair(), ln = pair.0.clone()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn watchdog_contests_a_taker_refund_of_a_swept_swap_in(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let _ = &ln;
+    let (framework, maker) = paused_maker(world);
+    let bitcoind = &framework.bitcoind;
+    let _market = SpendFeerate::set(SPEND_FEE_RATE);
+
+    let preimage = Preimage([0xb4; 32]);
+    let id = preimage.payment_hash().to_string();
+    let (swap, funding) = swept_past_its_refund_window(bitcoind, &maker, &preimage);
+    let refund = broadcast_taker_refund(bitcoind, &swap, funding);
+    let value = swap.amount + swap.fee;
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(300)
+    );
+
+    // Observed on CI: the sweep that replaces the 300 sat refund pays 502 sat
+    // and is recorded at 3.34375 sat/vB.
+    let fee = Amount::from_sat(502);
+
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        fee,
+        "the sweep must outbid the refund's 300 sats by fee and by feerate"
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(&refund).is_err(),
+        "the taker's refund must be out of the mempool"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(3.34375),
+        "the contested rate must be recorded"
+    );
+    // The pending spend is now our sweep: the next pass resends it.
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(mempool_spend_fee(bitcoind, funding, value), fee);
+
+    finish(&framework, &maker);
+}
+
+/// The same contest with a transaction spending the taker's refund.
+/// Replacing the refund evicts that child too, so the sweep pays both
+/// their fees plus the replacement step.
+#[world_test(
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    cases = [
+        watchdog_outbids_a_taker_refund_and_its_child(backend = BitcoindBackend),
+        /// Same on Electrum, where the family is read from the server's
+        /// script histories.
+        watchdog_outbids_a_taker_refund_and_its_child_on_electrum(backend = ElectrumBackend),
+    ],
+)]
+fn run_watchdog_outbids_a_taker_refund_and_its_child(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let _ = &ln;
+    let (framework, maker) = paused_maker(world);
+    let bitcoind = &framework.bitcoind;
+    let _market = SpendFeerate::set(SPEND_FEE_RATE);
+
+    let preimage = Preimage([0xb5; 32]);
+    let (swap, funding) = swept_past_its_refund_window(bitcoind, &maker, &preimage);
+    let refund = broadcast_taker_refund(bitcoind, &swap, funding);
+    let child = spend_with_fee(bitcoind, refund, Amount::from_sat(1_500));
+
+    // An Electrum server sees new mempool transactions shortly after the
+    // node does, so the watchdog may take a few passes.
+    let gone = |txid: &Txid| bitcoind.client.get_mempool_entry(txid).is_err();
+    wait_until!(
+        Duration::from_secs(30),
+        every Duration::from_millis(500),
+        "the sweep to replace the taker's refund and its child",
+        {
+            ln_watchdog_tick_now(&maker);
+            gone(&refund) && gone(&child)
+        }
+    );
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, swap.amount + swap.fee),
+        Amount::from_sat(1_950),
+        "the sweep must pay the refund's 300 sats and the child's 1,500 plus the 1 sat/vB step,          13 sat/vB for 150 vB"
+    );
+
+    finish(&framework, &maker);
+}
+
+/// A swap can hold the output of our pending sweep to fund itself before
+/// its funding is broadcast, where the node cannot see it. While a swap
+/// holds it, the sweep is not bumped, since a replacement would invalidate
+/// that funding. Once the hold is released, the sweep is bumped.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn swap_in_sweep_is_not_bumped_while_a_swap_holds_its_output(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let _ = &ln;
+    let (framework, maker) = paused_maker(world);
+    let bitcoind = &framework.bitcoind;
+    let market = SpendFeerate::set(5.0);
+
+    let preimage = Preimage([0xb7; 32]);
+    let id = preimage.payment_hash().to_string();
+    let swap = accepted_swap_in(&preimage);
+    let funding = fund_htlc(bitcoind, &swap);
+    generate_blocks(bitcoind, 1);
+    let mut swept = paid_without_height(&swap, funding);
+    swept.funding_height = Some(confirmation_height(bitcoind, &funding.txid) as u32);
+    swept.phase = LnMakerPhase::InSwept;
+    swept.preimage = Some(preimage);
+    swept.sweep_feerate = Some(5.0);
+    maker.store_ln_swap(&id, swept).unwrap();
+    ln_watchdog_tick_now(&maker);
+    let value = swap.amount + swap.fee;
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(750)
+    );
+    let sweep = bitcoind
+        .client
+        .get_raw_mempool()
+        .unwrap()
+        .into_iter()
+        .find(|txid| {
+            bitcoind
+                .client
+                .get_raw_transaction(txid, None)
+                .unwrap()
+                .input
+                .iter()
+                .any(|input| input.previous_output == funding)
+        })
+        .expect("the sweep is in the mempool");
+
+    // A swap holds the sweep's output, as one building its funding would.
+    maker
+        .wallet
+        .write()
+        .unwrap()
+        .reserve_swap_locks_for_test("a-coinswap", &[OutPoint::new(sweep, 0)])
+        .unwrap();
+    market.set_rate(20.0);
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(750),
+        "a sweep whose output a swap holds must not be bumped"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(5.0)
+    );
+
+    // Released, it is bumped to the market rate, 20 sat/vB.
+    maker
+        .wallet
+        .write()
+        .unwrap()
+        .release_swap_locks_for_test("a-coinswap")
+        .unwrap();
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(3_000)
+    );
+
+    finish(&framework, &maker);
+}
+
+/// A swap can hold the output of our recorded sweep while the sweep is out
+/// of the mempool, as one building its funding would. When the taker's
+/// refund takes the HTLC, the recorded sweep replaces it rather than a sweep
+/// at the market rate, whose new txid would leave that funding spending
+/// nothing. Once the hold is released, the sweep is bumped.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn a_taker_refund_is_outbid_by_the_sweep_a_swap_holds(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let _ = &ln;
+    let (framework, maker) = paused_maker(world);
+    let bitcoind = &framework.bitcoind;
+    let market = SpendFeerate::set(SPEND_FEE_RATE);
+
+    let preimage = Preimage([0xb8; 32]);
+    let id = preimage.payment_hash().to_string();
+    let (swap, funding) = swept_past_its_refund_window(bitcoind, &maker, &preimage);
+    let value = swap.amount + swap.fee;
+    // The recorded sweep pays 5 sat/vB, 750 sats, enough to replace the
+    // refund's 300, and is not in the mempool.
+    let payout = node_script(bitcoind);
+    let mut swept = maker.get_ln_swap(&id).unwrap().unwrap();
+    swept.sweep_feerate = Some(5.0);
+    swept.payout_script = Some(payout.clone());
+    maker.store_ln_swap(&id, swept.clone()).unwrap();
+    let recorded = swept
+        .htlc
+        .create_hashlock_spend_at(funding, value, &swept.privkey, &preimage, payout, 5.0)
+        .unwrap()
+        .compute_txid();
+    let refund = broadcast_taker_refund(bitcoind, &swap, funding);
+
+    // A swap holds the recorded sweep's output, and the market is at 20 sat/vB.
+    maker
+        .wallet
+        .write()
+        .unwrap()
+        .reserve_swap_locks_for_test("a-coinswap", &[OutPoint::new(recorded, 0)])
+        .unwrap();
+    market.set_rate(20.0);
+    ln_watchdog_tick_now(&maker);
+    assert!(
+        bitcoind.client.get_mempool_entry(&refund).is_err(),
+        "the taker's refund must be out of the mempool"
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(&recorded).is_ok(),
+        "the recorded sweep a swap builds on must be the one replacing the refund"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(5.0)
+    );
+
+    // Released, it is bumped to the market rate, 20 sat/vB.
+    maker
+        .wallet
+        .write()
+        .unwrap()
+        .release_swap_locks_for_test("a-coinswap")
+        .unwrap();
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(3_000)
+    );
+
+    finish(&framework, &maker);
+}
+
+/// When the recorded rate would leave the HTLC dust, the sweep replaces the
+/// taker's refund at the least rate that does, below the rate it was
+/// recorded at. That rate is recorded too, so a rebuild after an eviction
+/// gives the sweep whose output the wallet read in.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn a_sweep_below_its_recorded_rate_is_recorded(world: &mut World, ln: Arc<MockLightningBackend>) {
+    let _ = &ln;
+    let (framework, maker) = paused_maker(world);
+    let bitcoind = &framework.bitcoind;
+    let _market = SpendFeerate::set(SPEND_FEE_RATE);
+
+    let preimage = Preimage([0xb9; 32]);
+    let id = preimage.payment_hash().to_string();
+    let (swap, funding) = swept_past_its_refund_window(bitcoind, &maker, &preimage);
+    let value = swap.amount + swap.fee;
+    // 300 sat/vB over 150 vB would take all of the 40,500 sat HTLC.
+    let mut swept = maker.get_ln_swap(&id).unwrap().unwrap();
+    swept.sweep_feerate = Some(300.0);
+    maker.store_ln_swap(&id, swept).unwrap();
+    // The planted record is unreachable by the code; it tests the guard.
+    broadcast_taker_refund(bitcoind, &swap, funding);
+
+    ln_watchdog_tick_now(&maker);
+    // Observed on CI: the 300 sat refund is 128 vB.
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(502),
+        "the sweep must replace the refund at the least rate that does"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(3.34375),
+        "a rate below the recorded one must be recorded too"
+    );
+
+    finish(&framework, &maker);
+}
+
+/// A bump the node took can have a swap's funding built on its output and
+/// then be dropped, while the older, cheaper sweep comes back. With the
+/// market back down, the record still names the bump: it is sent again to
+/// replace the older sweep, rather than the record following the older one
+/// and leaving that funding without its parent.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn a_held_bump_replaces_an_older_sweep_that_came_back(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let _ = &ln;
+    held_bump_replaces_an_older_sweep(world, 5.0);
+}
+
+/// The same with the market at 10 sat/vB, where the older sweep would be
+/// bumped to the market rate: the held bump goes out instead.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn a_held_bump_replaces_an_older_sweep_above_the_market(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+) {
+    let _ = &ln;
+    held_bump_replaces_an_older_sweep(world, 10.0);
+}
+
+fn held_bump_replaces_an_older_sweep(world: &mut World, market: f64) {
+    let (framework, maker) = paused_maker(world);
+    let bitcoind = &framework.bitcoind;
+    let _market = SpendFeerate::set(market);
+
+    let preimage = Preimage([0xba; 32]);
+    let id = preimage.payment_hash().to_string();
+    let swap = accepted_swap_in(&preimage);
+    let funding = fund_htlc(bitcoind, &swap);
+    generate_blocks(bitcoind, 1);
+    let value = swap.amount + swap.fee;
+    let payout = node_script(bitcoind);
+    let mut swept = paid_without_height(&swap, funding);
+    swept.funding_height = Some(confirmation_height(bitcoind, &funding.txid) as u32);
+    swept.phase = LnMakerPhase::InSwept;
+    swept.preimage = Some(preimage);
+    swept.payout_script = Some(payout.clone());
+    // The record names the 20 sat/vB bump, 3,000 sats.
+    swept.sweep_feerate = Some(20.0);
+    maker.store_ln_swap(&id, swept.clone()).unwrap();
+    let sweep_at = |rate| {
+        swept
+            .htlc
+            .create_hashlock_spend_at(
+                funding,
+                value,
+                &swept.privkey,
+                &preimage,
+                payout.clone(),
+                rate,
+            )
+            .unwrap()
+    };
+    let bump = sweep_at(20.0).compute_txid();
+    // The older 5 sat/vB sweep, 750 sats, is the one the node holds.
+    let older = bitcoind
+        .client
+        .send_raw_transaction(&sweep_at(5.0))
+        .unwrap();
+
+    // A swap holds the bump's output, as one building its funding would.
+    maker
+        .wallet
+        .write()
+        .unwrap()
+        .reserve_swap_locks_for_test("a-coinswap", &[OutPoint::new(bump, 0)])
+        .unwrap();
+    ln_watchdog_tick_now(&maker);
+    assert!(
+        bitcoind.client.get_mempool_entry(&older).is_err(),
+        "the older sweep must be replaced"
+    );
+    assert!(
+        bitcoind.client.get_mempool_entry(&bump).is_ok(),
+        "the bump a swap builds on must replace the older sweep"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(20.0),
+        "the record must keep naming the bump"
+    );
+
+    finish(&framework, &maker);
+}
+
+/// The swap-in sweep pays the market rate. While it is pending and nothing
+/// spends its output, the watchdog bumps it once the market rises by the
+/// replacement step, and resends it unchanged otherwise. A second sweep
+/// from the paid phase sends nothing.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [pair = MockLightningBackend::new_pair(), ln = pair.0.clone(), payee_ln = pair.1.clone()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn swap_in_sweep_is_bumped_once_the_market_rises(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+    payee_ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let router = maker.ln_router.clone().unwrap();
+    pause_block_generation(&framework);
+    let market = SpendFeerate::set(5.0);
+
+    let preimage = Preimage([0xb1; 32]);
+    let id = preimage.payment_hash().to_string();
+    let mut swap = accepted_swap_in(&preimage);
+    swap.invoice = payee_ln
+        .create_hold_invoice(
+            preimage.payment_hash(),
+            InvoiceParams {
+                amount_msat: Some(swap.amount.to_sat() * 1000),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .invoice;
+    let funding = fund_htlc(bitcoind, &swap);
+    generate_blocks(bitcoind, 1);
+    let mut paid = paid_without_height(&swap, funding);
+    paid.funding_height = Some(confirmation_height(bitcoind, &funding.txid) as u32);
+    router.subscribe(paid.payment_hash);
+    maker.store_ln_swap(&id, paid.clone()).unwrap();
+    ln.pay_invoice(&swap.invoice, None, Some(100)).unwrap();
+    payee_ln.claim_held_payment(&preimage).unwrap();
+
+    ln_watchdog_tick_now(&maker);
+    let value = swap.amount + swap.fee;
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().phase,
+        LnMakerPhase::InSwept
+    );
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(750),
+        "the sweep must pay the market rate, 5 sat/vB for 150 vB"
+    );
+
+    market.set_rate(20.0);
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(3_000),
+        "the watchdog must bump a pending sweep to the new rate, 20 sat/vB"
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(20.0),
+        "the bump's rate must be recorded"
+    );
+    // At that rate, the next pass resends the bump unchanged.
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(3_000)
+    );
+
+    // A bump saved but never sent: the record follows the pending sweep.
+    let mut stored = maker.get_ln_swap(&id).unwrap().unwrap();
+    stored.sweep_feerate = Some(40.0);
+    maker.store_ln_swap(&id, stored).unwrap();
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(3_000)
+    );
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(20.0),
+        "the record must follow the pending sweep"
+    );
+
+    // The inline handler and the watchdog both sweep from the paid phase.
+    // Whichever comes second, here on the paid snapshot, must not send a
+    // sweep of its own.
+    watchdog_finish_swap_in_snapshot(&maker, &id, &paid).unwrap();
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(3_000),
+        "a second sweep from the paid phase must not replace the first"
+    );
+
+    finish(&framework, &maker);
+}
+
+/// Has the node refuse any replacement of mempool transaction `txid`: Core
+/// prices a replacement against the fee it counts for `txid`, here a bitcoin
+/// above what it pays, more than any HTLC spend can outbid.
+fn refuse_replacements_of(bitcoind: &BitcoinD, txid: &Txid) {
+    let done: bool = bitcoind
+        .client
+        .call(
+            "prioritisetransaction",
+            &[
+                serde_json::json!(txid.to_string()),
+                serde_json::json!(0),
+                serde_json::json!(100_000_000),
+            ],
+        )
+        .unwrap();
+    assert!(done);
+}
+
+/// Whether the maker's wallet holds `outpoint` as spendable.
+fn in_wallet(maker: &MakerServer, outpoint: OutPoint) -> bool {
+    maker
+        .wallet
+        .read()
+        .unwrap()
+        .list_all_utxo()
+        .iter()
+        .any(|utxo| utxo.txid == outpoint.txid && utxo.vout == outpoint.vout)
+}
+
+/// The watchdog bumps a pending swap-in sweep
+/// and the node refuses the bump, so the older sweep stays pending. Its
+/// output leaves the wallet with the hold and stays out across a restart and
+/// a sync while it is unconfirmed, since an error can hide a bump the node
+/// took; once the older sweep is mined, the output is back.
+#[world_test(
+    backend = BitcoindBackend,
+    bind = [pair = MockLightningBackend::new_pair(), ln = pair.0.clone(), payee_ln = pair.1.clone()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+)]
+fn failed_bump_keeps_old_output_out(
+    world: &mut World,
+    ln: Arc<MockLightningBackend>,
+    payee_ln: Arc<MockLightningBackend>,
+) {
+    let framework = world.framework().clone();
+    let bitcoind = &framework.bitcoind;
+    let maker = world.makers()[0].inner().clone();
+    let router = maker.ln_router.clone().unwrap();
+    pause_block_generation(&framework);
+    let market = SpendFeerate::set(5.0);
+
+    let preimage = Preimage([0xda; 32]);
+    let id = preimage.payment_hash().to_string();
+    let mut swap = accepted_swap_in(&preimage);
+    swap.invoice = payee_ln
+        .create_hold_invoice(
+            preimage.payment_hash(),
+            InvoiceParams {
+                amount_msat: Some(swap.amount.to_sat() * 1000),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .invoice;
+    let funding = fund_htlc(bitcoind, &swap);
+    generate_blocks(bitcoind, 1);
+    let mut paid = paid_without_height(&swap, funding);
+    paid.funding_height = Some(confirmation_height(bitcoind, &funding.txid) as u32);
+    router.subscribe(paid.payment_hash);
+    maker.store_ln_swap(&id, paid).unwrap();
+    ln.pay_invoice(&swap.invoice, None, Some(100)).unwrap();
+    payee_ln.claim_held_payment(&preimage).unwrap();
+
+    ln_watchdog_tick_now(&maker);
+    let sweep_of = |funding: OutPoint| {
+        bitcoind
+            .client
+            .get_raw_mempool()
+            .unwrap()
+            .into_iter()
+            .find(|txid| {
+                bitcoind
+                    .client
+                    .get_raw_transaction(txid, None)
+                    .unwrap()
+                    .input
+                    .iter()
+                    .any(|input| input.previous_output == funding)
+            })
+            .expect("the HTLC has a spend in the mempool")
+    };
+    let older = sweep_of(funding);
+    let output = OutPoint::new(older, 0);
+    maker.sync_and_save_wallet().unwrap();
+    assert!(
+        in_wallet(&maker, output),
+        "the pending sweep's output must be read in before the bump"
+    );
+
+    refuse_replacements_of(bitcoind, &older);
+    market.set_rate(20.0);
+    ln_watchdog_tick_now(&maker);
+    assert_eq!(sweep_of(funding), older, "the node took the bump");
+    assert_eq!(
+        maker.get_ln_swap(&id).unwrap().unwrap().sweep_feerate,
+        Some(20.0),
+        "the bump is recorded before it is sent"
+    );
+    assert!(
+        !in_wallet(&maker, output),
+        "the replaced sweep's output must leave the wallet with the hold"
+    );
+    let maker = restart_maker(world, maker, &ln);
+    maker.sync_and_save_wallet().unwrap();
+    assert!(
+        !in_wallet(&maker, output),
+        "a restart read the replaced sweep's output back while it was unconfirmed"
+    );
+
+    // Mined after all, the older sweep's output is live.
+    generate_blocks(bitcoind, 1);
+    assert_eq!(confirmations(bitcoind, &older), 1);
+    maker.sync_and_save_wallet().unwrap();
+    assert!(
+        in_wallet(&maker, output),
+        "the mined sweep's output must come back"
+    );
+    // And the swap ends on its confirmed sweep.
+    ln_watchdog_tick_now(&maker);
+    assert!(maker.get_ln_swap(&id).unwrap().is_none());
+
+    finish(&framework, &maker);
+}
+
+/// The taker's refund can spread over many outputs, each to its own
+/// address, so reading what spends from it touches as many scripts. The
+/// sweep still replaces it and a child of one of its outputs, on Core and on
+/// Electrum, where the outputs' histories are read in one batch.
+#[world_test(
+    bind = [ln = maker_node()],
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    maker_lightning = [ln.clone()],
+    cases = [
+        watchdog_outbids_a_wide_taker_refund(backend = BitcoindBackend),
+        /// Same on Electrum.
+        watchdog_outbids_a_wide_taker_refund_on_electrum(backend = ElectrumBackend),
+    ],
+)]
+fn run_watchdog_outbids_a_wide_taker_refund(world: &mut World, ln: Arc<MockLightningBackend>) {
+    let _ = &ln;
+    let (framework, maker) = paused_maker(world);
+    let bitcoind = &framework.bitcoind;
+    let _market = SpendFeerate::set(SPEND_FEE_RATE);
+
+    let preimage = Preimage([0xb6; 32]);
+    let (swap, funding) = swept_past_its_refund_window(bitcoind, &maker, &preimage);
+    let value = swap.amount + swap.fee;
+    // Observed on CI: 1,647 vB paying 4,941 sat.
+    let refund = broadcast_wide_taker_refund(bitcoind, &swap, funding, 50);
+    // A child of one output, so only a read of the whole family prices the
+    // sweep high enough: bidding against the refund alone would be refused.
+    let child = spend_with_fee(bitcoind, refund, Amount::from_sat(300));
+
+    let gone = |txid: &Txid| bitcoind.client.get_mempool_entry(txid).is_err();
+    wait_until!(
+        Duration::from_secs(30),
+        every Duration::from_millis(500),
+        "the sweep to replace the wide taker refund and its child",
+        {
+            ln_watchdog_tick_now(&maker);
+            gone(&refund) && gone(&child)
+        }
+    );
+    assert_eq!(
+        mempool_spend_fee(bitcoind, funding, value),
+        Amount::from_sat(5_391),
+        "the sweep must outbid the wide refund and its child (5,391 sat observed on CI)"
+    );
+
+    finish(&framework, &maker);
+}
+
+/// Broadcasts the taker's refund of `swap`'s HTLC spread over `outputs`
+/// outputs, each to its own address of the node's wallet, paying 3 sat/vB
+/// on its real size. Signed with the taker's key like
+/// [`broadcast_taker_refund`].
+fn broadcast_wide_taker_refund(
+    bitcoind: &BitcoinD,
+    swap: &LnMakerSwap,
+    funding: OutPoint,
+    outputs: usize,
+) -> Txid {
+    use bitcoin::{
+        secp256k1::Message,
+        sighash::{EcdsaSighashType, SighashCache},
+        ScriptBuf, TxOut, Witness,
+    };
+    let timelock_privkey = SecretKey::from_slice(&[0x42; 32]).unwrap();
+    let value = swap.amount + swap.fee;
+    let mut refund = swap
+        .htlc
+        .create_timelock_spend(funding, value, &timelock_privkey, ScriptBuf::new())
+        .unwrap();
+    refund.output = (0..outputs)
+        .map(|_| TxOut {
+            value: Amount::ZERO,
+            script_pubkey: node_script(bitcoind),
+        })
+        .collect();
+    let fee = Amount::from_sat(3 * refund.vsize() as u64);
+    let each = (value - fee) / outputs as u64;
+    for output in &mut refund.output {
+        output.value = each;
+    }
+    let paid = each * outputs as u64;
+    refund.output[0].value += value - fee - paid;
+    let sighash = SighashCache::new(&refund)
+        .p2wsh_signature_hash(0, swap.htlc.redeemscript(), value, EcdsaSighashType::All)
+        .unwrap();
+    let signature = bitcoin::ecdsa::Signature {
+        signature: Secp256k1::new().sign_ecdsa_low_r(
+            &Message::from_digest(sighash.to_byte_array()),
+            &timelock_privkey,
+        ),
+        sighash_type: EcdsaSighashType::All,
+    };
+    let mut witness = Witness::new();
+    witness.push(signature.to_vec());
+    witness.push(Vec::<u8>::new());
+    witness.push(swap.htlc.redeemscript().to_bytes());
+    refund.input[0].witness = witness;
+    bitcoind.client.send_raw_transaction(&refund).unwrap()
+}
+
+/// Stores a swept swap-in for `preimage` on confirmed funding, then mines
+/// past its 10-block refund window so the taker's refund is valid.
+fn swept_past_its_refund_window(
+    bitcoind: &BitcoinD,
+    maker: &MakerServer,
+    preimage: &Preimage,
+) -> (LnMakerSwap, OutPoint) {
+    let swap = accepted_swap_in_with_locktime(preimage, 10);
+    let funding = fund_htlc(bitcoind, &swap);
+    generate_blocks(bitcoind, 1);
+    let mut swept = paid_without_height(&swap, funding);
+    swept.funding_height = Some(confirmation_height(bitcoind, &funding.txid) as u32);
+    swept.phase = LnMakerPhase::InSwept;
+    swept.preimage = Some(*preimage);
+    maker
+        .store_ln_swap(&preimage.payment_hash().to_string(), swept)
+        .unwrap();
+    generate_blocks(bitcoind, 10);
+    (swap, funding)
+}
+
+/// Spends output 0 of mempool transaction `parent`, which pays the node's
+/// wallet, back to the wallet with `fee`.
+fn spend_with_fee(bitcoind: &BitcoinD, parent: Txid, fee: Amount) -> Txid {
+    let prevout = bitcoind
+        .client
+        .get_raw_transaction(&parent, None)
+        .unwrap()
+        .output[0]
+        .clone();
+    let address = bitcoind
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .require_network(Network::Regtest)
+        .unwrap();
+    let unsigned = bitcoind
+        .client
+        .create_raw_transaction(
+            &[CreateRawTransactionInput {
+                txid: parent,
+                vout: 0,
+                sequence: None,
+            }],
+            &HashMap::from([(address.to_string(), prevout.value - fee)]),
+            None,
+            None,
+        )
+        .unwrap();
+    let signed = bitcoind
+        .client
+        .sign_raw_transaction_with_wallet(
+            &unsigned,
+            Some(&[SignRawTransactionInput {
+                txid: parent,
+                vout: 0,
+                script_pub_key: prevout.script_pubkey,
+                redeem_script: None,
+                amount: Some(prevout.value),
+            }]),
+            None,
+        )
+        .unwrap();
+    assert!(signed.complete, "the wallet could not sign the child");
+    bitcoind
+        .client
+        .send_raw_transaction(&signed.transaction().unwrap())
+        .unwrap()
+}
+
+/// The fee the mempool's spend of `funding` pays out of `value`.
+fn mempool_spend_fee(bitcoind: &BitcoinD, funding: OutPoint, value: Amount) -> Amount {
+    let spend = mempool_spend_of(bitcoind, funding).expect("the HTLC has a spend in the mempool");
+    value
+        - spend
+            .output
+            .iter()
+            .map(|output| output.value)
+            .sum::<Amount>()
+}
+
+/// A fresh script of the node's wallet.
+fn node_script(bitcoind: &BitcoinD) -> ScriptBuf {
+    bitcoind
+        .client
+        .get_new_address(None, None)
+        .unwrap()
+        .require_network(Network::Regtest)
+        .unwrap()
+        .script_pubkey()
 }
