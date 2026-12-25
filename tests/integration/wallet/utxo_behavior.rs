@@ -41,7 +41,7 @@ fn electrum_excludes_immature_mining_rewards(node: &mut Node) {
     let mut check = |reward_is_spendable: bool| {
         let tip = client.get_block_count().unwrap();
         wait_until!(Duration::from_secs(30), "electrs to reach the Core tip", {
-            let _ = node.electrsd().trigger();
+            node.electrsd().trigger();
             wallet.chain_tip().is_ok_and(|(height, _)| height == tip)
         });
         wallet.sync_and_save(&NO_SHUTDOWN).unwrap();

@@ -225,7 +225,7 @@ fn lists_self_transfer_without_change(node: &mut Node) {
             .collect::<Vec<_>>();
 
         wait_until!(Duration::from_secs(10), every Duration::from_millis(200), "electrs to index the self-transfer", {
-            let _ = node.electrsd().trigger();
+            node.electrsd().trigger();
             matches!(electrum.get_tx_out(&txid, *payment_vouts.last().unwrap(), None), Ok(Some(_)))
         });
 
