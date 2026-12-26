@@ -258,6 +258,24 @@ pub fn spawn_fund_channel(
         .ok_or(MakerError::General(
             "the capacity and its headroom are more bitcoin than there is",
         ))?;
+    // A push the capacity cannot cover is refused by the node at open time,
+    // which is after the swap has already paid it: the funds then sit in the
+    // node's on-chain wallet for `ln-open-channel` to spend by hand. Only the
+    // inputs checked here are saved from that — the node has its own reasons
+    // to refuse an open, and those still arrive after the swap.
+    if let Some(push_msat) = request.push_msat {
+        // A capacity whose millisatoshis overflow is larger than any push.
+        if request
+            .capacity
+            .to_sat()
+            .checked_mul(1000)
+            .is_some_and(|capacity_msat| push_msat > capacity_msat)
+        {
+            return Err(MakerError::General(
+                "the push is more than the channel's whole capacity",
+            ));
+        }
+    }
     let ln = maker
         .lightning
         .clone()
@@ -393,12 +411,17 @@ fn fund_channel_with_swap(
         // That handover can fail before the loop exists — a wallet that will
         // not save, a poisoned lock — and then nothing is resolving the
         // contracts at all. The worker is the last thing that can, so it
-        // asks again rather than return on the first refusal.
+        // asks again rather than return on the first refusal. It names the
+        // swap: this wallet is the maker's, so the swaps beside this one are
+        // the maker's live ones, and a recovery loop pointed at one of those
+        // would force it on-chain. A swap that failed before it funded is
+        // gone from the wallet by now and so has nothing to recover, which is
+        // the right answer for it.
         if !client.recovery_in_progress() {
-            match client.recover_active_swap() {
+            match client.recover_swap(&summary.swap_id) {
                 Ok(()) => log::info!("fund-channel: swap {}: recovery restarted", summary.swap_id),
                 Err(TakerError::NothingToRecover) => log::info!(
-                    "fund-channel: swap {} left nothing to recover",
+                    "fund-channel: swap {} funded nothing, so leaves nothing to recover",
                     summary.swap_id
                 ),
                 Err(again) => log::error!(
@@ -674,6 +697,39 @@ mod tests {
             format!("{:?}", overflow).contains("more bitcoin than there is"),
             "{:?}",
             overflow
+        );
+
+        // The node refuses an oversized push at open time, which is after the
+        // swap has paid it.
+        let pushy = spawn_fund_channel(
+            &maker,
+            FundChannelRequest {
+                push_msat: Some(100_000_001),
+                makers: vec!["maker.onion:6102".to_string()],
+                ..request.clone()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{:?}", pushy).contains("push is more than"),
+            "{:?}",
+            pushy
+        );
+        // The whole capacity, to the millisatoshi, is not oversized: this
+        // check must not refuse a push the node would take.
+        let exact = spawn_fund_channel(
+            &maker,
+            FundChannelRequest {
+                push_msat: Some(100_000_000),
+                makers: vec!["maker.onion:6102".to_string()],
+                ..request.clone()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{:?}", exact).contains("no Lightning backend"),
+            "{:?}",
+            exact
         );
 
         // This maker has no node, which the reply must say rather than

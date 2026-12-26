@@ -4228,11 +4228,60 @@ impl Taker {
         }
     }
 
+    /// Which unresolved swap a recovery resolves when none is active, out of
+    /// the swaps the wallet holds.
+    ///
+    /// A named swap the wallet no longer holds has nothing left to resolve,
+    /// which is what a swap aborted before it funded leaves behind: its coins
+    /// went back out of the wallet. Answering with another id would point the
+    /// recovery loop at a swap that is not the caller's — on a shared wallet,
+    /// at one of the host's live ones.
+    fn persisted_recovery_target(
+        want: Option<&str>,
+        persisted: HashSet<String>,
+    ) -> Result<String, TakerError> {
+        match want {
+            Some(want) if persisted.contains(want) => Ok(want.to_string()),
+            Some(_) => Err(TakerError::NothingToRecover),
+            // Unnamed, the caller owns its wallet and every swap in it.
+            None => persisted
+                .into_iter()
+                .next()
+                .ok_or(TakerError::NothingToRecover),
+        }
+    }
+
     /// Recover from a failed swap by persisting swapcoins to wallet and
     /// spawning a background `RecoveryLoop` for sweep/timelock recovery.
     ///
     /// The background loop retries unresolved contracts until they confirm.
+    ///
+    /// Which swap that is, is this method's own guess: the active one, or,
+    /// with none active, any unresolved swap the wallet holds. A caller that
+    /// knows the swap it means says so with `Taker::recover_swap`, which is
+    /// in-crate.
     pub fn recover_active_swap(&mut self) -> Result<(), TakerError> {
+        self.recover_swap_inner(None)
+    }
+
+    /// Recover exactly `swap_id`, and nothing else.
+    ///
+    /// The guess [`Self::recover_active_swap`] makes is right for a wallet of
+    /// the taker's own, where every unresolved swap in it is the taker's to
+    /// finish. On a shared wallet it is not: the other swaps belong to the
+    /// host, which is still running and recovers its own, so recovering one
+    /// of those would force a live swap on-chain. The hole this closes is a
+    /// swap that aborted before it funded, which takes its coins back out of
+    /// the wallet and leaves nothing active — the guess then lands on a
+    /// stranger's swap. Here that is [`TakerError::NothingToRecover`],
+    /// because this swap holds no contract to resolve.
+    // Its one caller is the maker's channel funding, which is this feature.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn recover_swap(&mut self, swap_id: &str) -> Result<(), TakerError> {
+        self.recover_swap_inner(Some(swap_id))
+    }
+
+    fn recover_swap_inner(&mut self, want: Option<&str>) -> Result<(), TakerError> {
         // A crashed process never reaches its recovery. Gate here rather than at
         // each failure site, so every path into recovery is covered. The legacy
         // replay behavior dies the same way: its recovery would spend the
@@ -4262,6 +4311,14 @@ impl Taker {
             .map_err(|_| TakerError::General("live swap lock poisoned".into()))?;
         let swap_id = if let Some(ref swap) = self.ongoing_swap {
             let id = swap.id.clone();
+            if let Some(want) = want {
+                if id != want {
+                    return Err(TakerError::General(
+                        "recovery was asked for a swap that is not this client's active one"
+                            .to_string(),
+                    ));
+                }
+            }
             let mut wallet = self.write_wallet()?;
             for outgoing in &swap.outgoing_swapcoins {
                 wallet.add_outgoing_swapcoin(outgoing);
@@ -4274,11 +4331,7 @@ impl Taker {
         } else {
             // Cross-session recovery: get swap_id from persisted swapcoins
             let wallet = self.read_wallet()?;
-            wallet
-                .onchain_swap_ids()
-                .into_iter()
-                .next()
-                .ok_or(TakerError::NothingToRecover)?
+            Self::persisted_recovery_target(want, wallet.onchain_swap_ids())?
         };
 
         drop(live);
@@ -4738,6 +4791,37 @@ pub enum TakerBehavior {
 
 #[cfg(test)]
 mod tests {
+    /// A recovery that names its swap takes that swap or none: on a shared
+    /// wallet the swaps beside it are the host's live ones, and recovering
+    /// one of those would force a settling swap on-chain.
+    #[test]
+    fn a_named_recovery_never_lands_on_another_swap() {
+        let host_swaps: HashSet<String> = ["host-a", "host-b"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+
+        // A swap aborted before it funded took its coins back out of the
+        // wallet, so the wallet holds nobody's swap but the host's.
+        assert!(matches!(
+            Taker::persisted_recovery_target(Some("unfunded"), host_swaps.clone()),
+            Err(TakerError::NothingToRecover)
+        ));
+        assert_eq!(
+            Taker::persisted_recovery_target(Some("host-b"), host_swaps.clone()).unwrap(),
+            "host-b"
+        );
+
+        // Unnamed, it still takes whatever it finds: that is `taker recover`
+        // on a wallet whose every unresolved swap is its own.
+        let found = Taker::persisted_recovery_target(None, host_swaps.clone()).unwrap();
+        assert!(host_swaps.contains(&found), "{}", found);
+        assert!(matches!(
+            Taker::persisted_recovery_target(None, HashSet::new()),
+            Err(TakerError::NothingToRecover)
+        ));
+    }
+
     #[test]
     fn clearnet_connect_enforces_the_supplied_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -276,6 +276,7 @@ openswap taker::api::tests::a_maker_known_for_bip324_is_never_reached_in_plainte
 openswap taker::api::tests::a_maker_met_over_bip324_is_never_downgraded_by_a_stripped_hello
 openswap taker::api::tests::a_maker_recorded_during_a_probe_gets_no_plaintext_retry
 openswap taker::api::tests::a_maker_recorded_during_the_plaintext_retry_is_refused
+openswap taker::api::tests::a_named_recovery_never_lands_on_another_swap
 openswap taker::api::tests::a_plaintext_hello_that_lists_bip324_is_refused
 openswap taker::api::tests::a_plaintext_retry_shares_the_hello_budget
 openswap taker::api::tests::a_probe_reaches_a_maker_from_before_bip324_in_plaintext
