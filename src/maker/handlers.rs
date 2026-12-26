@@ -100,6 +100,16 @@ pub enum MakerBehavior {
     /// Refuse every SwapDetails with a reject-ack. Arms a test to prove the
     /// taker never reaches negotiation: any contact fails the swap differently.
     RefuseSwapDetails,
+    /// Take the taker's claim notice and answer nothing: no completion
+    /// message and no settlement of the held payment, as a maker that died
+    /// the moment the claim arrived would leave it. Arms a test that the
+    /// taker keeps its claim alive without either.
+    SilentAfterSwapOutClaim,
+    /// Authorize a swap-out claim as usual, then hold the reply until a test
+    /// releases it, so the chain can move into the taker's claim cutoff
+    /// before the secret arrives. The secret is released on the maker's side
+    /// either way, as a maker answering late would leave it.
+    DelaySwapOutAuthorization,
     /// Start a drain, as `maker-cli stop` does, after a new swap is planned and
     /// before it is stored. Arms a test of the admission re-check under the
     /// swaps lock: the swap must be rejected and leave no state behind.

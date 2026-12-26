@@ -21,6 +21,8 @@ pub mod taproot_handlers;
 mod taproot_verification;
 
 pub mod api;
+#[cfg(feature = "lightning")]
+pub mod fund_channel;
 pub mod handlers;
 pub mod nostr;
 pub mod server;

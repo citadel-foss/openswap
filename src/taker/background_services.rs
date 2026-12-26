@@ -48,12 +48,15 @@ pub(crate) struct RecoveryLoop {
 impl RecoveryLoop {
     /// Spawn the background recovery thread.
     ///
-    /// Each pass selects stored coins outside the active swap.
+    /// Each pass selects stored coins outside the active swap. `only`
+    /// narrows that to the swaps named in it, for a client whose wallet
+    /// holds work it did not start and must not act on.
     pub(crate) fn start(
         wallet: Arc<RwLock<Wallet>>,
         backend: BackendConnector,
         live_swap: Arc<Mutex<Option<String>>>,
         watch_service: WatchService,
+        only: Option<HashSet<String>>,
     ) -> std::io::Result<Self> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let complete = Arc::new(AtomicBool::new(false));
@@ -73,7 +76,7 @@ impl RecoveryLoop {
                 // Set by a failed fallback height read on Electrum; see below.
                 let mut deferring = false;
                 while !shutdown_clone.load(Relaxed) {
-                    let scope = Self::scope(&live_swap, &wallet)
+                    let scope = Self::scope(&live_swap, &wallet, only.as_ref())
                         .inspect_err(|e| log::warn!("Recovery loop: scope: {e}"))
                         .ok();
                     let Some((swap_ids, incoming_contract_txids)) = scope else {
@@ -232,7 +235,7 @@ impl RecoveryLoop {
                             continue;
                         }
 
-                        let more_failed_swaps = Self::scope(&live_swap, &wallet)
+                        let more_failed_swaps = Self::scope(&live_swap, &wallet, only.as_ref())
                             .map(|(ids, _)| !ids.is_empty())
                             .unwrap_or(true);
                         if more_failed_swaps {
@@ -255,9 +258,15 @@ impl RecoveryLoop {
     }
 
     /// Snapshot the wallet while the active swap cannot change ownership.
+    ///
+    /// `only`, when given, keeps the snapshot to those swap ids: a client
+    /// sharing a wallet with a host recovers what it started and nothing
+    /// else, since the host's own live swaps are stored here too and are not
+    /// abandoned.
     pub(crate) fn scope(
         live_swap: &Mutex<Option<String>>,
         wallet: &RwLock<Wallet>,
+        only: Option<&HashSet<String>>,
     ) -> std::io::Result<(HashSet<String>, HashSet<Txid>)> {
         let live = lock_debug!(live_swap.lock())
             .map_err(|_| std::io::Error::other("live swap lock poisoned"))?;
@@ -266,6 +275,9 @@ impl RecoveryLoop {
         let mut swap_ids = wallet.onchain_swap_ids();
         if let Some(id) = live.as_ref() {
             swap_ids.remove(id);
+        }
+        if let Some(only) = only {
+            swap_ids.retain(|id| only.contains(id));
         }
         let incoming_txids = wallet
             .incoming_contract_outpoints(Some(&swap_ids))
@@ -781,6 +793,38 @@ mod tests {
         )
     }
 
+    /// A client that shares its wallet with a host recovers the swap it
+    /// started and nothing else: the host's unresolved swaps are in the same
+    /// wallet, and the host is still working on them.
+    #[test]
+    fn compat_a_narrowed_recovery_scope_leaves_the_hosts_swaps_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet"));
+        wallet.add_outgoing_swapcoin(&outgoing_for("ours", 1));
+        let ours = incoming_for("ours", 3);
+        let ours_txid = ours.contract_tx.compute_txid();
+        wallet.add_incoming_swapcoin(&ours);
+        wallet.add_outgoing_swapcoin(&outgoing_for("the-hosts", 2));
+        wallet.add_incoming_swapcoin(&incoming_for("the-hosts", 4));
+        let wallet = RwLock::new(wallet);
+        let live = Mutex::new(None);
+
+        let both = RecoveryLoop::scope(&live, &wallet, None).unwrap().0;
+        assert_eq!(
+            both,
+            HashSet::from(["ours".to_owned(), "the-hosts".to_owned()])
+        );
+
+        let only = HashSet::from(["ours".to_owned()]);
+        let (swap_ids, incoming_txids) = RecoveryLoop::scope(&live, &wallet, Some(&only)).unwrap();
+        assert_eq!(swap_ids, HashSet::from(["ours".to_owned()]));
+        assert_eq!(
+            incoming_txids,
+            HashSet::from([ours_txid]),
+            "a contract outside the scope must not be watched either"
+        );
+    }
+
     #[test]
     fn compat_recovery_scope_excludes_live_coins_until_durable_handover() {
         let dir = tempfile::tempdir().unwrap();
@@ -792,7 +836,7 @@ mod tests {
         let wallet = RwLock::new(wallet);
         let live = Mutex::new(Some("prepared".to_owned()));
         assert_eq!(
-            RecoveryLoop::scope(&live, &wallet).unwrap().0,
+            RecoveryLoop::scope(&live, &wallet, None).unwrap().0,
             HashSet::from(["failed".to_owned()])
         );
         let live_incoming = incoming_for("prepared", 4);
@@ -805,11 +849,11 @@ mod tests {
             wallet.save_to_disk().unwrap();
         }
         assert_eq!(
-            RecoveryLoop::scope(&live, &wallet).unwrap().1,
+            RecoveryLoop::scope(&live, &wallet, None).unwrap().1,
             HashSet::from([failed_txid])
         );
         assert_eq!(
-            RecoveryLoop::scope(&live, &wallet).unwrap().0,
+            RecoveryLoop::scope(&live, &wallet, None).unwrap().0,
             HashSet::from(["failed".to_owned()])
         );
         {
@@ -818,11 +862,11 @@ mod tests {
             RecoveryLoop::finish_handover(&wallet, &mut guard).unwrap();
         }
         assert_eq!(
-            RecoveryLoop::scope(&live, &wallet).unwrap().0,
+            RecoveryLoop::scope(&live, &wallet, None).unwrap().0,
             HashSet::from(["failed".to_owned(), "prepared".to_owned()])
         );
         assert_eq!(
-            RecoveryLoop::scope(&live, &wallet).unwrap().1,
+            RecoveryLoop::scope(&live, &wallet, None).unwrap().1,
             HashSet::from([failed_txid, live_txid])
         );
     }
@@ -899,7 +943,7 @@ mod tests {
         let wallet = RwLock::new(wallet);
         let live = Mutex::new(None);
         assert_eq!(
-            RecoveryLoop::scope(&live, &wallet).unwrap(),
+            RecoveryLoop::scope(&live, &wallet, None).unwrap(),
             (
                 HashSet::from([
                     "claimed-outgoing".to_owned(),
@@ -911,7 +955,7 @@ mod tests {
         );
         *live.lock().unwrap() = Some("watchonly-only".into());
         assert_eq!(
-            RecoveryLoop::scope(&live, &wallet).unwrap().0,
+            RecoveryLoop::scope(&live, &wallet, None).unwrap().0,
             HashSet::from(["claimed-outgoing".to_owned(), "incoming-only".to_owned()])
         );
     }
@@ -946,7 +990,7 @@ mod tests {
         }
         assert_eq!(std::fs::read(&snapshot).unwrap(), original);
         assert_eq!(
-            RecoveryLoop::scope(&live, &wallet).unwrap().0,
+            RecoveryLoop::scope(&live, &wallet, None).unwrap().0,
             HashSet::from(["failed".to_owned()])
         );
         std::fs::remove_dir(&path).unwrap();
@@ -964,7 +1008,7 @@ mod tests {
         }
         assert!(live.lock().unwrap().is_none());
         assert_eq!(
-            RecoveryLoop::scope(&live, &wallet).unwrap().0,
+            RecoveryLoop::scope(&live, &wallet, None).unwrap().0,
             HashSet::from(["failed".to_owned()])
         );
     }

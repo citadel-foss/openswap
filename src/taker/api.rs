@@ -617,6 +617,50 @@ impl Taker {
     }
 }
 
+/// The long-lived pieces a swap needs, which a daemon normally builds for
+/// itself in [`Taker::init`].
+///
+/// A process that already owns a wallet and a backend — the maker, when it
+/// swaps to fund a channel — hands them over instead, so the swap runs on
+/// the coins that process holds rather than on a second wallet.
+pub(crate) struct TakerParts {
+    /// Wallet the swap spends from and records itself in.
+    pub(crate) wallet: Arc<RwLock<Wallet>>,
+    /// That wallet's network, which also sets the BIP324 network magic.
+    pub(crate) network: bitcoin::Network,
+    /// The wallet holds swaps this client did not start — the host's own —
+    /// so its recovery is confined to the swap it is running. Recovery here
+    /// reads every unresolved swap in the wallet and acts on it, which on a
+    /// host's live swap would fight the handler still settling it.
+    pub(crate) shared_wallet: bool,
+    /// Opens backend connections without taking the wallet lock.
+    pub(crate) backend: BackendConnector,
+    /// Stops the swap and every backend connection it owns. A host that keeps
+    /// running past the swap passes a flag of its own, not the one its other
+    /// work depends on: dropping the [`Taker`] trips it.
+    pub(crate) shutdown: Arc<AtomicBool>,
+    /// Watches the swap's contracts.
+    pub(crate) watch_service: WatchService,
+    /// Offers to choose makers from. A host that names its makers can pass an
+    /// empty book: nothing selects from it, and the poll that prices a named
+    /// route writes each maker's offer into it as it verifies them.
+    pub(crate) offerbook: OfferBookHandle,
+    /// Keeps the offer book current, and polls a single maker for the offer
+    /// a named route is priced from.
+    pub(crate) offer_sync_handle: OfferSyncHandle,
+    /// Lightning backend for submarine swaps, when configured.
+    #[cfg(feature = "lightning")]
+    pub(crate) lightning: Option<Arc<dyn crate::lightning::LightningBackend>>,
+    /// Called with each swap's id as it is minted; see [`SwapIdHook`].
+    pub(crate) announce_swap_id: Option<SwapIdHook>,
+}
+
+/// Called with a swap's id the moment it is minted, before anything sends
+/// it. A host that shares its wallet registers it here: it has to refuse an
+/// inbound swap carrying that id, and negotiation puts the id on the wire
+/// before `prepare_swap` returns.
+pub(crate) type SwapIdHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Taker client.
 pub struct Taker {
     /// Configuration.
@@ -643,6 +687,11 @@ pub struct Taker {
     pub(crate) live_swap: Arc<Mutex<Option<String>>>,
     /// Background recovery loop (active when incomplete swap recovery is in progress).
     recovery_loop: Option<RecoveryLoop>,
+    /// Whether the wallet is shared with a host that recovers its own swaps;
+    /// see [`TakerParts::shared_wallet`].
+    shared_wallet: bool,
+    /// Called with each swap's id as it is minted; see [`SwapIdHook`].
+    announce_swap_id: Option<SwapIdHook>,
     /// Breach detector for legacy swaps (monitors funding outpoints for adversarial contract broadcasts).
     pub(crate) breach_detector: Option<BreachDetector>,
     /// Lightning backend for submarine swaps, when configured.
@@ -826,44 +875,35 @@ impl Taker {
             shutdown.clone(),
         )?;
 
-        let mut taker = Taker {
-            config,
-            require_features,
-            wallet: Arc::new(RwLock::new(wallet)),
-            network,
-            backend: connector,
-            shutdown,
-            offerbook,
-            watch_service,
-            offer_sync_handle,
-            ongoing_swap: None,
-            live_swap: Arc::new(Mutex::new(None)),
-            recovery_loop: None,
-            breach_detector: None,
-            #[cfg(feature = "lightning")]
-            lightning: None,
-            #[cfg(feature = "integration-test")]
-            behavior: TakerBehavior::Normal,
-            #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
-            ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
-        };
         // A build without the node backend (`lightning-core`, or none) cannot
         // use a sidecar; say so rather than ignore the setting silently.
         #[cfg(not(feature = "lightning"))]
-        if taker.config.ldk_server_url.is_some() {
+        if config.ldk_server_url.is_some() {
             log::warn!(
                 "ldk_server_url is set but this taker was built without the `lightning` \
                  feature, so it is ignored: only routed Lightning swaps (or none) are available"
             );
         }
         #[cfg(feature = "lightning")]
-        {
-            let network = taker
-                .read_wallet()
-                .map(|wallet| wallet.store.network)
-                .unwrap_or(bitcoin::Network::Bitcoin);
-            taker.lightning = super::lightning_swap::init_lightning_backend(&taker.config, network);
-        }
+        let lightning =
+            super::lightning_swap::init_lightning_backend(&config, wallet.store.network);
+        let mut taker = Taker::from_parts(
+            config,
+            require_features,
+            TakerParts {
+                wallet: Arc::new(RwLock::new(wallet)),
+                network,
+                shared_wallet: false,
+                announce_swap_id: None,
+                backend: connector,
+                shutdown,
+                watch_service,
+                offerbook,
+                offer_sync_handle,
+                #[cfg(feature = "lightning")]
+                lightning,
+            },
+        );
 
         // Freeing coins must never block recovery of funds already on-chain:
         // a failed sweep leaves the claims for the next start.
@@ -877,6 +917,48 @@ impl Taker {
         #[cfg(feature = "lightning-core")]
         taker.run_ln_recovery("startup");
         Ok(taker)
+    }
+
+    /// A swap client over parts the caller owns, with no startup recovery and
+    /// nothing of its own on disk.
+    ///
+    /// [`Self::init`] is this plus the parts: it builds the wallet, takes the
+    /// daemon lock on it, starts the services, and then runs the recovery a
+    /// restart owes its records. A host that is already running — the maker,
+    /// swapping to fund a channel — has those parts and its own recovery, so
+    /// it must not get a second set of either.
+    ///
+    /// Dropping the result saves the wallet, persists the offer book, and
+    /// trips the shutdown flag the parts carried, which closes every backend
+    /// connection built from it.
+    pub(crate) fn from_parts(
+        config: TakerInitConfig,
+        require_features: Vec<String>,
+        parts: TakerParts,
+    ) -> Self {
+        Taker {
+            config,
+            require_features,
+            wallet: parts.wallet,
+            network: parts.network,
+            backend: parts.backend,
+            shutdown: parts.shutdown,
+            offerbook: parts.offerbook,
+            watch_service: parts.watch_service,
+            offer_sync_handle: parts.offer_sync_handle,
+            ongoing_swap: None,
+            live_swap: Arc::new(Mutex::new(None)),
+            recovery_loop: None,
+            shared_wallet: parts.shared_wallet,
+            announce_swap_id: parts.announce_swap_id,
+            breach_detector: None,
+            #[cfg(feature = "lightning")]
+            lightning: parts.lightning,
+            #[cfg(feature = "integration-test")]
+            behavior: TakerBehavior::Normal,
+            #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
+            ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     /// After a restart nothing in memory owns a funding claim. A claim is saved
@@ -910,7 +992,9 @@ impl Taker {
     fn init_recover_wallet(&mut self) {
         log::info!("Checking wallet for unresolved swap contracts...");
 
-        let scope = RecoveryLoop::scope(&self.live_swap, &self.wallet)
+        // Startup recovery runs for a client that owns its wallet, so every
+        // unresolved swap in it is this client's to finish.
+        let scope = RecoveryLoop::scope(&self.live_swap, &self.wallet, None)
             .inspect_err(|e| log::warn!("Startup recovery: scope: {e}"))
             .ok();
         if scope
@@ -959,6 +1043,7 @@ impl Taker {
             self.backend.clone(),
             self.live_swap.clone(),
             self.watch_service.clone(),
+            None,
         ) {
             Ok(rl) => self.recovery_loop = Some(rl),
             // Without the loop, remaining contracts are never swept.
@@ -968,7 +1053,7 @@ impl Taker {
 
     /// Initialize the watch service and spawn the watcher thread.
     /// Returns the watch service, a clone of the registry, and the initial-sync-complete flag.
-    fn init_watch_service(
+    pub(crate) fn init_watch_service(
         config: &TakerInitConfig,
         backend: &BackendConfig,
         shutdown: Arc<AtomicBool>,
@@ -1082,7 +1167,7 @@ impl Taker {
     }
 
     /// Start the background offer sync service.
-    fn init_offer_sync(
+    pub(crate) fn init_offer_sync(
         offerbook: &OfferBookHandle,
         registry: FileRegistry,
         socks_port: u16,
@@ -1117,6 +1202,15 @@ impl Taker {
         if let Ok(wallet) = self.read_wallet() {
             log::info!("Unresolved wallet swaps: {:?}", wallet.swap_ids());
         }
+    }
+
+    /// Whether a background recovery loop is running.
+    ///
+    /// A host that waits one out needs to know the difference between a loop
+    /// that has finished and one that was never started, which a failed
+    /// handover in [`Self::recover_active_swap`] leaves behind.
+    pub fn recovery_in_progress(&self) -> bool {
+        self.recovery_loop.is_some()
     }
 
     /// Check whether the background recovery loop has completed.
@@ -1237,6 +1331,12 @@ impl Taker {
 
         let swap_id = format!("{:016x}", OsRng.next_u64());
         log::info!("Preparing openswap with id: {}", swap_id);
+        // Before negotiation below puts it on the wire. A host sharing this
+        // wallet refuses inbound swaps under its own ids, and it can only do
+        // that for an id it has been told about.
+        if let Some(announce) = &self.announce_swap_id {
+            announce(&swap_id);
+        }
 
         let maker_count = params.maker_count;
         let should_sync_offerbook = params.preferred_makers.is_none();
@@ -4086,7 +4186,24 @@ impl Taker {
         );
 
         report.print();
-        if let Err(e) = report.save_to_wallet(&mut *self.write_wallet()?) {
+        // The figures above are the wallet's, not this swap's: inputs and
+        // change are a before/after difference over every coin in it. On a
+        // wallet shared with a host that swaps too, a swap running alongside
+        // this one would have its principal booked here as this swap's fees,
+        // and saving that would carry it into the history's totals. The
+        // caller still gets the report; the wallet does not.
+        if self.shared_wallet {
+            // The proof is this swap's alone, and nothing else records it:
+            // without it `verify-deniability` has nothing to check for a swap
+            // that did happen.
+            log::info!(
+                "swap report not saved: this client shares a wallet, so its wallet-wide \
+                 figures are not this swap's to record; keeping its proof"
+            );
+            if let Err(e) = report.save_proof_to_wallet(&mut *self.write_wallet()?) {
+                log::warn!("Failed to save the swap's deniability proof: {:?}", e);
+            }
+        } else if let Err(e) = report.save_to_wallet(&mut *self.write_wallet()?) {
             log::warn!("Failed to save taker swap report: {:?}", e);
         }
 
@@ -4111,11 +4228,60 @@ impl Taker {
         }
     }
 
+    /// Which unresolved swap a recovery resolves when none is active, out of
+    /// the swaps the wallet holds.
+    ///
+    /// A named swap the wallet no longer holds has nothing left to resolve,
+    /// which is what a swap aborted before it funded leaves behind: its coins
+    /// went back out of the wallet. Answering with another id would point the
+    /// recovery loop at a swap that is not the caller's — on a shared wallet,
+    /// at one of the host's live ones.
+    fn persisted_recovery_target(
+        want: Option<&str>,
+        persisted: HashSet<String>,
+    ) -> Result<String, TakerError> {
+        match want {
+            Some(want) if persisted.contains(want) => Ok(want.to_string()),
+            Some(_) => Err(TakerError::NothingToRecover),
+            // Unnamed, the caller owns its wallet and every swap in it.
+            None => persisted
+                .into_iter()
+                .next()
+                .ok_or(TakerError::NothingToRecover),
+        }
+    }
+
     /// Recover from a failed swap by persisting swapcoins to wallet and
     /// spawning a background `RecoveryLoop` for sweep/timelock recovery.
     ///
     /// The background loop retries unresolved contracts until they confirm.
+    ///
+    /// Which swap that is, is this method's own guess: the active one, or,
+    /// with none active, any unresolved swap the wallet holds. A caller that
+    /// knows the swap it means says so with `Taker::recover_swap`, which is
+    /// in-crate.
     pub fn recover_active_swap(&mut self) -> Result<(), TakerError> {
+        self.recover_swap_inner(None)
+    }
+
+    /// Recover exactly `swap_id`, and nothing else.
+    ///
+    /// The guess [`Self::recover_active_swap`] makes is right for a wallet of
+    /// the taker's own, where every unresolved swap in it is the taker's to
+    /// finish. On a shared wallet it is not: the other swaps belong to the
+    /// host, which is still running and recovers its own, so recovering one
+    /// of those would force a live swap on-chain. The hole this closes is a
+    /// swap that aborted before it funded, which takes its coins back out of
+    /// the wallet and leaves nothing active — the guess then lands on a
+    /// stranger's swap. Here that is [`TakerError::NothingToRecover`],
+    /// because this swap holds no contract to resolve.
+    // Its one caller is the maker's channel funding, which is this feature.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn recover_swap(&mut self, swap_id: &str) -> Result<(), TakerError> {
+        self.recover_swap_inner(Some(swap_id))
+    }
+
+    fn recover_swap_inner(&mut self, want: Option<&str>) -> Result<(), TakerError> {
         // A crashed process never reaches its recovery. Gate here rather than at
         // each failure site, so every path into recovery is covered. The legacy
         // replay behavior dies the same way: its recovery would spend the
@@ -4145,6 +4311,14 @@ impl Taker {
             .map_err(|_| TakerError::General("live swap lock poisoned".into()))?;
         let swap_id = if let Some(ref swap) = self.ongoing_swap {
             let id = swap.id.clone();
+            if let Some(want) = want {
+                if id != want {
+                    return Err(TakerError::General(
+                        "recovery was asked for a swap that is not this client's active one"
+                            .to_string(),
+                    ));
+                }
+            }
             let mut wallet = self.write_wallet()?;
             for outgoing in &swap.outgoing_swapcoins {
                 wallet.add_outgoing_swapcoin(outgoing);
@@ -4157,11 +4331,7 @@ impl Taker {
         } else {
             // Cross-session recovery: get swap_id from persisted swapcoins
             let wallet = self.read_wallet()?;
-            wallet
-                .onchain_swap_ids()
-                .into_iter()
-                .next()
-                .ok_or(TakerError::NothingToRecover)?
+            Self::persisted_recovery_target(want, wallet.onchain_swap_ids())?
         };
 
         drop(live);
@@ -4177,11 +4347,16 @@ impl Taker {
             drop(recovery);
         }
         log::info!("Spawning recovery loop for swap {}", swap_id);
+        // On a shared wallet only this swap is ours to resolve: every other
+        // unresolved swap in it belongs to the host, which is still running
+        // and recovers its own.
+        let only = self.shared_wallet.then(|| HashSet::from([swap_id.clone()]));
         self.recovery_loop = Some(RecoveryLoop::start(
             self.wallet.clone(),
             self.backend.clone(),
             self.live_swap.clone(),
             self.watch_service.clone(),
+            only,
         )?);
 
         Ok(())
@@ -4241,8 +4416,8 @@ impl Taker {
     /// other threads (e.g. background workers) without requiring access to the
     /// `Taker` itself. Useful for callers that want to run a manual sync off
     /// the main thread while leaving the `Taker` free for concurrent reads.
-    pub fn offer_sync_client(&self) -> OfferSyncClient {
-        self.offer_sync_handle.client()
+    pub fn offer_sync_client(&self) -> Result<OfferSyncClient, TakerError> {
+        Ok(self.offer_sync_handle.client())
     }
 
     /// Fetches the offer from a single maker, verifies its fidelity proof, and
@@ -4481,6 +4656,11 @@ pub enum TakerBehavior {
     BroadcastHandedOutFunding,
     /// Stop the watcher immediately before the taker's funding gate.
     StopWatcherBeforeSwap,
+    /// Hold a swap-out claim that is recorded and about to be sent, until a
+    /// test releases it, so the chain can move into the refund-proximity
+    /// window between the two. Arms a test of the recheck that stands
+    /// between persisting a claim and submitting it.
+    HoldRecordedClaimBeforeSending,
     /// Stop the watcher after Legacy breach sentinels are armed.
     StopWatcherAfterSentinels,
     /// Replace the validated amount before sending SwapDetails.
@@ -4611,6 +4791,37 @@ pub enum TakerBehavior {
 
 #[cfg(test)]
 mod tests {
+    /// A recovery that names its swap takes that swap or none: on a shared
+    /// wallet the swaps beside it are the host's live ones, and recovering
+    /// one of those would force a settling swap on-chain.
+    #[test]
+    fn a_named_recovery_never_lands_on_another_swap() {
+        let host_swaps: HashSet<String> = ["host-a", "host-b"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+
+        // A swap aborted before it funded took its coins back out of the
+        // wallet, so the wallet holds nobody's swap but the host's.
+        assert!(matches!(
+            Taker::persisted_recovery_target(Some("unfunded"), host_swaps.clone()),
+            Err(TakerError::NothingToRecover)
+        ));
+        assert_eq!(
+            Taker::persisted_recovery_target(Some("host-b"), host_swaps.clone()).unwrap(),
+            "host-b"
+        );
+
+        // Unnamed, it still takes whatever it finds: that is `taker recover`
+        // on a wallet whose every unresolved swap is its own.
+        let found = Taker::persisted_recovery_target(None, host_swaps.clone()).unwrap();
+        assert!(host_swaps.contains(&found), "{}", found);
+        assert!(matches!(
+            Taker::persisted_recovery_target(None, HashSet::new()),
+            Err(TakerError::NothingToRecover)
+        ));
+    }
+
     #[test]
     fn clearnet_connect_enforces_the_supplied_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

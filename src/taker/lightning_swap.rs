@@ -22,6 +22,8 @@
 //! and replaces it at a higher fee if it lingers, since an evicted claim
 //! would leave the maker free to refund after the preimage was revealed.
 
+#[cfg(feature = "integration-test")]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bitcoin::{
@@ -118,6 +120,12 @@ const AUTH_RETRY_WINDOW: Duration = Duration::from_secs(120);
 
 /// Pause between authorization requests after a retryable refusal.
 const AUTH_RETRY_PAUSE: Duration = Duration::from_secs(2);
+
+/// How long to wait for a maker's closing `SwapOutComplete` after our claim
+/// is broadcast. The acknowledgment is a courtesy: the claim's outcome is
+/// settled on-chain, and waiting on a maker that never answers would hold
+/// back the monitoring that rebroadcasts and fee-bumps the claim.
+const CLOSING_NOTICE_WAIT: Duration = Duration::from_secs(30);
 
 /// Hard ceiling on a maker's fee, as a percentage of the swap amount.
 ///
@@ -501,10 +509,11 @@ fn capped_claim_rate(proposed: f64, proposed_fee: u64, cap: u64, current: f64) -
 /// The rule therefore yields only where the preimage can no longer hurt us,
 /// because there withholding would be pointless:
 ///
-/// - A claim already broadcast (the record holds one) has made the preimage
-///   public, so it is kept alive whatever the window, and replaced at a
-///   higher fee if it lingers. Refusing then would hand the maker the HTLC as
-///   well as the payment.
+/// - A claim already broadcast (the record holds one the backend accepted,
+///   see [`LnClaimBroadcast::sent`]) has made the preimage public, so it is
+///   kept alive whatever the window, and replaced at a higher fee if it
+///   lingers. Refusing then would hand the maker the HTLC as well as the
+///   payment.
 /// - Our own payment has settled (the maker already knows the preimage) or
 ///   failed for good (the preimage settles nothing). Claiming risks only a
 ///   fee. A routed swap's hop 2 has no payment of our own to look at, so
@@ -657,6 +666,33 @@ fn update_pending_swap(
     Ok(())
 }
 
+/// Applies `change` to the recovery record stored under `swap_id` and saves
+/// the wallet, keeping the change in memory even when the save fails, and
+/// returning the error.
+///
+/// The mirror of [`update_pending_swap`], for the one direction where
+/// forgetting is the greater risk: something the network has already
+/// decided. A claim the backend accepted is public whatever the disk says,
+/// and a pass that read `sent: false` would judge it as a first claim again
+/// and withhold it near the maker's refund -- the moment it most needs its
+/// fee raised. Any later save writes the whole store, so the disk catches
+/// up; a restart in between loses the mark, and recovery earns it back by
+/// finding the claim on the node and adopting it.
+fn update_pending_swap_keeping_change(
+    wallet: &mut crate::wallet::Wallet,
+    swap_id: &str,
+    change: impl FnOnce(&mut LnPendingSwap),
+) -> Result<(), TakerError> {
+    let record = wallet
+        .store
+        .ln_pending_swaps
+        .get_mut(swap_id)
+        .ok_or_else(|| general(format!("no recovery record for {swap_id}")))?;
+    change(record);
+    wallet.save_to_disk()?;
+    Ok(())
+}
+
 /// Whether the HTLC at `outpoint` (paying `script`) has a confirmed spend,
 /// and if so where its record stands: `None` while it has none.
 ///
@@ -703,7 +739,148 @@ fn replacement_claim(
         // A spend already seen unmatched keeps its clock: replacing the claim
         // does not make that spend any newer.
         unrecognized_spend_at: claim.unrecognized_spend_at,
+        // Only a claim the backend accepted is ever replaced, so the
+        // preimage may already be public whether or not this one goes out.
+        sent: true,
     }
+}
+
+/// The swap-out whose recorded claim the taker is holding before it sends,
+/// under `TakerBehavior::HoldRecordedClaimBeforeSending`. Published once the
+/// claim is on record, so a test can move the chain rather than guess.
+#[cfg(feature = "integration-test")]
+static HELD_RECORDED_CLAIM: Mutex<Option<String>> = Mutex::new(None);
+
+/// The swap-out whose recorded claim is held right now, if any.
+#[cfg(feature = "integration-test")]
+pub fn held_recorded_claim() -> Option<String> {
+    HELD_RECORDED_CLAIM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Lets a held claim go on to the check that precedes its send.
+#[cfg(feature = "integration-test")]
+pub fn release_recorded_claim() {
+    *HELD_RECORDED_CLAIM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Like [`replacement_claim`], for a claim the backend never accepted: the
+/// raise is a first claim too, so it stays unsent and faces the first-claim
+/// rule again. The refused txid is kept all the same, since a send that
+/// errored may still have reached the network.
+fn raised_first_claim(
+    claim: &LnClaimBroadcast,
+    tx: bitcoin::Transaction,
+    rate: f64,
+    tip: u64,
+) -> LnClaimBroadcast {
+    LnClaimBroadcast {
+        sent: false,
+        ..replacement_claim(claim, tx, rate, tip)
+    }
+}
+
+/// The transaction replacing `claim` at `rate`, and the rate it pays.
+///
+/// Never more than half the HTLC in fees: past that the claim's output nears
+/// dust. A step that would cross that is clamped to the highest rate under
+/// it rather than dropped, so a claim one doubling short of the cap still
+/// gets every rate the cap allows. `None` when no rate under the ceiling is
+/// a BIP 125 step above `claim`.
+fn capped_claim_replacement(
+    record: &LnPendingSwap,
+    claim: &LnClaimBroadcast,
+    preimage: &Preimage,
+    funding: (OutPoint, Amount),
+    htlc: &SwapHtlc,
+    destination: bitcoin::ScriptBuf,
+    rate: f64,
+) -> Result<Option<(bitcoin::Transaction, f64)>, TakerError> {
+    let value = funding.1;
+    let build = |rate: f64| {
+        build_swap_out_claim(htlc, record, preimage, funding, destination.clone(), rate)
+    };
+    let fee_of = |tx: &bitcoin::Transaction| (value - tx.output[0].value).to_sat();
+    let tx = build(rate)?;
+    if fee_of(&tx) <= value.to_sat() / 2 {
+        return Ok(Some((tx, rate)));
+    }
+    match capped_claim_rate(rate, fee_of(&tx), value.to_sat() / 2, claim.fee_rate) {
+        Some(clamped) => {
+            let tx = build(clamped)?;
+            Ok((fee_of(&tx) <= value.to_sat() / 2).then_some((tx, clamped)))
+        }
+        None => Ok(None),
+    }
+}
+
+/// What a recovery pass does with the swap-out claim already on record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordedClaimStep {
+    /// The preimage may be public: rebroadcast the claim, replacing it if
+    /// it lingers.
+    KeepAlive,
+    /// Never accepted, and the first-claim rule allows it now: send it.
+    SendFirst,
+    /// Never marked accepted, but the node already holds it, in its mempool
+    /// or a block: a send that errored after all reached the network, so the
+    /// preimage is public. Mark it sent and keep it alive.
+    AdoptAsSent,
+    /// Never accepted, unknown to the node, and the first-claim rule holds it
+    /// back, for this reason. The record keeps it.
+    Withhold(String),
+}
+
+/// Decides [`RecordedClaimStep`] for `claim`. A claim the backend accepted
+/// is kept alive whatever the window, as [`claim_window_open`] describes.
+/// One that never was (a send that errored, or a crash between recording
+/// and sending) is still a first claim: `first_claim_gate` gives why it
+/// must wait, if it must, and is consulted only then.
+///
+/// A send error is ambiguous: a timeout can follow a broadcast that went
+/// through. So before withholding, `known_to_node` asks whether the node
+/// holds the claim. If it does, the preimage is out, and withholding would
+/// only stop the claim from being kept alive while the maker's refund nears.
+/// A failed lookup is an error, never an answer either way.
+fn recorded_claim_step(
+    claim: &LnClaimBroadcast,
+    first_claim_gate: impl FnOnce() -> Result<Option<String>, TakerError>,
+    known_to_node: impl FnOnce() -> Result<bool, TakerError>,
+) -> Result<RecordedClaimStep, TakerError> {
+    if claim.sent {
+        return Ok(RecordedClaimStep::KeepAlive);
+    }
+    Ok(match first_claim_gate()? {
+        None => RecordedClaimStep::SendFirst,
+        Some(_) if known_to_node()? => RecordedClaimStep::AdoptAsSent,
+        Some(reason) => RecordedClaimStep::Withhold(reason),
+    })
+}
+
+/// Whether the node holds any claim this record knows, `unknown` answering
+/// for one txid at a time.
+///
+/// A raise keeps the claim it replaced on record and stays unsent itself
+/// (see [`raised_first_claim`]), so the transaction the node took can be an
+/// earlier txid. The preimage is out whichever of them reached the network,
+/// and reading the current txid alone would withhold the claim with an
+/// earlier one sitting in the mempool: never rebroadcast, never raised,
+/// while the maker's refund nears. Newest first, and the first one known
+/// settles it; a failed lookup is an error, never an answer either way.
+fn claim_known_to_node(
+    claim: &LnClaimBroadcast,
+    mut unknown: impl FnMut(&Txid) -> Result<bool, TakerError>,
+) -> Result<bool, TakerError> {
+    for txid in claim.txids() {
+        if !unknown(&txid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `claim` back on record after the node refused its replacement `refused`:
@@ -713,6 +890,43 @@ fn claim_after_refusal(claim: &LnClaimBroadcast, refused: Txid) -> LnClaimBroadc
     let mut restored = claim.clone();
     restored.replaced.push(refused);
     restored
+}
+
+/// The txid of a spend we signed as `expected` and the backend answered for
+/// with `reported`.
+///
+/// A backend's reply is not evidence of what it accepted: a txid other than
+/// ours matches no transaction we hold, so reporting it as a success leaves
+/// `mark_claim_sent` unable to match the record (the claim stays unsent) and
+/// tells the maker the wrong txid to watch for.
+///
+/// The mismatch is treated as an ambiguous send, not a failure: `expected`
+/// may well be on the node all the same. The claim stays recorded and
+/// unsent, so the next pass asks the node and adopts it if it is there,
+/// exactly as for a send that timed out.
+fn verified_spend_txid(expected: Txid, reported: Txid) -> Result<Txid, TakerError> {
+    if reported != expected {
+        return Err(general(format!(
+            "backend answered for the spend we signed as {expected} with {reported}; \
+             treating the send as ambiguous"
+        )));
+    }
+    Ok(expected)
+}
+
+/// `claim` once a pass has found the node holding it and marked the record
+/// sent: the snapshot carried on from there has to say so too.
+///
+/// Left `false`, a replacement the node refuses restores the claim with that
+/// stale value ([`claim_after_refusal`] keeps the rest of the snapshot), and
+/// the next pass judges a claim whose preimage is already public under the
+/// first-claim rule again. Near the maker's refund that rule withholds it,
+/// which is exactly when it most needs its fee raised.
+fn adopted_claim(claim: &LnClaimBroadcast) -> LnClaimBroadcast {
+    LnClaimBroadcast {
+        sent: true,
+        ..claim.clone()
+    }
 }
 
 /// What to make of a confirmed HTLC spend that none of our claims match,
@@ -1283,7 +1497,9 @@ impl Taker {
         Ok(self.backend.connect()?)
     }
 
-    /// Hands a Lightning HTLC spend to the backend, over `chain`.
+    /// Hands a Lightning HTLC spend to the backend, over `chain`, and
+    /// returns its txid once the backend's answer is checked against the
+    /// transaction we signed; see [`verified_spend_txid`].
     fn submit_ln_spend(
         &self,
         chain: &AnyBlockchain,
@@ -1292,7 +1508,8 @@ impl Taker {
         #[cfg(feature = "integration-test")]
         self.ln_recovery_submissions
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(chain.send_raw_transaction(tx)?)
+        let reported = chain.send_raw_transaction(tx)?;
+        verified_spend_txid(tx.compute_txid(), reported)
     }
 
     /// Broadcasts the claim of the swap-out recorded under `swap_id`, after
@@ -1311,7 +1528,7 @@ impl Taker {
             SpendStep::Sent(Ok(txid)) => Ok(txid),
             SpendStep::Sent(Err(e)) => Err(general(format!(
                 "claim broadcast failed: {e:?}; the claim stays on record and recovery \
-                 rebroadcasts it"
+                 sends it while the refund-proximity rule allows"
             ))),
             SpendStep::AwaitingAuthorization => {
                 Err(general("no authorization secret on record to claim with"))
@@ -1372,10 +1589,50 @@ impl Taker {
                 .ok_or_else(|| general("swap-out record without preimage"))?,
         );
         if let Some(claim) = &record.claim {
-            let tip = chain.get_block_count()?;
-            return Ok(SpendStep::Sent(self.keep_claim_alive(
-                chain, swap_id, record, claim, &preimage, funding, htlc, tip,
-            )));
+            let step = recorded_claim_step(
+                claim,
+                || Ok(self.claim_withheld_reason(chain, record, &funding.0)?.1),
+                || claim_known_to_node(claim, |txid| Ok(chain.is_tx_unknown(txid)?)),
+            )?;
+            // The adopted snapshot replaces `claim` below: the record is
+            // sent-marked from here on, and a refused replacement must not
+            // put `sent: false` back on it.
+            let adopted = (step == RecordedClaimStep::AdoptAsSent).then(|| {
+                let txid = claim.tx.compute_txid();
+                log::warn!(
+                    "{swap_id}: claim {txid} was never marked accepted, but the node holds one \
+                     of the transactions on record; the preimage is out, so keeping it alive"
+                );
+                self.mark_claim_sent(swap_id, txid);
+                adopted_claim(claim)
+            });
+            let claim = adopted.as_ref().unwrap_or(claim);
+            return Ok(match step {
+                RecordedClaimStep::KeepAlive | RecordedClaimStep::AdoptAsSent => {
+                    let tip = chain.get_block_count()?;
+                    SpendStep::Sent(self.keep_claim_alive(
+                        chain, swap_id, record, claim, &preimage, funding, htlc, tip,
+                    ))
+                }
+                RecordedClaimStep::Withhold(reason) => {
+                    log::warn!(
+                        "{swap_id}: recorded claim {} was never accepted by the backend; \
+                         withheld: {reason}",
+                        claim.tx.compute_txid()
+                    );
+                    SpendStep::Withheld(reason)
+                }
+                RecordedClaimStep::SendFirst => {
+                    let tip = chain.get_block_count()?;
+                    self.send_first_claim_raising(
+                        chain, swap_id, record, claim, &preimage, funding, htlc, tip,
+                    )
+                    // Reading the chain or recording the raise can fail; to
+                    // the caller that is this pass's send failing, exactly
+                    // as a refused broadcast is.
+                    .unwrap_or_else(|e| SpendStep::Sent(Err(e)))
+                }
+            });
         }
         // A swap-out whose claim branch needs the maker's secret, which
         // the maker never released (it refused, or we crashed before the
@@ -1408,7 +1665,9 @@ impl Taker {
             SPEND_FEE_RATE,
         )?;
         // On record before it reaches the network: from the broadcast on,
-        // `P` may be public, and only a confirmed claim makes that safe.
+        // `P` may be public, and only a confirmed claim makes that safe. Not
+        // yet `sent`, so until the backend accepts it a later pass puts it
+        // through the first-claim rule again instead of rebroadcasting it.
         self.store_claim(
             swap_id,
             LnClaimBroadcast {
@@ -1418,9 +1677,199 @@ impl Taker {
                 replaced: Vec::new(),
                 attempted: None,
                 unrecognized_spend_at: None,
+                sent: false,
             },
         )?;
-        Ok(SpendStep::Sent(self.submit_ln_spend(chain, &tx)))
+        if let Some(reason) = self.withheld_after_recording(chain, swap_id, record, &funding.0)? {
+            return Ok(SpendStep::Withheld(reason));
+        }
+        Ok(SpendStep::Sent(self.send_first_claim(chain, swap_id, &tx)))
+    }
+
+    /// Why the first claim just recorded under `swap_id` must wait after
+    /// all, or `None` to send it.
+    ///
+    /// The gate that allowed the claim read its tip before the claim was
+    /// derived and recorded, and both take the wallet lock. A block mined in
+    /// that interval can have closed the window, and sending then publishes
+    /// `P` at or past the cutoff, where the maker can still settle our
+    /// payment and refund the HTLC. The claim stays on record, unsent, for
+    /// the next pass to judge again.
+    ///
+    /// This narrows the window to one backend read; it cannot close it,
+    /// since the node accepts a claim at whatever height it arrives.
+    /// Under `TakerBehavior::HoldRecordedClaimBeforeSending`, publishes
+    /// `swap_id` as held and waits for a test to release it, bounded so a
+    /// test that never does cannot wedge the pass. The claim is already on
+    /// record: only what happens next waits, which is the window check and
+    /// the send.
+    #[cfg(feature = "integration-test")]
+    fn hold_recorded_claim(&self, swap_id: &str) {
+        if self.behavior != super::api::TakerBehavior::HoldRecordedClaimBeforeSending {
+            return;
+        }
+        log::warn!("{swap_id}: test behavior, holding a recorded claim before its send");
+        *HELD_RECORDED_CLAIM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(swap_id.to_string());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while held_recorded_claim().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn withheld_after_recording(
+        &self,
+        chain: &AnyBlockchain,
+        swap_id: &str,
+        record: &LnPendingSwap,
+        funding: &OutPoint,
+    ) -> Result<Option<String>, TakerError> {
+        let (_, withheld) = self.claim_withheld_reason(chain, record, funding)?;
+        if let Some(reason) = &withheld {
+            log::warn!("{swap_id}: claim recorded but withheld, {reason}");
+        }
+        Ok(withheld)
+    }
+
+    /// Sends the recorded first claim, raising its fee first if the backend
+    /// never accepted it and it has lingered [`CLAIM_BUMP_INTERVAL`] blocks.
+    ///
+    /// A claim the node refused for paying too little would otherwise be
+    /// resent unchanged on every pass: it never becomes `sent`, so it never
+    /// reaches [`Self::keep_claim_alive`] and its fee never rises, and once
+    /// the cutoff closes the rule withholds it for good. The raise is a
+    /// first claim too, so it stays unsent and is judged by that rule again.
+    ///
+    /// Either claim is checked against the window once more immediately
+    /// before it is sent: the gate that admitted this pass read the tip
+    /// before the claim was derived, and the reads here take the wallet
+    /// lock, so a block mined meanwhile can close the window; see
+    /// [`Self::withheld_after_recording`].
+    ///
+    /// An error on the way is the send's: the caller reports it as a claim
+    /// the backend did not take, which leaves it recorded and unsent.
+    #[allow(clippy::too_many_arguments)]
+    fn send_first_claim_raising(
+        &self,
+        chain: &AnyBlockchain,
+        swap_id: &str,
+        record: &LnPendingSwap,
+        claim: &LnClaimBroadcast,
+        preimage: &Preimage,
+        funding: (OutPoint, Amount),
+        htlc: &SwapHtlc,
+        tip: u64,
+    ) -> Result<SpendStep, TakerError> {
+        let current = claim.tx.compute_txid();
+        let lingering = tip >= claim.broadcast_height.saturating_add(CLAIM_BUMP_INTERVAL)
+            && chain.tx_block_height(&current)?.is_none();
+        let destination = claim.tx.output.first().map(|out| out.script_pubkey.clone());
+        if let (true, Some(rate), Some(destination)) =
+            (lingering, replacement_fee_rate(claim, tip), destination)
+        {
+            match capped_claim_replacement(
+                record,
+                claim,
+                preimage,
+                funding,
+                htlc,
+                destination,
+                rate,
+            ) {
+                Ok(Some((tx, rate))) => {
+                    log::info!(
+                        "{swap_id}: first claim {current} was never accepted and is {} blocks \
+                         old; trying {} at {rate} sat/vB",
+                        tip.saturating_sub(claim.broadcast_height),
+                        tx.compute_txid()
+                    );
+                    // Recorded before it is sent, as the first claim was: one
+                    // that reaches the network unrecorded would read as the
+                    // maker's refund.
+                    self.store_claim(swap_id, raised_first_claim(claim, tx.clone(), rate, tip))?;
+                    #[cfg(feature = "integration-test")]
+                    self.hold_recorded_claim(swap_id);
+                    if let Some(reason) =
+                        self.withheld_after_recording(chain, swap_id, record, &funding.0)?
+                    {
+                        return Ok(SpendStep::Withheld(reason));
+                    }
+                    return Ok(SpendStep::Sent(self.send_first_claim(chain, swap_id, &tx)));
+                }
+                Ok(None) => log::warn!(
+                    "{swap_id}: first claim {current} is unaccepted at {} sat/vB, and no raise \
+                     a BIP 125 step above it stays under half the HTLC in fees; sending it as is",
+                    claim.fee_rate
+                ),
+                Err(e) => log::warn!("{swap_id}: could not raise the first claim: {e:?}"),
+            }
+        }
+        // Reached by a claim too young to raise, one no raise fits under the
+        // fee ceiling, and one whose raise could not be built. The gate that
+        // admitted this pass read the tip before the claim was derived, and
+        // the reads above take the wallet lock, so a block mined meanwhile
+        // can have closed the window on this claim too.
+        #[cfg(feature = "integration-test")]
+        self.hold_recorded_claim(swap_id);
+        if let Some(reason) = self.withheld_after_recording(chain, swap_id, record, &funding.0)? {
+            return Ok(SpendStep::Withheld(reason));
+        }
+        Ok(SpendStep::Sent(
+            self.send_first_claim(chain, swap_id, &claim.tx),
+        ))
+    }
+
+    /// Sends `tx`, the first claim recorded under `swap_id`, and marks it
+    /// [`LnClaimBroadcast::sent`] once the backend accepts it.
+    ///
+    /// Any error leaves the claim unsent, so the next pass judges it under
+    /// the first-claim rule again. That includes an ambiguous error (a
+    /// timeout, a dropped connection) behind which the claim may in fact
+    /// have reached the network: telling those apart from a node's refusal
+    /// would lean on backend error strings, and getting it wrong the other
+    /// way publishes the preimage past the cutoff. The cost of this choice
+    /// is that such a claim is not rebroadcast or replaced while the rule
+    /// withholds it; it stays on record, and still counts as ours if it
+    /// confirms.
+    fn send_first_claim(
+        &self,
+        chain: &AnyBlockchain,
+        swap_id: &str,
+        tx: &bitcoin::Transaction,
+    ) -> Result<Txid, TakerError> {
+        let txid = self.submit_ln_spend(chain, tx)?;
+        self.mark_claim_sent(swap_id, txid);
+        Ok(txid)
+    }
+
+    /// Marks the recorded claim `txid` as accepted by the backend. The claim
+    /// is out either way; left unmarked, the next pass judges it as a first
+    /// claim again, finds the node holding it, and marks it then.
+    fn mark_claim_sent(&self, swap_id: &str, txid: Txid) {
+        let marked = self
+            .write_wallet()
+            .map_err(|e| format!("{e:?}"))
+            .and_then(|mut wallet| {
+                // The backend has accepted it: the mark stays in memory even
+                // if the save fails, or the next pass would withhold a claim
+                // whose preimage is already out.
+                update_pending_swap_keeping_change(&mut wallet, swap_id, |record| {
+                    if let Some(claim) = &mut record.claim {
+                        if claim.tx.compute_txid() == txid {
+                            claim.sent = true;
+                        }
+                    }
+                })
+                .map_err(|e| format!("{e:?}"))
+            });
+        if let Err(e) = marked {
+            log::warn!(
+                "{swap_id}: claim {txid} accepted and marked sent in memory, but saving that \
+                 failed: {e}; a later save persists it, and a restart before one recovers the \
+                 mark by adoption"
+            );
+        }
     }
 
     /// Rebroadcasts a recorded claim, first replacing it at a higher fee if
@@ -1451,27 +1900,8 @@ impl Taker {
         if let (true, Some(rate), Some(destination)) =
             (lingering, replacement_fee_rate(claim, tip), destination)
         {
-            let value = funding.1;
-            // Never more than half the HTLC in fees: past that the claim's
-            // output nears dust. A step that would cross that is clamped to
-            // the highest rate under it rather than dropped, so a claim one
-            // doubling short of the cap still gets every rate the cap allows.
-            let build = |rate: f64| {
-                build_swap_out_claim(htlc, record, preimage, funding, destination.clone(), rate)
-            };
-            let fee_of = |tx: &bitcoin::Transaction| (value - tx.output[0].value).to_sat();
-            let capped = build(rate).and_then(|tx| {
-                if fee_of(&tx) <= value.to_sat() / 2 {
-                    return Ok(Some((tx, rate)));
-                }
-                match capped_claim_rate(rate, fee_of(&tx), value.to_sat() / 2, claim.fee_rate) {
-                    Some(clamped) => {
-                        let tx = build(clamped)?;
-                        Ok((fee_of(&tx) <= value.to_sat() / 2).then_some((tx, clamped)))
-                    }
-                    None => Ok(None),
-                }
-            });
+            let capped =
+                capped_claim_replacement(record, claim, preimage, funding, htlc, destination, rate);
             match capped {
                 Ok(None) => log::warn!(
                     "{swap_id}: claim {current} is unconfirmed at {} sat/vB, and no replacement \
@@ -2132,14 +2562,19 @@ impl Taker {
             swap_id: swap_id.clone(),
             claim_txid,
         }));
-        match conn.read_ln() {
+        match conn.read_ln_reply_until(Instant::now() + CLOSING_NOTICE_WAIT) {
             Ok(LightningMakerMessage::SwapOutComplete(_)) => {}
             Ok(other) => log::warn!("unexpected closing message: {other}"),
             Err(e) => log::debug!("no completion message from maker: {e:?}"),
         }
 
+        // The record stays until the claim confirms; see `LnPendingSwap::claim`.
+        let waited = self.await_swap_out_claim(&swap_id)?;
         // Our Lightning payment settles when the maker uses the on-chain
-        // preimage; informational for the report.
+        // preimage; informational for the report, so it is observed only
+        // once the claim is resolved. Waiting on it first would hold the
+        // claim's own monitoring -- the rebroadcasts and fee bumps that run
+        // off each new block -- behind a settlement that may never come.
         if let Err(e) = self.wait_ln_event(
             &ln,
             &payment_hash,
@@ -2148,9 +2583,6 @@ impl Taker {
         ) {
             log::warn!("swap-out {swap_id}: settlement not observed: {e:?}");
         }
-
-        // The record stays until the claim confirms; see `LnPendingSwap::claim`.
-        let waited = self.await_swap_out_claim(&swap_id)?;
         self.run_ln_recovery("after a swap-out claim");
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
         let claim_txid = match waited {
@@ -2444,7 +2876,7 @@ impl Taker {
             swap_id: swap_id.clone(),
             claim_txid,
         }));
-        match conn2.read_ln() {
+        match conn2.read_ln_reply_until(Instant::now() + CLOSING_NOTICE_WAIT) {
             Ok(LightningMakerMessage::SwapOutComplete(_)) => {}
             Ok(other) => log::warn!("unexpected closing message: {other}"),
             Err(e) => log::debug!("no completion message from second maker: {e:?}"),
@@ -2771,7 +3203,168 @@ mod tests {
             replaced: Vec::new(),
             attempted: None,
             unrecognized_spend_at: None,
+            sent: true,
         }
+    }
+
+    /// A claim recorded but never accepted by the backend (a send that
+    /// errored, or a crash between recording and sending) may never have
+    /// made the preimage public, so it must pass the first-claim rule before
+    /// its witness is sent: near the refund it is withheld and kept on
+    /// record. One the backend accepted is kept alive without consulting
+    /// the rule at all.
+    #[test]
+    fn a_recorded_claim_never_accepted_must_pass_the_first_claim_rule() {
+        let near_refund = || Ok(Some("the maker's refund opens too soon".to_string()));
+        let unknown = || Ok(false);
+        let not_asked = || -> Result<bool, TakerError> {
+            panic!("the node is asked only when the rule would withhold")
+        };
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        claim.sent = false;
+        assert_eq!(
+            recorded_claim_step(&claim, near_refund, unknown).unwrap(),
+            RecordedClaimStep::Withhold("the maker's refund opens too soon".into())
+        );
+        assert_eq!(
+            recorded_claim_step(&claim, || Ok(None), not_asked).unwrap(),
+            RecordedClaimStep::SendFirst
+        );
+        // The rule's own failure is not taken as leave to send.
+        assert!(recorded_claim_step(&claim, || Err(general("tip unknown")), not_asked).is_err());
+
+        claim.sent = true;
+        assert_eq!(
+            recorded_claim_step(
+                &claim,
+                || -> Result<Option<String>, TakerError> {
+                    panic!("an accepted claim must not be judged again")
+                },
+                not_asked,
+            )
+            .unwrap(),
+            RecordedClaimStep::KeepAlive
+        );
+    }
+
+    /// A send can error yet reach the network. A claim never marked accepted
+    /// that the node already holds has made the preimage public, so near the
+    /// refund it is kept alive, not withheld; a failed lookup decides nothing.
+    #[test]
+    fn an_unmarked_claim_the_node_holds_is_kept_alive() {
+        let near_refund = || Ok(Some("the maker's refund opens too soon".to_string()));
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        claim.sent = false;
+        assert_eq!(
+            recorded_claim_step(&claim, near_refund, || Ok(true)).unwrap(),
+            RecordedClaimStep::AdoptAsSent
+        );
+        assert!(
+            recorded_claim_step(&claim, near_refund, || Err(general("node unreachable"))).is_err()
+        );
+    }
+
+    /// A replacement is only made of a claim already accepted, so the
+    /// preimage may be public: its record is sent-marked from the start,
+    /// and restoring the replaced claim after a refusal keeps that mark.
+    #[test]
+    fn replacement_claim_records_count_as_sent() {
+        let claim = sample_claim(SPEND_FEE_RATE, 100);
+        let replaced = replacement_claim(&claim, claim.tx.clone(), 4.0, 103);
+        assert!(replaced.sent);
+        let restored = claim_after_refusal(&claim, replaced.tx.compute_txid());
+        assert!(restored.sent);
+    }
+
+    /// A first claim the backend never accepted is raised as a first claim:
+    /// still unsent, so the refund-proximity rule judges it again, and the
+    /// refused txid is kept in case that send reached the network after all.
+    /// Without the raise such a claim is resent at the same rate for ever.
+    #[test]
+    fn a_raised_first_claim_stays_unsent_and_keeps_the_refused_txid() {
+        let near_refund = || Ok(Some("the maker's refund opens too soon".to_string()));
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        claim.sent = false;
+        let refused = claim.tx.compute_txid();
+        let raised = raised_first_claim(&claim, claim.tx.clone(), 4.0, 103);
+        assert!(!raised.sent, "a claim never accepted must stay unsent");
+        assert!(
+            raised.replaced.contains(&refused),
+            "the refused txid must stay known"
+        );
+        assert_eq!(raised.fee_rate, 4.0);
+        assert_eq!(raised.broadcast_height, 103);
+        assert_eq!(
+            recorded_claim_step(&raised, near_refund, || Ok(false)).unwrap(),
+            RecordedClaimStep::Withhold("the maker's refund opens too soon".to_string())
+        );
+    }
+
+    /// A backend's answer is checked against the spend we signed. A txid we
+    /// do not recognize matches no transaction we hold, so it cannot stand
+    /// as a success: the send is ambiguous, leaving the claim recorded and
+    /// unsent for the next pass to adopt if the node turns out to hold it.
+    #[test]
+    fn a_spend_txid_the_backend_did_not_sign_is_not_a_success() {
+        let signed = Txid::from_byte_array([9; 32]);
+        assert_eq!(verified_spend_txid(signed, signed).unwrap(), signed);
+        let err = verified_spend_txid(signed, Txid::all_zeros()).unwrap_err();
+        let shown = format!("{:?}", err);
+        assert!(shown.contains("ambiguous"), "{}", shown);
+    }
+
+    /// Adoption marks the wallet, and the snapshot carried on from it: a
+    /// replacement the node refuses restores the claim through
+    /// `claim_after_refusal`, and a stale `sent: false` there would put a
+    /// claim whose preimage is already public back under the first-claim
+    /// rule, which withholds it exactly when the maker's refund is near.
+    #[test]
+    fn an_adopted_claim_stays_sent_through_a_refused_replacement() {
+        let near_refund = || Ok(Some("the maker's refund opens too soon".to_string()));
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        claim.sent = false;
+        let adopted = adopted_claim(&claim);
+        assert!(adopted.sent);
+        // The rest of the snapshot is the claim's own.
+        assert_eq!(adopted.broadcast_height, claim.broadcast_height);
+        assert_eq!(adopted.tx.compute_txid(), claim.tx.compute_txid());
+        let restored = claim_after_refusal(&adopted, Txid::all_zeros());
+        assert!(restored.sent);
+        assert_eq!(
+            recorded_claim_step(&restored, near_refund, || Ok(false)).unwrap(),
+            RecordedClaimStep::KeepAlive
+        );
+    }
+
+    /// A raise keeps the claim it replaced on record and stays unsent
+    /// itself, so the transaction the node took can be an earlier txid.
+    /// Judging adoption on the current one alone would withhold a claim
+    /// whose preimage is already public, leaving it unbumped and
+    /// unrebroadcast while the maker's refund nears.
+    #[test]
+    fn a_claim_the_node_holds_under_a_replaced_txid_is_adopted() {
+        let near_refund = || Ok(Some("the maker's refund opens too soon".to_string()));
+        let earlier = Txid::all_zeros();
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        claim.sent = false;
+        claim.replaced = vec![earlier];
+        // The node holds the claim this one replaced, not this one.
+        assert_eq!(
+            recorded_claim_step(&claim, near_refund, || claim_known_to_node(
+                &claim,
+                |txid| Ok(*txid != earlier)
+            ))
+            .unwrap(),
+            RecordedClaimStep::AdoptAsSent
+        );
+        // Nothing on record reached the node: the rule still withholds it.
+        assert!(matches!(
+            recorded_claim_step(&claim, near_refund, || claim_known_to_node(&claim, |_| Ok(
+                true
+            )))
+            .unwrap(),
+            RecordedClaimStep::Withhold(_)
+        ));
     }
 
     /// A Core backend over a mock RPC served by `answer`.
@@ -3110,6 +3703,41 @@ mod tests {
         assert_eq!(record.locktime, 31, "the saved change must stay");
     }
 
+    /// A claim the backend accepted is public whatever the disk says, so the
+    /// sent mark stays in memory when the save fails -- the opposite of a
+    /// claim recorded before it is sent, which is rolled back. Forgetting it
+    /// would judge an already-public claim as a first claim again and
+    /// withhold it near the maker's refund.
+    #[test]
+    fn an_accepted_claims_mark_survives_a_failed_save() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let path = dir.path().join("w");
+        let mut wallet = crate::wallet::test_wallet(&path);
+        let mut record = sample_swap_out();
+        let mut claim = sample_claim(SPEND_FEE_RATE, 100);
+        claim.sent = false;
+        record.claim = Some(claim);
+        wallet.store.ln_pending_swaps.insert("s".into(), record);
+
+        // A directory where the wallet file was, so the next save fails.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("occupied")).unwrap();
+        let marked = update_pending_swap_keeping_change(&mut wallet, "s", |r| {
+            if let Some(claim) = &mut r.claim {
+                claim.sent = true;
+            }
+        });
+        assert!(marked.is_err(), "the failed save must still be reported");
+        assert!(
+            wallet.store.ln_pending_swaps["s"]
+                .claim
+                .as_ref()
+                .expect("the claim stays on record")
+                .sent,
+            "an accepted claim's mark must outlive a failed save"
+        );
+    }
+
     /// One record's failure must not cost the others their pass: each still
     /// runs, and the failure is counted and reported, not raised.
     #[test]
@@ -3191,6 +3819,41 @@ mod tests {
         .unwrap();
         let read: LnClaimBroadcast = serde_cbor::from_slice(&round).unwrap();
         assert_eq!(read.attempted, Some((8.0, 101)));
+    }
+
+    /// A claim record from before the `sent` field may have been broadcast,
+    /// so it must load as sent and be kept alive, never withheld; one
+    /// written unsent must read back unsent.
+    #[test]
+    fn claim_records_from_before_the_sent_field_load_as_sent() {
+        #[derive(serde::Serialize)]
+        struct OldClaim {
+            tx: bitcoin::Transaction,
+            fee_rate: f64,
+            broadcast_height: u64,
+            replaced: Vec<Txid>,
+            attempted: Option<(f64, u64)>,
+            unrecognized_spend_at: Option<u64>,
+        }
+        let claim = sample_claim(4.0, 100);
+        let old = serde_cbor::to_vec(&OldClaim {
+            tx: claim.tx.clone(),
+            fee_rate: 4.0,
+            broadcast_height: 100,
+            replaced: Vec::new(),
+            attempted: None,
+            unrecognized_spend_at: None,
+        })
+        .unwrap();
+        let read: LnClaimBroadcast = serde_cbor::from_slice(&old).unwrap();
+        assert!(read.sent, "a legacy claim must count as possibly broadcast");
+        let unsent = serde_cbor::to_vec(&LnClaimBroadcast {
+            sent: false,
+            ..claim
+        })
+        .unwrap();
+        let read: LnClaimBroadcast = serde_cbor::from_slice(&unsent).unwrap();
+        assert!(!read.sent);
     }
 
     /// `amount + fee` and the millisatoshi conversion both take an amount

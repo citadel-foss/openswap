@@ -479,6 +479,77 @@ fn ln_context<M: Maker>(maker: &Arc<M>) -> Option<LnContext> {
     })
 }
 
+/// Swap-out authorization requests seen per swap id, so a test can tell a
+/// repeated ask from the first one.
+#[cfg(feature = "integration-test")]
+static SWAP_OUT_AUTH_REQUESTS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+/// How many swap-out authorization requests `swap_id` has made.
+#[cfg(feature = "integration-test")]
+pub fn swap_out_auth_requests(swap_id: &str) -> usize {
+    SWAP_OUT_AUTH_REQUESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|seen| seen.get(swap_id).copied())
+        .unwrap_or(0)
+}
+
+/// Counts this swap's authorization request, so a test can prove the taker
+/// asked once and no more.
+#[cfg(feature = "integration-test")]
+fn count_swap_out_auth_request(swap_id: &str) {
+    *SWAP_OUT_AUTH_REQUESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(Default::default)
+        .entry(swap_id.to_string())
+        .or_insert(0) += 1;
+}
+
+/// The swap-out whose authorization reply the maker is holding under
+/// `MakerBehavior::DelaySwapOutAuthorization`. Set once the handler has
+/// reached the hold, so a test can wait for it rather than guess.
+#[cfg(feature = "integration-test")]
+static HELD_SWAP_OUT_AUTH: Mutex<Option<String>> = Mutex::new(None);
+
+/// The swap-out whose authorization reply is held right now, if any.
+#[cfg(feature = "integration-test")]
+pub fn held_swap_out_auth() -> Option<String> {
+    HELD_SWAP_OUT_AUTH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Lets a held authorization reply go.
+#[cfg(feature = "integration-test")]
+pub fn release_swap_out_auth() {
+    *HELD_SWAP_OUT_AUTH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Under `MakerBehavior::DelaySwapOutAuthorization`, publishes `swap_id`
+/// as held and waits for a test to release it, bounded so a test that never
+/// does cannot wedge the maker. The authorization itself is already
+/// recorded: only the reply waits, which is what a maker answering late
+/// leaves the taker with.
+#[cfg(feature = "integration-test")]
+fn hold_swap_out_auth<M: Maker>(maker: &Arc<M>, swap_id: &str) {
+    if maker.behavior() != super::handlers::MakerBehavior::DelaySwapOutAuthorization {
+        return;
+    }
+    log::warn!("Test behavior: holding swap-out {swap_id}'s authorization reply");
+    *HELD_SWAP_OUT_AUTH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(swap_id.to_string());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while held_swap_out_auth().is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn reject(swap_id: &str, reason: impl Into<String>) -> Option<MakerToTakerMessage> {
     Some(MakerToTakerMessage::Lightning(Box::new(
         LightningMakerMessage::Reject(LnReject {
@@ -1597,6 +1668,8 @@ fn handle_swap_out_auth_request<M: Maker>(
     swap_id: &str,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
     #[cfg(feature = "integration-test")]
+    count_swap_out_auth_request(swap_id);
+    #[cfg(feature = "integration-test")]
     if maker.behavior() == super::handlers::MakerBehavior::AskAgainOnFirstSwapOutAuth
         && !ASKED_AGAIN.is_on_for(swap_id)
     {
@@ -1739,6 +1812,8 @@ fn handle_swap_out_auth_request<M: Maker>(
             deadline
         );
     }
+    #[cfg(feature = "integration-test")]
+    hold_swap_out_auth(maker, swap_id);
     Ok(Some(MakerToTakerMessage::Lightning(Box::new(
         LightningMakerMessage::SwapOutAuthorized(LnSwapOutAuthorized {
             swap_id: swap_id.to_string(),
@@ -1753,6 +1828,14 @@ fn handle_swap_out_claimed<M: Maker>(
     swap_id: &str,
     claim_txid: bitcoin::Txid,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
+    // Before the settlement and the reply both, so neither reaches the
+    // taker: the connection stays open and nothing comes back on it.
+    #[cfg(feature = "integration-test")]
+    if maker.behavior() == super::handlers::MakerBehavior::SilentAfterSwapOutClaim {
+        log::warn!("Test behavior: answering nothing after swap-out {swap_id}'s claim");
+        SILENT_AFTER_CLAIM.turn_on(swap_id);
+        return Ok(None);
+    }
     let swap = match maker.get_ln_swap(swap_id)? {
         Some(swap) if swap.phase == LnMakerPhase::OutFunded => swap,
         Some(_) => return Err(MakerError::General("swap-out not awaiting claim")),
@@ -2426,7 +2509,10 @@ fn send_swap_out_refund(
                 .unwrap_or(MIN_RELAY_FEE_RATE);
             let market = refund_market_feerate(maker, FeePriority::Urgent);
             let next = refund_feerate(Some(bump.feerate), waited, market, increment, cap);
-            if next >= bump.feerate + increment {
+            // A refund recorded above the cap (by a build without the
+            // broadcast ceiling) is one a node at its default `maxfeerate`
+            // refuses, so it is rebuilt at the cap rather than resent.
+            if next >= bump.feerate + increment || bump.feerate > cap {
                 next
             } else {
                 // At the cap: there is no replacement left to offer, so keep
@@ -2550,22 +2636,44 @@ fn send_swap_out_refund(
 const REFUND_FEE_CAP_DIVISOR: u64 = 2;
 
 /// Factor each fee bump multiplies the feerate by, at least. With the ramp in
-/// [`refund_feerate`] the schedule reaches the cap within
+/// [`refund_feerate`] the schedule reaches the cap (see
+/// [`refund_feerate_cap`]: half the value, bounded by
+/// [`REFUND_FEERATE_CEILING`] so a node will still relay it) within
 /// [`CLAIM_CONF_BUDGET`], but a refund within one replacement increment of
 /// the cap has no valid replacement left, so the refund on the network can
-/// stop up to that increment below the cap.
+/// stop up to that increment below the cap, and is resent as it is.
 const REFUND_BUMP_FACTOR: f64 = 1.5;
 
+/// Highest real feerate (sat/vB) a node relays by default. Bitcoin Core's
+/// `sendrawtransaction` refuses a transaction paying more than its
+/// `maxfeerate`, 0.10 BTC/kvB by default, with `max-fee-exceeded`, and an
+/// Electrum server relays through its own bitcoind with the same default.
+const BROADCAST_MAX_FEERATE: f64 = 10_000.0;
+
+/// Highest feerate (sat/vB of [`SPEND_TX_VSIZE`]) a refund is ever built
+/// at, so it stays under [`BROADCAST_MAX_FEERATE`]. A refund is priced on
+/// [`SPEND_TX_VSIZE`], an upper bound on its real size, so its real feerate
+/// is higher than the one it is priced at: the smallest refund (a P2WPKH
+/// payout) is about 133 vB, and 8,500 sat/vB of 150 vB is under 9,600
+/// sat/vB of that.
+///
+/// Capped here rather than broadcast with `maxfeerate=0`: Core would allow
+/// that, but an Electrum backend offers no such override, and a refund the
+/// node refuses on every pass never confirms, leaving the claim branch open
+/// to the taker until the held payment expires.
+const REFUND_FEERATE_CEILING: f64 = BROADCAST_MAX_FEERATE - 1_500.0;
+
 /// The highest feerate (sat/vB of [`SPEND_TX_VSIZE`]) the refund of an HTLC
-/// holding `value` may pay: [`REFUND_FEE_CAP_DIVISOR`] of the value, and
-/// never so much that the output paid to `destination` is dust. Never below
-/// [`SPEND_FEE_RATE`], the rate refunds were always built at.
+/// holding `value` may pay: [`REFUND_FEE_CAP_DIVISOR`] of the value, never
+/// so much that the output paid to `destination` is dust, and never above
+/// [`REFUND_FEERATE_CEILING`], past which no node would relay it. Never
+/// below [`SPEND_FEE_RATE`], the rate refunds were always built at.
 fn refund_feerate_cap(value: Amount, destination: &bitcoin::Script) -> f64 {
     let spendable = value
         .checked_sub(destination.minimal_non_dust())
         .unwrap_or(Amount::ZERO);
     let max_fee = (value / REFUND_FEE_CAP_DIVISOR).min(spendable);
-    ((max_fee.to_sat() / SPEND_TX_VSIZE) as f64).max(SPEND_FEE_RATE)
+    ((max_fee.to_sat() / SPEND_TX_VSIZE) as f64).clamp(SPEND_FEE_RATE, REFUND_FEERATE_CEILING)
 }
 
 /// Feerate for the next refund, `waited` blocks into the confirmation budget.
@@ -2733,6 +2841,13 @@ pub static HIDE_HTLC_SPENDS: SwapSwitch = SwapSwitch::new();
 #[cfg(feature = "integration-test")]
 pub static ASKED_AGAIN: SwapSwitch = SwapSwitch::new();
 
+/// The swaps a maker with `SilentAfterSwapOutClaim` has answered nothing
+/// for: no completion message, and no settlement from the handler. The
+/// watchdog may still settle one later from the spend it finds on-chain,
+/// which is its job, so this records only what the handler withheld.
+#[cfg(feature = "integration-test")]
+pub static SILENT_AFTER_CLAIM: SwapSwitch = SwapSwitch::new();
+
 /// Whether `spend` is a refund this swap built: the current one or one it
 /// replaced. Lacking the preimage does not make a spend ours; only the
 /// persisted refund txids do.
@@ -2834,7 +2949,7 @@ impl HtlcWatch {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::maker::api::tests::compat_test_maker;
     use bitcoin::ScriptBuf;
@@ -2986,6 +3101,40 @@ mod tests {
             assert!(ln.poll_event().unwrap().is_none());
             maker.watch_service.shutdown();
         }
+    }
+
+    /// A `lightning` build whose backend is missing or unreachable must not
+    /// serve while Lightning swaps are in flight, and must say why; with no
+    /// swaps, or with a backend, it serves as before.
+    #[test]
+    fn a_maker_without_a_backend_refuses_lightning_swaps_in_flight() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut maker = compat_test_maker(dir.path(), vec![]);
+        assert!(maker.lightning.is_none());
+        // Lightning off and nothing in flight: on-chain business goes on.
+        maker.refuse_unserved_ln_swaps().unwrap();
+
+        let swap = sample_swap(LnDirection::SwapOut, LnMakerPhase::OutFunded);
+        maker
+            .ln_swaps
+            .lock()
+            .unwrap()
+            .insert(swap.payment_hash.to_string(), swap);
+        let refusal = format!("{:?}", maker.refuse_unserved_ln_swaps().unwrap_err());
+        assert!(refusal.contains("1 Lightning swap(s)"), "{}", refusal);
+        assert!(refusal.contains("ldk_server_url is not set"), "{}", refusal);
+
+        let inner = Arc::get_mut(&mut maker).unwrap();
+        inner.ln_unavailable =
+            Some("Lightning backend at https://127.0.0.1:1 is unreachable".to_string());
+        let refusal = format!("{:?}", maker.refuse_unserved_ln_swaps().unwrap_err());
+        assert!(refusal.contains("is unreachable"), "{}", refusal);
+
+        let inner = Arc::get_mut(&mut maker).unwrap();
+        inner.lightning = Some(Arc::new(crate::lightning::MockLightningBackend::new()));
+        inner.ln_unavailable = None;
+        maker.refuse_unserved_ln_swaps().unwrap();
+        maker.watch_service.shutdown();
     }
 
     #[test]
@@ -3201,6 +3350,62 @@ mod tests {
         assert_eq!(cap, (1_500 / SPEND_TX_VSIZE) as f64);
         let fee = crate::utill::fee_at_rate_sats(SPEND_TX_VSIZE, cap).unwrap();
         assert!(value.to_sat() - fee >= dust);
+    }
+
+    /// A large HTLC's cap is bounded by what a node will relay, not by half
+    /// its value: Core refuses a transaction above its default `maxfeerate`,
+    /// so a refund priced past it would never broadcast. The smallest real
+    /// refund (P2WPKH payout, shortest locktime) built at the ceiling stays
+    /// under that limit, and the bump ramp reaches the ceiling but never
+    /// passes it.
+    #[test]
+    fn refund_feerate_cap_stays_under_the_broadcast_limit() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let timelock_privkey = SecretKey::from_slice(&[0x21; 32]).unwrap();
+        let timelock_pubkey = bitcoin::PublicKey::new(timelock_privkey.public_key(&secp));
+        let (hashlock_pubkey, _) = generate_keypair();
+        let preimage = Preimage([0x34; 32]);
+        let p2wpkh = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([1; 20]));
+        let value = Amount::from_btc(0.1).unwrap();
+        let cap = refund_feerate_cap(value, &p2wpkh);
+        assert_eq!(cap, REFUND_FEERATE_CEILING);
+        assert!(cap < (value.to_sat() / REFUND_FEE_CAP_DIVISOR / SPEND_TX_VSIZE) as f64);
+
+        for locktime in [1, MAX_SWAP_OUT_LOCKTIME] {
+            let htlc = SwapHtlc::new_swap_out(
+                &hashlock_pubkey,
+                &timelock_pubkey,
+                &preimage.payment_hash(),
+                &Hash160::from_byte_array([9; 20]),
+                locktime,
+            );
+            let outpoint = OutPoint::new(bitcoin::Txid::from_byte_array([5; 32]), 0);
+            let refund = htlc
+                .create_timelock_spend_at(outpoint, value, &timelock_privkey, p2wpkh.clone(), cap)
+                .unwrap();
+            let fee = (value - refund.output[0].value).to_sat() as f64;
+            let real = fee / refund.vsize() as f64;
+            assert!(
+                real < BROADCAST_MAX_FEERATE,
+                "a refund at the cap pays {real} sat/vB over {} vB",
+                refund.vsize()
+            );
+        }
+
+        // The ramp climbs to the ceiling and stops there; at it, no further
+        // replacement is offered, so the refund at the ceiling is kept.
+        let increment = MIN_RELAY_FEE_RATE;
+        let mut rate = refund_feerate(None, 0, None, increment, cap);
+        for waited in 1..=CLAIM_CONF_BUDGET + 2 {
+            let next = refund_feerate(Some(rate), waited, Some(50_000.0), increment, cap);
+            assert!(next <= cap, "{} passed the cap {}", next, cap);
+            if next < rate + increment {
+                assert_eq!(rate, cap, "the ramp stalled below the cap at {}", rate);
+                continue;
+            }
+            rate = next;
+        }
+        assert_eq!(rate, cap);
     }
 
     /// A swap-out refund signals BIP125 replaceability, so a bump can
@@ -3475,6 +3680,58 @@ mod tests {
         }
     }
 
+    /// A refund recorded above the fee cap -- by an older build that priced
+    /// it without the broadcast ceiling -- is one a node at its default
+    /// `maxfeerate` refuses on every pass. The next block must rebuild it at
+    /// the cap rather than send the same thing again, keeping the refused
+    /// txid as ours in case it reached the network after all.
+    #[test]
+    fn a_refund_recorded_above_the_cap_is_rebuilt_at_it() {
+        use std::sync::atomic::Ordering;
+        let (_dir, maker, rpc, id) = refund_rpc_maker(false, 100);
+        let sends = rpc.sends.clone();
+        let (outpoint, value) = maker.get_ln_swap(&id).unwrap().unwrap().funding.unwrap();
+        let stored = |maker: &Arc<MakerServer>| maker.get_ln_swap(&id).unwrap().unwrap();
+
+        // Tip 100: a first refund, which also fixes the payout script the
+        // cap is measured against.
+        send_swap_out_refund(&maker, &id, stored(&maker), outpoint, value, 100).unwrap();
+        let first = stored(&maker).refund_bump.unwrap();
+        let destination = stored(&maker)
+            .payout_script
+            .clone()
+            .expect("the payout script is on record");
+        let cap = refund_feerate_cap(value, &destination);
+        assert!(first.feerate <= cap, "{:?} is already above {}", first, cap);
+
+        // Put the record above the cap, as a build without the ceiling left
+        // it, and let a block pass with it refused.
+        let mut above = stored(&maker);
+        if let Some(bump) = above.refund_bump.as_mut() {
+            bump.feerate = cap + 1_000.0;
+        }
+        maker.store_ln_swap(&id, above).unwrap();
+        let before = sends.load(Ordering::SeqCst);
+
+        // Tip 101: rebuilt, and at the cap.
+        send_swap_out_refund(&maker, &id, stored(&maker), outpoint, value, 101).unwrap();
+        let swap = stored(&maker);
+        let rebuilt = swap.refund_bump.clone().unwrap();
+        assert_eq!(
+            rebuilt.feerate, cap,
+            "an above-cap refund was kept at {} instead of the {} cap",
+            rebuilt.feerate, cap
+        );
+        assert_eq!(swap.refund_txid, Some(rebuilt.txid));
+        assert!(
+            rebuilt.replaced.contains(&first.txid),
+            "the refused txid must stay known: {:?}",
+            rebuilt
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), before + 1);
+        maker.watch_service.shutdown();
+    }
+
     /// A first refund the node refuses (its fee below the mempool floor,
     /// say) is replaced at a higher feerate once a block has passed, rather
     /// than rebuilt at the same feerate and refused again every block. A
@@ -3529,7 +3786,7 @@ mod tests {
         maker.watch_service.shutdown();
     }
 
-    fn sample_swap(direction: LnDirection, phase: LnMakerPhase) -> LnMakerSwap {
+    pub(crate) fn sample_swap(direction: LnDirection, phase: LnMakerPhase) -> LnMakerSwap {
         let preimage = Preimage([0x33; 32]);
         let (branch_pubkey, branch_privkey) = generate_keypair();
         let (other_pubkey, _) = generate_keypair();
