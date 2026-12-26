@@ -20,8 +20,10 @@ use crate::{
 
 /// Maximum number of txids to track for cache.
 const MAX_SEEN_TXIDS: usize = 5_000;
-/// Maximum payload size for a 56-byte onion label, `#`, and a 10-digit expiry height.
-const MAX_FIDELITY_ANNOUNCEMENT_BYTES: usize = 67;
+/// Maximum payload size: a 63-byte `npub`, `#`, and a 10-digit expiry height.
+/// An onion label is shorter, at 56 bytes. Releases before clearnet makers cap
+/// the payload at 67 bytes, so they drop an `npub` announcement unread.
+const MAX_FIDELITY_ANNOUNCEMENT_BYTES: usize = 74;
 
 /// Bounded deduplication.
 /// Combines HashSet for O(1) lookup with VecDeque for ordering.
@@ -37,7 +39,8 @@ pub(crate) struct SeenTxids {
 /// Structurally validated fidelity candidate passed from discovery to the registry.
 #[derive(Debug)]
 pub struct FidelityAnnouncement {
-    /// Maker address; integration-test builds use an IPv4 `ip:port` endpoint.
+    /// Maker address: an onion host, or the `npub` of a clearnet maker.
+    /// Integration-test builds use an IPv4 `ip:port` endpoint for Tor makers.
     pub onion: String,
     /// Fidelity expire height
     pub expires_at_height: u32,
@@ -55,9 +58,20 @@ pub(crate) fn extract_op_return_data(script: &[u8]) -> Option<&[u8]> {
     script.get(2..)
 }
 
+/// The Nostr identity of a clearnet maker, whose address is its `npub`. Only
+/// the canonical lowercase encoding counts, so one key has one address.
+pub(crate) fn clearnet_identity(address: &str) -> Option<nostr::PublicKey> {
+    use nostr::nips::nip19::{FromBech32, ToBech32};
+    let key = nostr::PublicKey::from_bech32(address).ok()?;
+    (key.to_bech32().ok()? == address).then_some(key)
+}
+
 /// Validates the canonical maker-address representation used outside the
 /// fidelity announcement payload.
 pub(crate) fn is_valid_maker_address(address: &str) -> bool {
+    if clearnet_identity(address).is_some() {
+        return true;
+    }
     #[cfg(not(feature = "integration-test"))]
     {
         let Some(label) = address.strip_suffix(".onion") else {
@@ -110,7 +124,10 @@ pub(crate) fn is_valid_maker_address(address: &str) -> bool {
     }
 }
 
-fn normalize_onion_address(s: &str) -> Option<String> {
+fn normalize_maker_address(s: &str) -> Option<String> {
+    if clearnet_identity(s).is_some() {
+        return Some(s.to_string());
+    }
     #[cfg(not(feature = "integration-test"))]
     {
         if s.ends_with(".onion") {
@@ -136,7 +153,7 @@ pub(crate) fn parse_fidelity_op_return(data: &[u8]) -> Option<FidelityAnnounceme
         return None;
     }
     let expires_at_height = locktime_str.parse::<u32>().ok()?;
-    let onion = normalize_onion_address(endpoint)?;
+    let onion = normalize_maker_address(endpoint)?;
 
     Some(FidelityAnnouncement {
         onion,
@@ -493,6 +510,51 @@ mod tests {
         assert!(process_fidelity(&with_change, u64::from(lock)).is_some());
     }
 
+    fn npub(byte: u8) -> String {
+        use nostr::nips::nip19::ToBech32;
+        let Ok(npub) = Keys::new(SecretKey::from_slice(&[byte; 32]).unwrap())
+            .public_key
+            .to_bech32();
+        npub
+    }
+
+    /// A clearnet maker's bond carries its `npub`, never an IP. The payload
+    /// is longer than the 67 bytes earlier releases accept, so they drop it.
+    #[test]
+    fn clearnet_bond_announces_its_npub_and_older_releases_skip_it() {
+        let lock = 500;
+        let expiry = lock + MIN_FIDELITY_TIMELOCK;
+        let address = npub(3);
+        let payload = format!("{address}#{expiry}");
+        assert!(payload.len() > 67 && payload.len() <= MAX_FIDELITY_ANNOUNCEMENT_BYTES);
+
+        let ann = process_fidelity(&fidelity_tx(lock, payload.as_bytes()), u64::from(lock))
+            .expect("expected a clearnet fidelity announcement");
+        assert_eq!(ann.onion, address);
+        assert_eq!(ann.expires_at_height, expiry);
+
+        let max_height = format!("{address}#{}", u32::MAX);
+        assert_eq!(max_height.len(), MAX_FIDELITY_ANNOUNCEMENT_BYTES);
+    }
+
+    #[test]
+    fn clearnet_identity_is_only_a_canonical_npub() {
+        let address = npub(3);
+        assert!(clearnet_identity(&address).is_some());
+        assert!(is_valid_maker_address(&address));
+
+        let hex = clearnet_identity(&address).unwrap().to_hex();
+        for not_npub in [
+            address.to_uppercase(),
+            hex,
+            format!("{address}.onion"),
+            address[..address.len() - 1].to_string(),
+        ] {
+            assert!(clearnet_identity(&not_npub).is_none(), "{}", not_npub);
+            assert!(!is_valid_maker_address(&not_npub), "{}", not_npub);
+        }
+    }
+
     #[test]
     fn test_process_fidelity_uses_confirmation_height() {
         let confirmation_height = 500;
@@ -527,7 +589,7 @@ mod tests {
     #[test]
     fn test_process_fidelity_rejects_noncanonical_onion_suffix_in_payload() {
         let lock = 500;
-        assert!(normalize_onion_address(&format!("{TEST_ONION_LABEL}.onion")).is_none());
+        assert!(normalize_maker_address(&format!("{TEST_ONION_LABEL}.onion")).is_none());
         let payload = format!("{TEST_ONION_LABEL}.onion#{}", lock + MIN_FIDELITY_TIMELOCK);
         assert!(
             process_fidelity(&fidelity_tx(lock, payload.as_bytes()), u64::from(lock)).is_none()

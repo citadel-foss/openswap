@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use crate::{
     blocklist::AddressBlocklist,
     lock_debug,
-    maker::nostr::NOSTR_RELAYS,
+    maker::nostr::{NostrRoute, NOSTR_RELAYS},
     protocol::{
         common_messages::{
             check_fee_pcts, check_maker_name, FidelityProof, MakerToTakerMessage,
@@ -33,7 +33,7 @@ use crate::{
     taker::api::{REFUND_LOCKTIME_BASE, REFUND_LOCKTIME_STEP},
     utill::{
         fee_at_rate_sats, funding_fee_policy_sats, get_maker_dir, parse_field, parse_toml,
-        set_config_key, sweep_fee_policy_sats, MAX_TX_COUNT, MIN_RELAY_FEE_RATE,
+        set_config_key, sweep_fee_policy_sats, ConnectionType, MAX_TX_COUNT, MIN_RELAY_FEE_RATE,
     },
     wallet::{
         blockchain::BackendConnector,
@@ -339,6 +339,9 @@ pub struct MakerServerConfig {
     pub password: Option<String>,
     /// Nostr relay URLs for fidelity bond broadcasting.
     pub nostr_relays: Vec<String>,
+    /// How takers reach this maker: an onion service over Tor, or the
+    /// maker's `npub` over its Nostr relays, with no network address published.
+    pub connection_type: ConnectionType,
     /// Public name sent to takers in the offer.
     pub name: String,
     /// LDK Server gRPC address (`host:port`, no scheme) for the Lightning
@@ -386,6 +389,7 @@ impl Default for MakerServerConfig {
             tor_auth_password: String::new(),
             password: None,
             nostr_relays: NOSTR_RELAYS.iter().map(|s| s.to_string()).collect(),
+            connection_type: ConnectionType::Tor,
             name: "default-maker".to_string(),
             ldk_server_url: None,
             ldk_api_key_path: None,
@@ -521,6 +525,11 @@ impl MakerServerConfig {
                 "tor_auth_password",
                 default_config.tor_auth_password,
             )?,
+            connection_type: parse_field(
+                &config_map,
+                "connection_type",
+                default_config.connection_type,
+            )?,
             name,
             ldk_server_url: config_map.get("ldk_server_url").cloned(),
             ldk_api_key_path: config_map.get("ldk_api_key_path").cloned(),
@@ -534,6 +543,18 @@ impl MakerServerConfig {
             password: default_config.password,
             nostr_relays: default_config.nostr_relays,
         })
+    }
+
+    /// How this maker reaches its Nostr relays: directly over clearnet, else
+    /// through Tor.
+    pub(crate) fn nostr_route(&self) -> NostrRoute {
+        match self.connection_type {
+            ConnectionType::Clearnet => NostrRoute::Direct,
+            ConnectionType::Tor => NostrRoute::Tor {
+                socks_port: self.socks_port,
+                auth_password: self.tor_auth_password.clone(),
+            },
+        }
     }
 
     /// Set the blockchain backend (Bitcoin Core or Electrum).
@@ -559,6 +580,9 @@ socks_port = {}
 control_port = {}
 # Authentication password for Tor interface
 tor_auth_password = {}
+# How takers reach this maker: \"tor\" (onion service) or \"clearnet\"
+# (its npub, over its Nostr relays only; no address is published)
+connection_type = \"{}\"
 # Fidelity Bond amount in satoshis (must be at least {})
 fidelity_amount = {}
 # Fidelity Bond timelock in blocks (must be between {} and {})
@@ -585,6 +609,7 @@ name = \"{}\"
             self.socks_port,
             self.control_port,
             self.tor_auth_password,
+            self.connection_type,
             MIN_FIDELITY_BOND_AMOUNT_SATS,
             self.fidelity_amount,
             MIN_FIDELITY_TIMELOCK,
@@ -892,6 +917,9 @@ pub struct MakerServer {
     pub data_dir: PathBuf,
     /// Nostr relay URLs for fidelity bond broadcasting.
     pub nostr_relays: Vec<String>,
+    /// The Nostr identity takers reach a clearnet maker by, over its relays,
+    /// derived from the wallet seed. `None` for a maker reached over Tor.
+    pub(crate) relay_identity: Option<nostr::Keys>,
     /// Lightning backend, present when configured. All Lightning swap
     /// handling is disabled when this is `None`.
     #[cfg(feature = "lightning")]
@@ -997,6 +1025,14 @@ pub struct IdleSwapData {
 }
 
 impl MakerServer {
+    /// The `npub` takers reach this maker by over its Nostr relays, which its
+    /// fidelity bond commits to. `None` for a maker reached over Tor.
+    pub fn relay_address(&self) -> Option<String> {
+        use nostr::nips::nip19::ToBech32;
+        let Ok(npub) = self.relay_identity.as_ref()?.public_key().to_bech32();
+        Some(npub)
+    }
+
     /// Restores `config.wallet_name` from a backup file, or from a seed phrase
     /// prompted for. Runs before `init`, which would create a fresh wallet.
     pub fn restore_wallet(
@@ -1175,6 +1211,10 @@ impl MakerServer {
         }
 
         let nostr_relays = config.nostr_relays.clone();
+        let relay_identity = match config.connection_type {
+            ConnectionType::Clearnet => Some(wallet.nostr_identity_keys()?),
+            ConnectionType::Tor => None,
+        };
 
         #[cfg(feature = "lightning")]
         let lightning = Self::init_lightning_backend(&config);
@@ -1221,6 +1261,7 @@ impl MakerServer {
             thread_pool: Arc::new(ThreadPool::new(config.network_port)),
             data_dir,
             nostr_relays,
+            relay_identity,
             #[cfg(feature = "lightning")]
             lightning,
             #[cfg(feature = "lightning")]
@@ -4512,6 +4553,10 @@ impl MakerRpc for MakerServer {
         &self.wallet
     }
 
+    fn relay_address(&self) -> Option<String> {
+        MakerServer::relay_address(self)
+    }
+
     fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
     }
@@ -4698,6 +4743,50 @@ pub(crate) mod tests {
         thread,
         time::{Duration, Instant},
     };
+
+    /// `connection_type` survives a rewrite of the config, picks how the maker
+    /// reaches its relays, and an unknown value is refused.
+    #[test]
+    fn connection_type_round_trips_and_picks_the_relay_route() {
+        use crate::{maker::nostr::NostrRoute, utill::ConnectionType};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let timelock = if cfg!(feature = "integration-test") {
+            950
+        } else {
+            15_000
+        };
+        std::fs::write(
+            &path,
+            format!("fidelity_timelock = {timelock}\nconnection_type = \"clearnet\"\n"),
+        )
+        .unwrap();
+        let loaded = MakerServerConfig::new(Some(&path)).unwrap();
+        assert_eq!(loaded.connection_type, ConnectionType::Clearnet);
+        assert_eq!(loaded.nostr_route(), NostrRoute::Direct);
+        let rewritten = dir.path().join("rewritten.toml");
+        loaded.write_to_file(&rewritten).unwrap();
+        let reloaded = MakerServerConfig::new(Some(&rewritten)).unwrap();
+        assert_eq!(reloaded.connection_type, ConnectionType::Clearnet);
+
+        let tor = MakerServerConfig::default();
+        assert_eq!(tor.connection_type, ConnectionType::Tor);
+        assert_eq!(
+            tor.nostr_route(),
+            NostrRoute::Tor {
+                socks_port: tor.socks_port,
+                auth_password: tor.tor_auth_password.clone(),
+            }
+        );
+
+        let bad = dir.path().join("bad.toml");
+        std::fs::write(
+            &bad,
+            format!("fidelity_timelock = {timelock}\nconnection_type = \"i2p\"\n"),
+        )
+        .unwrap();
+        assert!(MakerServerConfig::new(Some(&bad)).is_err());
+    }
 
     /// A breach query the watcher cannot answer, or for a watch it no longer
     /// has, must not read as "not breached": the swap would carry on while
@@ -4962,6 +5051,7 @@ pub(crate) mod tests {
             thread_pool: Arc::new(ThreadPool::new(0)),
             data_dir: path.to_path_buf(),
             nostr_relays: Vec::new(),
+            relay_identity: None,
             config,
             #[cfg(feature = "lightning")]
             lightning: None,

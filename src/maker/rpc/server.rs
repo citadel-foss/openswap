@@ -154,6 +154,10 @@ pub trait MakerRpc {
     }
     #[cfg(not(feature = "integration-test"))]
     fn get_tor_hostname(&self) -> Result<String, TorError>;
+    /// The `npub` takers reach a clearnet maker by; `None` over Tor.
+    fn relay_address(&self) -> Option<String> {
+        None
+    }
 
     /// The maker's Lightning backend, when one is configured.
     ///
@@ -326,17 +330,15 @@ fn handle_request<M: MakerRpc>(
             }
         }
         RpcMsgReq::GetDataDir => RpcMsgResp::GetDataDirResp(maker.data_dir().to_path_buf()),
-        RpcMsgReq::GetTorAddress => {
+        RpcMsgReq::GetTorAddress => match maker.relay_address() {
+            Some(npub) => RpcMsgResp::GetTorAddressResp(format!(
+                "Maker runs over its Nostr relays as {npub}; it has no onion address"
+            )),
             #[cfg(feature = "integration-test")]
-            {
-                RpcMsgResp::GetTorAddressResp("Maker is not running on TOR".to_string())
-            }
+            None => RpcMsgResp::GetTorAddressResp("Maker is not running on TOR".to_string()),
             #[cfg(not(feature = "integration-test"))]
-            {
-                let hostname = maker.get_tor_hostname()?;
-                RpcMsgResp::GetTorAddressResp(hostname)
-            }
-        }
+            None => RpcMsgResp::GetTorAddressResp(maker.get_tor_hostname()?),
+        },
         RpcMsgReq::Stop => {
             maker.shutdown().store(true, Relaxed);
             RpcMsgResp::Shutdown

@@ -524,3 +524,30 @@ fn rpc_server(world: &mut World) {
 
     info!("Maker RPC server test completed successfully!");
 }
+
+/// A clearnet maker has no onion: asked for its address, it names the `npub`
+/// takers reach it by.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    clearnet,
+    setup = [
+        fund_makers_default(),
+        start_makers(120),
+    ],
+)]
+fn a_clearnet_maker_reports_its_npub_for_its_address(world: &mut World) {
+    let target = world.makers()[0].inner();
+    let npub = world.makers()[0].address();
+    assert!(npub.starts_with("npub1"), "{}", npub);
+    let rpc = Rpc {
+        port: target.config.rpc_port,
+        cookie: fs::read_to_string(target.config.data_dir.join("rpc_cookie"))
+            .expect("makerd should have written an RPC cookie"),
+    };
+    assert_rpc!(rpc, {
+        Req::GetTorAddress => Resp::GetTorAddressResp(addr)
+            if addr.contains(&npub) && addr.contains("no onion address"),
+    });
+}

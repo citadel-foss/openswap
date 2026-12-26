@@ -2,9 +2,11 @@
 
 The **Taker** is the party that initiates the openswap. It discovers makers, requests offers from them and selects suitable makers for the swap.
 
-BIP324 is opt-in. The Taker talks to makers that serve [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki) over it: the connection is encrypted, and the maker must sign the session with its offer's key before it learns a swap id. A maker from a release before BIP324 hangs up on the handshake, and the Taker then talks to it in plaintext, as older releases did. A plaintext connection has neither encryption nor that signature.
+The Taker tries BIP324 first with every maker, and talks to makers that serve [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki) over it: the connection is encrypted, and the maker must sign the session with its offer's key before it learns a swap id. A maker from a release before BIP324 hangs up on the handshake, and the Taker then talks to it in plaintext, as older releases did. A plaintext connection has neither encryption nor that signature.
 
-Every maker is reached through its onion address, which authenticates the maker on first contact, and Tor encrypts the connection end to end, so nobody on the path can break the handshake to fake an older maker. Once a maker has answered over BIP324 with a Hello that lists `bip324-v1`, the offerbook records it for good, even if the Taker then turns the maker down. When the Taker already knows the maker's offer key, it records the maker only after the session is signed with that key, so another peer cannot lock the real maker out. The record survives stale pruning, rediscovery, removal and a restart. The Taker never talks plaintext to that maker again, and a maker that stops serving BIP324 stays unreachable. Plaintext is only for makers that have never listed `bip324-v1`.
+A maker known by its onion is reached through that address, which authenticates the maker on first contact, and Tor encrypts the connection end to end, so nobody on the path can break the handshake to fake an older maker. Once a maker has answered over BIP324 with a Hello that lists `bip324-v1`, the offerbook records it for good, even if the Taker then turns the maker down. When the Taker already knows the maker's offer key, it refuses a session not signed with that key, and records the maker only after one is, so another peer cannot lock the real maker out. The record survives stale pruning, rediscovery, removal and a restart. The Taker never talks plaintext to that maker again, and a maker that stops serving BIP324 stays unreachable. Plaintext is only for makers that have never listed `bip324-v1`.
+
+A maker can also run without Tor, known by its Nostr key, its `npub`, which its fidelity bond commits to. The Taker reaches such a maker only through the Nostr relays, never at an address, and always over BIP324: there is no plaintext fallback. The session travels as events encrypted to the maker's `npub`, so only that maker can answer. Relays see both sides' IP addresses and who talks to whom, but not what is said. A Taker with `connection_type = "clearnet"`, or run with `--clearnet`, needs no Tor: it reaches its relays directly and uses only these makers. A Taker over Tor uses both kinds and reaches the relays through Tor, each session on a circuit of its own, so a relay cannot link the sessions of one swap by their circuit.
 
 In this tutorial, we will guide you through the process of setting up and running the taker, and conducting a openswap.
 
@@ -667,12 +669,16 @@ The data directory contains the following files:
 control_port = 9051
 socks_port = 9050
 tor_auth_password = 
+# How to reach makers and Nostr relays: "tor" or "clearnet".
+# Over clearnet only makers known by their npub are used, over the relays.
+connection_type = "tor"
 check_blocklist = false
 ```
  
 - `control_port`: The Tor Control Port. Check the [tor doc](tor.md) for more details.
 - `socks_port`: The Tor Socks Port. Check the [tor doc](tor.md) for more details.
 - `tor_auth_password`: Optional password for Tor control authentication; empty by default.
+- `connection_type`: `tor` (the default) or `clearnet`. A clearnet Taker needs no Tor. It uses only makers known by their `npub`, reached over the Nostr relays, and leaves onion makers out of its listings, routes and polls. It keeps them in its offerbook, so a return to Tor still checks them against the offers it knew. `--clearnet` sets it for one run.
 - `check_blocklist`: Set to `true` to refuse swaps funded from a listed address. Off by default. See the [blocklist doc](blocklist.md).
 - `ldk_server_url`, `ldk_api_key_path`, `ldk_tls_cert_path`: Optional keys that connect the taker to a Lightning node. They are absent by default. See the [Lightning doc](lightning.md).
 

@@ -287,7 +287,7 @@ fn lightning_swap_in_checks_the_stored_key_of_a_banned_maker(
     let paid_before = maker_ln.last_pay_cltv_bound();
     let result = taker.lightning_swap_in(params());
     assert!(
-        matches!(&result, Err(TakerError::General(msg)) if msg.contains("differs from the offerbook")),
+        matches!(&result, Err(TakerError::General(msg)) if msg.contains("did not prove its key on record")),
         "expected the stored key to be enforced, got {:?}",
         result
     );

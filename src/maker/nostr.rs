@@ -5,10 +5,9 @@
 //! fidelity bond information and other coordination signals required
 //! by the OpenSwap protocol.
 
-#[cfg(not(feature = "integration-test"))]
-use std::io;
 use std::{
-    net::TcpStream,
+    io,
+    net::{TcpStream, ToSocketAddrs},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,9 +19,7 @@ use nostr::{
     types::Timestamp,
     util::JsonUtil,
 };
-#[cfg(not(feature = "integration-test"))]
-use tungstenite::http::Uri;
-use tungstenite::{stream::MaybeTlsStream, Message, WebSocket};
+use tungstenite::{http::Uri, stream::MaybeTlsStream, Message, WebSocket};
 
 #[cfg(not(feature = "integration-test"))]
 use crate::utill::socks5_connect;
@@ -59,58 +56,98 @@ pub fn swap_kind(network: Network) -> u16 {
 /// Expiration time for noster event (24 hours)
 pub(crate) const EXPIRATION_SECS: u64 = 86400;
 
+/// Longest a relay socket read or write may block.
+const NOSTR_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How a node reaches its Nostr relays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NostrRoute {
+    /// Straight to the relay, for a node without Tor.
+    Direct,
+    /// Through the local Tor SOCKS proxy.
+    Tor {
+        /// SOCKS port of the local Tor proxy.
+        socks_port: u16,
+        /// Tor authentication password, empty for none.
+        auth_password: String,
+    },
+}
+
+/// Open a websocket to `relay_url` over `route`. Through Tor the connect may
+/// take minutes, as circuits to a relay can on a slow network.
 pub(crate) fn connect_nostr_websocket(
     relay_url: &str,
-    socks_port: u16,
-    tor_auth_password: &str,
+    route: &NostrRoute,
 ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, tungstenite::Error> {
-    #[cfg(feature = "integration-test")]
-    {
-        let _ = (socks_port, tor_auth_password);
-        let (mut ws, _) = tungstenite::connect(relay_url)?;
-        // Match the prod read timeout so a silent relay can't hang shutdown joins.
-        if let MaybeTlsStream::Plain(tcp) = ws.get_mut() {
-            tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
-        }
-        Ok(ws)
-    }
-
     #[cfg(not(feature = "integration-test"))]
-    {
-        let invalid_relay = || io::Error::new(io::ErrorKind::InvalidInput, "invalid relay url");
-        let uri: Uri = relay_url.parse().map_err(|_| invalid_relay())?;
-        let scheme = uri.scheme_str().ok_or_else(invalid_relay)?;
-        if scheme != "ws" && scheme != "wss" {
-            return Err(invalid_relay().into());
+    let timeout = match route {
+        NostrRoute::Tor { .. } => NOSTR_SOCKS_TIMEOUT,
+        NostrRoute::Direct => NOSTR_IO_TIMEOUT,
+    };
+    #[cfg(feature = "integration-test")]
+    let timeout = NOSTR_IO_TIMEOUT;
+    connect_relay(relay_url, route, timeout)
+}
+
+/// Open a websocket to `relay_url` over `route`, the TCP connect bounded by
+/// `timeout`. Reads and writes on it then block at most
+/// [`NOSTR_IO_TIMEOUT`]. Integration-test builds connect directly.
+pub(crate) fn connect_relay(
+    relay_url: &str,
+    route: &NostrRoute,
+    timeout: Duration,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, tungstenite::Error> {
+    let invalid_relay = || io::Error::new(io::ErrorKind::InvalidInput, "invalid relay url");
+    let uri: Uri = relay_url.parse().map_err(|_| invalid_relay())?;
+    let scheme = uri.scheme_str().ok_or_else(invalid_relay)?;
+    if scheme != "ws" && scheme != "wss" {
+        return Err(invalid_relay().into());
+    }
+    let authority = uri.authority().ok_or_else(invalid_relay)?;
+    let host = authority.host();
+    let port = authority
+        .port_u16()
+        .unwrap_or(if scheme == "wss" { 443 } else { 80 });
+
+    #[cfg(feature = "integration-test")]
+    let tcp = {
+        let _ = route;
+        connect_direct(host, port, timeout)?
+    };
+    #[cfg(not(feature = "integration-test"))]
+    let tcp = match route {
+        NostrRoute::Direct => connect_direct(host, port, timeout)?,
+        NostrRoute::Tor {
+            socks_port,
+            auth_password,
+        } => {
+            let auth = (!auth_password.is_empty()).then_some((host, auth_password.as_str()));
+            socks5_connect(*socks_port, host, port, auth, timeout)?
         }
-        let authority = uri.authority().ok_or_else(invalid_relay)?;
-        let host = authority.host();
-        let port = authority
-            .port_u16()
-            .unwrap_or(if scheme == "wss" { 443 } else { 80 });
+    };
 
-        let tcp = if tor_auth_password.is_empty() {
-            socks5_connect(socks_port, host, port, None, NOSTR_SOCKS_TIMEOUT)
-        } else {
-            socks5_connect(
-                socks_port,
-                host,
-                port,
-                Some((host, tor_auth_password)),
-                NOSTR_SOCKS_TIMEOUT,
-            )
-        }?;
-
-        tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
-        tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
-        match tungstenite::client_tls_with_config(relay_url, tcp, None, None) {
-            Ok((ws, _)) => Ok(ws),
-            Err(tungstenite::HandshakeError::Failure(e)) => Err(e),
-            Err(tungstenite::HandshakeError::Interrupted(_)) => {
-                Err(io::Error::other("tls handshake interrupted").into())
-            }
+    tcp.set_read_timeout(Some(NOSTR_IO_TIMEOUT))?;
+    tcp.set_write_timeout(Some(NOSTR_IO_TIMEOUT))?;
+    match tungstenite::client_tls_with_config(relay_url, tcp, None, None) {
+        Ok((ws, _)) => Ok(ws),
+        Err(tungstenite::HandshakeError::Failure(e)) => Err(e),
+        Err(tungstenite::HandshakeError::Interrupted(_)) => {
+            Err(io::Error::other("websocket handshake interrupted").into())
         }
     }
+}
+
+/// A TCP connection to the first address of `host` that answers in `timeout`.
+fn connect_direct(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "relay host has no address");
+    for address in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 /// Broadcasts a fidelity bond announcement over Nostr.
@@ -179,6 +216,7 @@ pub fn broadcast_bond_on_nostr(
 
     log::debug!("Nostr wire message built | payload={}", msg.as_json());
 
+    let route = config.nostr_route();
     const RELAY_DELAY: Duration = Duration::from_secs(2);
     const MAX_RETRIES: usize = 3;
 
@@ -199,7 +237,7 @@ pub fn broadcast_bond_on_nostr(
                 MAX_RETRIES,
                 msg.as_json()
             );
-            match broadcast_to_relay(relay, &msg, config.socks_port, &config.tor_auth_password) {
+            match broadcast_to_relay(relay, &msg, &route) {
                 Ok(()) => {
                     success = true;
                     break;
@@ -239,14 +277,12 @@ pub fn broadcast_bond_on_nostr(
 fn broadcast_to_relay(
     relay: &str,
     msg: &ClientMessage,
-    socks_port: u16,
-    tor_auth_password: &str,
+    route: &NostrRoute,
 ) -> Result<(), MakerError> {
-    let mut socket =
-        connect_nostr_websocket(relay, socks_port, tor_auth_password).map_err(|e| {
-            log::warn!("Nostr relay connect failed | relay={} | error={}", relay, e);
-            MakerError::General("failed to connect to nostr relay")
-        })?;
+    let mut socket = connect_nostr_websocket(relay, route).map_err(|e| {
+        log::warn!("Nostr relay connect failed | relay={} | error={}", relay, e);
+        MakerError::General("failed to connect to nostr relay")
+    })?;
 
     socket
         .write(Message::Text(msg.as_json().into()))

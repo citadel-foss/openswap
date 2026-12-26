@@ -34,7 +34,7 @@ use openswap::{
         error::TakerError, BanReason, BanRecord, MakerOfferCandidate, MakerState, SwapParams,
         SwapSummary, Taker, TakerBehavior,
     },
-    utill::NO_SHUTDOWN,
+    utill::{ConnectionType, NO_SHUTDOWN},
     wallet::{AddressType, Balances, TakerReport},
 };
 
@@ -48,7 +48,7 @@ use super::{
     expect::WorldBalances,
     logs::end_test_log_group,
     procs::bitcoind::generate_blocks,
-    world::{MakerFeeOverride, TestFramework},
+    world::{Connections, MakerFeeOverride, TestFramework},
 };
 
 use super::wait::{wait_for, POLL};
@@ -61,6 +61,7 @@ pub struct WorldBuilder<B> {
     taker_behaviors: Vec<TakerBehavior>,
     fee_overrides: Option<Vec<Option<MakerFeeOverride>>>,
     check_blocklist: bool,
+    connections: Connections,
     #[cfg(feature = "lightning")]
     maker_lightning: Vec<Arc<dyn LightningBackend>>,
     #[cfg(feature = "lightning")]
@@ -103,6 +104,22 @@ impl<B: TestBackend> WorldBuilder<B> {
     /// `check_blocklist`.
     pub fn check_blocklist(mut self) -> Self {
         self.check_blocklist = true;
+        self
+    }
+
+    /// Every taker and maker runs without Tor: makers' bonds commit to an
+    /// `npub`, and takers reach them only over the test's Nostr relay;
+    /// `init`'s `connection_type`.
+    pub fn clearnet(mut self) -> Self {
+        self.connections.taker = ConnectionType::Clearnet;
+        self
+    }
+
+    /// The makers at these indices run without Tor, known by their `npub`
+    /// and reached over the test's Nostr relay; the rest and every taker keep
+    /// the world's connection type. `init`'s `relay_makers`.
+    pub fn relay_makers<const N: usize>(mut self, makers: [usize; N]) -> Self {
+        self.connections.relay_makers = makers.to_vec();
         self
     }
 
@@ -170,6 +187,7 @@ impl<B: TestBackend> WorldBuilder<B> {
             self.taker_behaviors,
             self.maker_behaviors,
             self.check_blocklist,
+            self.connections,
             #[cfg(feature = "lightning")]
             self.maker_lightning,
         );
@@ -217,6 +235,7 @@ impl World {
             taker_behaviors: Vec::new(),
             fee_overrides: None,
             check_blocklist: false,
+            connections: Connections::default(),
             #[cfg(feature = "lightning")]
             maker_lightning: Vec::new(),
             #[cfg(feature = "lightning")]
@@ -683,9 +702,12 @@ impl MakerHandle {
         &self.server
     }
 
-    /// The address takers dial, and the key the offerbook files this maker under.
+    /// The key the offerbook files this maker under: its `npub` over
+    /// clearnet, else the loopback `ip:port` standing in for its onion.
     pub fn address(&self) -> String {
-        format!("127.0.0.1:{}", self.server.config.network_port)
+        self.server
+            .relay_address()
+            .unwrap_or_else(|| format!("127.0.0.1:{}", self.server.config.network_port))
     }
 
     /// Syncs the maker's wallet against the backend and saves it.

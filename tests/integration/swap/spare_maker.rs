@@ -358,6 +358,6 @@ fn spare_with_a_different_offerbook_key_is_refused(world: &mut World) {
 
     assert_log!(world; {
         has "Substituting maker 1 with spare",
-        has "changed offer tweakable point",
+        has "did not prove its key on record",
     });
 }

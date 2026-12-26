@@ -24,7 +24,10 @@ use crate::{
     protocol::common_messages::{
         message_name, MakerToTakerMessage, ProtocolVersion, TakerToMakerMessage, UnsupportedMessage,
     },
-    utill::{now_secs, HEART_BEAT_INTERVAL, MIN_RELAY_FEE_RATE, UNBROADCAST_DISCARD_GRACE},
+    utill::{
+        now_secs, ConnectionType, HEART_BEAT_INTERVAL, MIN_RELAY_FEE_RATE,
+        UNBROADCAST_DISCARD_GRACE,
+    },
     wallet::{AnyBlockchain, Blockchain, RecoveryOutcome, RecoveryReport, SwapRole, Wallet},
     watch_tower::{service::WatchService, watcher::WatcherEvent},
 };
@@ -356,23 +359,7 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
     // or refuses the onion service must not fail it. Without an address the
     // maker cannot be reached or advertised, so it runs recovery-only, as it
     // does when the watchtower is down.
-    #[cfg(feature = "integration-test")]
-    let maker_address = listener
-        .is_some()
-        .then(|| format!("127.0.0.1:{}", maker.config.network_port));
-    #[cfg(not(feature = "integration-test"))]
-    let maker_address = match listener.as_ref().map(|_| maker.get_tor_hostname()) {
-        None => None,
-        Some(Ok(hostname)) => Some(hostname),
-        Some(Err(e)) => {
-            log::error!(
-                "[{}] Tor onion service unavailable: {:?}; recovery-only mode, restart makerd once Tor is reachable to take swaps again",
-                maker.config.network_port,
-                e
-            );
-            None
-        }
-    };
+    let maker_address = listener.as_ref().and_then(|_| advertised_address(&maker));
     let listener = listener.filter(|_| maker_address.is_some());
 
     // Spawn RPC server thread for maker-cli operations. Before the bond and
@@ -402,6 +389,7 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
         maker.setup_fidelity_bond(maker_address)?;
         maker.setting_up.store(false, Relaxed);
         spawn_nostr_broadcast_thread(&maker)?;
+        spawn_relay_sessions_thread(&maker)?;
         log::info!("[{}] Checking swap liquidity...", maker.config.network_port);
         maker.check_swap_liquidity()?;
     }
@@ -593,6 +581,59 @@ fn spawn_lightning_threads(maker: &Arc<MakerServer>) -> Result<(), MakerError> {
     Ok(())
 }
 
+/// The address the maker's bond commits to: its `npub` over clearnet, its
+/// onion over Tor. `None` when Tor cannot serve the onion.
+fn advertised_address(maker: &MakerServer) -> Option<String> {
+    if let Some(npub) = maker.relay_address() {
+        log::info!(
+            "[{}] Clearnet maker {npub}, reached over its Nostr relays only",
+            maker.config.network_port
+        );
+        return Some(npub);
+    }
+    #[cfg(feature = "integration-test")]
+    return Some(format!("127.0.0.1:{}", maker.config.network_port));
+    #[cfg(not(feature = "integration-test"))]
+    match maker.get_tor_hostname() {
+        Ok(hostname) => Some(hostname),
+        Err(e) => {
+            log::error!(
+                "[{}] Tor onion service unavailable: {:?}; recovery-only mode, restart makerd once Tor is reachable to take swaps again",
+                maker.config.network_port,
+                e
+            );
+            None
+        }
+    }
+}
+
+/// A clearnet maker serves the takers its relays carry to it, each as a
+/// connection to its own listener. A Tor maker starts nothing.
+fn spawn_relay_sessions_thread(maker: &Arc<MakerServer>) -> Result<(), MakerError> {
+    let Some(keys) = maker.relay_identity.clone() else {
+        return Ok(());
+    };
+    let network = lock_debug!(maker.wallet.read())
+        .map_err(|_| MakerError::General("Failed to lock wallet"))?
+        .store
+        .network;
+    let maker_clone = Arc::clone(maker);
+    let handle = thread::Builder::new()
+        .name("nostr-sessions".to_string())
+        .spawn(move || {
+            crate::nostr_tunnel::serve_sessions(
+                keys,
+                &maker_clone.nostr_relays,
+                &maker_clone.config.nostr_route(),
+                network,
+                maker_clone.config.network_port,
+                &maker_clone.shutdown,
+            )
+        })
+        .map_err(MakerError::IO)?;
+    maker.thread_pool.add_thread(handle)
+}
+
 fn spawn_nostr_broadcast_thread(maker: &Arc<MakerServer>) -> Result<(), MakerError> {
     log::info!(
         "[{}] Spawning nostr background task",
@@ -693,6 +734,13 @@ fn handle_connection(
     } else {
         PeerStream::accept(socket, maker.network(), pending_deadline)?
     };
+    if matches!(maker.config.connection_type, ConnectionType::Clearnet) && !peer.is_encrypted() {
+        log::warn!(
+            "[{}] Refusing a plaintext peer: a clearnet maker serves BIP324 only",
+            maker.config.network_port
+        );
+        return Ok(());
+    }
     let session_id = peer.session_id().copied();
 
     loop {

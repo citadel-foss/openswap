@@ -25,6 +25,7 @@ use electrsd::ElectrsD;
 use openswap::{
     maker::{MakerBehavior, MakerServer, MakerServerConfig},
     taker::{Taker, TakerBehavior, TakerInitConfig},
+    utill::ConnectionType,
     wallet::{BackendConfig, CoreRpcConfig, ElectrumConfig},
 };
 
@@ -61,11 +62,34 @@ pub struct TestFramework {
     /// Kept for the same reason as `zmq_addr`: a taker rebuilt by
     /// [`TestFramework::taker_init_config`] must screen as the original did.
     check_blocklist: bool,
+    /// How every taker and maker reaches its peers, so a rebuilt taker matches.
+    connection_type: ConnectionType,
     shutdown: AtomicBool,
     /// Set by the first teardown, so `stop()` followed by `Drop` tears down once.
     torn_down: AtomicBool,
     block_gen_paused: AtomicBool,
     nostr_relay: Mutex<Option<Child>>,
+}
+
+/// How the nodes of a [`TestFramework`] reach their peers.
+#[derive(Debug, Clone, Default)]
+pub struct Connections {
+    /// Every taker's.
+    pub taker: ConnectionType,
+    /// The makers that run clearnet, reached by their `npub` over the Nostr
+    /// relay. The rest use the takers' connection type.
+    pub relay_makers: Vec<usize>,
+}
+
+impl Connections {
+    /// Maker `index`'s connection type.
+    fn maker(&self, index: usize) -> ConnectionType {
+        if self.relay_makers.contains(&index) {
+            ConnectionType::Clearnet
+        } else {
+            self.taker
+        }
+    }
 }
 
 /// Per-maker offer override for [`TestFramework::init`].
@@ -99,7 +123,8 @@ impl TestFramework {
     /// both Legacy (ECDSA) and Taproot (MuSig2) protocols using message types.
     /// `fee_overrides` holds one slot per maker (`None` keeps the shared fee
     /// schedule), `check_blocklist` turns on runtime blocklist screening for every
-    /// taker and maker, and `maker_lightning[i]` goes to maker `i`.
+    /// taker and maker, `connections` says how each node reaches its peers,
+    /// and `maker_lightning[i]` goes to maker `i`.
     ///
     /// Mines [`BLOCKS_PER_TICK`](super::timing::BLOCKS_PER_TICK) blocks every [`BLOCK_TICK_INTERVAL`](super::timing::BLOCK_TICK_INTERVAL) so
     /// timelocks can mature during a test.
@@ -110,6 +135,7 @@ impl TestFramework {
         taker_behavior: Vec<TakerBehavior>,
         maker_behaviors: Vec<MakerBehavior>,
         check_blocklist: bool,
+        connections: Connections,
         #[cfg(feature = "lightning")] maker_lightning: Vec<
             std::sync::Arc<dyn openswap::lightning::LightningBackend>,
         >,
@@ -205,6 +231,7 @@ impl TestFramework {
                     // passphrase (PBKDF2 rounds are 1 under `integration-test`).
                     config.password = Some("integration-test".to_string());
                     config.check_blocklist = Some(check_blocklist);
+                    config.connection_type = connections.taker;
                     let mut taker = Taker::init(config).unwrap();
                     taker.behavior = behavior;
                     taker
@@ -242,6 +269,7 @@ impl TestFramework {
                         fidelity_timelock: 950,     // ~950 blocks for test
                         network: bitcoin::Network::Regtest,
                         nostr_relays: vec![nostr_relay_url.clone()],
+                        connection_type: connections.maker(i),
                         // Wallet files are always encrypted; tests use a fixed
                         // passphrase (PBKDF2 rounds are 1 under `integration-test`).
                         password: Some("integration-test".to_string()),
@@ -272,6 +300,7 @@ impl TestFramework {
             zmq_addr,
             backend_config,
             check_blocklist,
+            connection_type: connections.taker,
             shutdown: AtomicBool::new(false),
             torn_down: AtomicBool::new(false),
             block_gen_paused: AtomicBool::new(false),
@@ -350,6 +379,7 @@ impl TestFramework {
         // re-init cannot decrypt the wallet.
         config.password = Some("integration-test".to_string());
         config.check_blocklist = Some(self.check_blocklist);
+        config.connection_type = self.connection_type;
         config
     }
 

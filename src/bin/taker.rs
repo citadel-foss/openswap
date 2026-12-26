@@ -9,7 +9,7 @@ use openswap::{
         error::TakerError, format_state, MakerOfferCandidate, MakerState, SwapParams, Taker,
         TakerConfig, TakerInitConfig,
     },
-    utill::{parse_proxy_auth, setup_taker_logger, MAX_TX_COUNT, UTXO},
+    utill::{parse_proxy_auth, setup_taker_logger, ConnectionType, MAX_TX_COUNT, UTXO},
     wallet::{seed_cli, AddressType, BondHint, CoreRpcConfig, RestoreOptions, Wallet},
 };
 use serde_json::{json, to_string_pretty};
@@ -59,6 +59,12 @@ struct Cli {
     #[clap(long, short = 't')]
     pub tor_auth: Option<String>,
 
+    /// Reach Nostr relays directly instead of through Tor. Only makers known
+    /// by their npub can be used, and only over the relays. Overrides
+    /// `connection_type` in config.toml for this run.
+    #[clap(long)]
+    pub clearnet: bool,
+
     /// Electrum server URL (e.g. `tcp://localhost:50001`). When set, the wallet
     /// is initialised against an Electrum backend instead of Bitcoin Core.
     /// Mutually exclusive with the Bitcoin Core flags (-r/--ADDRESS:PORT, -z/--ZMQ,
@@ -105,6 +111,18 @@ struct Cli {
     /// List of commands for various wallet operations
     #[clap(subcommand)]
     command: Commands,
+}
+
+impl Cli {
+    /// The connection type for this run: clearnet with `--clearnet`, else the
+    /// one `configured`.
+    fn connection_type(&self, configured: ConnectionType) -> ConnectionType {
+        if self.clearnet {
+            ConnectionType::Clearnet
+        } else {
+            configured
+        }
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -718,6 +736,7 @@ fn run() -> Result<(), TakerError> {
     let config = TakerInitConfig {
         data_dir: Some(data_dir),
         socks_port: file_config.socks_port,
+        connection_type: args.connection_type(file_config.connection_type),
         check_blocklist: Some(file_config.check_blocklist),
         control_port: Some(file_config.control_port),
         ldk_server_url: file_config.ldk_server_url.clone(),
@@ -1206,6 +1225,26 @@ mod tests {
             assert!(!needs(&[cmd]), "{} must not need Tor", cmd);
         }
         assert!(!needs(&["blocklist-remove", "bcrt1qxyz"]));
+    }
+
+    /// `--clearnet` overrides a Tor config for the run; without it the
+    /// configured connection type stands.
+    #[test]
+    fn the_clearnet_flag_overrides_the_configured_connection_type() {
+        let flagged = parse(&["--clearnet", "fetch-offers"]).unwrap();
+        let plain = parse(&["fetch-offers"]).unwrap();
+        assert_eq!(
+            flagged.connection_type(ConnectionType::Tor),
+            ConnectionType::Clearnet
+        );
+        assert_eq!(
+            plain.connection_type(ConnectionType::Tor),
+            ConnectionType::Tor
+        );
+        assert_eq!(
+            plain.connection_type(ConnectionType::Clearnet),
+            ConnectionType::Clearnet
+        );
     }
 
     #[test]

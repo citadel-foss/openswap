@@ -18,6 +18,7 @@ use bitcoin::{OutPoint, PublicKey, ScriptBuf, Txid};
 use crate::{
     bip324_stream::PeerStream,
     lock_debug,
+    nostr_tunnel::RelayDialer,
     protocol::common_messages::TakerToMakerMessage,
     taker::{
         api::{ConnectionType, Transport, Transports},
@@ -25,7 +26,7 @@ use crate::{
     },
     utill::HEART_BEAT_INTERVAL,
     wallet::{blockchain::BackendConnector, AnyBlockchain, Blockchain, Wallet, WalletError},
-    watch_tower::{service::WatchService, watcher::WatcherEvent},
+    watch_tower::{service::WatchService, utils::clearnet_identity, watcher::WatcherEvent},
 };
 
 /// Interval between recovery retry attempts.
@@ -515,15 +516,36 @@ const HEARTBEAT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(feature = "integration-test")]
 const HEARTBEAT_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How a heartbeat peer reaches its maker.
-#[derive(Clone, Copy)]
+/// How the taker reaches a maker: an onion through Tor, an `npub` over the
+/// Nostr relays.
+#[derive(Clone)]
 pub(crate) struct PeerDial {
     /// Clearnet or Tor, from the taker's config.
     pub(crate) connection_type: ConnectionType,
-    /// Tor SOCKS port, ignored for clearnet.
+    /// Tor SOCKS port, ignored for clearnet. Tests dial directly.
+    #[cfg_attr(any(test, feature = "integration-test"), allow(dead_code))]
     pub(crate) socks_port: u16,
     /// Network, for the BIP324 magic.
     pub(crate) network: bitcoin::Network,
+    /// Opens sessions with makers known by their `npub`; `None` reaches none.
+    pub(crate) relays: Option<Arc<RelayDialer>>,
+}
+
+impl PeerDial {
+    /// Whether this taker can reach `address` at all; see [`can_reach`].
+    pub(crate) fn can_reach(&self, address: &str) -> bool {
+        can_reach(self.connection_type, self.relays.is_some(), address)
+    }
+}
+
+/// Whether a taker with `connection_type`, and with relays or not, can reach
+/// `address` at all: an `npub` needs relays, and an onion, which a loopback
+/// `ip:port` stands in for in integration tests, needs Tor.
+pub(crate) fn can_reach(connection_type: ConnectionType, relays: bool, address: &str) -> bool {
+    if clearnet_identity(address).is_some() {
+        return relays;
+    }
+    connection_type == ConnectionType::Tor
 }
 
 /// A route maker the heartbeat keeps warm.
@@ -562,7 +584,7 @@ impl HeartbeatPeer {
     fn tick(
         &mut self,
         keepalive: &TakerToMakerMessage,
-        dial: PeerDial,
+        dial: &PeerDial,
         transports: &Transports,
         dial_timeout: Duration,
     ) {
@@ -680,7 +702,7 @@ impl RouteHeartbeat {
                         if stop_rx.try_recv().is_ok() {
                             return;
                         }
-                        peer.tick(&keepalive, dial, &transports, HEARTBEAT_DIAL_TIMEOUT);
+                        peer.tick(&keepalive, &dial, &transports, HEARTBEAT_DIAL_TIMEOUT);
                     }
                     match stop_rx.recv_timeout(super::api::ROUTE_HEARTBEAT_INTERVAL) {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -979,9 +1001,10 @@ mod tests {
 
     fn test_dial() -> PeerDial {
         PeerDial {
-            connection_type: ConnectionType::Clearnet,
+            connection_type: ConnectionType::Tor,
             socks_port: 0,
             network: bitcoin::Network::Regtest,
+            relays: None,
         }
     }
 
@@ -1056,7 +1079,7 @@ mod tests {
         });
         peer.tick(
             &keepalive(),
-            test_dial(),
+            &test_dial(),
             &test_transports(),
             HEARTBEAT_DIAL_TIMEOUT,
         );
@@ -1117,7 +1140,7 @@ mod tests {
         let mut peer = peer_on(&address);
         peer.tick(
             &keepalive(),
-            test_dial(),
+            &test_dial(),
             &transports,
             HEARTBEAT_DIAL_TIMEOUT,
         );
@@ -1132,7 +1155,7 @@ mod tests {
             .unwrap();
         peer.tick(
             &keepalive(),
-            test_dial(),
+            &test_dial(),
             &transports,
             HEARTBEAT_DIAL_TIMEOUT,
         );
@@ -1192,7 +1215,7 @@ mod tests {
         for expected in 1..=2 {
             peer.tick(
                 &keepalive(),
-                test_dial(),
+                &test_dial(),
                 &transports,
                 HEARTBEAT_DIAL_TIMEOUT,
             );
@@ -1204,7 +1227,7 @@ mod tests {
         let mut peer = peer_on(&address);
         peer.tick(
             &keepalive(),
-            test_dial(),
+            &test_dial(),
             &transports,
             HEARTBEAT_DIAL_TIMEOUT,
         );
@@ -1215,7 +1238,7 @@ mod tests {
             .unwrap();
         peer.tick(
             &keepalive(),
-            test_dial(),
+            &test_dial(),
             &transports,
             HEARTBEAT_DIAL_TIMEOUT,
         );
@@ -1239,7 +1262,7 @@ mod tests {
         // First tick attempts immediately and fails, arming one tick of backoff.
         peer.tick(
             &keepalive(),
-            test_dial(),
+            &test_dial(),
             &transports,
             HEARTBEAT_DIAL_TIMEOUT,
         );
@@ -1253,7 +1276,7 @@ mod tests {
             let retrying = peer.retry_in == 0;
             peer.tick(
                 &keepalive(),
-                test_dial(),
+                &test_dial(),
                 &transports,
                 HEARTBEAT_DIAL_TIMEOUT,
             );
@@ -1286,7 +1309,7 @@ mod tests {
         let dial_timeout = Duration::from_millis(300);
         let mut peer = peer_on(&address);
         let started = std::time::Instant::now();
-        peer.tick(&keepalive(), test_dial(), &test_transports(), dial_timeout);
+        peer.tick(&keepalive(), &test_dial(), &test_transports(), dial_timeout);
         let elapsed = started.elapsed();
 
         assert!(
@@ -1325,7 +1348,7 @@ mod tests {
         let dial_timeout = Duration::from_millis(500);
         let mut peer = peer_on(&address);
         let started = std::time::Instant::now();
-        peer.tick(&keepalive(), test_dial(), &test_transports(), dial_timeout);
+        peer.tick(&keepalive(), &test_dial(), &test_transports(), dial_timeout);
         let elapsed = started.elapsed();
         drop(release);
         maker.join().unwrap();
@@ -1382,7 +1405,7 @@ mod tests {
         };
         peer.tick(
             &keepalive(),
-            test_dial(),
+            &test_dial(),
             &test_transports(),
             HEARTBEAT_DIAL_TIMEOUT,
         );

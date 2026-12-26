@@ -15,6 +15,20 @@ The `maker-cli` is a command-line application that allows you to operate and man
 
 Takers connect over [BIP324](https://github.com/bitcoin/bips/blob/master/bip-0324.mediawiki). The connection is encrypted, and the Maker's first reply signs the session with its offer's key, so the Taker knows it reached the Maker whose offer it holds. The same port still serves Takers from releases before BIP324, in the plaintext framing they speak. The Maker's Hello lists `bip324-v1`. A Taker that has seen it over BIP324 never talks plaintext to this Maker again. Nothing needs configuring.
 
+### Clearnet Makers
+
+A Maker can run without Tor. Set `connection_type = "clearnet"` in `config.toml`. Takers then reach the Maker only through the Nostr relays, and it publishes no address of any kind. The relays are the built-in list Takers use too, so they cannot be changed in `config.toml`: a Maker on other relays would be one Takers cannot find.
+
+- The Maker's identity is a Nostr key, its `npub`. It is derived from the wallet seed, so a restored wallet keeps it. The fidelity bond's OP_RETURN commits to the `npub` where a Tor Maker's commits to its onion. Releases before this one skip such bonds.
+- Each Taker session travels as ephemeral Nostr events, encrypted to the Maker's `npub` (NIP-44) and signed by their sender. Only the holder of the `npub`'s key can read a Taker's opening or answer it. A relay therefore cannot pose as the Maker.
+- Every session runs BIP324 inside the relay traffic, with the same session signature by the offer's key. A Taker that opens in plaintext is refused.
+- The Maker still listens on `network_port`, on loopback only. Each relay session becomes a connection to it, as Tor forwards an onion connection.
+- Sessions go to every relay. Retransmits cover a relay that drops or reorders events. A session whose data stays unacknowledged for two minutes is dropped. The swap then resolves as it would after any lost connection.
+
+The relays see the Maker's IP address, the Taker's, which `npub` talks to which key and when, and how much data passes. They do not see what is said. Tor hides more. A clearnet Maker reaches its relays directly and needs no Tor.
+
+A Tor Maker that switches to clearnet while it holds a live bond keeps that bond, and the bond still commits to its onion. Takers cannot reach the Maker until its next bond, which commits to the `npub`. To switch without that gap, switch once the live bond has expired.
+
 ## Data, Configuration, and Wallets
 
 Maker stores all its data in a directory located by default at `$HOME/.openswap/maker`. This directory contains the following important files:
@@ -34,6 +48,9 @@ socks_port = 9050
 control_port = 9051
 # Authentication password for Tor interface
 tor_auth_password =
+# How takers reach this maker: "tor" (onion service) or "clearnet"
+# (its npub, over its Nostr relays only; no address is published)
+connection_type = "tor"
 # Fidelity Bond amount in satoshis (must be at least 10000)
 fidelity_amount = 10000
 # Fidelity Bond timelock in blocks (must be between 12960 and 25920)
@@ -58,6 +75,7 @@ name = "default-maker"
 - `socks_port`: The Tor Socks Port.  Check the [tor doc](tor.md) for more details.
 - `control_port`: The Tor Control Port. Check the [tor doc](tor.md) for more details.
 - `tor_auth_password`: Optional password for Tor control authentication; empty by default.
+- `connection_type`: `tor` (the default) or `clearnet`. A Tor Maker is an onion service. A clearnet Maker needs no Tor and is reached only over its Nostr relays, by its `npub`. See [Clearnet Makers](#clearnet-makers). `maker-cli show-tor-address` then prints the `npub`. Any other value stops `makerd` at startup.
 - `fidelity_amount`: Amount (in satoshis) locked as a fidelity bond to deter Sybil attacks. Defaults to 10,000 sats, which is also the minimum; lower values are refused at startup, because takers drop announcements for bonds below that floor and the maker would never be discovered.
 - `fidelity_timelock`: Lock duration in block heights for the fidelity bond. Defaults to 15,000 blocks; must be within the accepted range of 12,960–25,920 blocks.
 - `fidelity_feerate`: Fee rate (in sats/vB) for the fidelity bond transaction. Defaults to 1.0, the relay minimum; lower values are clamped to it.
@@ -91,7 +109,7 @@ Each percentage fee must be at least 0 and below 100. Your node refuses to start
 > If `network_port` is still the default 6102, `makerd` binds 6102, or else the first free port in steps of two (6104, 6106, …), and saves that to `config.toml`. `makerd` does the same for `rpc_port` on every start, beginning at the configured port.
 
 > **Important:**  
-> At the moment, OpenSwap operates only on the **TOR** network for peer-to-peer connections. There is no clearnet option; the app will only work over Tor until multi-network support is added.
+> Makers run over **Tor** by default. A maker with `connection_type = "clearnet"` runs without Tor and serves takers only over its Nostr relays; see "Clearnet Makers".
 
 ### 2. **wallets Directory**
 
@@ -139,7 +157,7 @@ $ makerd restore --mnemonic
 
 The phrase goes in at a hidden prompt. A restore never overwrites an existing wallet. The new wallet uses the maker wallet name (`maker` by default, or what you pass with `-w`).
 
-A restore cannot bring back swaps in progress or pending refunds. It does find coins and your announced fidelity bond. After the restore, start `makerd` as usual. It adopts the restored bond and does not make a second one.
+A restore cannot bring back swaps in progress or pending refunds. It does find coins and your announced fidelity bond. After the restore, start `makerd` as usual. It adopts the restored bond and does not make a second one. Restore a clearnet Maker with this release or a later one: earlier releases cannot read a bond announced for an `npub`, so their restore misses that bond unless you give its index and locktime with `--bond-hint`, where that release has the option.
 
 Options:
 

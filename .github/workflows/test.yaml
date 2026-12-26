@@ -73,6 +73,10 @@ jobs:
           cargo test --lib --features lightning compat
           cargo test --test compat_kdf
 
+      - name: Check Tor circuit isolation of relay sessions
+        if: matrix.partition == 1
+        run: cargo test --lib -- --exact nostr_tunnel::tests::each_session_reaches_the_relays_on_a_tor_circuit_of_its_own
+
       - name: Run cargo-llvm-cov
         # Surface electrs stderr in a failing test's output, or a hung electrum
         # test leaves no evidence of what the server was doing. No

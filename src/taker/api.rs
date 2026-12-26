@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     convert::TryFrom,
     fs,
-    net::{SocketAddr, TcpStream},
+    net::TcpStream,
     path::PathBuf,
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread,
@@ -28,7 +28,8 @@ use crate::{
     blocklist::{AddOutcome, AddressBlocklist, BlocklistEntry},
     error::NetError,
     lock_debug,
-    maker::nostr::NOSTR_RELAYS,
+    maker::nostr::{NostrRoute, NOSTR_RELAYS},
+    nostr_tunnel::RelayDialer,
     protocol::{
         common_messages::{
             GetOffer, Hello, MakerToTakerMessage, Offer, PrivateKeyHandover, ProtocolVersion,
@@ -54,6 +55,7 @@ use crate::{
     watch_tower::{
         registry_storage::FileRegistry,
         service::WatchService,
+        utils::clearnet_identity,
         watcher::{Role, Watcher},
     },
 };
@@ -73,19 +75,12 @@ use super::{
 use crate::protocol::taproot_messages::TaprootContractData;
 #[cfg(not(feature = "integration-test"))]
 use crate::utill::check_tor_status;
-#[cfg(not(feature = "integration-test"))]
+#[cfg(not(any(test, feature = "integration-test")))]
 use crate::utill::socks5_connect;
 #[cfg(feature = "integration-test")]
 use crate::wallet::min_contract_value_sats;
 
-/// Connection type for the taker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionType {
-    /// Direct TCP connection.
-    Clearnet,
-    /// Connection through Tor SOCKS proxy.
-    Tor,
-}
+pub use crate::utill::ConnectionType;
 
 /// Timeout for connecting to makers.
 pub const CONNECT_TIMEOUT_SECS: u64 = 30;
@@ -273,6 +268,18 @@ impl TakerInitConfig {
     pub fn with_nostr_relays(mut self, relays: Vec<String>) -> Self {
         self.nostr_relays = relays;
         self
+    }
+
+    /// How this taker reaches its Nostr relays: directly over clearnet, else
+    /// through Tor.
+    pub(crate) fn nostr_route(&self) -> NostrRoute {
+        match self.connection_type {
+            ConnectionType::Clearnet => NostrRoute::Direct,
+            ConnectionType::Tor => NostrRoute::Tor {
+                socks_port: self.socks_port,
+                auth_password: self.tor_auth_password.clone().unwrap_or_default(),
+            },
+        }
     }
 }
 
@@ -637,6 +644,8 @@ pub struct Taker {
     pub(crate) watch_service: WatchService,
     /// Handle for offer sync background service.
     offer_sync_handle: OfferSyncHandle,
+    /// Opens sessions with makers known by their `npub`, over the relays.
+    relay_dialer: Arc<RelayDialer>,
     /// Ongoing swap state (`None` when no swap is active).
     pub(crate) ongoing_swap: Option<OngoingSwapState>,
     /// Excludes the active swap from wallet recovery.
@@ -817,14 +826,21 @@ impl Taker {
         // Init OfferBook Sync
         let offerbook = OfferBookHandle::load_or_create(&data_dir)?;
         offerbook.require_bip324(unmet_by_session(&require_features, false).is_err());
-        let offer_sync_handle = Self::init_offer_sync(
-            &offerbook,
+        let relay_dialer = Arc::new(RelayDialer::new(
+            config.nostr_relays.clone(),
+            config.nostr_route(),
+            network,
+        ));
+        let offer_sync_handle = OfferSyncService::new(
+            offerbook.clone(),
             registry,
             config.socks_port,
             Arc::new(connector.connect()?),
             initial_sync_complete,
             shutdown.clone(),
-        )?;
+        )
+        .reach_with(config.connection_type, relay_dialer.clone())
+        .start()?;
 
         let mut taker = Taker {
             config,
@@ -836,6 +852,7 @@ impl Taker {
             offerbook,
             watch_service,
             offer_sync_handle,
+            relay_dialer,
             ongoing_swap: None,
             live_swap: Arc::new(Mutex::new(None)),
             recovery_loop: None,
@@ -990,12 +1007,10 @@ impl Taker {
             registry,
             rx_requests,
             nostr_relays,
-            Some((
-                config.socks_port,
-                config.tor_auth_password.clone().unwrap_or_default(),
-            )),
+            None,
             shutdown.clone(),
-        );
+        )
+        .with_nostr_route(config.nostr_route());
         let tip = watcher.tip.clone();
         let watch_service = WatchService::spawn(tx_requests, shutdown, tip, move || {
             watcher.run(initial_sync_clone)
@@ -1079,26 +1094,6 @@ impl Taker {
             }
         }
         Ok(loaded.require_features)
-    }
-
-    /// Start the background offer sync service.
-    fn init_offer_sync(
-        offerbook: &OfferBookHandle,
-        registry: FileRegistry,
-        socks_port: u16,
-        chain: Arc<AnyBlockchain>,
-        initial_sync_complete: Arc<AtomicBool>,
-        shutdown: Arc<AtomicBool>,
-    ) -> Result<OfferSyncHandle, TakerError> {
-        OfferSyncService::new(
-            offerbook.clone(),
-            registry,
-            socks_port,
-            chain,
-            initial_sync_complete,
-            shutdown,
-        )
-        .start()
     }
 
     /// Get reference to the wallet.
@@ -2979,7 +2974,7 @@ impl Taker {
         };
         let identity = self.maker_identity(address)?;
         let (stream, _) = self.transports().greet(
-            self.dial(),
+            &self.dial(),
             address,
             identity.as_ref(),
             &needed,
@@ -3038,6 +3033,7 @@ impl Taker {
             connection_type: self.config.connection_type,
             socks_port: self.config.socks_port,
             network: self.network,
+            relays: Some(self.relay_dialer.clone()),
         }
     }
 
@@ -3052,7 +3048,7 @@ impl Taker {
     ) -> Result<(PeerStream, Vec<String>), TakerError> {
         let identity = self.maker_identity(address)?;
         self.transports().greet(
-            self.dial(),
+            &self.dial(),
             address,
             identity.as_ref(),
             needed,
@@ -3073,7 +3069,7 @@ impl Taker {
     ) -> Result<(PeerStream, Vec<String>), TakerError> {
         let identity = self.maker_identity(address)?;
         self.transports().greet_by(
-            self.dial(),
+            &self.dial(),
             address,
             identity.as_ref(),
             needed,
@@ -3110,11 +3106,15 @@ impl Transports {
         &self.offerbook
     }
 
-    /// How to reach `address`: BIP324 when this taker requires it or the
-    /// maker has answered over BIP324 with a Hello listing it, else a probe.
-    /// First contact is authenticated by the maker's onion address, which
-    /// nobody on the path can impersonate.
+    /// How to reach `address`: BIP324 for a maker known by its `npub`, which
+    /// is reached only over the relays and never in plaintext; BIP324 when
+    /// this taker requires it or the maker has answered over BIP324 with a
+    /// Hello listing it; else a probe. First contact is authenticated by the
+    /// maker's onion address, or by the `npub` only its maker can answer as.
     pub(crate) fn of(&self, address: &str) -> Result<Transport, TakerError> {
+        if clearnet_identity(address).is_some() {
+            return Ok(Transport::Bip324);
+        }
         #[cfg(feature = "integration-test")]
         if self.plaintext_only {
             return Ok(Transport::PlaintextOnly);
@@ -3125,7 +3125,7 @@ impl Transports {
     /// [`open`](Self::open) over a connection [`PeerDial`] makes to `address`.
     pub(crate) fn greet(
         &self,
-        dial: PeerDial,
+        dial: &PeerDial,
         address: &str,
         identity: Option<&PublicKey>,
         needed: &[String],
@@ -3133,7 +3133,14 @@ impl Transports {
         read_timeout: Duration,
     ) -> Result<(PeerStream, Vec<String>), TakerError> {
         self.open(
-            || dial_maker(address, dial.connection_type, dial.socks_port, read_timeout),
+            |most| {
+                dial_maker_within(
+                    address,
+                    dial,
+                    read_timeout,
+                    capped(most, Duration::from_secs(CONNECT_TIMEOUT_SECS)),
+                )
+            },
             dial.network,
             address,
             identity,
@@ -3150,7 +3157,7 @@ impl Transports {
     #[cfg(feature = "lightning-core")]
     pub(crate) fn greet_by(
         &self,
-        dial: PeerDial,
+        dial: &PeerDial,
         address: &str,
         identity: Option<&PublicKey>,
         needed: &[String],
@@ -3169,13 +3176,12 @@ impl Transports {
         };
         let hello_timeout = left()?;
         self.open(
-            || {
+            |most| {
                 dial_maker_within(
                     address,
-                    dial.connection_type,
-                    dial.socks_port,
+                    dial,
                     read_timeout,
-                    left()?.min(Duration::from_secs(CONNECT_TIMEOUT_SECS)),
+                    capped(most, left()?.min(Duration::from_secs(CONNECT_TIMEOUT_SECS))),
                 )
             },
             dial.network,
@@ -3188,15 +3194,17 @@ impl Transports {
     }
 
     /// [`open_maker_session`] to `address` over the transport for it, read
-    /// again before any plaintext retry. A maker whose Hello over BIP324 lists
-    /// it is never reached in plaintext again, whether or not it lists
-    /// `needed`, once the session is bound to `identity`, the key the maker
-    /// is known by. With none known, the onion address vouches for it. The
-    /// caller still authenticates the returned stream.
+    /// again before any plaintext retry. A session that fails to prove
+    /// `identity`, the key the maker is known by, is refused. A maker whose
+    /// Hello over BIP324 lists it is never reached in plaintext again, whether
+    /// or not it lists `needed`, once the session has proved `identity`, or,
+    /// with none known, when its onion address vouches for it: a Hello from
+    /// any other address proves nothing and records nothing. Failing to save
+    /// that record keeps the session, as the record already holds in memory.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         &self,
-        connect: impl Fn() -> Result<TcpStream, TakerError>,
+        connect: impl Fn(Option<Duration>) -> Result<TcpStream, TakerError>,
         network: bitcoin::Network,
         address: &str,
         identity: Option<&PublicKey>,
@@ -3212,9 +3220,21 @@ impl Transports {
             hello_timeout,
             hello_by,
         )?;
-        let bound = identity.is_none_or(|key| stream.authenticate(key).is_ok());
-        if stream.is_encrypted() && bound {
-            self.offerbook.learn_transport(address, &features)?;
+        let proven = match identity {
+            Some(key) => {
+                stream.authenticate(key).map_err(|e| {
+                    TakerError::General(format!(
+                        "Maker {address} did not prove its key on record {key}: {e:?}"
+                    ))
+                })?;
+                true
+            }
+            None => vouches_for_its_maker(address),
+        };
+        if stream.is_encrypted() && proven {
+            if let Err(e) = self.offerbook.learn_transport(address, &features) {
+                log::warn!("failed to save that {address} serves BIP324: {e:?}");
+            }
         }
         require_listed(needed, &features)?;
         Ok((stream, features))
@@ -3297,7 +3317,7 @@ fn require_listed(needed: &[String], features: &[String]) -> Result<(), TakerErr
 /// `Taker`, and of the BIP324 record [`Transports`] keeps.
 #[cfg(test)]
 pub(crate) fn greet_maker(
-    dial: PeerDial,
+    dial: &PeerDial,
     address: &str,
     transport: Transport,
     needed: &[String],
@@ -3305,7 +3325,14 @@ pub(crate) fn greet_maker(
     read_timeout: Duration,
 ) -> Result<(PeerStream, Vec<String>), TakerError> {
     open_maker_session(
-        || dial_maker(address, dial.connection_type, dial.socks_port, read_timeout),
+        |most| {
+            dial_maker_within(
+                address,
+                dial,
+                read_timeout,
+                capped(most, Duration::from_secs(CONNECT_TIMEOUT_SECS)),
+            )
+        },
         dial.network,
         || Ok(transport),
         needed,
@@ -3320,15 +3347,18 @@ pub(crate) fn greet_maker(
 /// retry included. A
 /// [`Transport::Probe`] that the maker closes during the handshake connects
 /// again in plaintext, unless `transport` no longer reads as a probe by then.
+/// `connect` is given the most a dial may take: nothing for the first, and
+/// what is left of the Hello budget for the retry, which is not dialed once
+/// that budget is spent.
 pub(crate) fn open_maker_session(
-    connect: impl Fn() -> Result<TcpStream, TakerError>,
+    connect: impl Fn(Option<Duration>) -> Result<TcpStream, TakerError>,
     network: bitcoin::Network,
     transport: impl Fn() -> Result<Transport, TakerError>,
     needed: &[String],
     hello_timeout: Duration,
     hello_by: Option<Instant>,
 ) -> Result<(PeerStream, Vec<String>), TakerError> {
-    let socket = connect()?;
+    let socket = connect(None)?;
     let after = Instant::now() + hello_timeout;
     let deadline = hello_by.map_or(after, |by| by.min(after));
     let first = transport()?;
@@ -3346,8 +3376,15 @@ pub(crate) fn open_maker_session(
                     && closed_during_handshake(&e)
                     && transport()? == Transport::Probe =>
             {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(TakerError::General(
+                        "Maker closed the BIP324 handshake with no time left to retry in plaintext"
+                            .to_string(),
+                    ));
+                }
                 log::info!("Maker closed the BIP324 handshake; retrying in plaintext");
-                let socket = connect()?;
+                let socket = connect(Some(left))?;
                 PeerStream::Plaintext(PlaintextStream::new(socket)?)
             }
             Err(e) => return Err(e.into()),
@@ -3389,59 +3426,45 @@ fn closed_during_handshake(error: &NetError) -> bool {
     }
 }
 
-/// Dial a direct maker endpoint within the same TCP budget as Tor.
-fn connect_to_clearnet_maker(address: &str, timeout: Duration) -> Result<TcpStream, TakerError> {
+/// Dial `ip:port` directly within the same TCP budget as Tor, as tests do in
+/// place of Tor.
+#[cfg(any(test, feature = "integration-test"))]
+fn connect_directly(address: &str, timeout: Duration) -> Result<TcpStream, TakerError> {
     // Clearnet endpoints use IP:port. Parsing also keeps DNS resolution
     // outside the handover retry path.
-    let endpoint: SocketAddr = address.parse().map_err(|err| {
+    let endpoint: std::net::SocketAddr = address.parse().map_err(|err| {
         TakerError::General(format!("Invalid clearnet maker address {address}: {err}"))
     })?;
     TcpStream::connect_timeout(&endpoint, timeout)
         .map_err(|err| TakerError::General(format!("Failed to connect to {address}: {err}")))
 }
 
-/// Open a TCP connection to a maker directly or through Tor.
-// The integration-test build connects directly and reads neither knob.
-#[cfg_attr(feature = "integration-test", allow(unused_variables))]
-fn dial_maker(
-    address: &str,
-    connection_type: ConnectionType,
-    socks_port: u16,
-    read_timeout: Duration,
-) -> Result<TcpStream, TakerError> {
-    dial_maker_within(
-        address,
-        connection_type,
-        socks_port,
-        read_timeout,
-        Duration::from_secs(CONNECT_TIMEOUT_SECS),
-    )
+/// `timeout`, shortened to `most` when that is less.
+pub(crate) fn capped(most: Option<Duration>, timeout: Duration) -> Duration {
+    most.map_or(timeout, |most| most.min(timeout))
 }
 
-/// [`dial_maker`] with the connect bounded by `timeout`.
-#[cfg_attr(feature = "integration-test", allow(unused_variables))]
-fn dial_maker_within(
+/// Open a connection to a maker within `timeout`: over the Nostr relays to an
+/// `npub`, else through Tor, or directly in integration tests.
+pub(crate) fn dial_maker_within(
     address: &str,
-    connection_type: ConnectionType,
-    socks_port: u16,
+    dial: &PeerDial,
     read_timeout: Duration,
     timeout: Duration,
 ) -> Result<TcpStream, TakerError> {
     log::debug!("Connecting to maker at {}", address);
 
-    #[cfg(feature = "integration-test")]
-    let socket = connect_to_clearnet_maker(address, timeout)?;
-
-    #[cfg(not(feature = "integration-test"))]
-    let socket = match connection_type {
-        ConnectionType::Clearnet => connect_to_clearnet_maker(address, timeout)?,
-        ConnectionType::Tor => {
-            use crate::protocol::common_messages::OPENSWAP_PORT;
-
-            socks5_connect(socks_port, address, OPENSWAP_PORT, None, timeout).map_err(|e| {
-                TakerError::General(format!("Failed to connect to {} via Tor: {}", address, e))
-            })?
-        }
+    let socket = if let Some(maker) = clearnet_identity(address) {
+        let relays = dial.relays.as_ref().ok_or_else(|| {
+            TakerError::General(format!("no Nostr relays to reach maker {address}"))
+        })?;
+        relays.connect(maker, timeout).map_err(|e| {
+            TakerError::General(format!(
+                "Failed to reach {address} over the Nostr relays: {e}"
+            ))
+        })?
+    } else {
+        dial_onion(address, dial, timeout)?
     };
 
     // Reads can block for minutes: a maker answers contract data only after
@@ -3451,6 +3474,44 @@ fn dial_maker_within(
         .and_then(|_| socket.set_write_timeout(Some(timeout)))
         .map_err(|e| TakerError::General(format!("Failed to set socket timeout: {}", e)))?;
     Ok(socket)
+}
+
+/// Whether reaching `address` proves the maker on first contact, as an onion
+/// address does. Integration tests reach every maker [`dial_onion`] serves
+/// at a loopback address standing in for its onion.
+fn vouches_for_its_maker(address: &str) -> bool {
+    if cfg!(feature = "integration-test") {
+        clearnet_identity(address).is_none()
+    } else {
+        address.ends_with(".onion")
+    }
+}
+
+/// A connection to a maker known by its onion, through Tor. A clearnet taker
+/// has no Tor and reaches makers only as `npub`s over the relays, so it dials
+/// nothing here.
+fn dial_onion(address: &str, dial: &PeerDial, timeout: Duration) -> Result<TcpStream, TakerError> {
+    match dial.connection_type {
+        ConnectionType::Clearnet => Err(TakerError::General(format!(
+            "maker {address} is reachable only over Tor, and this taker runs without it"
+        ))),
+        ConnectionType::Tor => through_tor(address, dial, timeout),
+    }
+}
+
+/// A connection to `address` through the Tor proxy `dial` names.
+#[cfg(not(any(test, feature = "integration-test")))]
+fn through_tor(address: &str, dial: &PeerDial, timeout: Duration) -> Result<TcpStream, TakerError> {
+    use crate::protocol::common_messages::OPENSWAP_PORT;
+
+    socks5_connect(dial.socks_port, address, OPENSWAP_PORT, None, timeout)
+        .map_err(|e| TakerError::General(format!("Failed to connect to {address} via Tor: {e}")))
+}
+
+/// Tests reach makers at loopback addresses standing in for onions.
+#[cfg(any(test, feature = "integration-test"))]
+fn through_tor(address: &str, _: &PeerDial, timeout: Duration) -> Result<TcpStream, TakerError> {
+    connect_directly(address, timeout)
 }
 
 impl Taker {
@@ -4615,9 +4676,72 @@ mod tests {
     fn clearnet_connect_enforces_the_supplied_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        assert!(connect_to_clearnet_maker(&address, Duration::ZERO).is_err());
-        let stream = connect_to_clearnet_maker(&address, Duration::from_secs(1)).unwrap();
+        assert!(connect_directly(&address, Duration::ZERO).is_err());
+        let stream = connect_directly(&address, Duration::from_secs(1)).unwrap();
         assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+    }
+
+    /// A Tor taker reaches its relays through its own Tor proxy, password
+    /// and all; a clearnet taker reaches them directly.
+    #[test]
+    fn a_taker_reaches_its_relays_the_way_it_runs() {
+        let config = |connection_type, tor_auth_password: Option<&str>| TakerInitConfig {
+            connection_type,
+            socks_port: 9150,
+            tor_auth_password: tor_auth_password.map(String::from),
+            ..TakerInitConfig::default()
+        };
+        assert_eq!(
+            config(ConnectionType::Tor, Some("secret")).nostr_route(),
+            NostrRoute::Tor {
+                socks_port: 9150,
+                auth_password: "secret".to_string(),
+            }
+        );
+        assert_eq!(
+            config(ConnectionType::Tor, None).nostr_route(),
+            NostrRoute::Tor {
+                socks_port: 9150,
+                auth_password: String::new(),
+            }
+        );
+        assert_eq!(
+            config(ConnectionType::Clearnet, Some("secret")).nostr_route(),
+            NostrRoute::Direct
+        );
+    }
+
+    /// A clearnet taker dials no maker address, even one that would answer:
+    /// it reaches makers only as `npub`s over the relays.
+    #[test]
+    fn a_clearnet_taker_dials_no_maker_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let clearnet = PeerDial {
+            connection_type: ConnectionType::Clearnet,
+            ..test_dial()
+        };
+        for address in [address.as_str(), MAKER_ONION] {
+            let error = dial_maker_within(
+                address,
+                &clearnet,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&error, TakerError::General(msg) if msg.contains("reachable only over Tor")),
+                "{:?}",
+                error
+            );
+        }
+        assert!(dial_maker_within(
+            &address,
+            &test_dial(),
+            Duration::from_secs(1),
+            Duration::from_secs(1)
+        )
+        .is_ok());
     }
 
     /// The swap-out authorization's reconnect is bounded by one deadline:
@@ -4634,7 +4758,7 @@ mod tests {
         let expired = std::time::Instant::now();
         thread::sleep(Duration::from_millis(5));
         let result = transports.greet_by(
-            test_dial(),
+            &test_dial(),
             &address,
             None,
             &[],
@@ -4653,7 +4777,7 @@ mod tests {
         thread::spawn(move || {
             let started = std::time::Instant::now();
             let result = transports.greet_by(
-                test_dial(),
+                &test_dial(),
                 &address,
                 None,
                 &[],
@@ -4684,7 +4808,7 @@ mod tests {
         thread::spawn(move || {
             let started = std::time::Instant::now();
             let result = greet_maker(
-                test_dial(),
+                &test_dial(),
                 &address,
                 Transport::Bip324,
                 &[],
@@ -4728,7 +4852,7 @@ mod tests {
 
         let started = Instant::now();
         let result = greet_maker(
-            test_dial(),
+            &test_dial(),
             &address,
             Transport::Bip324,
             &[],
@@ -4786,7 +4910,7 @@ mod tests {
         transport: Transport,
     ) -> Result<(PeerStream, Vec<String>), TakerError> {
         open_maker_session(
-            || {
+            |_| {
                 let socket = TcpStream::connect(address)?;
                 socket.set_read_timeout(Some(Duration::from_secs(2)))?;
                 Ok(socket)
@@ -4846,6 +4970,62 @@ mod tests {
         (address, later)
     }
 
+    /// A maker known by its `npub` gets BIP324 from first contact, with no
+    /// probe and so no plaintext retry, and is reached only over relays: a
+    /// taker without them reaches none, and one without Tor reaches no onion.
+    #[test]
+    fn an_npub_maker_gets_bip324_only_and_only_over_relays() {
+        use nostr::nips::nip19::ToBech32;
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let transports =
+            Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
+        let Ok(npub) = nostr::Keys::generate().public_key().to_bech32();
+        assert_eq!(transports.of(&npub).unwrap(), Transport::Bip324);
+        assert_eq!(transports.of("127.0.0.1:1").unwrap(), Transport::Probe);
+
+        let without_relays = test_dial();
+        assert!(!without_relays.can_reach(&npub));
+        let error = dial_maker_within(
+            &npub,
+            &without_relays,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{:?}", error).contains("no Nostr relays"),
+            "{:?}",
+            error
+        );
+
+        let with_relays = |connection_type| PeerDial {
+            connection_type,
+            relays: Some(Arc::new(RelayDialer::new(
+                Vec::new(),
+                NostrRoute::Direct,
+                bitcoin::Network::Regtest,
+            ))),
+            ..test_dial()
+        };
+        assert!(with_relays(ConnectionType::Clearnet).can_reach(&npub));
+        assert!(with_relays(ConnectionType::Tor).can_reach(&npub));
+        let onion = "a".repeat(56) + ".onion";
+        assert!(with_relays(ConnectionType::Tor).can_reach(&onion));
+        assert!(!with_relays(ConnectionType::Clearnet).can_reach(&onion));
+        let error = dial_maker_within(
+            &npub,
+            &with_relays(ConnectionType::Clearnet),
+            Duration::from_secs(1),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{:?}", error).contains("Nostr relays"),
+            "{:?}",
+            error
+        );
+    }
+
     /// Once a maker answered over BIP324 listing it, a reset handshake and a
     /// plaintext Hello that drops BIP324 get no plaintext session, from this
     /// taker or after a restart.
@@ -4854,29 +5034,44 @@ mod tests {
         let dir = bitcoind::tempfile::tempdir().unwrap();
         let transports =
             Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
-        let (address, later) = downgraded_after_first_contact();
+        let (local, later) = downgraded_after_first_contact();
         let needed = ["taproot".to_string()];
-        let greet = |transports: &Transports| {
-            transports.greet(
-                test_dial(),
-                &address,
-                None,
-                &needed,
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-            )
-        };
 
-        assert_eq!(transports.of(&address).unwrap(), Transport::Probe);
-        let (stream, _) = greet(&transports).unwrap();
+        assert_eq!(transports.of(MAKER_ONION).unwrap(), Transport::Probe);
+        let (stream, _) = greet_onion(&transports, &local, None, &needed).unwrap();
         assert!(stream.is_encrypted());
-        assert_eq!(transports.of(&address).unwrap(), Transport::Bip324);
+        assert_eq!(transports.of(MAKER_ONION).unwrap(), Transport::Bip324);
 
-        assert!(greet(&transports).is_err());
+        assert!(greet_onion(&transports, &local, None, &needed).is_err());
         let restarted =
             Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
-        assert!(greet(&restarted).is_err());
+        assert!(greet_onion(&restarted, &local, None, &needed).is_err());
         assert_eq!(later.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    const MAKER_ONION: &str = "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion";
+
+    /// [`Transports::open`] to [`MAKER_ONION`], served by the maker listening
+    /// at `local`, as Tor would reach it.
+    fn greet_onion(
+        transports: &Transports,
+        local: &str,
+        identity: Option<&PublicKey>,
+        needed: &[String],
+    ) -> Result<(PeerStream, Vec<String>), TakerError> {
+        transports.open(
+            |_| {
+                let socket = TcpStream::connect(local)?;
+                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+                Ok(socket)
+            },
+            bitcoin::Network::Regtest,
+            MAKER_ONION,
+            identity,
+            needed,
+            Duration::from_secs(2),
+            None,
+        )
     }
 
     /// A maker that serves one connection over BIP324 and answers its Hello
@@ -4916,41 +5111,55 @@ mod tests {
     #[test]
     fn a_hello_refused_for_a_missing_feature_still_records_bip324() {
         let (_dir, transports) = temp_transports();
-        let (address, maker) = bip324_maker(&["legacy", BIP324]);
-        let error = transports
-            .greet(
-                test_dial(),
-                &address,
-                None,
-                &["taproot".to_string()],
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-            )
-            .unwrap_err();
+        let (local, maker) = bip324_maker(&["legacy", BIP324]);
+        let error = greet_onion(&transports, &local, None, &["taproot".to_string()]).unwrap_err();
         maker.join().unwrap();
         assert!(
             matches!(&error, TakerError::General(msg) if msg.contains("does not list")),
             "{:?}",
             error
         );
-        assert_eq!(transports.of(&address).unwrap(), Transport::Bip324);
+        assert_eq!(transports.of(MAKER_ONION).unwrap(), Transport::Bip324);
     }
 
-    /// A maker known by its offer key is recorded for BIP324 only once the
-    /// session proves that key. Whoever else completes the handshake, such as
-    /// a hostile proxy, cannot lock the real maker out of plaintext.
+    /// A maker known by its offer key gets no session that fails to prove
+    /// that key, and is not recorded for BIP324 by it. Whoever else completes
+    /// the handshake, such as a hostile proxy, cannot lock the real maker out
+    /// of plaintext.
     #[test]
-    fn a_bip324_hello_from_an_unproven_peer_records_nothing() {
+    fn a_bip324_hello_from_an_unproven_peer_is_refused_and_records_nothing() {
         let (_dir, transports) = temp_transports();
         let secp = bitcoin::secp256k1::Secp256k1::new();
         let key = bitcoin::secp256k1::SecretKey::from_slice(&[3; 32]).unwrap();
         let identity = PublicKey::new(bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &key));
+        let (local, maker) = bip324_maker(&["taproot", BIP324]);
+        let error = greet_onion(&transports, &local, Some(&identity), &[]).unwrap_err();
+        maker.join().unwrap();
+        assert!(
+            matches!(
+                &error,
+                TakerError::General(msg)
+                    if msg.contains("did not prove its key on record")
+                        && msg.contains("MissingSessionIdSig")
+            ),
+            "{:?}",
+            error
+        );
+        assert_eq!(transports.of(MAKER_ONION).unwrap(), Transport::Probe);
+    }
+
+    /// A Hello over BIP324 from a clearnet address, with no key to prove,
+    /// could come from anyone on the path, so it records nothing.
+    #[cfg(not(feature = "integration-test"))]
+    #[test]
+    fn a_bip324_hello_from_a_clearnet_address_records_nothing() {
+        let (_dir, transports) = temp_transports();
         let (address, maker) = bip324_maker(&["taproot", BIP324]);
         let (stream, _) = transports
             .greet(
-                test_dial(),
+                &test_dial(),
                 &address,
-                Some(&identity),
+                None,
                 &[],
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -4958,8 +5167,20 @@ mod tests {
             .unwrap();
         maker.join().unwrap();
         assert!(stream.is_encrypted());
-        assert!(stream.authenticate(&identity).is_err());
         assert_eq!(transports.of(&address).unwrap(), Transport::Probe);
+    }
+
+    /// Failing to save that a maker serves BIP324 keeps the session, and the
+    /// record still holds in memory.
+    #[test]
+    fn a_bip324_record_that_cannot_be_saved_keeps_the_session() {
+        let (dir, transports) = temp_transports();
+        std::fs::create_dir(dir.path().join("offerbook.partial")).unwrap();
+        let (local, maker) = bip324_maker(&["taproot", BIP324]);
+        let (stream, _) = greet_onion(&transports, &local, None, &[]).unwrap();
+        maker.join().unwrap();
+        assert!(stream.is_encrypted());
+        assert_eq!(transports.of(MAKER_ONION).unwrap(), Transport::Bip324);
     }
 
     /// A maker recorded for BIP324 while a probe's handshake is in flight gets
@@ -5001,7 +5222,7 @@ mod tests {
         });
         assert!(transports
             .greet(
-                test_dial(),
+                &test_dial(),
                 &address,
                 None,
                 &[],
@@ -5047,7 +5268,7 @@ mod tests {
         });
         let error = transports
             .greet(
-                test_dial(),
+                &test_dial(),
                 &address,
                 None,
                 &[],
@@ -5073,7 +5294,7 @@ mod tests {
         assert_eq!(transports.of(&address).unwrap(), Transport::Bip324);
         assert!(transports
             .greet(
-                test_dial(),
+                &test_dial(),
                 &address,
                 None,
                 &[],
@@ -5086,7 +5307,8 @@ mod tests {
 
     /// The plaintext retry spends what is left of the Hello budget rather
     /// than a fresh one, so a maker that cuts the handshake late and then
-    /// stalls its Hello holds the caller for one budget, not two.
+    /// stalls its Hello holds the caller for one budget, not two. Its dial
+    /// gets only what is left too, while the first dial keeps its own limit.
     #[test]
     fn a_plaintext_retry_shares_the_hello_budget() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5103,9 +5325,13 @@ mod tests {
                 }
             }
         });
+        let dials = Mutex::new(Vec::new());
         let started = Instant::now();
         let result = open_maker_session(
-            || Ok(TcpStream::connect(&address)?),
+            |most| {
+                dials.lock().unwrap().push(most);
+                Ok(TcpStream::connect(&address)?)
+            },
             bitcoin::Network::Regtest,
             || Ok(Transport::Probe),
             &[],
@@ -5118,6 +5344,39 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+        let dials = dials.into_inner().unwrap();
+        assert_eq!(dials.len(), 2, "{:?}", dials);
+        assert_eq!(dials[0], None);
+        assert!(
+            dials[1].is_some_and(|most| most <= Duration::from_millis(500)),
+            "{:?}",
+            dials
+        );
+    }
+
+    /// A maker that cuts the handshake once the Hello budget is spent gets no
+    /// plaintext retry: nothing is left to dial with.
+    #[test]
+    fn a_plaintext_retry_is_not_dialed_once_the_hello_budget_is_spent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let dials = Mutex::new(0);
+        let result = open_maker_session(
+            |_| {
+                *dials.lock().unwrap() += 1;
+                let socket = TcpStream::connect(&address)?;
+                let (accepted, _) = listener.accept()?;
+                drop(accepted);
+                Ok(socket)
+            },
+            bitcoin::Network::Regtest,
+            || Ok(Transport::Probe),
+            &[],
+            Duration::ZERO,
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(dials.into_inner().unwrap(), 1);
     }
 
     /// New taker, old maker: the maker hangs up on the BIP324 preamble, so
@@ -5206,7 +5465,7 @@ mod tests {
             server
         });
         let (stream, _) = greet_maker(
-            test_dial(),
+            &test_dial(),
             &address,
             Transport::Bip324,
             &[],
@@ -5227,9 +5486,10 @@ mod tests {
 
     fn test_dial() -> PeerDial {
         PeerDial {
-            connection_type: ConnectionType::Clearnet,
+            connection_type: ConnectionType::Tor,
             socks_port: 9050,
             network: bitcoin::Network::Regtest,
+            relays: None,
         }
     }
     use std::{collections::BTreeMap, net::TcpListener, thread};

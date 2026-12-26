@@ -241,6 +241,8 @@ impl Bip324Stream {
     /// The first byte must arrive before `deadline` when one is given, or else
     /// within the socket's idle read timeout; that timeout is returned as a
     /// plain `WouldBlock`/`TimedOut` IO error and leaves the stream usable.
+    /// With a `deadline`, decoys are read until it passes; without one, they
+    /// end the idle wait like silence would.
     /// Once a packet has started, the rest of it must arrive within
     /// `MESSAGE_ASSEMBLY_TIMEOUT` (60s, and before `deadline`), or the read fails
     /// with [`Bip324Error::ReadDeadlineExpired`].
@@ -263,6 +265,7 @@ impl Bip324Stream {
                 &mut len_bytes,
                 deadline,
                 idle_end,
+                MESSAGE_ASSEMBLY_TIMEOUT,
             )?;
 
             let packet_len = self.inbound.decrypt_packet_len(len_bytes);
@@ -281,7 +284,9 @@ impl Bip324Stream {
                 // Decoys are not activity: once they fill an idle period,
                 // report it as one so the caller rechecks inactivity.
                 PacketType::Decoy => {
-                    if self.idle_timeout.is_some_and(|t| started.elapsed() >= t) {
+                    if deadline.is_none()
+                        && self.idle_timeout.is_some_and(|t| started.elapsed() >= t)
+                    {
                         return Err(NetError::IO(ErrorKind::TimedOut.into()));
                     }
                 }
@@ -387,18 +392,23 @@ fn read_exact_from(
     })
 }
 
-/// Reads the opening `first` bytes of a frame. The first byte must arrive
-/// before `deadline`, or else before `idle_end`, which is reported as the
-/// retryable timeout an idle socket gives. The rest must follow within
-/// [`MESSAGE_ASSEMBLY_TIMEOUT`] and before `deadline`, which stays armed for
-/// the rest of the frame.
+/// Reads the opening `first` bytes of a frame. A `deadline` already passed
+/// fails the read before it takes even a buffered byte. Otherwise the first
+/// byte must arrive before `deadline`, or else before `idle_end`, which is
+/// reported as the retryable timeout an idle socket gives. The rest must
+/// follow within `assembly` and before `deadline`, which stays armed for the
+/// rest of the frame.
 fn read_frame_start(
     reader: &mut impl Read,
     shared: &SharedDeadline,
     first: &mut [u8],
     deadline: Option<Instant>,
     idle_end: Option<Instant>,
+    assembly: Duration,
 ) -> Result<(), NetError> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(Bip324Error::ReadDeadlineExpired.into());
+    }
     set_shared_deadline(shared, deadline.or(idle_end));
     match read_exact_from(reader, &mut first[..1], true) {
         Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired)) if deadline.is_none() => {
@@ -406,7 +416,7 @@ fn read_frame_start(
         }
         result => result?,
     }
-    let assembly = Instant::now() + MESSAGE_ASSEMBLY_TIMEOUT;
+    let assembly = Instant::now() + assembly;
     set_shared_deadline(shared, Some(deadline.map_or(assembly, |d| d.min(assembly))));
     read_exact_from(reader, &mut first[1..], false)
 }
@@ -419,6 +429,8 @@ pub struct PlaintextStream {
     writer: TcpStream,
     deadline: SharedDeadline,
     idle_timeout: Option<Duration>,
+    /// How long a started frame may take to arrive in full.
+    assembly_timeout: Duration,
 }
 
 impl std::fmt::Debug for PlaintextStream {
@@ -443,7 +455,15 @@ impl PlaintextStream {
             writer: stream,
             deadline,
             idle_timeout,
+            assembly_timeout: MESSAGE_ASSEMBLY_TIMEOUT,
         })
+    }
+
+    /// Shortens the time a started frame may take, so a test need not wait
+    /// out [`MESSAGE_ASSEMBLY_TIMEOUT`].
+    #[cfg(test)]
+    pub(crate) fn set_assembly_timeout(&mut self, timeout: Duration) {
+        self.assembly_timeout = timeout;
     }
 
     /// Read the next message's raw bytes, with the deadlines of
@@ -463,6 +483,7 @@ impl PlaintextStream {
             &mut len_bytes,
             deadline,
             idle_end,
+            self.assembly_timeout,
         )?;
         let len = u32::from_be_bytes(len_bytes) as usize;
         if len > MAX_RPC_MESSAGE_SIZE {
@@ -800,6 +821,118 @@ mod tests {
             result,
             Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
         ));
+    }
+
+    #[test]
+    fn handshake_stall_after_preamble_hits_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(&BIP324_PREAMBLE).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let result = Bip324Stream::new(
+            socket,
+            Network::Regtest,
+            bip324::Role::Responder,
+            Some(Instant::now() + Duration::from_millis(100)),
+        );
+        assert!(matches!(
+            result,
+            Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
+        ));
+    }
+
+    /// A frame already buffered when the caller's deadline has passed is not
+    /// returned, in either framing.
+    #[test]
+    fn a_buffered_frame_is_not_read_past_the_deadline() {
+        let (mut taker, mut maker) = pair(Network::Regtest);
+        taker.send_message(&1u8).unwrap();
+        taker.send_message(&2u8).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            maker.read_frame(Some(deadline)).unwrap(),
+            serde_cbor::to_vec(&1u8).unwrap()
+        );
+        assert!(matches!(
+            maker.read_frame(Some(Instant::now())),
+            Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let mut taker = PlaintextStream::new(socket).unwrap();
+        let mut maker = PlaintextStream::new(accepted).unwrap();
+        taker.send_frame(b"one").unwrap();
+        taker.send_frame(b"two").unwrap();
+        assert_eq!(maker.read_frame(Some(deadline)).unwrap(), b"one");
+        assert!(matches!(
+            maker.read_frame(Some(Instant::now())),
+            Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
+        ));
+        assert_eq!(maker.read_frame(Some(deadline)).unwrap(), b"two");
+    }
+
+    /// Without a caller deadline, a plaintext frame sent slowly, each byte
+    /// inside the idle timeout, fails once the assembly limit passes.
+    #[test]
+    fn a_plaintext_frame_sent_slowly_fails_at_the_assembly_limit() {
+        let assembly = Duration::from_millis(300);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut taker = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut maker = PlaintextStream::new(socket).unwrap();
+        maker.set_assembly_timeout(assembly);
+        let sender = thread::spawn(move || {
+            for byte in [0u8, 0, 0, 100].iter().chain([0u8; 100].iter()) {
+                if taker.write_all(&[*byte]).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let start = Instant::now();
+        let result = maker.read_frame(None);
+        let took = start.elapsed();
+        drop(maker);
+        sender.join().unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
+            ),
+            "{:?}",
+            result
+        );
+        assert!(
+            took >= assembly && took < Duration::from_secs(2),
+            "took {:?}",
+            took
+        );
+    }
+
+    /// With a caller deadline, a decoy that fills the idle timeout does not
+    /// end the read: a genuine message that follows before the deadline is
+    /// still returned.
+    #[test]
+    fn decoys_do_not_cut_a_read_short_of_its_deadline() {
+        let (mut taker, mut maker) =
+            pair_with_maker_idle(Network::Regtest, Some(Duration::from_millis(50)));
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(75));
+            let packet = taker.outbound.encrypt_to_vec(&[], PacketType::Decoy, None);
+            taker.writer.write_all(&packet).unwrap();
+            thread::sleep(Duration::from_millis(25));
+            taker.send_message(&7u8).unwrap();
+            taker
+        });
+        let frame = maker.read_frame(Some(Instant::now() + Duration::from_millis(500)));
+        let _taker = sender.join().unwrap();
+        assert_eq!(frame.unwrap(), serde_cbor::to_vec(&7u8).unwrap());
     }
 
     #[test]
