@@ -286,6 +286,14 @@ impl MakerOfferCandidate {
         }
     }
 
+    /// Whether a route may use the stored offer: one refreshed
+    /// [`STALE_MAKER_AGE`] ago or longer waits for a poll, as staleness would
+    /// have removed it had the maker been in reach.
+    fn offer_is_current(&self, now_ts: u64) -> bool {
+        self.last_offer_update_ts
+            .is_none_or(|refreshed| now_ts.saturating_sub(refreshed) < STALE_MAKER_AGE.as_secs())
+    }
+
     fn as_offer_and_address(&self) -> Option<OfferAndAddress> {
         match (&self.offer, &self.protocol) {
             (Some(offer), Some(protocol)) => Some(OfferAndAddress {
@@ -583,20 +591,26 @@ impl OfferBookHandle {
         protocol: &MakerProtocol,
     ) -> Result<Vec<OfferAndAddress>, TakerError> {
         let reach = self.reach();
-        let mut makers = lock_debug!(self.inner.read())
-            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
-            .active_makers(protocol);
-        makers.retain(|maker| reach.admits(&maker.address));
+        let book = lock_debug!(self.inner.read())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        let mut makers = book.active_makers(protocol);
+        let now_ts = crate::utill::now_secs();
+        makers.retain(|maker| {
+            reach.admits(&maker.address) && book.offer_is_current(&maker.address, now_ts)
+        });
         Ok(makers)
     }
 
     /// Fetch all good makers
     pub fn good_makers(&self) -> Result<Vec<OfferAndAddress>, TakerError> {
         let reach = self.reach();
-        let mut makers = lock_debug!(self.inner.read())
-            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
-            .good_makers();
-        makers.retain(|maker| reach.admits(&maker.address));
+        let book = lock_debug!(self.inner.read())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        let mut makers = book.good_makers();
+        let now_ts = crate::utill::now_secs();
+        makers.retain(|maker| {
+            reach.admits(&maker.address) && book.offer_is_current(&maker.address, now_ts)
+        });
         Ok(makers)
     }
 
@@ -2198,6 +2212,14 @@ impl OfferBook {
         result
     }
 
+    /// Whether a route may use `address`'s stored offer at `now_ts`.
+    fn offer_is_current(&self, address: &MakerAddress, now_ts: u64) -> bool {
+        self.makers
+            .iter()
+            .find(|m| &m.address == address)
+            .is_some_and(|m| m.offer_is_current(now_ts))
+    }
+
     fn good_makers(&self) -> Vec<OfferAndAddress> {
         self.makers
             .iter()
@@ -3415,7 +3437,57 @@ pub(crate) mod tests {
         let back = handle.all_makers().unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].offer, Some(offer));
-        assert_eq!(handle.good_makers().unwrap().len(), 1);
+        assert!(
+            handle.good_makers().unwrap().is_empty()
+                && handle
+                    .active_makers(&MakerProtocol::Taproot)
+                    .unwrap()
+                    .is_empty(),
+            "back on Tor, a route could take an offer older than staleness allows"
+        );
+    }
+
+    #[test]
+    fn only_a_current_offer_goes_into_a_route() {
+        let now = crate::utill::now_secs();
+        let candidate = |port: &str, refreshed: u64| {
+            let address = addr(port);
+            MakerOfferCandidate {
+                offer: Some(dummy_offer(&address.to_string())),
+                address,
+                fidelity_outpoint: None,
+                fidelity_expiry_height: None,
+                state: MakerState::Good,
+                legacy_proven_violation: false,
+                protocol: Some(MakerProtocol::Taproot),
+                features: Vec::new(),
+                last_offer_update_ts: Some(refreshed),
+                first_seen_ts: Some(refreshed),
+                backend_retry_pending: true,
+                next_offer_check_ts: None,
+            }
+        };
+        let dir = tempdir().unwrap();
+        OfferBook {
+            makers: vec![
+                candidate("6117", now - STALE_MAKER_AGE.as_secs() - 1),
+                candidate("6118", now - STALE_MAKER_AGE.as_secs() + 3600),
+            ],
+            ..Default::default()
+        }
+        .write_to_disk(&dir.path().join("offerbook.json"))
+        .unwrap();
+        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let current = vec![addr("6118")];
+        let addresses = |makers: Vec<OfferAndAddress>| {
+            makers.into_iter().map(|m| m.address).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            addresses(handle.active_makers(&MakerProtocol::Taproot).unwrap()),
+            current
+        );
+        assert_eq!(addresses(handle.good_makers().unwrap()), current);
+        assert_eq!(handle.all_makers().unwrap().len(), 2);
     }
 
     #[test]
@@ -4525,6 +4597,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_ban_is_terminal_and_persists() {
+        let now = crate::utill::now_secs();
         let dir = std::env::temp_dir().join(format!(
             "offerbook-violation-{}",
             bip39::rand::random::<u64>()
@@ -4550,7 +4623,7 @@ pub(crate) mod tests {
             dummy_offer(&address.to_string()),
             MakerProtocol::Taproot,
             Vec::new(),
-            170000,
+            now,
         );
         let snapshot = handle.snapshot().unwrap();
         assert_eq!(
@@ -4566,14 +4639,14 @@ pub(crate) mod tests {
         let honest = addr("6108");
         {
             let mut book = lock_debug!(handle.inner.write()).unwrap();
-            book.insert_candidate(honest.clone(), None, None, 170000, None);
-            book.mark_failure(&honest, UnavailableReason::NoOfferResponse, 170000);
+            book.insert_candidate(honest.clone(), None, None, now, None);
+            book.mark_failure(&honest, UnavailableReason::NoOfferResponse, now);
             book.mark_success(
                 &honest,
                 dummy_offer(&honest.to_string()),
                 MakerProtocol::Taproot,
                 Vec::new(),
-                170000,
+                now,
             );
         }
         let actives = handle.active_makers(&MakerProtocol::Taproot).unwrap();

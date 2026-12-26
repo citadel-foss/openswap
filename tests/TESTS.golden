@@ -210,6 +210,7 @@ openswap nostr_tunnel::tests::a_local_socket_that_stops_reading_resets_the_sessi
 openswap nostr_tunnel::tests::a_refused_session_stays_refused
 openswap nostr_tunnel::tests::a_relay_gone_silent_is_reconnected_and_one_answering_pings_is_kept
 openswap nostr_tunnel::tests::a_relay_link_passes_on_only_events_its_subscription_asked_for
+openswap nostr_tunnel::tests::a_relay_link_reads_while_a_backlog_drains
 openswap nostr_tunnel::tests::a_relay_that_stops_reading_is_reconnected
 openswap nostr_tunnel::tests::a_session_feed_ends_while_a_relay_keeps_sending
 openswap nostr_tunnel::tests::a_session_opens_only_as_bip324
@@ -219,6 +220,7 @@ openswap nostr_tunnel::tests::a_session_whose_peer_never_ends_its_stream_gives_u
 openswap nostr_tunnel::tests::a_session_whose_pump_cannot_start_resets_at_once
 openswap nostr_tunnel::tests::bip324_runs_over_a_lossy_relay
 openswap nostr_tunnel::tests::compat_tunnel_kinds_are_ephemeral_and_frozen
+openswap nostr_tunnel::tests::each_session_route_is_a_tor_circuit_of_its_own
 openswap nostr_tunnel::tests::frames_arrive_in_order_once_whatever_the_relays_do
 openswap nostr_tunnel::tests::frames_round_trip_and_malformed_ones_are_refused
 openswap nostr_tunnel::tests::freshness_holds_for_any_timestamp
@@ -417,6 +419,7 @@ openswap taker::offers::tests::offer_sync_records_bip324_before_the_offer_arrive
 openswap taker::offers::tests::offer_sync_requiring_bip324_never_retries_in_plaintext
 openswap taker::offers::tests::offerbook_load_removes_invalid_persisted_addresses
 openswap taker::offers::tests::offered_fidelity_outpoint_must_match_discovery
+openswap taker::offers::tests::only_a_current_offer_goes_into_a_route
 openswap taker::offers::tests::only_a_manual_delete_lifts_a_ban
 openswap taker::offers::tests::removal_clears_the_suppression_record_too
 openswap taker::offers::tests::removal_falls_back_when_sync_is_busy_or_stopped

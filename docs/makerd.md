@@ -17,7 +17,7 @@ Takers connect over [BIP324](https://github.com/bitcoin/bips/blob/master/bip-032
 
 ### Clearnet Makers
 
-A Maker can run without Tor. Set `connection_type = "clearnet"` in `config.toml`. Takers then reach the Maker only through its Nostr relays (`nostr_relays`), and it publishes no address of any kind:
+A Maker can run without Tor. Set `connection_type = "clearnet"` in `config.toml`. Takers then reach the Maker only through the Nostr relays, and it publishes no address of any kind. The relays are the built-in list Takers use too, so they cannot be changed in `config.toml`: a Maker on other relays would be one Takers cannot find.
 
 - The Maker's identity is a Nostr key, its `npub`. It is derived from the wallet seed, so a restored wallet keeps it. The fidelity bond's OP_RETURN commits to the `npub` where a Tor Maker's commits to its onion. Releases before this one skip such bonds.
 - Each Taker session travels as ephemeral Nostr events, encrypted to the Maker's `npub` (NIP-44) and signed by their sender. Only the holder of the `npub`'s key can read a Taker's opening or answer it. A relay therefore cannot pose as the Maker.

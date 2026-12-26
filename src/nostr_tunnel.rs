@@ -84,6 +84,9 @@ const EVENT_EXPIRY_SECS: u64 = 120;
 const MAX_SESSIONS: usize = 64;
 /// Ended sessions a maker remembers, so their late frames open nothing.
 const ENDED_MEMORY: usize = 1024;
+/// Frames a link sends before it reads again, so a backlog cannot hold back
+/// the acknowledgements that would let its sessions stop retransmitting.
+const RELAY_SEND_BATCH: usize = 32;
 /// Frames queued for one relay while it is down; further ones are dropped.
 const RELAY_QUEUE: usize = 1024;
 /// Events received but not yet taken by a session.
@@ -659,7 +662,7 @@ impl RelayLink {
         let mut heard = Instant::now();
         let mut pinged = false;
         while !self.shutdown.load(Ordering::SeqCst) {
-            while let Ok(json) = self.outbound.try_recv() {
+            for json in self.outbound.try_iter().take(RELAY_SEND_BATCH) {
                 socket.send(Message::Text(json.into()))?;
                 if self.shutdown.load(Ordering::SeqCst) {
                     return Ok(());
@@ -1385,6 +1388,30 @@ mod tests {
         drop(frames_tx);
     }
 
+    #[test]
+    fn each_session_route_is_a_tor_circuit_of_its_own() {
+        let dialer = |route: NostrRoute| RelayDialer::new(Vec::new(), route, Network::Regtest);
+        let tor = dialer(NostrRoute::Tor {
+            socks_port: 9050,
+            auth_password: "configured".to_string(),
+        });
+        let password = |route: NostrRoute| match route {
+            NostrRoute::Tor {
+                socks_port: 9050,
+                auth_password,
+            } => auth_password,
+            other => panic!("a session left the Tor proxy: {:?}", other),
+        };
+        let (first, second) = (password(tor.session_route()), password(tor.session_route()));
+        assert!(!first.is_empty() && !second.is_empty());
+        assert_ne!(first, second, "two sessions shared a Tor circuit");
+        assert_ne!(first, "configured");
+        assert_eq!(
+            dialer(NostrRoute::Direct).session_route(),
+            NostrRoute::Direct
+        );
+    }
+
     #[cfg(not(feature = "integration-test"))]
     fn socks_credentials(proxy: &mut TcpStream) -> Option<(String, String)> {
         let mut head = [0u8; 2];
@@ -1733,6 +1760,60 @@ mod tests {
             "a dropped hub still sent {} of its {} queued frames",
             frames,
             RELAY_QUEUE
+        );
+    }
+
+    #[test]
+    fn a_relay_link_reads_while_a_backlog_drains() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = format!("ws://{}", listener.local_addr().unwrap());
+        let (accepted_tx, accepted) = unbounded();
+        let (queued_tx, queued) = unbounded::<()>();
+        let sent = EventBuilder::new(tunnel_kind(Network::Regtest), "")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let event = sent.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let Ok(Message::Text(request)) = socket.read() else {
+                return;
+            };
+            let Ok(ClientMessage::Req {
+                subscription_id, ..
+            }) = ClientMessage::from_json(request.as_str())
+            else {
+                return;
+            };
+            let subscription_id = subscription_id.into_owned();
+            accepted_tx.send(()).unwrap();
+            let _ = queued.recv();
+            while !matches!(socket.read(), Ok(Message::Text(text)) if text.len() > 1000) {}
+            let message = RelayMessage::event(subscription_id, event);
+            socket
+                .send(Message::Text(message.as_json().into()))
+                .unwrap();
+            while socket.read().is_ok() {
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let hub = RelayHub::start(
+            &[relay],
+            &NostrRoute::Direct,
+            Filter::new(),
+            Duration::from_secs(5),
+        );
+        accepted.recv_timeout(Duration::from_secs(10)).unwrap();
+        let frame = "x".repeat(1 << 14);
+        for _ in 0..RELAY_QUEUE {
+            hub.links[0].try_send(frame.clone()).unwrap();
+        }
+        queued_tx.send(()).unwrap();
+        let received = hub.inbound.recv_timeout(Duration::from_secs(10));
+        assert_eq!(
+            received.map(|event| event.id),
+            Ok(sent.id),
+            "the link read nothing while its backlog drained"
         );
     }
 
