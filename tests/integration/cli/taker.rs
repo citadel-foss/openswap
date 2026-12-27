@@ -213,6 +213,42 @@ fn wallet_commands(node: &mut Node) {
 }
 
 #[world_test(backend = BitcoindBackend)]
+fn recovery_requires_an_existing_wallet(node: &mut Node) {
+    let cli = TakerCli::new(node);
+    let commands = [
+        "recover",
+        #[cfg(feature = "lightning-core")]
+        "ln-recover",
+    ];
+    for command in commands {
+        let output = cli.run(&[command]);
+        assert!(
+            !output.status.success(),
+            "{} accepted a missing wallet",
+            command
+        );
+        assert!(!cli.data_dir.join("wallets").exists());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("no wallet at") && stderr.contains("test_wallet"),
+            "{}",
+            stderr
+        );
+    }
+
+    // An existing wallet with no unfinished swaps is a successful no-op.
+    cli.execute(&["get-new-address"]);
+    for command in commands {
+        let output = cli.run(&[command]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[world_test(backend = BitcoindBackend)]
 fn backup_refuses_a_missing_wallet(node: &mut Node) {
     let taker_cli = TakerCli::new(node);
     let archive = node.temp_dir().join("test_wallet-backup.json");
