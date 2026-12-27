@@ -46,7 +46,7 @@ use crate::{
         offers::OfferBookHandle,
         SwapParams, Taker, TakerInitConfig,
     },
-    wallet::blockchain::BackendConnector,
+    wallet::blockchain::{BackendConnector, Blockchain},
 };
 
 /// A maker error whose message is built at runtime.
@@ -386,8 +386,23 @@ fn fund_channel_with_swap(
     let mut params = SwapParams::new(request.protocol, swap_amount, request.makers.len());
     params.preferred_makers = Some(request.makers.clone());
     params.payment_address = Some(funding_address.as_unchecked().clone());
-    run_hosted_swap(&mut client, params, "fund-channel")?;
+    let swap_id = run_hosted_swap(&mut client, params, "fund-channel")?;
     log::info!("fund-channel: the swap settled to {}", funding_address);
+    // Which transaction paid, read before the client goes and takes its view
+    // of the wallet's swapcoins with it. This is what the wait identifies the
+    // payment by; without it the wait is left inferring one from a balance.
+    let payment = settlement_txid(
+        client.get_wallet(),
+        &swap_id,
+        funding_address.script_pubkey().as_script(),
+    );
+    if payment.is_none() {
+        log::warn!(
+            "fund-channel: swap {} settled but its payment transaction is not in the wallet; \
+             the wait falls back to reading the node's balance",
+            swap_id
+        );
+    }
     // Its connections close with it, and the channel open is the node's work.
     drop(client);
 
@@ -400,6 +415,7 @@ fn fund_channel_with_swap(
         request.capacity,
         swap_amount,
         awaited,
+        payment,
         "fund-channel",
         "and ln-open-channel can spend them",
     )?;
@@ -487,6 +503,25 @@ pub(crate) fn run_hosted_swap(
     Ok(summary.swap_id)
 }
 
+/// The transaction that pays this swap's payment address, if the wallet still
+/// holds the swapcoin it settles.
+///
+/// A PaySwap's last incoming swapcoin is spent straight to the receiver, and
+/// the taker builds and signs that spend itself, so its txid is in the wallet
+/// rather than only on the wire. Read while the swap is fresh: the coin is
+/// pruned once its settlement is buried.
+fn settlement_txid(
+    wallet: &std::sync::RwLock<crate::wallet::Wallet>,
+    swap_id: &str,
+    paying: &bitcoin::Script,
+) -> Option<bitcoin::Txid> {
+    let wallet = wallet
+        .read()
+        .inspect_err(|e| log::error!("fund-channel: wallet lock poisoned reading settlement: {e}"))
+        .ok()?;
+    wallet.settlement_txid_paying(swap_id, paying)
+}
+
 /// Whether `swap_id` has no unresolved contracts left in the wallet.
 ///
 /// Asking the wallet whether *anything* is unresolved would answer for the
@@ -513,17 +548,26 @@ fn swap_resolved(wallet: &std::sync::RwLock<crate::wallet::Wallet>, swap_id: &st
 /// count at least `capacity` as spendable — its own definition settles that:
 /// `spendable_onchain` is confirmed funds less the anchor-channel reserve,
 /// which is exactly what a channel open draws on, so polling it needs no
-/// guess at a confirmation count. And the swap's payment must have been
-/// credited, or a node that already held the capacity would satisfy the
-/// first condition the moment the swap ended, before it had seen the
-/// payment, and open the channel with nothing set aside for its own fee.
+/// guess at a confirmation count. And this job's own payment must have
+/// arrived, or a node that already held the capacity would satisfy the first
+/// condition the moment the swap ended, before it had seen the payment, and
+/// open the channel with nothing set aside for its own fee.
 ///
-/// The credit shows either as the balance reaching `awaited` — what the node
-/// held before the swap plus everything the swap pays it — or as a rise of
-/// the swap amount above the lowest balance seen while waiting. The second
-/// is what covers a node spending elsewhere in the meantime: `ln-open-channel`
-/// run by hand, say, which lowers the floor the rise is measured from instead
-/// of putting `awaited` out of reach for good.
+/// The credit shows in the balance: reaching `awaited` — what the node held
+/// before plus everything the payment brings — or rising by `swap_amount`
+/// above the lowest balance seen while waiting, which is what covers a node
+/// spending in the meantime. Only the node's own books answer whether the
+/// node has the money, so there is nothing else to read for that.
+///
+/// `payment` is this job's payment transaction, and it is what the balance is
+/// allowed to be read as that payment's credit: a deposit from anywhere else
+/// can raise a balance by the right amount, so before this transaction is on
+/// the chain, whatever raised the balance was not it. The node has no API for
+/// "have you credited this transaction", which is the one thing that would
+/// settle the rest: a payment the node credited before the wait began, from a
+/// node that has also spent elsewhere, leaves nothing in the balance to see
+/// and waits out the deadline. The funds are the maker's throughout, and
+/// `ln-open-channel` finishes the job by hand.
 ///
 /// The open that follows is attempted once. A failed open is not retried
 /// here, because a reply that never arrived is not the same as an open that
@@ -535,6 +579,7 @@ pub(crate) fn await_spendable(
     capacity: Amount,
     swap_amount: Amount,
     awaited: Amount,
+    payment: Option<bitcoin::Txid>,
     job: &str,
     remedy: &str,
 ) -> Result<(), MakerError> {
@@ -542,9 +587,16 @@ pub(crate) fn await_spendable(
         .lightning
         .as_ref()
         .ok_or(MakerError::General("no Lightning backend configured"))?;
+    // One connection for the whole wait: the payment is asked after only
+    // while it is unconfirmed, but that can be every pass.
+    let chain = match payment {
+        Some(_) => Some(maker.backend.connect().map_err(MakerError::Wallet)?),
+        None => None,
+    };
     let deadline = Instant::now() + FUNDING_CONFIRM_WAIT;
     let mut floor: Option<Amount> = None;
     let mut last = None;
+    let mut arrived = false;
     while Instant::now() < deadline && !maker.shutdown.load(Ordering::Relaxed) {
         let spendable = ln
             .balances()
@@ -555,8 +607,30 @@ pub(crate) fn await_spendable(
             *seen = (*seen).min(spendable);
             *seen
         };
+        // What the node's own books say it has been credited. Read either
+        // way, because this is the only thing that answers whether the *node*
+        // has the money, rather than whether the money exists.
         let risen = spendable.checked_sub(floor).unwrap_or(Amount::ZERO);
-        let credited = spendable >= awaited || risen >= swap_amount;
+        let shows = spendable >= awaited || risen >= swap_amount;
+        let credited = match (&chain, payment) {
+            // Named: the balance may only be read as this payment's credit
+            // once this payment is on the chain. A deposit from anywhere else
+            // can raise a balance by the right amount, and before this
+            // transaction confirms it is not what raised it.
+            (Some(chain), Some(txid)) => {
+                if !arrived {
+                    match chain.tx_block_height(&txid) {
+                        Ok(height) => arrived = height.is_some(),
+                        // A failed query says nothing either way, so it is not
+                        // an answer of "no": the next pass asks again.
+                        Err(e) => log::warn!("{}: asking about {}: {:?}", job, txid, e),
+                    }
+                }
+                arrived && shows
+            }
+            // Unnamed: the balance is all there is to read.
+            _ => shows,
+        };
         if spendable >= capacity && credited {
             return Ok(());
         }
@@ -583,6 +657,97 @@ pub(crate) fn await_spendable(
 mod tests {
     use super::*;
     use crate::maker::api::tests::compat_test_maker;
+
+    /// The wait identifies the swap's payment by the transaction that made
+    /// it, so that lookup must answer with the settlement of *this* swap that
+    /// pays *this* script, and nothing else.
+    #[test]
+    fn the_payment_is_found_by_the_script_it_pays() {
+        use bitcoin::{
+            absolute::LockTime, secp256k1::SecretKey, transaction::Version, Amount, OutPoint,
+            PublicKey, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let paying = ScriptBuf::from_hex("0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let elsewhere =
+            ScriptBuf::from_hex("0014bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+        let key = SecretKey::from_slice(&[1; 32]).unwrap();
+        let other = PublicKey {
+            compressed: true,
+            inner: bitcoin::secp256k1::PublicKey::from_secret_key(
+                &bitcoin::secp256k1::Secp256k1::new(),
+                &key,
+            ),
+        };
+        // Each coin needs a contract of its own: the wallet keys them by its
+        // txid, so two coins sharing one would be the same entry.
+        let contract = |nonce: u32| Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence(nonce),
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: paying.clone(),
+            }],
+        };
+        let settlement = |script: &ScriptBuf| Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: Vec::new(),
+            output: vec![TxOut {
+                value: Amount::from_sat(90_000),
+                script_pubkey: script.clone(),
+            }],
+        };
+        let coin = |swap: &str, nonce: u32, settles_to: &ScriptBuf| {
+            let mut coin = crate::wallet::swapcoin::IncomingSwapCoin::new_legacy(
+                key,
+                other,
+                contract(nonce),
+                paying.clone(),
+                key,
+                Amount::from_sat(100_000),
+                3,
+            );
+            coin.swap_id = Some(swap.to_string());
+            coin.spending_tx = Some(settlement(settles_to));
+            coin
+        };
+
+        let ours = coin("ours", 1, &paying);
+        let wanted = ours.spending_tx.as_ref().unwrap().compute_txid();
+        {
+            let mut wallet = maker.wallet.write().unwrap();
+            wallet.add_incoming_swapcoin(&ours);
+            // Another swap of the maker's, settling to the same script, and a
+            // coin of ours that pays somewhere else: neither is the answer.
+            wallet.add_incoming_swapcoin(&coin("theirs", 2, &paying));
+            wallet.add_incoming_swapcoin(&coin("ours", 3, &elsewhere));
+        }
+
+        let wallet = maker.wallet.read().unwrap();
+        assert_eq!(
+            wallet.settlement_txid_paying("ours", paying.as_script()),
+            Some(wanted)
+        );
+        // A script this swap never paid has no settlement here, and the wait
+        // is left reading the balance rather than told the wrong txid.
+        assert_eq!(
+            wallet.settlement_txid_paying("ours", ScriptBuf::new().as_script()),
+            None
+        );
+        assert_eq!(
+            wallet.settlement_txid_paying("absent", paying.as_script()),
+            None
+        );
+    }
 
     /// The swap runs on the maker's own wallet and backend, so its config is
     /// the maker's. What it must not carry is the wallet password — nothing
@@ -663,6 +828,9 @@ mod tests {
             Amount::from_sat(350_000),
             // What it held before, plus the swap: never reached again here.
             Amount::from_sat(1_350_000),
+            // No txid: this is the fallback reading, which a node whose
+            // payment transaction never reached the wallet is left with.
+            None,
             "fund-channel",
             "and ln-open-channel can spend them",
         )

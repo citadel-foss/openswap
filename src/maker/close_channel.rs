@@ -296,6 +296,12 @@ fn close_into_swap(
         transferred,
         transferred,
         awaited,
+        // No txid to name: closing answers with nothing, and a close
+        // transaction the peer may have broadcast is not ours to look up. The
+        // reading that follows is checked anyway — the node's send either
+        // carries the money or fails for want of it, and the coin it makes is
+        // then waited for by txid.
+        None,
         "close-channel",
         // There is no command that sends from the node to an address, so the
         // only thing that spends a close this worker did not get to is a

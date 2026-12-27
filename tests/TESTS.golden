@@ -132,6 +132,7 @@ openswap maker::api::tests::unpriceable_fees_are_refused_before_the_bond
 openswap maker::close_channel::tests::a_channel_that_cannot_cover_the_swap_is_refused
 openswap maker::close_channel::tests::a_close_that_cannot_be_served_is_refused_before_the_worker
 openswap maker::fund_channel::tests::a_request_that_cannot_be_served_is_refused_before_the_worker
+openswap maker::fund_channel::tests::the_payment_is_found_by_the_script_it_pays
 openswap maker::fund_channel::tests::the_swap_clients_config_is_the_makers_own
 openswap maker::fund_channel::tests::the_wait_takes_a_credit_from_a_lowered_balance
 openswap maker::handlers::tests::a_required_transport_is_met_by_the_session
