@@ -529,6 +529,7 @@ openswap wallet::api::restore_history_probe_tests::seed_is_readable_after_taker_
 openswap wallet::api::restore_history_probe_tests::sync_does_not_enter_the_backend_after_shutdown
 openswap wallet::api::restore_history_probe_tests::v023_and_pre_port_backups_restore_to_marked_v2
 openswap wallet::api::restore_history_probe_tests::window_cap_and_old_core_are_not_retried
+openswap wallet::api::spendable_pool_tests::a_mismatched_sweep_reply_keeps_the_inputs_until_refresh
 openswap wallet::api::spendable_pool_tests::a_swap_self_sweep_recovers_its_index_after_a_failed_save
 openswap wallet::api::spendable_pool_tests::a_swap_self_sweep_stays_in_the_swap_pool
 openswap wallet::api::spendable_pool_tests::pools_keep_seed_and_swept_coins_apart
@@ -547,6 +548,7 @@ openswap wallet::api::timelock_reconcile_tests::electrum_keeps_a_contract_the_ot
 openswap wallet::api::timelock_reconcile_tests::electrum_records_our_confirmed_recovery_as_resolved
 openswap wallet::api::timelock_reconcile_tests::electrum_skips_an_unconfirmed_spend_listed_first
 openswap wallet::api::timelock_reconcile_tests::maker_shutdown_interrupts_a_pending_core_rescan_during_load
+openswap wallet::api::timelock_reconcile_tests::pre_spend_retry_resumes_a_completed_core_import
 openswap wallet::api::timelock_reconcile_tests::replacement_increment_comes_from_the_backend
 openswap wallet::api::utxo_corroboration_tests::cached_coinbase_becomes_immature_after_a_reorg
 openswap wallet::api::utxo_corroboration_tests::cached_utxo_refresh_preserves_transaction_value_and_script
@@ -754,6 +756,8 @@ openswap wallet::spend::tests::exact_spend_refuses_inputs_below_the_spend
 openswap wallet::spend::tests::exact_spend_refuses_outputs_above_the_spend
 openswap wallet::spend::tests::exact_spend_with_no_change
 openswap wallet::spend::tests::exact_spend_with_the_smallest_change
+openswap wallet::spend::tests::marginal_input_pays_for_itself_after_rounding_the_sweep_fee
+openswap wallet::spend::tests::marginal_input_stays_when_it_reduces_the_output
 openswap wallet::spend::tests::oversized_sweep_leaves_coins_for_another_transaction
 openswap wallet::spend::tests::payable_regular_subset_takes_priority_over_swap_coins
 openswap wallet::spend::tests::payable_subset_can_cross_an_input_count_encoding_boundary

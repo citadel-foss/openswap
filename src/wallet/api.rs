@@ -2643,6 +2643,10 @@ impl Wallet {
             .store
             .swept_incoming_swapcoins
             .contains(&utxo.script_pub_key)
+            && !self
+                .store
+                .swap_sweep_outputs
+                .contains(&OutPoint::new(utxo.txid, utxo.vout))
         {
             return None;
         }
@@ -3246,6 +3250,10 @@ impl Wallet {
             .store
             .swept_incoming_swapcoins
             .contains(&script_pub_key)
+            || self
+                .store
+                .swap_sweep_outputs
+                .contains(&OutPoint::new(txid, 0))
         {
             UTXOSpendInfo::SweptCoin {
                 path,
@@ -4924,6 +4932,10 @@ impl Wallet {
             self.sync_no_fail(shutdown)?;
         }
         self.store.pending_restore = None;
+        self.save_sync_checkpoint()
+    }
+
+    fn save_sync_checkpoint(&mut self) -> Result<(), WalletError> {
         let pending_core_rescan = if self.blockchain.is_electrum() {
             None
         } else {
@@ -4942,6 +4954,10 @@ impl Wallet {
     /// A prior sweep may have reached the network despite a failed reply or
     /// cache write. Require a fresh view of the coins before another spend.
     pub(super) fn sync_before_spend(&mut self) -> Result<(), WalletError> {
+        self.sync_before_spend_with_timeout(Duration::from_secs(30))
+    }
+
+    fn sync_before_spend_with_timeout(&mut self, timeout: Duration) -> Result<(), WalletError> {
         if !self.sweep_needs_sync {
             return Ok(());
         }
@@ -4949,13 +4965,20 @@ impl Wallet {
         // A timeout leaves the wallet marked for refresh and Core can finish
         // the scan in the background.
         if let AnyBlockchain::CoreRPC(core) = &mut self.blockchain {
-            core.scan_deadline = Some(Instant::now() + Duration::from_secs(30));
+            core.scan_deadline = Some(Instant::now() + timeout);
         }
         let result = self.sync(&crate::utill::NO_SHUTDOWN);
         if let AnyBlockchain::CoreRPC(core) = &mut self.blockchain {
             core.scan_deadline = None;
         }
-        result
+        result?;
+        if self.store.pending_core_rescan.is_some() && !self.blockchain.is_electrum() {
+            if let Err(error) = self.save_sync_checkpoint() {
+                self.sweep_needs_sync = true;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Get all utxos tracked by the backend.
@@ -5095,6 +5118,10 @@ impl Wallet {
         self.blockchain
             .prepare_backend_wallet(&self.store.file_name)?;
 
+        let resumed_scan = match &self.blockchain {
+            AnyBlockchain::CoreRPC(core) => core.resume_scan()?,
+            _ => false,
+        };
         let mut descriptors_to_import = self.descriptors_to_import()?;
         self.mark_core_rescan_if_needed(&descriptors_to_import)?;
 
@@ -5134,7 +5161,8 @@ impl Wallet {
         log::info!("Re-scanning Blockchain from:{last_synced_height} to:{node_synced}");
         // A restore or rebuild interrupted after import may have descriptors
         // on disk without a complete scan of their history.
-        if descriptors_to_import.is_empty()
+        if !resumed_scan
+            && descriptors_to_import.is_empty()
             && (self.store.pending_restore.is_some() || self.store.pending_core_rescan.is_some())
         {
             Self::check_shutdown(shutdown)?;
@@ -5788,15 +5816,27 @@ mod spendable_pool_tests {
 
     #[test]
     fn a_swap_self_sweep_stays_in_the_swap_pool() {
-        check_sweep_recovery(false);
+        check_sweep_recovery(SweepFailure::LostReply);
     }
 
     #[test]
     fn a_swap_self_sweep_recovers_its_index_after_a_failed_save() {
-        check_sweep_recovery(true);
+        check_sweep_recovery(SweepFailure::Save);
     }
 
-    fn check_sweep_recovery(fail_save: bool) {
+    #[test]
+    fn a_mismatched_sweep_reply_keeps_the_inputs_until_refresh() {
+        check_sweep_recovery(SweepFailure::WrongTxid);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum SweepFailure {
+        LostReply,
+        WrongTxid,
+        Save,
+    }
+
+    fn check_sweep_recovery(failure: SweepFailure) {
         use crate::{
             wallet::blockchain::{BackendConfig, CoreRpcConfig},
             watch_tower::watcher::tests::mock_core_rpc,
@@ -5837,14 +5877,18 @@ mod spendable_pool_tests {
                     let (saved, _) =
                         WalletStore::read_from_disk(&checkpoint, Some("test-password".to_string()))
                             .unwrap();
-                    assert!(saved
-                        .swept_incoming_swapcoins
-                        .contains(&tx.output[0].script_pubkey));
                     let txid = tx.compute_txid();
+                    assert!(saved.swap_sweep_outputs.contains(&OutPoint::new(txid, 0)));
                     let mut sent = sent.lock().unwrap();
                     sent.push(tx);
                     match sent.len() {
-                        2 if fail_save => {
+                        2 if failure == SweepFailure::WrongTxid => {
+                            Ok(serde_json::json!(OutPoint::null().txid))
+                        }
+                        2 if failure == SweepFailure::LostReply => {
+                            Err(serde_json::json!({"code": -32603, "message": "reply lost"}))
+                        }
+                        2 => {
                             // Keep the pre-broadcast checkpoint, but make the
                             // atomic rename of the updated wallet fail.
                             std::fs::rename(&checkpoint, checkpoint.with_extension("saved"))
@@ -5852,7 +5896,7 @@ mod spendable_pool_tests {
                             std::fs::create_dir(&checkpoint).unwrap();
                             Ok(serde_json::json!(txid))
                         }
-                        2 => Err(serde_json::json!({"code": -32603, "message": "reply lost"})),
+
                         6 => {
                             Err(serde_json::json!({"code": -26, "message": "transaction refused"}))
                         }
@@ -5901,10 +5945,7 @@ mod spendable_pool_tests {
             .unwrap()
             .iter()
             .any(|call| call == "sendrawtransaction"));
-        assert!(!wallet
-            .store
-            .swept_incoming_swapcoins
-            .contains(&destination.script_pubkey()));
+        assert!(wallet.store.swap_sweep_outputs.is_empty());
 
         let sweep = wallet
             .sweep_to_address(destination.to_string(), Some(20.0))
@@ -5916,18 +5957,26 @@ mod spendable_pool_tests {
 
         let (saved, _) =
             WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
-        assert!(saved
-            .swept_incoming_swapcoins
-            .contains(&destination.script_pubkey()));
+        assert!(saved.swap_sweep_outputs.contains(&output));
 
         let ambiguous_destination = address_at(3);
         let result = wallet.sweep_to_address(ambiguous_destination.to_string(), Some(20.0));
-        if fail_save {
+        if failure == SweepFailure::Save {
             assert_eq!(result.unwrap().txid, sent.lock().unwrap()[1].compute_txid());
             std::fs::remove_dir(&path).unwrap();
             std::fs::rename(path.with_extension("saved"), &path).unwrap();
         } else {
-            assert!(result.is_err());
+            let error = result.unwrap_err();
+            let reason = if failure == SweepFailure::WrongTxid {
+                "different txid"
+            } else {
+                "reply lost"
+            };
+            assert!(error.to_string().contains(reason));
+            assert!(error
+                .to_string()
+                .contains(&sent.lock().unwrap()[1].compute_txid().to_string()));
+            assert!(wallet.store.utxo_cache.contains_key(&output));
             // A retry must stop when it cannot refresh its spent inputs.
             let retry = address_at(4).to_string();
             let error = wallet
@@ -5997,8 +6046,8 @@ mod spendable_pool_tests {
             let (saved, _) =
                 WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
             assert!(saved
-                .swept_incoming_swapcoins
-                .contains(&destination.script_pubkey()));
+                .swap_sweep_outputs
+                .contains(&OutPoint::new(sweep.txid, 0)));
         }
 
         let refused_destination = address_at(MAX_WATCH_WINDOW + 2);
@@ -6008,9 +6057,16 @@ mod spendable_pool_tests {
         assert!(error.to_string().contains("transaction refused"));
         let (saved, _) =
             WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
+        let refused = sent.lock().unwrap()[5].compute_txid();
+        assert!(error.to_string().contains(&format!("swap sweep {refused}")));
         assert!(saved
-            .swept_incoming_swapcoins
-            .contains(&refused_destination.script_pubkey()));
+            .swap_sweep_outputs
+            .contains(&OutPoint::new(refused, 0)));
+        let mut unrelated = wallet.store.utxo_cache[&regular].0.clone();
+        unrelated.script_pub_key = refused_destination.script_pubkey();
+        assert!(wallet
+            .check_if_swept_incoming_swapcoin(&unrelated)
+            .is_none());
     }
 
     #[test]
@@ -7466,6 +7522,15 @@ mod timelock_reconcile_tests {
 
     #[test]
     fn core_rebuild_checkpoint_survives_import_and_save_failures() {
+        check_core_rebuild(false);
+    }
+
+    #[test]
+    fn pre_spend_retry_resumes_a_completed_core_import() {
+        check_core_rebuild(true);
+    }
+
+    fn check_core_rebuild(timeout: bool) {
         use crate::{
             wallet::{blockchain::CoreRPC, CoreRpcConfig},
             watch_tower::watcher::tests::mock_core_rpc,
@@ -7519,7 +7584,11 @@ mod timelock_reconcile_tests {
                             })
                         })
                         .collect();
-                    shutdown.store(true, Ordering::Relaxed);
+                    if timeout {
+                        std::thread::sleep(Duration::from_millis(600));
+                    } else {
+                        shutdown.store(true, Ordering::Relaxed);
+                    }
                     Ok(serde_json::json!(vec![
                         serde_json::json!({"success": true});
                         requests.len()
@@ -7562,6 +7631,33 @@ mod timelock_reconcile_tests {
         fs::remove_dir(&path).unwrap();
         fs::rename(&backup, &path).unwrap();
 
+        if timeout {
+            wallet.sweep_needs_sync = true;
+            assert!(matches!(
+                wallet.sync_before_spend_with_timeout(Duration::from_millis(300)),
+                Err(WalletError::Interrupted(
+                    "Core rescan timed out before spending"
+                ))
+            ));
+            assert!(wallet.sweep_needs_sync);
+            assert_eq!(wallet.store.pending_core_rescan, Some(101));
+            std::thread::sleep(Duration::from_millis(600));
+            wallet.sync_before_spend().unwrap();
+            assert!(!wallet.sweep_needs_sync);
+            assert_eq!(wallet.store.pending_core_rescan, None);
+            assert_eq!(wallet.store.last_synced_height, Some(105));
+            let calls = calls.lock().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| *call == "importdescriptors")
+                    .count(),
+                1
+            );
+            assert!(!calls.iter().any(|call| call == "rescanblockchain"));
+            assert!(calls.iter().any(|call| call == "listunspent"));
+            return;
+        }
         assert!(matches!(
             wallet.sync_and_save(&shutdown),
             Err(WalletError::Interrupted(_))

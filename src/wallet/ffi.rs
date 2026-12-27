@@ -331,23 +331,35 @@ impl Wallet {
 
         // Persist provenance before the transaction can land. A lost reply or
         // a crash after broadcast must not turn this output into a seed coin.
+        let txid = tx.compute_txid();
+        let output = bitcoin::OutPoint::new(txid, 0);
         let new_swap_tag = own_output.is_some()
             && pick.from_swap_pool
-            && self.store.swept_incoming_swapcoins.insert(script.clone());
+            && self.store.swap_sweep_outputs.insert(output);
         if new_swap_tag {
             if let Err(error) = self.save_to_disk() {
-                self.store.swept_incoming_swapcoins.remove(&script);
+                self.store.swap_sweep_outputs.remove(&output);
                 return Err(error);
             }
         }
 
-        // Named by the transaction we built: the backend's reply is not used.
-        let txid = tx.compute_txid();
-        if let Err(error) = self.send_tx(&tx) {
-            // The backend may have received the signed transaction. Keep its
-            // provenance and refresh the cache before selecting inputs again.
+        // A mismatched reply is also ambiguous. Keep the inputs until the
+        // next refresh and give the caller enough information to reconcile.
+        let failure = match self.send_tx(&tx) {
+            Ok(sent) if sent == txid => None,
+            Ok(sent) => Some(format!("backend returned a different txid {sent}")),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(reason) = failure {
             self.sweep_needs_sync = true;
-            return Err(error);
+            let pool = if pick.from_swap_pool {
+                "swap"
+            } else {
+                "regular"
+            };
+            return Err(WalletError::General(format!(
+                "Unconfirmed {pool} sweep {txid} ({reason}). Check this transaction before retrying."
+            )));
         }
 
         // Update the cache locally so backend calls cannot delay reporting an

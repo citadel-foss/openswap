@@ -311,7 +311,7 @@ To send everything instead, use `--max` in place of `--amount`:
 $ taker send-to-address --address <ADDRESS> --max --feerate 2
 ```
 
-`--max` sends coins from one pool in a single transaction with one output. The fee comes out of the total at the requested feerate. The command prints the transaction ID on standard output and the amount and coin counts on standard error. Coins that cost more to spend than they hold, or that would make the output too small, stay in the wallet. The command reports additional coins that would exceed the standard transaction weight limit. Large wallets may need multiple sweeps.
+`--max` sends coins from one pool in a single transaction with one output. The fee comes out of the total at the requested feerate. The command prints the transaction ID on standard output and the amount and coin counts on standard error. Coins that cost more to spend than they hold, or that would make the output too small, stay in the wallet. The command reports additional coins that would exceed the standard transaction weight limit. Large wallets may need multiple sweeps. If the broadcast outcome is uncertain, check the reported transaction ID before retrying. A retry may select the other pool, so use a fresh address for each new sweep.
 
 The command sweeps payable regular coins first. Once no subset of regular coins can pay for an output, it tries the swap coins. Repeat `--max` when the command reports remaining swap coins or coins left because of the weight limit. The weight-limited count combines both pools. Use a fresh receiving address for each sweep to avoid linking the two pools on-chain. Coins locked or reserved by a swap stay in the wallet. The command refuses the send if neither pool can pay.
 

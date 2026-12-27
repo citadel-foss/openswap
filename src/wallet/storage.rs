@@ -299,6 +299,9 @@ pub(crate) struct WalletStore {
     pub(super) prevout_to_contract_map: HashMap<OutPoint, ScriptBuf>,
     /// Set of swept incoming swap coin scriptpubkeys to prevent mixing with regular UTXOs
     pub(crate) swept_incoming_swapcoins: HashSet<ScriptBuf>,
+    /// Self-sweeps identify the exact output, even if the address is reused.
+    #[serde(default)]
+    pub(crate) swap_sweep_outputs: HashSet<bitcoin::OutPoint>,
     /// List of all fidelity bonds.
     pub(crate) fidelity_bond: Vec<FidelityBond>,
     pub(super) last_synced_height: Option<u64>,
@@ -378,6 +381,7 @@ impl Requires for WalletStore {
             watchonly_swapcoins,
             prevout_to_contract_map: _,
             swept_incoming_swapcoins: _,
+            swap_sweep_outputs: _,
             fidelity_bond,
             last_synced_height: _,
             wallet_birthday: _,
@@ -868,6 +872,7 @@ impl WalletStore {
             watchonly_swapcoins: HashMap::new(),
             prevout_to_contract_map: HashMap::new(),
             swept_incoming_swapcoins: HashSet::new(),
+            swap_sweep_outputs: HashSet::new(),
             fidelity_bond: Vec::new(),
             last_synced_height: None,
             wallet_birthday,
