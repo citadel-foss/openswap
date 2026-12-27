@@ -143,6 +143,15 @@ pub trait MakerRpc {
     fn refuses_spends(&self) -> bool {
         false
     }
+    /// Whether a drain is running: `maker-cli stop` was asked for, and the
+    /// server stops at the drain's deadline whether its work is done or not.
+    ///
+    /// Asked by `ln-fund-channel`, the one request that starts work of its
+    /// own, so it is gated with it.
+    #[cfg(feature = "lightning")]
+    fn is_draining(&self) -> bool {
+        false
+    }
     /// Where the client being served is parked, so shutdown can close it
     /// under a blocked read.
     fn rpc_client(&self) -> Option<&Mutex<Option<TcpStream>>> {
@@ -587,6 +596,10 @@ mod tests {
         fn refuses_spends(&self) -> bool {
             self.setting_up
         }
+        #[cfg(feature = "lightning")]
+        fn is_draining(&self) -> bool {
+            self.draining.load(Relaxed)
+        }
         #[cfg(not(feature = "integration-test"))]
         fn get_tor_hostname(&self) -> Result<String, TorError> {
             unreachable!("no request in these tests asks for the hostname")
@@ -636,6 +649,48 @@ mod tests {
         }
         // Past the gate the request is served, and this double has no node,
         // which is a different refusal entirely.
+        match call(double(false)) {
+            RpcMsgResp::ServerError(e) => assert!(e.contains("no Lightning node"), "{}", e),
+            other => panic!("{:?}", other),
+        }
+    }
+
+    /// A drain ends the server at its deadline with whatever is still
+    /// running, and nothing picks a channel open back up after the restart.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn ln_fund_channel_is_refused_while_the_server_drains() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let double = |draining| {
+            Arc::new(GuardDouble {
+                config: MakerServerConfig::default(),
+                data_dir: dir.path().to_path_buf(),
+                shutdown: ShutdownSignal::new(),
+                draining: AtomicBool::new(draining),
+                setting_up: false,
+            })
+        };
+        let call = |maker: Arc<GuardDouble>| {
+            ln_fund_channel(
+                &maker,
+                "02".repeat(33),
+                "127.0.0.1:9735".to_string(),
+                100_000,
+                10_000,
+                vec!["maker.onion:6102".to_string()],
+                None,
+                false,
+                crate::protocol::common_messages::ProtocolVersion::Taproot,
+                false,
+            )
+        };
+
+        match call(double(true)) {
+            RpcMsgResp::ServerError(e) => assert!(e.contains("takes no new swaps"), "{}", e),
+            other => panic!("a swap started mid-drain must be refused: {:?}", other),
+        }
+        // Not draining, the request is served: this double has no node, which
+        // is a refusal from further in.
         match call(double(false)) {
             RpcMsgResp::ServerError(e) => assert!(e.contains("no Lightning node"), "{}", e),
             other => panic!("{:?}", other),
@@ -1262,6 +1317,18 @@ mod lightning_rpc {
             return RpcMsgResp::ServerError(
                 "makerd is still setting up its fidelity bond; ln-fund-channel works once that \
                  is done"
+                    .to_string(),
+            );
+        }
+        // A drain stops the server at its deadline with whatever is still
+        // running, and nothing resumes a channel open after the restart: the
+        // swapped funds wait in the node's on-chain wallet for
+        // `ln-open-channel`. Inbound swaps are refused from the moment the
+        // drain starts, and so is this one.
+        if maker.is_draining() {
+            return RpcMsgResp::ServerError(
+                "makerd is stopping and takes no new swaps; ln-fund-channel needs a server that \
+                 is staying up"
                     .to_string(),
             );
         }

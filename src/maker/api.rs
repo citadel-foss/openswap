@@ -2289,6 +2289,52 @@ impl MakerServer {
         Ok(())
     }
 
+    /// Refuses an inbound swap id that is already spoken for: by contracts
+    /// this server holds on disk, or by a swap it is running itself as a
+    /// client.
+    ///
+    /// After a restart `ongoing_swaps` is empty, so a replayed SwapDetails for
+    /// a swap still open on disk would re-admit and double-fund it. The open
+    /// swap is recovered, never re-admitted. A swap of our own keeps its
+    /// reservations under its id in this same wallet, so admitting an inbound
+    /// swap under that id would hand a maker on its route a key to them.
+    ///
+    /// Both are read under the hosted-swap lock, because a worker's guard is
+    /// what carries a swap from that set to those contracts as it drops: an
+    /// admission that read the set before that drop and the disk before the
+    /// worker's writes would find the id in neither and admit it under a live
+    /// one.
+    fn refuse_a_taken_swap_id(&self, swap_id: &str) -> Result<(), MakerError> {
+        #[cfg(feature = "lightning")]
+        let hosted = lock_debug!(self.hosted_swaps.lock())?;
+        #[cfg(feature = "lightning")]
+        if hosted.contains(swap_id) {
+            log::warn!(
+                "[{}] Rejecting SwapDetails for {}: this server is running that swap itself",
+                self.config.network_port,
+                swap_id,
+            );
+            return Err(MakerError::General(
+                "Swap id belongs to this server's own swap",
+            ));
+        }
+        let persisted_open = lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .swap_ids()
+            .contains(swap_id);
+        #[cfg(feature = "lightning")]
+        drop(hosted);
+        if persisted_open {
+            log::warn!(
+                "[{}] Rejecting SwapDetails for {}: swap id belongs to an unfinished swap on disk",
+                self.config.network_port,
+                swap_id,
+            );
+            return Err(MakerError::General("Swap id belongs to an unfinished swap"));
+        }
+        Ok(())
+    }
+
     /// Refuses a new swap while a drain is running.
     fn refuse_if_draining(&self, swap_id: &str) -> Result<(), MakerError> {
         if !self.is_draining() {
@@ -3455,35 +3501,7 @@ impl MakerTrait for MakerServer {
                 None
             } else {
                 self.refuse_if_draining(swap_id)?;
-                // After a restart `ongoing_swaps` is empty, so a replayed
-                // SwapDetails for a swap still open on disk would re-admit and
-                // double-fund it. The open swap is recovered, never re-admitted.
-                let persisted_open = lock_debug!(self.wallet.read())
-                    .map_err(|_| MakerError::General("Failed to lock wallet"))?
-                    .swap_ids()
-                    .contains(swap_id);
-                if persisted_open {
-                    log::warn!(
-                        "[{}] Rejecting SwapDetails for {}: swap id belongs to an unfinished swap on disk",
-                        self.config.network_port,
-                        swap_id,
-                    );
-                    return Err(MakerError::General("Swap id belongs to an unfinished swap"));
-                }
-                // A swap of our own, running as a client. Its reservations are
-                // under this id in the same wallet, so admitting an inbound
-                // swap here would hand a maker on its route a key to them.
-                #[cfg(feature = "lightning")]
-                if lock_debug!(self.hosted_swaps.lock())?.contains(swap_id) {
-                    log::warn!(
-                        "[{}] Rejecting SwapDetails for {}: this server is running that swap itself",
-                        self.config.network_port,
-                        swap_id,
-                    );
-                    return Err(MakerError::General(
-                        "Swap id belongs to this server's own swap",
-                    ));
-                }
+                self.refuse_a_taken_swap_id(swap_id)?;
                 let counts = LiveSwapCounts::of(&*lock_debug!(self.ongoing_swaps.lock())?);
                 if counts.at_cap() {
                     log::warn!(
@@ -4793,6 +4811,10 @@ impl MakerTrait for MakerServer {
 }
 
 impl MakerRpc for MakerServer {
+    #[cfg(feature = "lightning")]
+    fn is_draining(&self) -> bool {
+        MakerServer::is_draining(self)
+    }
     fn wallet(&self) -> &RwLock<Wallet> {
         &self.wallet
     }
