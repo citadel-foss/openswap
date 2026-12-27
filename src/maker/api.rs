@@ -4874,6 +4874,14 @@ impl MakerRpc for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
+    fn ln_close_into_swap(
+        maker: &std::sync::Arc<Self>,
+        request: crate::maker::close_channel::CloseIntoSwapRequest,
+    ) -> Result<crate::maker::close_channel::CloseIntoSwapStarted, MakerError> {
+        crate::maker::close_channel::spawn_close_into_swap(maker, request)
+    }
+
+    #[cfg(feature = "lightning")]
     fn ln_swap_summaries(&self) -> Result<Vec<crate::maker::rpc::LnSwapSummary>, MakerError> {
         // A poisoned lock means a handler panicked holding it. Say so: an
         // empty list would tell the operator nothing is in flight.

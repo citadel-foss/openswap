@@ -210,6 +210,18 @@ pub trait MakerRpc {
     {
         Err(MakerError::General("this maker has no Lightning node"))
     }
+
+    /// Closes a channel and swaps what it returns, on a worker of its own.
+    #[cfg(feature = "lightning")]
+    fn ln_close_into_swap(
+        _maker: &Arc<Self>,
+        _request: crate::maker::close_channel::CloseIntoSwapRequest,
+    ) -> Result<crate::maker::close_channel::CloseIntoSwapStarted, MakerError>
+    where
+        Self: Sized,
+    {
+        Err(MakerError::General("this maker has no Lightning node"))
+    }
 }
 
 /// [`super::messages::AuthenticatedRpcRequest`] with the request left undecoded, so the token is
@@ -484,6 +496,24 @@ fn handle_request<M: MakerRpc>(
             makers,
             push_msat,
             announce,
+            protocol,
+            tor,
+        ),
+        RpcMsgReq::LnCloseIntoSwap {
+            channel_id,
+            node_id,
+            swap_amount,
+            headroom,
+            makers,
+            protocol,
+            tor,
+        } => ln_close_into_swap(
+            maker,
+            channel_id,
+            node_id,
+            swap_amount,
+            headroom,
+            makers,
             protocol,
             tor,
         ),
@@ -1356,6 +1386,58 @@ mod lightning_rpc {
         }
     }
 
+    /// Closes a channel and swaps what it returns.
+    ///
+    /// Gated like `ln-fund-channel`: the swap spends the maker's coins, so it
+    /// races the fidelity bond at startup, and a drain would stop the server
+    /// with the proceeds halfway through a swap.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ln_close_into_swap<M: MakerRpc>(
+        maker: &Arc<M>,
+        channel_id: String,
+        node_id: String,
+        swap_amount: u64,
+        headroom: u64,
+        makers: Vec<String>,
+        protocol: crate::protocol::common_messages::ProtocolVersion,
+        tor: bool,
+    ) -> RpcMsgResp {
+        if maker.refuses_spends() {
+            return RpcMsgResp::ServerError(
+                "makerd is still setting up its fidelity bond; ln-close-into-swap works once \
+                 that is done"
+                    .to_string(),
+            );
+        }
+        if maker.is_draining() {
+            return RpcMsgResp::ServerError(
+                "makerd is stopping and takes no new swaps; ln-close-into-swap needs a server \
+                 that is staying up"
+                    .to_string(),
+            );
+        }
+        let request = crate::maker::close_channel::CloseIntoSwapRequest {
+            channel_id,
+            node_id,
+            swap_amount: Amount::from_sat(swap_amount),
+            headroom: Amount::from_sat(headroom),
+            makers,
+            connection_type: if tor {
+                ConnectionType::Tor
+            } else {
+                ConnectionType::Clearnet
+            },
+            protocol,
+        };
+        match M::ln_close_into_swap(maker, request) {
+            Ok(started) => RpcMsgResp::LnCloseIntoSwapResp {
+                address: started.address,
+                swap_amount: started.swap_amount.to_sat(),
+            },
+            Err(e) => RpcMsgResp::ServerError(format!("{e:?}")),
+        }
+    }
+
     pub(super) fn ln_recover<M: MakerRpc>(maker: &Arc<M>) -> RpcMsgResp {
         // Deliberately not gated on a reachable backend: the pass itself
         // bails when there is none, and an operator running this wants to
@@ -1421,12 +1503,25 @@ mod lightning_rpc {
     ) -> RpcMsgResp {
         unsupported()
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ln_close_into_swap<M: MakerRpc>(
+        _maker: &Arc<M>,
+        _channel_id: String,
+        _node_id: String,
+        _swap_amount: u64,
+        _headroom: u64,
+        _makers: Vec<String>,
+        _protocol: crate::protocol::common_messages::ProtocolVersion,
+        _tor: bool,
+    ) -> RpcMsgResp {
+        unsupported()
+    }
     pub(super) fn ln_recover<M: MakerRpc>(_maker: &Arc<M>) -> RpcMsgResp {
         unsupported()
     }
 }
 
 use lightning_rpc::{
-    ln_channels, ln_close_channel, ln_fund_channel, ln_new_address, ln_node, ln_open_channel,
-    ln_recover, ln_swaps,
+    ln_channels, ln_close_channel, ln_close_into_swap, ln_fund_channel, ln_new_address, ln_node,
+    ln_open_channel, ln_recover, ln_swaps,
 };

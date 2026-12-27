@@ -386,25 +386,62 @@ fn fund_channel_with_swap(
     let mut params = SwapParams::new(request.protocol, swap_amount, request.makers.len());
     params.preferred_makers = Some(request.makers.clone());
     params.payment_address = Some(funding_address.as_unchecked().clone());
+    run_hosted_swap(&mut client, params, "fund-channel")?;
+    log::info!("fund-channel: the swap settled to {}", funding_address);
+    // Its connections close with it, and the channel open is the node's work.
+    drop(client);
 
+    let ln = maker
+        .lightning
+        .clone()
+        .ok_or(MakerError::General("no Lightning backend configured"))?;
+    await_spendable(
+        maker,
+        request.capacity,
+        swap_amount,
+        awaited,
+        "fund-channel",
+        "and ln-open-channel can spend them",
+    )?;
+    ln.open_channel(OpenChannelRequest {
+        node_pubkey,
+        address: request.peer_address.clone(),
+        channel_amount: request.capacity,
+        push_to_counterparty_msat: request.push_msat,
+        announce_channel: request.announce,
+    })
+    .map_err(|e| general(format!("{e:?}")))
+}
+
+/// Runs one swap on a hosted client, start to finish, and answers with its id.
+///
+/// `label` names the operator command in the log, since the swap is one step
+/// of a longer job and the lines around it are that job's.
+///
+/// A swap that fails after its funding is broadcast hands itself to recovery,
+/// which leaves a loop running on this client — and dropping the client stops
+/// that loop. Nothing else would take the contracts over: the maker's own idle
+/// recovery reads the swaps it is serving, and this one is not among them. So
+/// the worker waits the recovery out, which for a refund means waiting out its
+/// timelock.
+pub(crate) fn run_hosted_swap(
+    client: &mut Taker,
+    params: SwapParams,
+    label: &str,
+) -> Result<String, MakerError> {
     let summary = client
         .prepare_swap(params)
         .map_err(|e| general(format!("{e:?}")))?;
     log::info!(
-        "fund-channel: swap {} prepared, sending {}",
+        "{}: swap {} prepared, sending {}",
+        label,
         summary.swap_id,
         summary.send_amount
     );
     if let Err(e) = client.start_swap(&summary.swap_id) {
-        // A swap that fails after its funding is broadcast hands itself to
-        // `recover_active_swap`, which leaves a recovery loop running on this
-        // client — and dropping the client stops that loop. Nothing else
-        // would take the contracts over: the maker's own idle recovery reads
-        // the swaps it is serving, and this one is not among them. So the
-        // worker waits the recovery out, which for a refund means waiting out
-        // its timelock.
         log::error!(
-            "fund-channel: swap {} failed: {:?}; waiting out its recovery",
+            "{}: swap {} failed: {:?}; waiting out its recovery",
+            label,
             summary.swap_id,
             e
         );
@@ -419,14 +456,16 @@ fn fund_channel_with_swap(
         // the right answer for it.
         if !client.recovery_in_progress() {
             match client.recover_swap(&summary.swap_id) {
-                Ok(()) => log::info!("fund-channel: swap {}: recovery restarted", summary.swap_id),
+                Ok(()) => log::info!("{}: swap {}: recovery restarted", label, summary.swap_id),
                 Err(TakerError::NothingToRecover) => log::info!(
-                    "fund-channel: swap {} funded nothing, so leaves nothing to recover",
+                    "{}: swap {} funded nothing, so leaves nothing to recover",
+                    label,
                     summary.swap_id
                 ),
                 Err(again) => log::error!(
-                    "fund-channel: swap {}: recovery would not start, {:?}; `taker recover` on \
-                     this wallet is what finishes its contracts",
+                    "{}: swap {}: recovery would not start, {:?}; `taker recover` on this wallet \
+                     is what finishes its contracts",
+                    label,
                     summary.swap_id,
                     again
                 ),
@@ -445,27 +484,7 @@ fn fund_channel_with_swap(
             }
         )));
     }
-    log::info!(
-        "fund-channel: swap {} settled to {}",
-        summary.swap_id,
-        funding_address
-    );
-    // Its connections close with it, and the channel open is the node's work.
-    drop(client);
-
-    let ln = maker
-        .lightning
-        .clone()
-        .ok_or(MakerError::General("no Lightning backend configured"))?;
-    await_spendable(maker, request.capacity, swap_amount, awaited)?;
-    ln.open_channel(OpenChannelRequest {
-        node_pubkey,
-        address: request.peer_address.clone(),
-        channel_amount: request.capacity,
-        push_to_counterparty_msat: request.push_msat,
-        announce_channel: request.announce,
-    })
-    .map_err(|e| general(format!("{e:?}")))
+    Ok(summary.swap_id)
 }
 
 /// Whether `swap_id` has no unresolved contracts left in the wallet.
@@ -484,7 +503,11 @@ fn swap_resolved(wallet: &std::sync::RwLock<crate::wallet::Wallet>, swap_id: &st
     }
 }
 
-/// Waits until the node can fund the channel from what the swap paid it.
+/// Waits until the node holds `capacity` as spendable, credited by this job.
+///
+/// Written for the funding swap's payment; the close-into-swap worker waits
+/// the same way for the close output, whose credit arrives the same way and
+/// has to clear the same anchor reserve before it can be sent on.
 ///
 /// Two things have to hold, and neither on its own is enough. The node must
 /// count at least `capacity` as spendable — its own definition settles that:
@@ -507,11 +530,13 @@ fn swap_resolved(wallet: &std::sync::RwLock<crate::wallet::Wallet>, swap_id: &st
 /// did not happen: the funds are in the node's wallet either way, and
 /// `ln-open-channel` finishes the job under an operator's eye rather than
 /// risking a second channel.
-fn await_spendable(
+pub(crate) fn await_spendable(
     maker: &Arc<MakerServer>,
     capacity: Amount,
     swap_amount: Amount,
     awaited: Amount,
+    job: &str,
+    remedy: &str,
 ) -> Result<(), MakerError> {
     let ln = maker
         .lightning
@@ -537,7 +562,8 @@ fn await_spendable(
         }
         if last != Some(spendable) {
             log::info!(
-                "fund-channel: node holds {} spendable, needs {} and the swap's {}",
+                "{}: node holds {} spendable, needs {} and this job's {}",
+                job,
                 spendable,
                 capacity,
                 swap_amount
@@ -546,10 +572,11 @@ fn await_spendable(
         }
         std::thread::sleep(FUNDING_POLL_INTERVAL);
     }
-    Err(MakerError::General(
-        "the swap's payment did not become spendable at the node in time; \
-         the funds are in its on-chain wallet and ln-open-channel can spend them",
-    ))
+    Err(general(format!(
+        "{}: the credit did not become spendable at the node in time; the funds are in its \
+         on-chain wallet, {}",
+        job, remedy
+    )))
 }
 
 #[cfg(test)]
@@ -636,6 +663,8 @@ mod tests {
             Amount::from_sat(350_000),
             // What it held before, plus the swap: never reached again here.
             Amount::from_sat(1_350_000),
+            "fund-channel",
+            "and ln-open-channel can spend them",
         )
         .expect("a credited balance that covers the channel is enough");
         assert!(

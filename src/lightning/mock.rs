@@ -78,6 +78,10 @@ struct LocalState {
     channels: Vec<ChannelInfo>,
 }
 
+/// Who really performs a mock node's on-chain send: the address and amount
+/// it was asked for, and the txid of the transaction it made.
+pub type OnchainSender = Box<dyn Fn(&Address, Amount) -> Result<Txid, String> + Send>;
+
 /// A deterministic, in-memory Lightning backend for unit and integration
 /// tests.
 ///
@@ -117,6 +121,15 @@ pub struct MockLightningBackend {
     /// Fail every [`LightningBackend::has_payment_record`] call, as an
     /// unreachable or broken backend would.
     fail_payment_record_lookups: AtomicBool,
+    /// Who really performs [`LightningBackend::send_onchain`], when a test
+    /// needs the coins to arrive rather than only the balance to move.
+    ///
+    /// The mock keeps no chain of its own, so its own send is bookkeeping: a
+    /// balance goes down and an invented txid comes back. A test that has a
+    /// regtest node behind it installs the send here with
+    /// [`MockLightningBackend::set_onchain_sender`], and the mock reports the
+    /// txid that sender returns.
+    onchain_sender: Mutex<Option<OnchainSender>>,
 }
 
 impl Default for MockLightningBackend {
@@ -140,6 +153,7 @@ impl MockLightningBackend {
             claim_deadline: Mutex::new(Some(1_000_000)),
             payment_record_lookups: AtomicUsize::new(0),
             fail_payment_record_lookups: AtomicBool::new(false),
+            onchain_sender: Mutex::new(None),
         }
     }
 
@@ -158,6 +172,16 @@ impl MockLightningBackend {
     /// backend that does not report one at all.
     pub fn set_claim_deadline(&self, deadline: Option<u32>) {
         *self.claim_deadline.lock().unwrap() = deadline;
+    }
+
+    /// Hands [`LightningBackend::send_onchain`] to `send`, which makes the
+    /// payment for real and answers with its txid.
+    ///
+    /// For a test that waits for the coins themselves: the mock has no chain,
+    /// so without this its send only moves a number and invents a txid, and
+    /// nothing a wallet watches ever arrives.
+    pub fn set_onchain_sender(&self, send: OnchainSender) {
+        *self.onchain_sender.lock().unwrap() = Some(send);
     }
 
     /// The `max_total_cltv_expiry_delta` of the last `pay_invoice` call on
@@ -362,21 +386,30 @@ impl LightningBackend for MockLightningBackend {
 
     fn send_onchain(
         &self,
-        _address: &Address,
+        address: &Address,
         amount: Option<Amount>,
         _fee_rate_sat_vb: Option<u64>,
     ) -> Result<Txid, LightningError> {
         let mut local = self.local.lock()?;
-        match amount {
+        let sent = match amount {
             Some(amount) => {
                 if amount > local.onchain_balance {
                     return Err(LightningError::InsufficientFunds);
                 }
                 local.onchain_balance -= amount;
+                amount
             }
-            None => local.onchain_balance = Amount::ZERO,
-        }
+            None => std::mem::replace(&mut local.onchain_balance, Amount::ZERO),
+        };
         drop(local);
+        // An installed sender owns the transaction, and its txid is the one a
+        // caller can wait for on-chain. Taken after the balance moves, so a
+        // sender that fails leaves the mock's books saying the funds left:
+        // that is the real thing's failure too, where a broadcast can fail
+        // after the wallet has spent its coins.
+        if let Some(send) = self.onchain_sender.lock()?.as_ref() {
+            return send(address, sent).map_err(LightningError::General);
+        }
         let id = self.next_id();
         let mut txid_bytes = [0u8; 32];
         txid_bytes[..8].copy_from_slice(&id.to_be_bytes());

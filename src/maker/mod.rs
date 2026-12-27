@@ -22,6 +22,8 @@ mod taproot_verification;
 
 pub mod api;
 #[cfg(feature = "lightning")]
+pub mod close_channel;
+#[cfg(feature = "lightning")]
 pub mod fund_channel;
 pub mod handlers;
 pub mod nostr;

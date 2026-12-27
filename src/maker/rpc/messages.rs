@@ -221,6 +221,28 @@ pub enum RpcMsgReq {
         /// Whether to reach the makers over Tor.
         tor: bool,
     },
+    /// Close a channel and swap what it returns, so the proceeds stop being
+    /// a coin the channel's peer can follow.
+    LnCloseIntoSwap {
+        /// The channel to close, by the node's own id for it.
+        channel_id: String,
+        /// Node id of the channel's counterparty.
+        node_id: String,
+        /// Satoshis the swap carries.
+        swap_amount: u64,
+        /// Satoshis transferred on top of that, to pay for the swap's own
+        /// funding transaction out of the same coin. The close pays a fee of
+        /// its own out of the channel balance, so the two together are below
+        /// what the channel holds, not equal to it.
+        headroom: u64,
+        /// Makers to swap through, in route order. Named rather than
+        /// discovered: the maker keeps no offer book.
+        makers: Vec<String>,
+        /// Swap protocol for the route.
+        protocol: ProtocolVersion,
+        /// Whether to reach the makers over Tor.
+        tor: bool,
+    },
     /// Run one Lightning recovery pass now, over every swap on record rather
     /// than only those the background watchdog considers idle.
     LnRecover,
@@ -309,6 +331,14 @@ pub enum RpcMsgResp {
         /// Capacity plus headroom, in satoshis.
         swap_amount: u64,
     },
+    /// Response naming where the closed channel's proceeds land on their way
+    /// into the swap. The close and the swap run on after this reply.
+    LnCloseIntoSwapResp {
+        /// The maker wallet address the node sends the proceeds to.
+        address: String,
+        /// What the swap is asked to carry, in satoshis.
+        swap_amount: u64,
+    },
     /// Response with the number of swaps a recovery pass examined.
     LnRecoverResp(usize),
 }
@@ -390,6 +420,14 @@ impl Display for RpcMsgResp {
                 f,
                 "Swapping {swap_amount} sats to {funding_address}; the channel opens once that \
                  payment confirms at the node"
+            ),
+            Self::LnCloseIntoSwapResp {
+                address,
+                swap_amount,
+            } => write!(
+                f,
+                "Closing the channel; {swap_amount} sats of what it returns are swapped from \
+                 {address} once the close confirms"
             ),
             Self::LnRecoverResp(examined) => write!(
                 f,

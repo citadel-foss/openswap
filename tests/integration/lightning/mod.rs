@@ -1,6 +1,7 @@
 //! Lightning swaps against mock Lightning nodes, behind the `lightning`
 //! feature.
 
+mod close_channel;
 mod draining_maker;
 mod e2e;
 mod fund_channel;

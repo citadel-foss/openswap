@@ -185,6 +185,40 @@ enum Commands {
         #[arg(long)]
         tor: bool,
     },
+    /// Close a Lightning channel and swap what it returns.
+    ///
+    /// A channel's close output is a coin its peer can recognise, so
+    /// spending it ties whatever it pays for back to the channel. This closes
+    /// the channel cooperatively, has the node send the proceeds to the
+    /// maker's own wallet, and swaps them there.
+    ///
+    /// The command answers as soon as the close is requested; the swap starts
+    /// once the close and the transfer confirm, which is tens of minutes.
+    /// Watch the maker's log for the swap.
+    LnCloseIntoSwap {
+        /// Stable channel identifier, as `ln-channels` reports it.
+        channel_id: String,
+        /// The channel's counterparty node id.
+        node_id: String,
+        /// Satoshis the swap carries.
+        #[arg(long, short = 'a')]
+        swap_amount: u64,
+        /// Satoshis moved along with the swap amount, to pay for the swap's
+        /// own funding transaction. Together they are below what the channel
+        /// holds: the close pays a fee out of it too.
+        #[arg(long, default_value_t = 10_000)]
+        headroom: u64,
+        /// A maker to swap through, repeated once per hop, in route order.
+        /// The maker discovers none of its own.
+        #[arg(long = "maker", required = true)]
+        makers: Vec<String>,
+        /// Swap over the Legacy protocol rather than Taproot.
+        #[arg(long)]
+        legacy: bool,
+        /// Reach the makers over Tor.
+        #[arg(long)]
+        tor: bool,
+    },
     /// Close one of the Lightning node's channels.
     LnCloseChannel {
         /// Stable channel identifier, as `ln-channels` reports it.
@@ -393,6 +427,33 @@ fn main() -> Result<(), MakerError> {
                 },
             )?;
         }
+        Commands::LnCloseIntoSwap {
+            channel_id,
+            node_id,
+            swap_amount,
+            headroom,
+            makers,
+            legacy,
+            tor,
+        } => {
+            send_rpc_req(
+                stream,
+                &rpc_cookie,
+                RpcMsgReq::LnCloseIntoSwap {
+                    channel_id,
+                    node_id,
+                    swap_amount,
+                    headroom,
+                    makers,
+                    protocol: if legacy {
+                        ProtocolVersion::Legacy
+                    } else {
+                        ProtocolVersion::Taproot
+                    },
+                    tor,
+                },
+            )?;
+        }
         Commands::LnCloseChannel {
             user_channel_id,
             counterparty,
@@ -448,23 +509,31 @@ const LDK_CALL_TIMEOUT_SECS: u64 = 30;
 #[cfg(feature = "lightning")]
 const _: () = assert!(LDK_CALL_TIMEOUT_SECS == openswap::lightning::DEFAULT_TIMEOUT_SECS);
 
-/// How long `ln-fund-channel` may take to answer. Before replying, makerd
-/// asks its node for an address and then for its balance — the swap has to
-/// know where to pay, and what the node holds decides when the channel can
-/// be opened — and each call is allowed a backend timeout of its own. The
-/// budget covers both, plus the ordinary reply allowance.
+/// How long the commands that start a swap of the maker's own may take to
+/// answer: `ln-fund-channel` and `ln-close-into-swap`.
+///
+/// Each makes two Lightning backend calls before makerd replies, and each
+/// call is allowed a backend timeout of its own. Funding asks for an address
+/// and then for the node's balance — the swap has to know where to pay, and
+/// what the node holds decides when the channel can be opened. Closing asks
+/// for the channel list and then for the balance, for the same two reasons in
+/// the other direction. The budget covers both calls, plus the ordinary reply
+/// allowance.
 ///
 /// Giving up sooner would report a failure for a request the daemon went on
-/// to accept, and an operator retrying it would start a second swap and open
-/// a second channel: nothing guards against a duplicate request.
-const LN_FUND_CHANNEL_REPLY_TIMEOUT: Duration =
+/// to accept, and an operator retrying it would start a second swap: nothing
+/// guards against a duplicate request, and for funding that means a second
+/// channel.
+const LN_SWAP_COMMAND_REPLY_TIMEOUT: Duration =
     Duration::from_secs(2 * LDK_CALL_TIMEOUT_SECS + RPC_REPLY_TIMEOUT.as_secs());
 
 /// How long `request` may take to answer.
 fn reply_timeout(request: &RpcMsgReq) -> Duration {
     match request {
         RpcMsgReq::LnRecover => LN_RECOVER_REPLY_TIMEOUT,
-        RpcMsgReq::LnFundChannel { .. } => LN_FUND_CHANNEL_REPLY_TIMEOUT,
+        RpcMsgReq::LnFundChannel { .. } | RpcMsgReq::LnCloseIntoSwap { .. } => {
+            LN_SWAP_COMMAND_REPLY_TIMEOUT
+        }
         _ => RPC_REPLY_TIMEOUT,
     }
 }
