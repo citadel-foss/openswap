@@ -1290,6 +1290,8 @@ impl Wallet {
     /// script, and this wallet builds and signs that spend itself, so its
     /// txid is here and not only on the wire. Gone once the coin is pruned,
     /// which is why a caller that needs it reads it while the swap is fresh.
+    // Asked by the maker's channel funding, which is that feature's build.
+    #[cfg(feature = "lightning")]
     pub(crate) fn settlement_txid_paying(&self, swap_id: &str, script: &Script) -> Option<Txid> {
         self.store
             .incoming_swapcoins
