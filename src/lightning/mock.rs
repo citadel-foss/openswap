@@ -130,6 +130,10 @@ pub struct MockLightningBackend {
     /// [`MockLightningBackend::set_onchain_sender`], and the mock reports the
     /// txid that sender returns.
     onchain_sender: Mutex<Option<OnchainSender>>,
+    /// How many [`LightningBackend`] calls this node has answered, of any
+    /// kind. A job that must pay for each call it makes — the RPC reply
+    /// budget `ln-fund-channel` is given, say — is held to a count with this.
+    calls: AtomicUsize,
 }
 
 impl Default for MockLightningBackend {
@@ -154,6 +158,7 @@ impl MockLightningBackend {
             payment_record_lookups: AtomicUsize::new(0),
             fail_payment_record_lookups: AtomicBool::new(false),
             onchain_sender: Mutex::new(None),
+            calls: AtomicUsize::new(0),
         }
     }
 
@@ -172,6 +177,17 @@ impl MockLightningBackend {
     /// backend that does not report one at all.
     pub fn set_claim_deadline(&self, deadline: Option<u32>) {
         *self.claim_deadline.lock().unwrap() = deadline;
+    }
+
+    /// How many backend calls this node has answered, of any kind.
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Counts one call. Every trait method below starts with this, so a job's
+    /// cost is whatever it actually asked for and not what it meant to ask.
+    fn count(&self) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Hands [`LightningBackend::send_onchain`] to `send`, which makes the
@@ -349,6 +365,7 @@ impl MockLightningBackend {
 
 impl LightningBackend for MockLightningBackend {
     fn node_info(&self) -> Result<NodeInfo, LightningError> {
+        self.count();
         Ok(NodeInfo {
             node_id: self.node_id,
             block_height: 0,
@@ -357,6 +374,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn balances(&self) -> Result<Balances, LightningError> {
+        self.count();
         let local = self.local.lock()?;
         let total_lightning_msat: u64 = local
             .channels
@@ -373,6 +391,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn new_onchain_address(&self) -> Result<Address, LightningError> {
+        self.count();
         let id = self.next_id();
         let secp = Secp256k1::new();
         let mut sk_bytes = [0u8; 32];
@@ -390,6 +409,7 @@ impl LightningBackend for MockLightningBackend {
         amount: Option<Amount>,
         _fee_rate_sat_vb: Option<u64>,
     ) -> Result<Txid, LightningError> {
+        self.count();
         let mut local = self.local.lock()?;
         let sent = match amount {
             Some(amount) => {
@@ -417,6 +437,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn open_channel(&self, req: OpenChannelRequest) -> Result<ChannelId, LightningError> {
+        self.count();
         let capacity_msat = req
             .channel_amount
             .to_sat()
@@ -456,6 +477,7 @@ impl LightningBackend for MockLightningBackend {
         counterparty: &PublicKey,
         _force: bool,
     ) -> Result<(), LightningError> {
+        self.count();
         let mut local = self.local.lock()?;
         let channel = local
             .channels
@@ -482,10 +504,12 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn list_channels(&self) -> Result<Vec<ChannelInfo>, LightningError> {
+        self.count();
         Ok(self.local.lock()?.channels.clone())
     }
 
     fn create_invoice(&self, params: InvoiceParams) -> Result<Bolt11Invoice, LightningError> {
+        self.count();
         let id = self.next_id();
         let mut preimage_bytes = [0u8; 32];
         preimage_bytes[..8].copy_from_slice(&id.to_be_bytes());
@@ -522,6 +546,7 @@ impl LightningBackend for MockLightningBackend {
         amount_msat: Option<u64>,
         max_total_cltv_expiry_delta: Option<u32>,
     ) -> Result<PaymentId, LightningError> {
+        self.count();
         // No routing to constrain in-memory; recorded so tests can assert
         // that swap code bounds its routes.
         *self.last_pay_cltv_bound.lock()? = max_total_cltv_expiry_delta;
@@ -598,6 +623,7 @@ impl LightningBackend for MockLightningBackend {
         payment_hash: sha256::Hash,
         params: InvoiceParams,
     ) -> Result<Bolt11Invoice, LightningError> {
+        self.count();
         *self.last_hold_cltv_delta.lock()? = params.min_final_cltv_expiry_delta;
         let invoice = self.build_bolt11(
             payment_hash,
@@ -631,6 +657,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn claim_held_payment(&self, preimage: &Preimage) -> Result<(), LightningError> {
+        self.count();
         let mut ledger = self.ledger.lock()?;
         let payment_hash = preimage.payment_hash();
         let (amount_msat, owner, payer) = match ledger.invoices.get_mut(&payment_hash) {
@@ -669,6 +696,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn fail_held_payment(&self, payment_hash: sha256::Hash) -> Result<(), LightningError> {
+        self.count();
         let mut ledger = self.ledger.lock()?;
         let payer = match ledger.invoices.get_mut(&payment_hash) {
             Some(invoice) if invoice.is_hold => match invoice.status {
@@ -696,6 +724,7 @@ impl LightningBackend for MockLightningBackend {
         &self,
         payment_hash: sha256::Hash,
     ) -> Result<PaymentOutcome, LightningError> {
+        self.count();
         let ledger = self.ledger.lock()?;
         // Only an invoice this node paid is its payment. An HTLC that reached
         // one of its own invoices from elsewhere is not.
@@ -720,6 +749,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn has_payment_record(&self, payment_hash: sha256::Hash) -> Result<bool, LightningError> {
+        self.count();
         self.payment_record_lookups.fetch_add(1, Ordering::SeqCst);
         if self.fail_payment_record_lookups.load(Ordering::SeqCst) {
             return Err(LightningError::Api {
@@ -740,6 +770,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn poll_event(&self) -> Result<Option<LnEvent>, LightningError> {
+        self.count();
         Ok(self.ledger.lock()?.queues[self.node_index].pop_front())
     }
 }

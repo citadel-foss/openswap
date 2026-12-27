@@ -133,6 +133,7 @@ openswap maker::close_channel::tests::a_channel_that_cannot_cover_the_swap_is_re
 openswap maker::close_channel::tests::a_close_that_cannot_be_served_is_refused_before_the_worker
 openswap maker::fund_channel::tests::a_request_that_cannot_be_served_is_refused_before_the_worker
 openswap maker::fund_channel::tests::the_payment_is_found_by_the_script_it_pays
+openswap maker::fund_channel::tests::the_reply_costs_the_backend_calls_the_budget_allows_for
 openswap maker::fund_channel::tests::the_swap_clients_config_is_the_makers_own
 openswap maker::fund_channel::tests::the_wait_takes_a_credit_from_a_lowered_balance
 openswap maker::handlers::tests::a_required_transport_is_met_by_the_session
@@ -162,6 +163,7 @@ openswap maker::lightning_handlers::tests::a_pending_spends_rate_is_found_from_i
 openswap maker::lightning_handlers::tests::a_rate_the_dust_fallback_undoes_is_not_sent
 openswap maker::lightning_handlers::tests::a_recorded_sweep_that_replaces_the_refund_goes_out_when_no_bid_fits
 openswap maker::lightning_handlers::tests::a_maker_without_a_backend_refuses_lightning_swaps_in_flight
+openswap maker::lightning_handlers::tests::a_refund_accepted_above_the_cap_is_kept_not_repriced
 openswap maker::lightning_handlers::tests::a_refund_keeps_an_authorization_recorded_meanwhile
 openswap maker::lightning_handlers::tests::a_refund_past_the_read_cap_is_contested_from_its_family_fee
 openswap maker::lightning_handlers::tests::a_refund_the_htlc_cannot_outbid_is_left_alone

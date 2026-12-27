@@ -86,6 +86,17 @@ pub const FUNDING_POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// How often the bridge thread checks whether the maker is stopping.
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Lightning backend calls a swap-starting command makes before it replies.
+///
+/// Funding asks for an address and then for the node's balance; closing asks
+/// for the channel list and then for the balance. Each call is allowed a
+/// backend timeout of its own, and `maker-cli` sizes the reply budget for
+/// these commands from this count: a third call added to either preflight
+/// without raising the budget would have the CLI give up on a request the
+/// daemon went on to accept. `the_reply_costs_the_backend_calls_the_budget_allows_for`
+/// holds each command to it.
+pub const PREFLIGHT_BACKEND_CALLS: u64 = 2;
+
 /// What to swap for, and the channel to open with it.
 #[derive(Debug, Clone)]
 pub struct FundChannelRequest {
@@ -657,6 +668,92 @@ pub(crate) fn await_spendable(
 mod tests {
     use super::*;
     use crate::maker::api::tests::compat_test_maker;
+
+    /// `maker-cli` waits for these commands by the call count above, so the
+    /// count has to be what the preflight really costs. Counted against a
+    /// request refused after both calls and before any worker starts: a third
+    /// call added here shows up as a count the budget does not cover.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn the_reply_costs_the_backend_calls_the_budget_allows_for() {
+        use crate::{
+            lightning::MockLightningBackend,
+            maker::{
+                api::tests::compat_test_maker_with_node,
+                close_channel::{spawn_close_into_swap, CloseIntoSwapRequest},
+            },
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (node, peer) = MockLightningBackend::new_pair();
+        let maker = compat_test_maker_with_node(dir.path(), node.clone());
+        let peer_id = crate::lightning::LightningBackend::node_info(&*peer)
+            .unwrap()
+            .node_id;
+        // The peer's own `node_info` is not this maker's node answering.
+        let before = node.calls();
+
+        // A balance this large makes `awaited` overflow, which is checked
+        // after both preflight calls: the request is refused with no worker
+        // behind it, so the count is the reply's alone.
+        node.set_onchain_balance(Amount::from_sat(u64::MAX - 1_000));
+        let refused = spawn_fund_channel(
+            &maker,
+            FundChannelRequest {
+                node_id: peer_id.to_string(),
+                peer_address: "127.0.0.1:9735".to_string(),
+                capacity: Amount::from_sat(2_000),
+                headroom: Amount::from_sat(10),
+                makers: vec!["maker.onion:6102".to_string()],
+                push_msat: None,
+                announce: false,
+                connection_type: ConnectionType::Clearnet,
+                protocol: ProtocolVersion::Taproot,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{:?}", refused).contains("more bitcoin than there is"),
+            "{:?}",
+            refused
+        );
+        assert_eq!(
+            node.calls() - before,
+            PREFLIGHT_BACKEND_CALLS as usize,
+            "ln-fund-channel answers after {} backend calls; the CLI budget allows for {}",
+            node.calls() - before,
+            PREFLIGHT_BACKEND_CALLS
+        );
+
+        // Closing pays the same price: the channel list, then the balance.
+        let before = node.calls();
+        let refused = spawn_close_into_swap(
+            &maker,
+            CloseIntoSwapRequest {
+                channel_id: "no-such-channel".to_string(),
+                node_id: peer_id.to_string(),
+                swap_amount: Amount::from_sat(300_000),
+                headroom: Amount::from_sat(10_000),
+                makers: vec!["maker.onion:6102".to_string()],
+                connection_type: ConnectionType::Clearnet,
+                protocol: ProtocolVersion::Taproot,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{:?}", refused).contains("no channel"),
+            "{:?}",
+            refused
+        );
+        // One call here, not two: an unknown channel is refused before the
+        // balance is asked for, which is under the budget, not over it.
+        assert!(
+            node.calls() - before <= PREFLIGHT_BACKEND_CALLS as usize,
+            "ln-close-into-swap answers after {} backend calls; the CLI budget allows for {}",
+            node.calls() - before,
+            PREFLIGHT_BACKEND_CALLS
+        );
+    }
 
     /// The wait identifies the swap's payment by the transaction that made
     /// it, so that lookup must answer with the settlement of *this* swap that

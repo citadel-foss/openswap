@@ -524,8 +524,18 @@ const _: () = assert!(LDK_CALL_TIMEOUT_SECS == openswap::lightning::DEFAULT_TIME
 /// to accept, and an operator retrying it would start a second swap: nothing
 /// guards against a duplicate request, and for funding that means a second
 /// channel.
-const LN_SWAP_COMMAND_REPLY_TIMEOUT: Duration =
-    Duration::from_secs(2 * LDK_CALL_TIMEOUT_SECS + RPC_REPLY_TIMEOUT.as_secs());
+const LN_SWAP_COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(
+    PREFLIGHT_BACKEND_CALLS * LDK_CALL_TIMEOUT_SECS + RPC_REPLY_TIMEOUT.as_secs(),
+);
+
+/// How many backend calls each of those commands makes before replying.
+/// Spelled out for the same reason as the timeout above, and checked against
+/// the maker's own figure wherever that module is compiled in.
+const PREFLIGHT_BACKEND_CALLS: u64 = 2;
+
+#[cfg(feature = "lightning")]
+const _: () =
+    assert!(PREFLIGHT_BACKEND_CALLS == openswap::maker::fund_channel::PREFLIGHT_BACKEND_CALLS);
 
 /// How long `request` may take to answer.
 fn reply_timeout(request: &RpcMsgReq) -> Duration {
