@@ -143,6 +143,25 @@ fn lightning_maker_funds_a_channel_with_a_swap(
         capacity + headroom,
         "the channel must draw its capacity once and leave the rest behind"
     );
+
+    // The swap ran on the maker's wallet, which is the host's: its swap
+    // history is the operator's record of what the *maker* did, and a client's
+    // report in it would read as a swap this server took part in. So the
+    // report is not saved — but the deniability proof is, because it is the
+    // only thing that can later show these coins were swapped rather than
+    // spent, and it is unrecoverable once the swapcoin is pruned.
+    let reports = funder.wallet.read().unwrap().swap_reports();
+    assert!(
+        reports.taker.is_empty(),
+        "a hosted swap must leave no taker report in the host's wallet: {:?}",
+        reports.taker
+    );
+    assert_eq!(
+        reports.deniability_proofs.len(),
+        1,
+        "the hosted swap's proof must be kept: {:?}",
+        reports.deniability_proofs
+    );
 }
 
 /// `maker-cli stop` must not stop a server in the middle of a swap it is
