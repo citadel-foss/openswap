@@ -1109,6 +1109,8 @@ openswap::integration rejection::keepalive::slow_taker_is_readmitted_before_fund
 openswap::integration rejection::keepalive::stale_connection_cannot_drive_a_readmitted_swap
 openswap::integration rejection::partial_broadcast::failed_first_send_frees_inputs_and_keeps_keys
 openswap::integration rejection::partial_broadcast::failed_first_send_frees_inputs_and_keeps_keys_taproot
+openswap::integration rejection::partial_broadcast::lost_legacy_funding_reply_is_reported
+openswap::integration rejection::partial_broadcast::lost_taproot_funding_reply_is_reported
 openswap::integration rejection::partial_broadcast::maker_recovers_partial_broadcast_electrum
 openswap::integration rejection::partial_broadcast::maker_recovers_partial_broadcast_legacy
 openswap::integration rejection::partial_broadcast::maker_recovers_partial_broadcast_taproot

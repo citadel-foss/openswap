@@ -492,6 +492,9 @@ pub(crate) struct OngoingSwapState {
     pub(crate) makers: Vec<MakerConnection>,
     /// Outgoing swapcoins (our side of the swap).
     pub(crate) outgoing_swapcoins: Vec<OutgoingSwapCoin>,
+    /// The batch stops on its first failed send. Only this split may have
+    /// reached the backend while its inputs are still reserved.
+    ambiguous_funding: Option<bitcoin::Txid>,
     /// Incoming swapcoins (receiving side of the swap).
     pub(crate) incoming_swapcoins: Vec<IncomingSwapCoin>,
     /// Watch-only swapcoins for intermediate hops (between makers).
@@ -1255,6 +1258,7 @@ impl Taker {
             params,
             makers: Vec::new(),
             outgoing_swapcoins: Vec::new(),
+            ambiguous_funding: None,
             incoming_swapcoins: Vec::new(),
             watchonly_swapcoins: Vec::new(),
             multisig_nonces: Vec::new(),
@@ -2787,6 +2791,7 @@ impl Taker {
 
         // Clear outgoing swapcoins from swap state.
         self.swap_state_mut()?.outgoing_swapcoins.clear();
+        self.swap_state_mut()?.ambiguous_funding = None;
 
         // Re-create funding with the new first maker.
         self.funding_initialize()
@@ -3751,6 +3756,41 @@ impl Taker {
         Ok(())
     }
 
+    /// Broadcast one split. A failed send leaves its claim intact for recovery.
+    pub(crate) fn send_funding(
+        &mut self,
+        wallet: &mut Wallet,
+        index: usize,
+    ) -> Result<bitcoin::Txid, TakerError> {
+        let swap = self.swap_state()?;
+        let coin = &swap.outgoing_swapcoins[index];
+        let tx = Wallet::own_funding(coin).ok_or_else(|| {
+            TakerError::General("Outgoing swapcoin missing funding_tx".to_string())
+        })?;
+        let result = wallet.send_tx(tx);
+        #[cfg(feature = "integration-test")]
+        let result = if self.behavior == TakerBehavior::LoseFundingReply && result.is_ok() {
+            Err(crate::wallet::WalletError::General(
+                "test-injected lost funding reply".to_string(),
+            ))
+        } else {
+            result
+        };
+        match result {
+            Ok(txid) => {
+                commit_sent_swapcoin(wallet, &swap.id, coin, tx)?;
+                Ok(txid)
+            }
+            Err(error) => {
+                let txid = tx.compute_txid();
+                self.swap_state_mut()?.ambiguous_funding = Some(txid);
+                Err(TakerError::General(format!(
+                    "Failed to broadcast funding tx {txid}: {error:?}. Funding status is unresolved until recovery"
+                )))
+            }
+        }
+    }
+
     /// Print and save the swap's funding inputs, change, sweeps and fees.
     /// `swept` is `None` on failure paths where no sweep ran.
     fn generate_swap_report(
@@ -3764,6 +3804,22 @@ impl Taker {
         let swap = self.swap_state()?;
         let swap_duration = start_time.elapsed();
 
+        // Query only the attempted split, outside the wallet lock. Missing
+        // evidence must not prevent the report for other accepted splits.
+        let seen = swap.ambiguous_funding.filter(|txid| {
+            match self
+                .backend
+                .connect()
+                .and_then(|chain| chain.is_tx_unknown(txid))
+            {
+                Ok(unknown) => !unknown,
+                Err(error) => {
+                    log::warn!("Could not verify funding {txid} for the report: {error}");
+                    false
+                }
+            }
+        });
+
         let wallet = self.read_wallet()?;
 
         let network = wallet.store.network;
@@ -3776,10 +3832,11 @@ impl Taker {
         {
             // We reserve inputs before signing and release each split's claim
             // as soon as the backend accepts it, even before the next sync.
-            if tx
-                .input
-                .iter()
-                .any(|input| wallet.is_swap_reserved(&input.previous_output))
+            if seen != Some(tx.compute_txid())
+                && tx
+                    .input
+                    .iter()
+                    .any(|input| wallet.is_swap_reserved(&input.previous_output))
             {
                 continue;
             }
@@ -4513,6 +4570,8 @@ pub enum TakerBehavior {
     /// batch with only the first split in the mempool (taker-side
     /// partial-broadcast recovery).
     FailSecondFundingBroadcast,
+    /// Lose the backend reply after it accepts the first funding transaction.
+    LoseFundingReply,
     /// Re-send the previous swap's Taproot contract data under the new swap id.
     /// The maker must reject the replay instead of funding a second hop.
     ReplayTaprootContractData,

@@ -171,6 +171,42 @@ fn run_maker_partial_broadcast<B: TestBackend>(
     });
 }
 
+/// A lost reply leaves the funding reserved, but the backend can identify
+/// the accepted split. The other signed splits were never submitted.
+#[world_test(
+    maker_behaviors = [Normal],
+    takers = [LoseFundingReply],
+    setup = [fund_taker_default(3), fund_makers_default(), spawn_ready_makers_and_mine()],
+    swap(protocol = protocol, sats = 500_000, makers = 1),
+    cases = [
+        lost_legacy_funding_reply_is_reported(backend = BitcoindBackend, protocol = ProtocolVersion::Legacy),
+        lost_taproot_funding_reply_is_reported(backend = BitcoindBackend, protocol = ProtocolVersion::Taproot),
+    ],
+)]
+fn run_lost_funding_reply_is_reported(world: &mut World, params: SwapParams) {
+    let id = world.taker_mut().prepare(params).unwrap().swap_id;
+    let error = world.taker_mut().start(&id).unwrap_err();
+    assert!(format!("{error:?}").contains("test-injected lost funding reply"));
+    let wallet = openswap::wallet::Wallet::open_offline(
+        &world.temp_dir().join("taker1/wallets/taker1"),
+        zeroize::Zeroizing::new("integration-test".to_string()),
+    )
+    .unwrap();
+    let reports = wallet.swap_reports();
+    let report = reports.taker.iter().find(|r| r.swap_id == id).unwrap();
+    assert!(matches!(
+        report.status,
+        openswap::wallet::SwapStatus::Failed
+    ));
+    assert_eq!(report.input_utxos.len(), 1);
+    assert_eq!(report.outgoing_utxos.len(), 1);
+    assert_eq!(report.output_change_utxos.len(), 1);
+    assert_eq!(
+        report.input_utxos[0] - report.output_change_amounts[0],
+        report.fee_paid
+    );
+}
+
 /// The taker's second funding broadcast fails with the first split already in
 /// the mempool and a spare maker available. Substitution would delete the
 /// on-chain split's recovery material, so the first split's saved committed

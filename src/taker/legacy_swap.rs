@@ -30,7 +30,7 @@ use crate::{
 };
 
 use super::{
-    api::{commit_sent_swapcoin, fund_all_or_nothing, Hop0Plan, Taker},
+    api::{fund_all_or_nothing, Hop0Plan, Taker},
     error::{breach_or_wallet_error, TakerError},
     legacy_verification::fetch_tx_with_retry,
 };
@@ -309,10 +309,10 @@ impl Taker {
                 let fail_second_broadcast = false;
 
                 {
-                    let mut wallet = self.write_wallet()?;
-                    for (index, swapcoin) in
-                        self.swap_state()?.outgoing_swapcoins.iter().enumerate()
-                    {
+                    let shared = self.wallet.clone();
+                    let mut wallet = crate::lock_debug!(shared.write())
+                        .map_err(|_| TakerError::General("Failed to lock wallet".to_string()))?;
+                    for index in 0..self.swap_state()?.outgoing_swapcoins.len() {
                         if fail_second_broadcast && index == 1 {
                             log::warn!("Test behavior: failing the second funding broadcast");
                             return Err(TakerError::General(
@@ -320,16 +320,7 @@ impl Taker {
                                     .to_string(),
                             ));
                         }
-                        let funding_tx = swapcoin.funding_tx.as_ref().ok_or_else(|| {
-                            TakerError::General("Outgoing swapcoin missing funding_tx".to_string())
-                        })?;
-                        // A failed send keeps the claim until recovery settles
-                        // the swap. Recovery refunds the tx if it landed anyway,
-                        // and otherwise drops the coin without sending it.
-                        wallet.send_tx(funding_tx).map_err(|e| {
-                            TakerError::General(format!("Failed to broadcast funding tx: {:?}. Funding status is unresolved until recovery", e))
-                        })?;
-                        commit_sent_swapcoin(&mut wallet, &swap_id, swapcoin, funding_tx)?;
+                        self.send_funding(&mut wallet, index)?;
                     }
                     wallet.save_to_disk()?;
                 }
