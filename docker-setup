@@ -686,7 +686,7 @@ drain_makerd() {
     local drain_status policy
     drain_container=""
     local unknown_state="Cannot confirm makerd's state. Leaving the stack running. Retry the command or use --now to stop immediately."
-    local -a docker_probe=(docker)
+    docker_probe=(docker)
     if command -v timeout >/dev/null; then
         timeout_cmd=timeout
     elif command -v gtimeout >/dev/null; then
@@ -788,18 +788,24 @@ drain_makerd() {
 # After a successful seed stop, Compose starts it once the seed command ends.
 restore_maker_restart() {
     [ -n "${drain_container:-}" ] || return 0
-    local id="$drain_container" running
-    if ! docker update --restart="$drain_policy" "$id" >/dev/null; then
-        print_error "Could not restore makerd's restart policy."
-        return 1
-    fi
-    drain_container=""
-    if [ "${1:-}" = stopped ]; then return 0; fi
-    if ! running=$(docker inspect -f '{{.State.Running}}' "$id"); then
-        print_error "Could not confirm makerd restarted. Check ./docker-setup status."
-        return 1
-    fi
-    [ "$running" = true ] || docker start "$id" >/dev/null
+    local id="$drain_container" running attempt
+    # The same bounded Docker probe is available to the EXIT and signal traps.
+    for attempt in 1 2 3; do
+        if "${docker_probe[@]}" update --restart="$drain_policy" "$id" >/dev/null; then
+            if [ "${1:-}" = stopped ]; then
+                drain_container=""
+                return 0
+            fi
+            if running=$("${docker_probe[@]}" inspect -f '{{.State.Running}}' "$id") &&
+                { [ "$running" = true ] || "${docker_probe[@]}" start "$id" >/dev/null; }; then
+                drain_container=""
+                return 0
+            fi
+        fi
+        if [ "$attempt" -lt 3 ]; then sleep 1; fi
+    done
+    print_error "Could not restore makerd's restart policy or confirm startup. Check ./docker-setup status."
+    return 1
 }
 
 # The --now flag of stop, restart, show-seed and attach-seed: skip the drain.
@@ -821,11 +827,11 @@ stop_stack() {
     cd "$SCRIPT_DIR"
     setup_env
 
-    trap 'restore_maker_restart || true' EXIT
+    trap 'restore_maker_restart || true; release_lifecycle_lock' EXIT
     [ "$drain" -eq 0 ] || drain_makerd || return 1
     docker compose down || return 1
     drain_container=""
-    trap - EXIT
+    trap release_lifecycle_lock EXIT
     
     print_success "OpenSwap stack stopped"
 }
@@ -966,7 +972,7 @@ run_seed_command() {
     trap 'seed_interrupted 130' INT
     trap 'seed_interrupted 143' TERM
     trap 'seed_interrupted 129' HUP
-    trap 'restart_after_seed || true' EXIT
+    trap 'restart_after_seed || true; release_lifecycle_lock' EXIT
     if [ -n "$(docker compose ps -q --status running --status restarting "$service")" ]; then
         print_info "Stopping makerd so $cmd can save the wallet..."
         if [ "$drain" -eq 1 ]; then
@@ -991,7 +997,8 @@ run_seed_command() {
 
     # A maker left down matters more than the seed command's status.
     restart_after_seed || exit 1
-    trap - EXIT INT TERM HUP
+    trap - INT TERM HUP
+    trap release_lifecycle_lock EXIT
     return "$status"
 }
 
@@ -1094,6 +1101,33 @@ show_help() {
     echo "  $0 maker-cli send-ping"
     echo "  $0 logs makerd-internal"
 }
+
+# Hold the same lock through drain, cleanup, and any subsequent startup.
+# A second command must not mistake our temporary restart=no for a user setting.
+release_lifecycle_lock() {
+    if [ -n "${lifecycle_dir:-}" ]; then
+        rmdir "$lifecycle_dir"
+    fi
+}
+
+case "${1:-}" in
+    start|stop|restart|show-seed|attach-seed)
+        if command -v flock >/dev/null; then
+            exec 9<"$SCRIPT_DIR"
+            if ! flock -n 9; then
+                print_error "Another OpenSwap lifecycle command is running."
+                exit 1
+            fi
+        else
+            lifecycle_dir="$SCRIPT_DIR/.docker-lifecycle.lock"
+            if ! mkdir "$lifecycle_dir" 2>/dev/null; then
+                print_error "Cannot acquire $lifecycle_dir. Check for another lifecycle command."
+                exit 1
+            fi
+            trap release_lifecycle_lock EXIT
+        fi
+        ;;
+esac
 
 case "${1:-}" in
     "configure")

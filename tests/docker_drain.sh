@@ -28,20 +28,46 @@ set -euo pipefail
 # Return a successful Docker answer eventually. Disconnect sleep's streams
 # so they cannot keep a killed mock command's output pipe open.
 stall() {
-    /bin/sleep 2 </dev/null >/dev/null 2>&1
+    /bin/sleep 2 </dev/null >/dev/null 2>&1 9<&-
 }
 
 printf '%s\n' "$*" >> "$DRAIN_FIXTURE/calls"
 case "$1:${2:-}" in
     info:) ;;
     inspect:-f)
+        if [[ "$DRAIN_CASE" == policy_failed ]]; then exit 1; fi
         if [[ "$3" == '{{.State.Running}}' ]]; then
-            if [[ "$DRAIN_CASE" == seed_cancel_drain || "$DRAIN_CASE" == down_failed ]]; then echo false; else echo true; fi
+            case "$DRAIN_CASE" in
+                restore_inspect)
+                    if [[ ! -f "$DRAIN_FIXTURE/retried" ]]; then
+                        touch "$DRAIN_FIXTURE/retried"
+                        exit 1
+                    fi
+                    echo false ;;
+                restore_start|seed_cancel_drain|down_failed) echo false ;;
+                *) echo true ;;
+            esac
         else
             echo 'maker-container-id|unless-stopped'
         fi
         ;;
-    update:--restart=no|update:--restart=unless-stopped|start:maker-container-id) ;;
+    update:--restart=no)
+        if [[ "$DRAIN_CASE" == disable_failed ]]; then exit 1; fi ;;
+    update:--restart=unless-stopped)
+        case "$DRAIN_CASE" in
+            restore_timeout) stall ;;
+            restore_update)
+                if [[ ! -f "$DRAIN_FIXTURE/retried" ]]; then
+                    touch "$DRAIN_FIXTURE/retried"
+                    exit 1
+                fi ;;
+        esac ;;
+    start:maker-container-id)
+        if [[ "$DRAIN_CASE" == restore_start && ! -f "$DRAIN_FIXTURE/retried" ]]; then
+            touch "$DRAIN_FIXTURE/retried"
+            exit 1
+        fi ;;
+
 
     container:inspect)
         case "$DRAIN_CASE" in
@@ -173,7 +199,7 @@ case "$1:${2:-}" in
                         touch "$DRAIN_FIXTURE/drained"
                         echo 'drain accepted'
                         ;;
-                    unconfirmed_request|seed_unconfirmed|restart_unconfirmed)
+                    restore_*|unconfirmed_request|seed_unconfirmed|restart_unconfirmed)
                         echo 'Error: IO(ConnectionReset)' >&2
                         exit 1
                         ;;
@@ -227,7 +253,7 @@ chmod +x "$fixture_dir/docker" "$fixture_dir/sleep"
 
 # Exercise the real no-timeout path without depending on the host's tools.
 mkdir "$fixture_dir/no-timeout"
-for cmd in bash dirname grep; do
+for cmd in bash dirname grep mkdir rmdir; do
     ln -s "$(command -v "$cmd")" "$fixture_dir/no-timeout/$cmd"
 done
 ln -s ../docker ../sleep "$fixture_dir/no-timeout/"
@@ -280,7 +306,7 @@ run_case() {
     shift 2
     : > "$fixture_dir/calls"
     rm -f "$fixture_dir/drained" "$fixture_dir/listed" "$fixture_dir/polls" "$fixture_dir/seed-stopped"
-    rm -f "$fixture_dir/ready" "$fixture_dir/replacement" "$fixture_dir/replacement-drained"
+    rm -f "$fixture_dir/retried" "$fixture_dir/ready" "$fixture_dir/replacement" "$fixture_dir/replacement-drained"
     printf 'network_port = 6102\n  rpc_port = 6203 # rebound port\nrpc_port_backup = 6103\n' \
         > "$fixture_dir/config.toml"
     case "$scenario" in
@@ -386,6 +412,36 @@ check_stop() {
     printf 'PASS %s\n' "$scenario"
 }
 
+# Simulate a second command while a drain owns the lifecycle lock.
+if command -v flock >/dev/null; then
+    exec 8<"$fixture_dir"
+    flock -n 8
+    run_case overlapping_stop 1 stop
+    expect_output 'Another OpenSwap lifecycle command is running.'
+    expect_calls 0 '^container inspect |^compose down'
+    exec 8<&-
+else
+    mkdir "$fixture_dir/.docker-lifecycle.lock"
+    run_case overlapping_stop 1 stop
+    expect_output 'Cannot acquire'
+    expect_calls 0 '^container inspect |^compose down'
+    rmdir "$fixture_dir/.docker-lifecycle.lock"
+fi
+check_stop policy_failed 1 1 0 0
+expect_calls 0 '^update '
+check_stop disable_failed 1 1 0 0
+expect_calls 1 '^update --restart=unless-stopped '
+check_stop restore_update 1 1 1 0
+expect_calls 2 '^update --restart=unless-stopped '
+expect_calls 1 '^inspect -f .*State.Running'
+check_stop restore_inspect 1 1 1 0
+expect_calls 2 '^inspect -f .*State.Running'
+expect_calls 1 '^start maker-container-id$'
+check_stop restore_start 1 1 1 0
+expect_calls 2 '^start maker-container-id$'
+check_stop restore_timeout 1 1 1 0
+expect_timeout 3 5 'update --restart=unless-stopped '
+expect_output "Could not restore makerd's restart policy"
 check_stop initial_inspection_failed 1 5 0 0
 check_stop post_drain_inspection_failed 1 6 1 0
 check_stop unconfirmed_request 1 1 1 0
