@@ -2822,16 +2822,24 @@ fn send_swap_out_refund(
             let next = refund_feerate(Some(bump.feerate), waited, market, increment, cap);
             // A refund recorded above the cap (by a build without the
             // broadcast ceiling) is one a node at its default `maxfeerate`
-            // refuses, so it is rebuilt at the cap rather than resent.
-            if next >= bump.feerate + increment || bump.feerate > cap {
+            // refuses on every pass, so it is rebuilt at the cap rather than
+            // resent — but only if it never got out. One that was accepted
+            // before this build existed is in a mempool and is the one that
+            // can still confirm; a rebuild at the cap pays less than it does,
+            // so it could not replace it, and promoting it would abandon the
+            // refund that is actually live for one that cannot go out.
+            let refused_for_its_fee = bump.feerate > cap && !bump.sent;
+            if next >= bump.feerate + increment || refused_for_its_fee {
                 next
             } else {
-                // At the cap: there is no replacement left to offer, so keep
-                // sending the refund we have.
+                // Nothing better can be offered: either the refund is at the
+                // cap, or it is above it and already in a mempool. Keep
+                // sending what we have.
                 log::warn!(
-                    "Swap-out {swap_id}: refund {} at the fee cap of {cap} sat/vB is still \
-                     unconfirmed {waited} blocks into its {CLAIM_CONF_BUDGET}-block budget",
-                    bump.txid
+                    "Swap-out {swap_id}: refund {} at {} sat/vB (cap {cap}) is still unconfirmed \
+                     {waited} blocks into its {CLAIM_CONF_BUDGET}-block budget",
+                    bump.txid,
+                    bump.feerate
                 );
                 bump.feerate
             }
@@ -4286,10 +4294,13 @@ pub(crate) mod tests {
         assert!(first.feerate <= cap, "{:?} is already above {}", first, cap);
 
         // Put the record above the cap, as a build without the ceiling left
-        // it, and let a block pass with it refused.
+        // it, and let a block pass with it refused. Refused, not sent: a node
+        // at its default `maxfeerate` never took this one, which is what
+        // leaves nothing in a mempool to abandon by rebuilding lower.
         let mut above = stored(&maker);
         if let Some(bump) = above.refund_bump.as_mut() {
             bump.feerate = cap + 1_000.0;
+            bump.sent = false;
         }
         maker.store_ln_swap(&id, above).unwrap();
         let before = sends.load(Ordering::SeqCst);
@@ -4310,6 +4321,75 @@ pub(crate) mod tests {
             rebuilt
         );
         assert_eq!(sends.load(Ordering::SeqCst), before + 1);
+        maker.watch_service.shutdown();
+    }
+
+    /// The same record, but accepted: a refund above the cap that a node took
+    /// before this build existed is in a mempool, and a rebuild at the cap
+    /// pays less than it does, so it could not replace it. Keeping it is the
+    /// only thing that keeps a live refund alive.
+    #[test]
+    fn a_refund_accepted_above_the_cap_is_kept_not_repriced() {
+        use std::sync::atomic::Ordering;
+        // `accept`: this node takes the refund, so the record's own `sent`
+        // is the real thing and not a fixture's claim.
+        let (_dir, maker, rpc, id) = refund_rpc_maker(true, 100);
+        let sends = rpc.sends.clone();
+        let (outpoint, value) = maker.get_ln_swap(&id).unwrap().unwrap().funding.unwrap();
+        let stored = |maker: &Arc<MakerServer>| maker.get_ln_swap(&id).unwrap().unwrap();
+
+        send_swap_out_refund(&maker, &id, stored(&maker), outpoint, value, 100).unwrap();
+        let first = stored(&maker).refund_bump.unwrap();
+        assert!(first.sent, "the node accepted it: {:?}", first);
+        let destination = stored(&maker)
+            .payout_script
+            .clone()
+            .expect("the payout script is on record");
+        let cap = refund_feerate_cap(value, &destination);
+
+        // Just above the cap, as a build without the ceiling left it: the
+        // transaction too, not only the figure, so the record is one that
+        // could really have existed. A feerate the value cannot pay could
+        // not, which is why the step over the cap is a small one.
+        let mut above = stored(&maker);
+        let unrelayable = above
+            .htlc
+            .create_timelock_spend_at(outpoint, value, &above.privkey, destination, cap + 1.0)
+            .expect("a feerate one step over the cap is still payable");
+        above.refund_txid = Some(unrelayable.compute_txid());
+        if let Some(bump) = above.refund_bump.as_mut() {
+            bump.feerate = cap + 1.0;
+            bump.txid = unrelayable.compute_txid();
+        }
+        maker.store_ln_swap(&id, above).unwrap();
+        let before = sends.load(Ordering::SeqCst);
+
+        // Tip 101: the block passed, and the refund stays as it is.
+        send_swap_out_refund(&maker, &id, stored(&maker), outpoint, value, 101).unwrap();
+        let swap = stored(&maker);
+        let kept = swap.refund_bump.clone().unwrap();
+        assert_eq!(
+            kept.feerate,
+            cap + 1.0,
+            "an accepted refund was repriced from {} to {}",
+            cap + 1.0,
+            kept.feerate
+        );
+        assert_eq!(
+            swap.refund_txid,
+            Some(unrelayable.compute_txid()),
+            "the accepted refund must stay the recorded one"
+        );
+        assert!(
+            kept.replaced.is_empty(),
+            "nothing replaced it, so nothing is on that list: {:?}",
+            kept
+        );
+        assert_eq!(
+            sends.load(Ordering::SeqCst),
+            before + 1,
+            "the refund we have is sent again"
+        );
         maker.watch_service.shutdown();
     }
 
