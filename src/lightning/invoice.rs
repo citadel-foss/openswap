@@ -85,6 +85,22 @@ pub fn window_for_confirmations(min_confirmations: u32) -> Duration {
         .saturating_add(PAYMENT_MARGIN)
 }
 
+/// Whether an invoice written for the `invoice` network can be paid from a
+/// wallet on the `wallet` network.
+///
+/// BOLT11 names a currency rather than a chain, and testnet3 and testnet4
+/// share the `tb` prefix: an invoice from a testnet4 node parses as plain
+/// testnet, so comparing the two networks outright would refuse every
+/// invoice a testnet4 wallet was ever handed. Nothing else is conflated --
+/// signet and regtest have prefixes of their own.
+pub fn payable_on(invoice: Network, wallet: Network) -> bool {
+    invoice == wallet
+        || matches!(
+            (invoice, wallet),
+            (Network::Testnet, Network::Testnet4) | (Network::Testnet4, Network::Testnet)
+        )
+}
+
 /// What an invoice asks for, read from the invoice itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvoiceDemands {
@@ -118,7 +134,7 @@ pub fn invoice_demands(invoice: &str, network: Network) -> Result<InvoiceDemands
     let parsed: lightning_invoice::Bolt11Invoice = invoice
         .parse()
         .map_err(|e| format!("invoice does not parse: {e:?}"))?;
-    if parsed.network() != network {
+    if !payable_on(parsed.network(), network) {
         return Err(format!(
             "invoice is for {}, and this wallet is on {}",
             parsed.network(),
@@ -241,6 +257,26 @@ mod tests {
         let elsewhere = invoice_demands(&invoice(Some(40_000_000), 3600), Network::Bitcoin)
             .expect_err("an invoice for another chain");
         assert!(elsewhere.contains("bitcoin"), "{}", elsewhere);
+
+        // ...but BOLT11 has no testnet4 prefix, so a testnet4 node's invoice
+        // parses as plain testnet. Comparing the networks outright would
+        // leave a testnet4 wallet unable to pay anything at all.
+        assert!(payable_on(Network::Testnet, Network::Testnet4));
+        assert!(payable_on(Network::Testnet4, Network::Testnet));
+        assert!(payable_on(Network::Regtest, Network::Regtest));
+        for (invoice, wallet) in [
+            (Network::Signet, Network::Testnet),
+            (Network::Regtest, Network::Testnet4),
+            (Network::Bitcoin, Network::Testnet),
+            (Network::Testnet, Network::Bitcoin),
+        ] {
+            assert!(
+                !payable_on(invoice, wallet),
+                "{} must not be payable on {}",
+                invoice,
+                wallet
+            );
+        }
 
         // Nothing to size the swap from.
         let amountless =

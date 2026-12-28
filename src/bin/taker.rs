@@ -318,7 +318,7 @@ enum Commands {
         /// Longest to wait for the payer, in minutes. The maker's invoice
         /// expires on its own schedule, so the wait ends at whichever comes
         /// first.
-        #[clap(long, default_value = "60")]
+        #[clap(long, default_value = "60", value_parser = clap::value_parser!(u32).range(2..=60))]
         wait_minutes: u32,
     },
 
@@ -1179,7 +1179,12 @@ fn run() -> Result<(), TakerError> {
                     min_confirmations: *min_confirmations,
                 })?;
             println!(
-                "swap-out complete: {} sats to on-chain via {} (fee {} sats, claim {})",
+                "swap-out {}: {} sats to on-chain via {} (fee {} sats, claim {})",
+                if report.claim_confirmed {
+                    "complete"
+                } else {
+                    "claimed, awaiting confirmation"
+                },
                 report.amount.to_sat(),
                 report.maker,
                 report.fee.to_sat(),
@@ -1215,10 +1220,11 @@ fn run() -> Result<(), TakerError> {
                 // that bought anything. Never printed as a refundable
                 // state: there is nothing left to refund.
                 (None, Some(sweep)) => println!(
-                    "no receipt, and the HTLC is already taken: {} sats via {} (fee {} sats, \
-                     HTLC {}, taken in {}). The spend carried no preimage this wallet could \
-                     read, so there is no proof of payment to show -- ask the payee whether it \
-                     arrived. The coins are spent either way.",
+                    "no receipt, and the HTLC looks taken: {} sats via {} (fee {} sats, HTLC \
+                     {}, taken in {}). The spend carried no preimage this wallet could read, so \
+                     there is no proof of payment to show -- ask the payee whether it arrived. \
+                     `ln-swaps` keeps the record until that spend confirms, because one still \
+                     in a mempool can be evicted.",
                     report.amount.to_sat(),
                     report.maker,
                     report.fee.to_sat(),
@@ -1268,19 +1274,36 @@ fn run() -> Result<(), TakerError> {
                         (ready.amount + ready.fee).to_sat(),
                         ready.amount.to_sat(),
                         ready.fee.to_sat(),
-                        ready.payable_for.as_secs() / 60
+                        // Rounded, not truncated: a 3,599-second window is
+                        // an hour to anyone being asked to pay in it.
+                        (ready.payable_for.as_secs() + 30) / 60
                     );
                     println!("{}", ready.invoice);
                     println!("Waiting for the payment. Leave this running.");
                 },
             )?;
-            println!(
-                "payment received on-chain: {} sats via {} (fee {} sats, claim {})",
-                report.amount.to_sat(),
-                report.maker,
-                report.fee.to_sat(),
-                report.claim_txid.map(|t| t.to_string()).unwrap_or_default()
-            );
+            let claim = report.claim_txid.map(|t| t.to_string()).unwrap_or_default();
+            if report.claim_confirmed {
+                println!(
+                    "payment received on-chain: {} sats via {} (fee {} sats, claim {})",
+                    report.amount.to_sat(),
+                    report.maker,
+                    report.fee.to_sat(),
+                    claim
+                );
+            } else {
+                // Not yet received: a claim in the mempool can be replaced,
+                // or lose to the maker's refund. Recovery keeps it alive.
+                println!(
+                    "payout claimed but not yet confirmed: {} sats via {} (fee {} sats, claim \
+                     {}). Until it confirms the payment is not final -- `ln-swaps` keeps the \
+                     record and `ln-recover` rebroadcasts the claim.",
+                    report.amount.to_sat(),
+                    report.maker,
+                    report.fee.to_sat(),
+                    claim
+                );
+            }
         }
         Commands::Backup | Commands::Restore { .. } | Commands::ShowSeed | Commands::AttachSeed => {
             // Handled above before taker init

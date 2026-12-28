@@ -116,7 +116,7 @@ $ ./taker ln-swap-in --amount 100000
 ```
 
 ```
-swap-in complete: 100000 sats to Lightning via <maker> (fee 750 sats, HTLC <outpoint>)
+swap-in complete: 100000 sats to Lightning via <maker> (fee 503 sats, HTLC <outpoint>)
 ```
 
 You fund an on-chain HTLC; the maker pays you the same amount over Lightning.
@@ -128,7 +128,7 @@ $ ./taker ln-swap-out --amount 100000
 ```
 
 ```
-swap-out complete: 100000 sats to on-chain via <maker> (fee 750 sats, claim <txid>)
+swap-out complete: 100000 sats to on-chain via <maker> (fee 503 sats, claim <txid>)
 ```
 
 You pay the maker's hold invoice; the maker funds an on-chain HTLC that you
@@ -141,7 +141,7 @@ $ ./taker ln-swap-routed --amount 100000
 ```
 
 ```
-routed swap complete: sent 105000 sats via <maker1>, received 100000 sats via <maker2> (fees 750 + 750 sats, claim <txid>)
+routed swap complete: sent 101006 sats via <maker1>, received 100000 sats via <maker2> (fees 503 + 503 sats, claim <txid>)
 ```
 
 `--amount` is what you want to **receive**. Both makers' fees are funded on top
@@ -172,8 +172,9 @@ are not the same:
   HTLC still unspent means the payment never happened. `ln-swaps` keeps the
   record until then, and `ln-recover` refunds it.
 - **The HTLC is already taken, but the spend carried no preimage this wallet
-  could read.** The coins are gone and there is nothing to refund; the payee is
-  the one to ask whether the payment arrived.
+  could read.** The payee is the one to ask whether the payment arrived. The
+  record is kept until that spend confirms, because one still sitting in a
+  mempool can be evicted — only then is there nothing left to refund.
 
 An invoice too close to its expiry is refused before any coins move: the
 funding has to confirm before the maker will pay, and an invoice that expires
@@ -187,7 +188,9 @@ committed: it would pass every other check a swap makes and fail only when the
 maker's node was finally asked to pay it.
 
 Paying the same invoice twice is refused outright once this wallet has seen the
-first HTLC taken. Taking it published the preimage on-chain, and a second HTLC
+first HTLC taken. That memory lives in the wallet file, so it does not survive
+a restore from a backup or a seed — a restored wallet has no payment history
+and will not refuse. Taking it published the preimage on-chain, and a second HTLC
 on the same hash could be swept by a maker that never paid anything — the
 preimage it needs is already public. BOLT11 invoices are single-use; ask the
 payee for a new one.
@@ -199,8 +202,8 @@ $ ./taker ln-receive --amount 100000
 ```
 
 ```
-Ask your payer for 100503 sats (100000 on-chain plus 503 the maker charges), by paying this invoice within 59 minutes:
-lnbcrt1007500n1p...
+Ask your payer for 100503 sats (100000 on-chain plus 503 the maker charges), by paying this invoice within 60 minutes:
+lnbcrt1005030n1p...
 Waiting for the payment. Leave this running.
 ```
 
@@ -210,7 +213,7 @@ payment received on-chain: 100000 sats via <maker> (fee 503 sats, claim <txid>)
 
 `--amount` is what you want to **receive**; the payer is asked for that plus
 the maker's fee. The command blocks from the moment it has an invoice until
-someone pays it, the invoice expires, or `--wait` runs out (60 minutes by
+someone pays it, the invoice expires, or `--wait-minutes` runs out (60 by
 default), so leave it running. The window printed for the payer is whichever of
 those comes first. Nothing is committed on either side until the payment
 arrives, so an invoice nobody pays costs you nothing.
@@ -223,6 +226,7 @@ arrives, so an invoice nobody pays costs you nothing.
 | `--maker-address <ADDR>` | Pick a specific maker. Omit to choose from the offerbook. |
 | `--locktime <BLOCKS>` | Refund timelock on the on-chain HTLC. |
 | `--min-confirmations <N>` | Confirmations required on the HTLC funding output. Default `1`. |
+| `--wait-minutes <N>` | `ln-receive` only: how long to wait for the payer, 2 to 60. Default `60`. |
 
 `ln-swap-routed` uses `--first-maker` and `--second-maker` instead of
 `--maker-address`, and its `--locktime` sets the second hop's refund window —
@@ -393,12 +397,15 @@ Lightning swap state lives in your wallet file. A build without Lightning refuse
   with the patched sidecar. `ln-pay` does not — the maker pays an ordinary
   invoice there, and settles immediately.
 - If `ln-receive` exits before the maker funds — a dropped connection, a
-  Ctrl-C — the next `taker` command drops its record, because a swap-out
-  record with nothing on-chain behind it is one recovery is right to forget.
-  The invoice stays payable at the maker until it expires, so a payer who
-  pays after that point has their payment held and then failed back, and the
-  maker refunds its own HTLC. Nobody loses principal, but the payer's money
-  is tied up meanwhile: if the command stops, tell them not to pay.
+  Ctrl-C — the next command that opens the wallet for swapping drops its
+  record, because a swap-out record with nothing on-chain behind it is one
+  recovery is right to forget. (`ln-swaps` is not one of those commands: it
+  reads the file and leaves the record alone, so it still lists it.) The
+  invoice stays payable at the maker until it expires, and nothing funds it
+  once this side has stopped prompting, so a payer who pays after that point
+  has their payment held and then failed back. Nobody loses principal, but
+  the payer's money is tied up meanwhile: if the command stops, tell them not
+  to pay.
 - `ln-receive` waits for a payer for as long as the maker's invoice stays
   payable, and at most an hour. It holds one of that maker's few concurrent
   Lightning swap slots while it waits, so it is not a standing payment

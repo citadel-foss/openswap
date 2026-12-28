@@ -17,7 +17,10 @@ use bitcoin::Amount;
 use bitcoind::bitcoincore_rpc::RpcApi;
 use openswap::{
     lightning::{InvoiceParams, LightningBackend, LnEvent, MockLightningBackend, Preimage},
-    taker::lightning_swap::{LnPayParams, LnReceiveParams},
+    taker::{
+        error::TakerError,
+        lightning_swap::{LnPayParams, LnReceiveParams},
+    },
     wallet::AddressType,
 };
 
@@ -143,6 +146,27 @@ fn lightning_taker_pays_an_invoice_with_onchain_coins(
         taker.list_lightning_swaps().unwrap().is_empty(),
         "a paid invoice leaves no record behind"
     );
+
+    // The preimage is public now, so paying this invoice again would offer a
+    // maker coins it could take without paying anything. The refusal
+    // outlives the swap record, which recovery has just dropped.
+    let again = taker.lightning_pay_invoice(LnPayParams {
+        invoice: invoice.invoice.clone(),
+        maker_address: Some(maker),
+        locktime: None,
+        min_confirmations: 1,
+    });
+    match again {
+        Err(TakerError::General(reason)) => assert!(
+            reason.contains("already funded a payment"),
+            "unexpected refusal: {}",
+            reason
+        ),
+        other => panic!(
+            "paying a settled invoice again must be refused, got {:?}",
+            other
+        ),
+    }
 }
 
 /// Someone pays over Lightning; the taker is paid on-chain.

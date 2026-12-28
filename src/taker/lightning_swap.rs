@@ -138,6 +138,18 @@ const CLOSING_NOTICE_WAIT: Duration = Duration::from_secs(30);
 /// extend indefinitely.
 const MAX_PAYER_WAIT: Duration = Duration::from_secs(3600);
 
+/// How long a single prompt waits for the maker's answer. The maker looks
+/// for the payment for its own inline timeout before answering, so a prompt
+/// is normally slow; this covers that plus slack. It deliberately outlasts
+/// the payer deadline, so a `SwapOutFunded` sent just as the wait ends is
+/// still read rather than dropped on a maker that has already funded.
+const MAKER_LOOK_ALLOWANCE: Duration = Duration::from_secs(180);
+
+/// Margin between the end of the payer wait and the maker's own deadline for
+/// forgetting the swap. Without it the last prompt races that deadline and
+/// the ordinary timeout surfaces as "the maker stopped serving this swap".
+const PAYER_WAIT_MARGIN: Duration = Duration::from_secs(180);
+
 /// Shortest window a payer can be given and still be expected to pay: the
 /// invoice has to reach them and they have to act on it.
 const MIN_PAYER_WINDOW: Duration = Duration::from_secs(120);
@@ -192,6 +204,13 @@ pub struct LnSwapReport {
     pub funding_outpoint: OutPoint,
     /// The taker's on-chain claim (swap-out only).
     pub claim_txid: Option<Txid>,
+    /// Whether that claim has confirmed.
+    ///
+    /// A claim still in the mempool can be replaced, or lose to the maker's
+    /// refund, so a report carrying one is not yet a payment received. The
+    /// record stays until a spend confirms either way, and recovery keeps
+    /// the claim alive meanwhile.
+    pub claim_confirmed: bool,
 }
 
 /// Parameters of a routed (two-maker) Lightning swap.
@@ -761,6 +780,7 @@ fn await_lightning_payer(
     swap_id: &str,
     deadline: Instant,
     pause: Duration,
+    timeout_advice: &str,
     mut prompt: impl FnMut() -> Result<LightningMakerMessage, TakerError>,
 ) -> Result<LnHtlcFunded, TakerError> {
     loop {
@@ -771,15 +791,23 @@ fn await_lightning_payer(
             LightningMakerMessage::SwapOutFunded(_) => {
                 return Err(general("funding announced for a different swap"))
             }
+            // An answer about another swap answers nothing about this one,
+            // whatever it says.
+            LightningMakerMessage::Reject(rejection) if rejection.swap_id != swap_id => {
+                return Err(general(format!(
+                    "the maker answered about swap {} while we asked about {}",
+                    rejection.swap_id, swap_id
+                )))
+            }
             // The one refusal that means "nobody has paid yet", which is
             // the ordinary state of affairs for most of this wait.
             LightningMakerMessage::Reject(rejection)
                 if rejection.reason == SWAP_OUT_UNPAID_REASON =>
             {
                 if Instant::now() + pause >= deadline {
-                    return Err(general(
-                        "nobody paid the invoice while it was payable".to_string(),
-                    ));
+                    return Err(general(format!(
+                        "nobody paid the invoice. {timeout_advice}"
+                    )));
                 }
                 log::debug!("ln-receive {swap_id}: still waiting for a payer");
                 std::thread::sleep(pause);
@@ -791,8 +819,10 @@ fn await_lightning_payer(
             // "nobody paid" at the end of it, which would be a lie.
             LightningMakerMessage::Reject(rejection) => {
                 return Err(general(format!(
-                    "the maker stopped serving this swap: {}. If someone pays the invoice now, \
-                     the maker holds their payment until it expires and then fails it back.",
+                    "the maker stopped serving this swap: {}. It cancels the invoice when it \
+                     does that, so a payer who tries now is refused outright rather than left \
+                     waiting -- but if they paid before it gave up, that payment has been \
+                     failed back to them. Ask them which happened.",
                     rejection.reason
                 )))
             }
@@ -902,8 +932,8 @@ enum PaymentProof {
     /// The HTLC is spent, by something no preimage could be read from. The
     /// payment may well have happened; what is missing is the proof of it.
     Swept {
-        /// The spend, when the watcher could name it.
-        sweep_txid: Option<Txid>,
+        /// The spend that took it.
+        sweep_txid: Txid,
     },
     /// Nothing has spent the HTLC yet.
     Unspent,
@@ -922,8 +952,12 @@ fn read_payment_proof(
     let WatcherEvent::UtxoSpent { spending_tx, .. } = answer else {
         return PaymentProof::Unspent;
     };
+    // A spend the watcher cannot produce is no spend as far as it knows --
+    // the same reading the maker's `HtlcWatch` gives this answer. Calling it
+    // a sweep would report coins as gone on the strength of a watch that
+    // could not name what took them.
     let Some(tx) = spending_tx else {
-        return PaymentProof::Swept { sweep_txid: None };
+        return PaymentProof::Unspent;
     };
     let sweep_txid = tx.compute_txid();
     match htlc.extract_preimage(&tx) {
@@ -935,9 +969,7 @@ fn read_payment_proof(
         // satisfies the hashlock branch cannot carry a preimage for another
         // one. Checking anyway costs nothing and keeps the report's proof
         // tied to the invoice it is offered as proof of.
-        _ => PaymentProof::Swept {
-            sweep_txid: Some(sweep_txid),
-        },
+        _ => PaymentProof::Swept { sweep_txid },
     }
 }
 
@@ -1339,7 +1371,10 @@ impl LnMakerConn {
         self.send(LightningTakerMessage::SwapOutPaid(LnSwapOutPaid {
             swap_id: swap_id.to_string(),
         }))?;
-        self.read_ln_reply()
+        // Bounded, because the stream's own timeout is half an hour and a
+        // wait that outlives the window it promised a payer is no wait at
+        // all. Bounded generously, because the answer is meant to be slow.
+        self.read_ln_reply_until(Instant::now() + MAKER_LOOK_ALLOWANCE)
     }
 
     /// Like [`Self::read_ln`], but hands a `Reject` back as a message, for
@@ -1682,6 +1717,25 @@ impl Taker {
             .ln_pending_swaps
             .insert(swap_id.to_string(), record);
         wallet.save_to_disk()?;
+        Ok(())
+    }
+
+    /// Records that this invoice's preimage has been published, so a second
+    /// payment of it is refused. Rolled back in memory if the save fails,
+    /// because the next run reads the in-memory store.
+    fn remember_spent_payment_hash(&self, swap_id: &str) -> Result<(), TakerError> {
+        let mut wallet = self.write_wallet()?;
+        if !wallet
+            .store
+            .ln_spent_payment_hashes
+            .insert(swap_id.to_string())
+        {
+            return Ok(());
+        }
+        if let Err(e) = wallet.save_to_disk() {
+            wallet.store.ln_spent_payment_hashes.remove(swap_id);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -2612,16 +2666,15 @@ impl Taker {
             taker_timelock_pubkey: timelock_pubkey,
             features: conn.pins.clone(),
         }))?;
-        // Read with the reason intact: a refusal here is the likely answer
-        // when the maker is already serving this invoice's hash, or finds it
-        // expired, or will not take the amount, and the reason is the only
-        // thing that tells the user whether to try another maker or ask the
-        // payee for a new invoice.
+        // Read with the reason intact rather than as a bare error: a maker
+        // that will not take these terms says why, and nothing is committed
+        // yet, so the reason is what tells the user whether another maker
+        // would serve it.
         let accept = match conn.read_ln_reply()? {
             LightningMakerMessage::SwapInAccept(accept) => accept,
             LightningMakerMessage::Reject(rejection) => {
                 return Err(general(format!(
-                    "the maker refused to pay this invoice: {}. Nothing was committed.",
+                    "the maker refused the swap: {}. Nothing was committed.",
                     rejection.reason
                 )))
             }
@@ -2705,6 +2758,7 @@ impl Taker {
             fee: accept.fee,
             funding_outpoint: outpoint,
             claim_txid: None,
+            claim_confirmed: false,
         })
     }
 
@@ -2881,6 +2935,7 @@ impl Taker {
         }
         self.run_ln_recovery("after a swap-out claim");
         self.sync_wallet_once()?;
+        let claim_confirmed = matches!(waited, ClaimWait::Confirmed(_));
         let claim_txid = match waited {
             ClaimWait::Confirmed(txid) => txid,
             ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
@@ -2899,6 +2954,7 @@ impl Taker {
             fee: accept.fee,
             funding_outpoint: funded.outpoint,
             claim_txid: Some(claim_txid),
+            claim_confirmed,
         })
     }
 
@@ -3342,8 +3398,20 @@ impl Taker {
             taker_timelock_pubkey: timelock_pubkey,
             features: conn.pins.clone(),
         }))?;
-        let accept = match conn.read_ln()? {
+        // Read with the reason intact: a refusal here is the likely answer
+        // when the maker is already serving this invoice's hash, or finds it
+        // expired, or will not take the amount, and the reason is the only
+        // thing that tells the user whether to try another maker or to ask
+        // the payee for a new invoice.
+        let accept = match conn.read_ln_reply()? {
             LightningMakerMessage::SwapInAccept(accept) => accept,
+            LightningMakerMessage::Reject(rejection) => {
+                return Err(general(format!(
+                    "the maker refused to pay this invoice: {}. Nothing was committed, so \
+                     another maker can be asked with --maker-address.",
+                    rejection.reason
+                )))
+            }
             other => return Err(general(format!("expected SwapInAccept, got {other}"))),
         };
         if accept.swap_id != swap_id
@@ -3353,6 +3421,20 @@ impl Taker {
             return Err(general("maker echoed different terms"));
         }
         check_fee(accept.fee, expected_fee, amount)?;
+        // The window was measured before the maker was contacted, and
+        // waiting for its answer spends the same clock. Measure again before
+        // committing: an invoice that has gone short in the meantime would
+        // fund an HTLC the maker will refuse to pay against.
+        let left = demands.verified.payable_for(unix_now());
+        if left < needed {
+            return Err(general(format!(
+                "the invoice was payable for long enough when this started, and is now down to \
+                 {}s against the {}s a swap needs. Nothing was committed. Ask the payee for an \
+                 invoice with a longer expiry.",
+                left.as_secs(),
+                needed.as_secs()
+            )));
+        }
 
         let htlc = SwapHtlc::new(
             &accept.maker_hashlock_pubkey,
@@ -3435,11 +3517,11 @@ impl Taker {
             }
             PaymentProof::Swept { sweep_txid } => {
                 log::warn!(
-                    "ln-pay {swap_id}: the HTLC is spent, but no preimage could be read from \
-                     the spend, so this reports no receipt. The payee is the one to ask \
-                     whether the payment arrived."
+                    "ln-pay {swap_id}: the HTLC was taken in {sweep_txid}, but no preimage could \
+                     be read from that spend, so this reports no receipt. The payee is the one \
+                     to ask whether the payment arrived."
                 );
-                (None, sweep_txid)
+                (None, Some(sweep_txid))
             }
             PaymentProof::Unspent => {
                 // "No spend seen" and "could not be asked" arrive here as
@@ -3460,10 +3542,16 @@ impl Taker {
         // hashlock branch, which publishes the preimage whether or not we
         // could read it. Remember the hash: it is what stops a second
         // payment of this invoice being free for the maker.
-        if sweep_txid.is_some() || preimage.is_some() {
-            let mut wallet = self.write_wallet()?;
-            if wallet.store.ln_spent_payment_hashes.insert(swap_id.clone()) {
-                wallet.save_to_disk()?;
+        if sweep_txid.is_some() {
+            // Best-effort, deliberately: by here the payment is made and its
+            // receipt is in hand, and this is a guard against paying the
+            // same invoice twice rather than part of the payment. Failing
+            // the command over it would throw away the receipt it earned.
+            if let Err(e) = self.remember_spent_payment_hash(&swap_id) {
+                log::warn!(
+                    "ln-pay {swap_id}: could not record that this invoice's preimage is now \
+                     public: {e:?}. Paying it again would not be refused."
+                );
             }
         }
         // The record goes when a spend of the HTLC has *confirmed*, which is
@@ -3576,6 +3664,39 @@ impl Taker {
             &auth_hashvalue,
             locktime,
         );
+        // How long a payer really has. The invoice's own window comes first,
+        // less a margin: the maker forgets an unpaid swap on a clock that
+        // started before ours, so a wait that runs to the very end of the
+        // invoice would have its last prompts answered "unknown swap"
+        // instead of "nobody has paid".
+        let invoice_window = verified
+            .payable_for(unix_now())
+            .saturating_sub(PAYER_WAIT_MARGIN);
+        let our_wait = params.wait.unwrap_or(MAX_PAYER_WAIT).min(MAX_PAYER_WAIT);
+        let payable_for = invoice_window.min(our_wait);
+        // An invoice nobody could pay in time is not worth handing to
+        // anyone, and this is checked before the record is written so that
+        // the refusal really does leave nothing behind. Which of the two
+        // windows is the short one decides whose problem it is.
+        if payable_for < MIN_PAYER_WINDOW {
+            return Err(general(if our_wait <= invoice_window {
+                format!(
+                    "a payer is being given {}s to pay, and needs at least {}s to be asked and \
+                     to act; raise --wait-minutes. Nothing was committed.",
+                    our_wait.as_secs(),
+                    MIN_PAYER_WINDOW.as_secs()
+                )
+            } else {
+                format!(
+                    "the maker's invoice leaves a payer only {}s once the {}s margin before the \
+                     maker gives up is allowed for, and they need at least {}s; nothing was \
+                     committed, so try another maker.",
+                    invoice_window.as_secs(),
+                    PAYER_WAIT_MARGIN.as_secs(),
+                    MIN_PAYER_WINDOW.as_secs()
+                )
+            }));
+        }
         self.save_pending_swap(
             &swap_id,
             LnPendingSwap {
@@ -3590,25 +3711,6 @@ impl Taker {
                 claim: None,
             },
         )?;
-
-        // How long a payer really has: the invoice's own window, or our
-        // wait, whichever runs out first.
-        let payable_for = verified
-            .payable_for(unix_now())
-            .min(params.wait.unwrap_or(MAX_PAYER_WAIT));
-        // An invoice nobody could pay in time is not worth handing to
-        // anyone. `ln-pay` refuses the same thing for the same reason; the
-        // difference is only that there the invoice is a stranger's and
-        // here it is the maker's, which makes this a maker to avoid rather
-        // than a payee to ask again.
-        if payable_for < MIN_PAYER_WINDOW {
-            return Err(general(format!(
-                "the maker's invoice is payable for only {}s, and a payer needs at least {}s to \
-                 be asked and to pay; nothing was committed, so try another maker",
-                payable_for.as_secs(),
-                MIN_PAYER_WINDOW.as_secs()
-            )));
-        }
         invoice_ready(&LnReceiveInvoice {
             swap_id: swap_id.clone(),
             invoice: accept.invoice.clone(),
@@ -3621,10 +3723,23 @@ impl Taker {
             payable_for.as_secs()
         );
 
+        // What to say if nobody pays. Our own wait running out first leaves
+        // the maker's invoice live, and a payer who settles it then has
+        // their money held for nothing, so that case has to be said out
+        // loud.
+        let timeout_advice = if our_wait <= invoice_window {
+            "This run stopped waiting before the maker's invoice expired, so it can still be \
+             paid: tell your payer not to pay it, or they will have their payment held until it \
+             expires and then failed back."
+        } else {
+            "The invoice has run out, so a payer who tries now is refused rather than left \
+             waiting."
+        };
         let funded = await_lightning_payer(
             &swap_id,
             Instant::now() + payable_for,
             PAYER_POLL_PAUSE,
+            timeout_advice,
             || conn.prompt_for_payment(&swap_id),
         )?;
         let outpoint = self.take_swap_out_funding(
@@ -3671,6 +3786,7 @@ impl Taker {
         let waited = self.await_swap_out_claim(&swap_id)?;
         self.run_ln_recovery("after a received payment");
         let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        let claim_confirmed = matches!(waited, ClaimWait::Confirmed(_));
         let claim_txid = match waited {
             ClaimWait::Confirmed(txid) => txid,
             ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
@@ -3691,6 +3807,7 @@ impl Taker {
             fee: accept.fee,
             funding_outpoint: outpoint,
             claim_txid: Some(claim_txid),
+            claim_confirmed,
         })
     }
 
@@ -4749,11 +4866,13 @@ mod tests {
             }
         );
 
-        // The watcher knows of a spend but cannot produce it: a sweep
-        // without a receipt, which is not the same as no sweep.
+        // A spend the watcher cannot produce is not a spend it can vouch
+        // for, and the maker's own watch reads the same answer the same way.
+        // Reporting it as a sweep would call coins gone on the strength of a
+        // watch that could not say what took them.
         assert_eq!(
             read_payment_proof(&htlc, &payment_hash, spent(None)),
-            PaymentProof::Swept { sweep_txid: None }
+            PaymentProof::Unspent
         );
 
         // A spend of some other shape -- here our own refund, the one spend
@@ -4770,7 +4889,7 @@ mod tests {
         assert_eq!(
             read_payment_proof(&htlc, &payment_hash, spent(Some(refund.clone()))),
             PaymentProof::Swept {
-                sweep_txid: Some(refund.compute_txid()),
+                sweep_txid: refund.compute_txid(),
             }
         );
 
@@ -4823,13 +4942,13 @@ mod tests {
         let window = Duration::from_secs(5);
 
         let mut replies = vec![
-            refused("held payment not observed"),
-            refused("held payment not observed"),
+            refused(SWAP_OUT_UNPAID_REASON),
+            refused(SWAP_OUT_UNPAID_REASON),
             funded("s"),
         ]
         .into_iter();
         let mut prompts = 0;
-        let got = await_lightning_payer("s", Instant::now() + window, pause, || {
+        let got = await_lightning_payer("s", Instant::now() + window, pause, "", || {
             prompts += 1;
             Ok(replies.next().unwrap())
         })
@@ -4839,27 +4958,62 @@ mod tests {
 
         // An expiry already behind us: the refusal becomes the answer, and
         // the maker is asked exactly once, since asking again could only
-        // reach it after nobody can pay any more.
+        // reach it after nobody can pay any more. The caller's advice about
+        // what that means is carried through to the error.
         let mut prompts = 0;
-        let expired = await_lightning_payer("s", Instant::now(), pause, || {
-            prompts += 1;
-            Ok(refused("held payment not observed"))
-        });
+        let expired = await_lightning_payer(
+            "s",
+            Instant::now(),
+            pause,
+            "tell your payer not to pay it",
+            || {
+                prompts += 1;
+                Ok(refused(SWAP_OUT_UNPAID_REASON))
+            },
+        );
         assert!(
-            matches!(&expired, Err(e) if format!("{e:?}").contains("nobody paid the invoice")),
+            matches!(&expired, Err(e) if format!("{e:?}").contains("nobody paid the invoice")
+                && format!("{e:?}").contains("tell your payer")),
             "{:?}",
             expired
         );
         assert_eq!(prompts, 1);
 
-        // Another swap's funding is not ours to take, however it arrives.
+        // Any other refusal ends the wait there and then: the maker has
+        // forgotten the swap or failed the payment back, and prompting a
+        // maker that has already given up would only end in "nobody paid",
+        // which would not be what happened.
+        let mut prompts = 0;
+        let gone = await_lightning_payer("s", Instant::now() + window, pause, "", || {
+            prompts += 1;
+            Ok(refused("unknown swap"))
+        });
         assert!(
-            await_lightning_payer("s", Instant::now() + window, pause, || Ok(funded("t"))).is_err()
+            matches!(&gone, Err(e) if format!("{e:?}").contains("stopped serving this swap")),
+            "{:?}",
+            gone
+        );
+        assert_eq!(prompts, 1, "a terminal refusal is not prompted past");
+
+        // An answer about someone else's swap answers nothing about ours,
+        // whether it refuses or funds.
+        assert!(
+            await_lightning_payer("s", Instant::now() + window, pause, "", || Ok(refused_for(
+                "t",
+                SWAP_OUT_UNPAID_REASON
+            )))
+            .is_err()
+        );
+        assert!(
+            await_lightning_payer("s", Instant::now() + window, pause, "", || Ok(funded("t")))
+                .is_err()
         );
         // Nor is a message from another part of the protocol an answer here.
         assert!(
-            await_lightning_payer("s", Instant::now() + window, pause, || Ok(authorized("s")))
-                .is_err()
+            await_lightning_payer("s", Instant::now() + window, pause, "", || Ok(authorized(
+                "s"
+            )))
+            .is_err()
         );
     }
 
@@ -4918,6 +5072,15 @@ mod tests {
                 auth_secret: [9; 32],
             },
         )
+    }
+
+    /// A refusal that names `swap_id`, for the checks that the answer is
+    /// about the swap we asked about.
+    fn refused_for(swap_id: &str, reason: &str) -> LightningMakerMessage {
+        LightningMakerMessage::Reject(crate::protocol::lightning_messages::LnReject {
+            swap_id: swap_id.to_string(),
+            reason: reason.to_string(),
+        })
     }
 
     fn refused(reason: &str) -> LightningMakerMessage {

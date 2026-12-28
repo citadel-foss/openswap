@@ -1832,7 +1832,17 @@ fn handle_swap_out_paid<M: Maker>(
     swap.claim_deadline = claim_deadline;
     swap.phase = LnMakerPhase::OutFunded;
     swap.touch();
-    store_swap(maker, swap_id, swap.clone())?;
+    // On the phase, as the swap-in side does. `swap` was read before the
+    // wait for the held payment, which can run the whole inline timeout, and
+    // the watchdog expires an unfunded swap-out on its own clock: it may
+    // have failed this payment back and forgotten the swap while we waited.
+    // Writing unconditionally would then put the record back and broadcast
+    // an HTLC funded against a hold that no longer exists.
+    if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutAccepted, swap.clone())? {
+        return Err(MakerError::General(
+            "swap-out is no longer awaiting payment; its funding was not broadcast",
+        ));
+    }
 
     // If either of these fails the funding never reached the network, so the
     // stored `OutFunded` would describe a transaction nobody can see: a
@@ -2330,17 +2340,45 @@ fn ln_watchdog_pass(maker: &Arc<MakerServer>, min_idle: Option<Duration>) -> usi
                     // sides lost to a swap that was in fact working. The
                     // wait for a third-party payer is what brings prompts
                     // right up against this deadline.
-                    // An error leaves the swap alone and the payment held;
-                    // the next pass tries again.
-                    if matches!(
-                        maker.remove_ln_swap_if_phase(&swap_id, swap.phase),
-                        Ok(true)
-                    ) {
-                        log::info!("Lightning swap {swap_id} expired unfunded; forgetting");
-                        if swap.direction == LnDirection::SwapOut {
-                            let _ = ctx.ln.fail_held_payment(swap.payment_hash);
+                    //
+                    // No `unsubscribe` here: the removal closes the mailbox
+                    // itself, while it still holds the swap-map lock, which
+                    // is what keeps it from closing the mailbox of a new
+                    // swap admitted under the same payment hash.
+                    let forgotten = maker.remove_ln_swap_if_phase(&swap_id, swap.phase);
+                    let cancel_the_hold = match &forgotten {
+                        Ok(true) => {
+                            log::info!("Lightning swap {swap_id} expired unfunded; forgetting");
+                            true
                         }
-                        ctx.router.unsubscribe(&swap.payment_hash);
+                        // A handler moved it on while this pass held an
+                        // older snapshot. Both the swap and its payment are
+                        // that handler's business now.
+                        Ok(false) => false,
+                        // The removal mutates before it persists, so the
+                        // swap may already be gone from memory with nothing
+                        // left to retry this. Ask what state it is in
+                        // rather than guess: a swap that is gone, or still
+                        // unfunded past its deadline, has a hold nobody
+                        // will honour, while a funded one needs that hold
+                        // kept.
+                        Err(e) => {
+                            log::warn!(
+                                "Lightning swap {swap_id} expired unfunded, but could not be \
+                                 forgotten cleanly: {e:?}"
+                            );
+                            matches!(
+                                maker.get_ln_swap(&swap_id),
+                                Ok(None)
+                                    | Ok(Some(LnMakerSwap {
+                                        phase: LnMakerPhase::InAccepted | LnMakerPhase::OutAccepted,
+                                        ..
+                                    }))
+                            )
+                        }
+                    };
+                    if cancel_the_hold && swap.direction == LnDirection::SwapOut {
+                        let _ = ctx.ln.fail_held_payment(swap.payment_hash);
                     }
                 }
                 Ok(())
@@ -6742,11 +6780,16 @@ pub(crate) mod tests {
     #[test]
     fn swap_in_request_refuses_an_invoice_that_can_no_longer_be_paid() {
         let dir = bitcoind::tempfile::tempdir().unwrap();
-        let (maker, ln) = maker_with_capacity(dir.path());
+        let (maker, _ln) = maker_with_capacity(dir.path());
         let amount = Amount::from_sat(40_000);
+        // Written by somebody else's node, as a payment's invoice is: one
+        // the maker minted itself would be refused a check later for being
+        // on its own books, and the point here is the expiry.
+        //
         // Expiring the moment it is written, so the check decides on the
         // invoice rather than on how long the test takes to run.
-        let invoice = ln
+        let payee = crate::lightning::MockLightningBackend::new();
+        let invoice = payee
             .create_invoice(crate::lightning::InvoiceParams {
                 amount_msat: Some(amount.to_sat() * 1000),
                 description: "already expired".to_string(),

@@ -625,6 +625,19 @@ impl LightningBackend for MockLightningBackend {
                 "invoice not payable: {invoice}"
             )));
         }
+        // A real node refuses an expired invoice; accepting one here would
+        // let caller code that never checks the expiry pass against the mock
+        // and fail against a sidecar. The same reasoning as the
+        // fixed-amount check below.
+        if invoice
+            .parse::<lightning_invoice::Bolt11Invoice>()
+            .map(|parsed| parsed.would_expire(crate::lightning::invoice::unix_now()))
+            .unwrap_or(false)
+        {
+            return Err(LightningError::InvalidInvoice(format!(
+                "invoice has expired: {invoice}"
+            )));
+        }
         let amount_msat = match (entry.amount_msat, amount_msat) {
             // The trait requires `amount_msat` to be None for a fixed-amount
             // invoice; accepting one anyway would let broken caller code
