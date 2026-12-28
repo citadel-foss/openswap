@@ -499,7 +499,12 @@ fn display_offer(
     };
 
     let bond = &offer.fidelity.bond;
-    let bond_value = wallet.calculate_bond_value(bond, tip_height, tip_time)?;
+    // A banned maker's last offer can outlive its bond.
+    let bond_value = match wallet.calculate_bond_value(bond, tip_height, tip_time) {
+        Ok(value) => value.to_string(),
+        Err(e) if e.is_expired_bond() => "Expired".to_string(),
+        Err(e) => return Err(e.into()),
+    };
 
     Ok(format!(
         r#"{header}
