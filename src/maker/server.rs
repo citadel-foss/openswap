@@ -476,6 +476,9 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
     }
 
     let connection_limiter = ConnectionLimiter::new();
+    // Set only when this maker stops itself because recovery is done, the
+    // one exit that reports the setup error.
+    let mut stopped_on_recovery = false;
     while !maker.is_shutdown() {
         // `maker-cli stop` drains: stop once the swaps in progress are done.
         maker.stop_if_drained()?;
@@ -487,6 +490,7 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
                     "[{}] Recovery finished; stopping on the setup error",
                     maker.config.network_port
                 );
+                stopped_on_recovery = true;
                 break;
             }
             sleep(Duration::from_millis(100));
@@ -534,11 +538,13 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
         }
     }
 
-    // Whatever ended the loop, a maker that could not set up for swaps
-    // reports why, after `start_server` has joined its threads and saved.
+    // A maker that could not set up for swaps reports why only when it
+    // stopped itself because recovery is done. An operator stop (SIGTERM,
+    // SIGINT or `maker-cli stop`) ends it cleanly, as `start_server`
+    // documents, so the result is the cleanup's.
     match setup_error {
-        Some(e) => Err(e),
-        None => Ok(()),
+        Some(e) if stopped_on_recovery => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -1525,21 +1531,28 @@ fn recover_from_swap(
                                         coin.other_privkey.is_none() && !coin.is_preimage_known()
                                     })
                                 }));
-                        // An unsettled swap keeps its coins for the next restart,
-                        // as before; only a failed cleanup save retries here.
-                        if !settled {
-                            return Ok(());
-                        }
-                        let saved = wallet.remove_swap_coins_and_save(&swap_id, true, true);
-                        drop(wallet);
-                        match saved {
-                            Ok(()) => return Ok(()),
-                            Err(error) => {
-                                log::warn!(
-                                    "Cannot save cleanup for swap {swap_id}: {error:?}; retrying"
-                                );
-                                tried_at = None;
+                        // An unsettled swap is not done: a claimable coin whose
+                        // contract is still in the mempool is swept on a later
+                        // pass, so keep retrying on the next block instead of
+                        // ending this recovery with the coin still on record.
+                        if settled {
+                            let saved = wallet.remove_swap_coins_and_save(&swap_id, true, true);
+                            drop(wallet);
+                            match saved {
+                                Ok(()) => return Ok(()),
+                                Err(error) => {
+                                    log::warn!(
+                                        "Cannot save cleanup for swap {swap_id}: {error:?}; retrying"
+                                    );
+                                    tried_at = None;
+                                }
                             }
+                        } else {
+                            drop(wallet);
+                            log::info!(
+                                "[{}] Swap {swap_id} is not settled yet; retrying on the next block",
+                                maker.config.network_port
+                            );
                         }
                     }
                     Err(e) => log::warn!(

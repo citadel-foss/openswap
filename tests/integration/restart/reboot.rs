@@ -1127,3 +1127,252 @@ fn orphan_reservation_is_released_on_restart(world: &mut World, params: SwapPara
     world.shutdown_makers();
     drop(taker);
 }
+
+/// Test: an operator stop ends a maker whose setup failed cleanly.
+///
+/// As in [`setup_failed_maker_stops_after_its_timelock_recovery`], Maker2
+/// restarts with a failing bond setup and recovers by timelock, which takes
+/// many blocks. Stopping it before that recovery is done is an operator stop
+/// (SIGTERM, SIGINT or `maker-cli stop` set the same flag), so `start_server`
+/// must return `Ok`, as its doc says, and not the saved setup error.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal, CrashBeforeRecovery],
+    takers = [CrashBeforeRecovery],
+    setup = [fund_taker_default(3), fund_makers_default(), start_makers(120)],
+    swap(protocol = Taproot, sats = 500_000, makers = 2, tx_count = 3),
+)]
+fn setup_failed_maker_stopped_by_operator_ends_cleanly(world: &mut World, params: SwapParams) {
+    world.mine(1);
+
+    let summary = world
+        .taker_mut()
+        .prepare(params)
+        .expect("Prepare should succeed");
+    assert!(
+        world.taker_mut().start(&summary.swap_id).is_err(),
+        "Swap should fail because the taker crashes before finalization"
+    );
+
+    wait_until!(
+        Duration::from_secs(400),
+        every Duration::from_secs(2),
+        "Maker1 to refund its outgoing",
+        world.makers()[0]
+            .inner()
+            .wallet
+            .read()
+            .unwrap()
+            .get_outgoing_swapcoins_count()
+            == 0
+    );
+
+    let mut victim_config = world.makers()[1].inner().config.clone();
+    victim_config.password = Some("integration-test".to_string());
+    world.shutdown_maker(1);
+
+    let mut restarted = MakerServer::init(victim_config).expect("maker restart");
+    restarted.behavior = MakerBehavior::FailFidelitySetup;
+    let port = restarted.config.network_port;
+    let restarted = Arc::new(restarted);
+    let server = {
+        let maker = Arc::clone(&restarted);
+        thread::spawn(move || start_server(maker))
+    };
+
+    wait_for_log(
+        &world.taker_log_path(),
+        "recovery-only mode: not ready for new swaps",
+        Duration::from_secs(120),
+    );
+    wait_logged!(world, "recover_from_swap started", Duration::from_secs(120));
+    assert!(
+        !server.is_finished(),
+        "the maker must still be recovering when the operator stops it"
+    );
+
+    // The operator stops the maker while its recovery is still running.
+    restarted.shutdown.store(true, Relaxed);
+    match server.join().unwrap() {
+        Ok(()) => {}
+        Err(e) => panic!("an operator stop must end the maker cleanly, got {:?}", e),
+    }
+    let log = std::fs::read_to_string(world.taker_log_path()).unwrap();
+    assert!(
+        !log.contains(&format!(
+            "[{}] Recovery finished; stopping on the setup error",
+            port
+        )),
+        "the maker stopped on its own before the operator stop"
+    );
+}
+
+/// Test: a setup-failed maker does not call an incoming-only recovery finished
+/// while a claimable incoming contract is still in the mempool.
+///
+/// ```text
+/// t=0   both makers close after the handover response, before sweeping;
+///       each keeps its handed-over incoming and its outgoing
+/// then  Maker1 restarts alone and refunds its outgoing by timelock, so it
+///       keeps only its claimable incoming
+/// then  the chain is rewound below those incoming contracts and they are
+///       rebroadcast, so they sit unconfirmed in the mempool
+/// then  Maker1 restarts with a failing bond setup
+/// ```
+///
+/// The sweep defers a contract still in the mempool, so the incoming-only
+/// recovery finds the swap unsettled. It must keep retrying, and the maker
+/// must stay up, until the contracts confirm and the sweeps settle them.
+/// Only then may it stop on the setup error.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [CloseAfterHandoverResponse, CloseAfterHandoverResponse],
+    takers = [Normal],
+    setup = [fund_taker_default(3), fund_makers_default(), start_makers(120), mine(1)],
+    swap(protocol = Taproot, sats = 500_000, makers = 2),
+)]
+fn setup_failed_maker_waits_for_an_incoming_contract_in_the_mempool(
+    world: &mut World,
+    params: SwapParams,
+) {
+    use bitcoind::bitcoincore_rpc::RpcApi;
+
+    let summary = world.takers_mut()[0]
+        .prepare(params)
+        .expect("Prepare should succeed");
+    world.takers_mut()[0]
+        .start(&summary.swap_id)
+        .expect("handover must complete before the makers close");
+    wait_until!(
+        Duration::from_secs(120),
+        every Duration::from_secs(1),
+        "the makers to keep their handed-over coins",
+        world.makers().iter().all(|maker| {
+            let wallet = maker.inner().wallet.read().unwrap();
+            wallet.get_incoming_swapcoins_count() > 0 && wallet.get_outgoing_swapcoins_count() > 0
+        })
+    );
+
+    let configs: Vec<_> = world
+        .makers()
+        .iter()
+        .map(|maker| {
+            let mut config = maker.inner().config.clone();
+            config.password = Some("integration-test".to_string());
+            config
+        })
+        .collect();
+    world.drop_takers();
+    world.shutdown_makers();
+    world.drop_makers();
+
+    // Maker1 alone refunds its outgoing by timelock and keeps its incoming.
+    world.adopt_makers([Arc::new(MakerServer::init(configs[0].clone()).unwrap())]);
+    world.start_makers_without_sync(120);
+    wait_until!(
+        Duration::from_secs(400),
+        every Duration::from_secs(2),
+        "Maker1 to refund its outgoing by timelock",
+        world.makers()[0]
+            .inner()
+            .wallet
+            .read()
+            .unwrap()
+            .get_outgoing_swapcoins_count()
+            == 0
+    );
+    world.shutdown_makers();
+    assert!(
+        world.makers()[0]
+            .inner()
+            .wallet
+            .read()
+            .unwrap()
+            .get_incoming_swapcoins_count()
+            > 0,
+        "Maker1 must keep its claimable incoming after refunding its outgoing"
+    );
+    world.drop_makers();
+
+    // Rewind below every contract and put the contracts back unconfirmed.
+    let client = &world.bitcoind().client;
+    let contracts: Vec<bitcoin::Txid> = std::fs::read_to_string(world.taker_log_path())
+        .unwrap()
+        .split("Added incoming swapcoin to wallet store: ")
+        .skip(1)
+        .map(|rest| rest.split_whitespace().next().unwrap().parse().unwrap())
+        .collect();
+    let mut lowest = u64::MAX;
+    let mut hexes = Vec::new();
+    for txid in &contracts {
+        let info = client.get_raw_transaction_info(txid, None).unwrap();
+        let block = info.blockhash.expect("every contract is confirmed");
+        lowest = lowest.min(client.get_block_header_info(&block).unwrap().height as u64);
+        hexes.push(client.get_raw_transaction_hex(txid, None).unwrap());
+    }
+    world.framework().set_block_gen_paused(true);
+    client
+        .invalidate_block(&client.get_block_hash(lowest).unwrap())
+        .unwrap();
+    for hex in &hexes {
+        // Contracts whose parents are still unwound are refused as non-final.
+        let _: Result<bitcoin::Txid, _> =
+            client.call("sendrawtransaction", &[serde_json::json!(hex)]);
+    }
+
+    let mut restarted = MakerServer::init(configs[0].clone()).expect("maker restart");
+    restarted.behavior = MakerBehavior::FailFidelitySetup;
+    let port = restarted.config.network_port;
+    let restarted = Arc::new(restarted);
+    let server = {
+        let maker = Arc::clone(&restarted);
+        thread::spawn(move || start_server(maker))
+    };
+
+    wait_for_log(
+        &world.taker_log_path(),
+        "is in mempool for",
+        Duration::from_secs(120),
+    );
+    wait_for_log(
+        &world.taker_log_path(),
+        "is not settled yet; retrying on the next block",
+        Duration::from_secs(120),
+    );
+    // Give the accept loop many turns to stop early if it would.
+    thread::sleep(Duration::from_secs(5));
+    assert!(
+        !server.is_finished(),
+        "a setup-failed maker must stay up while a claimable incoming contract is unconfirmed"
+    );
+    let log = std::fs::read_to_string(world.taker_log_path()).unwrap();
+    assert!(
+        !log.contains(&format!(
+            "[{}] Recovery finished; stopping on the setup error",
+            port
+        )),
+        "the maker called recovery finished while its incoming contract was in the mempool"
+    );
+    assert!(
+        restarted
+            .wallet
+            .read()
+            .unwrap()
+            .get_incoming_swapcoins_count()
+            > 0,
+        "the deferred incoming must stay on record"
+    );
+
+    // Once the contracts confirm, the retry sweeps them and recovery settles.
+    world.mine(1);
+    world.framework().set_block_gen_paused(false);
+    join_stopped_on_setup_error(
+        &world.taker_log_path(),
+        port,
+        server,
+        "fidelity bond setup failed",
+    );
+    let wallet = restarted.wallet.read().unwrap();
+    assert_eq!(wallet.get_incoming_swapcoins_count(), 0);
+    assert_eq!(wallet.get_outgoing_swapcoins_count(), 0);
+}

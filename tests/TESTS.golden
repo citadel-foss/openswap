@@ -1149,7 +1149,9 @@ openswap::integration restart::reboot::maker_restart_with_unpriceable_fees_still
 openswap::integration restart::reboot::orphan_reservation_is_released_on_restart
 openswap::integration restart::reboot::reservations_survive_a_maker_restart
 openswap::integration restart::reboot::reservations_survive_a_maker_restart_electrum
+openswap::integration restart::reboot::setup_failed_maker_stopped_by_operator_ends_cleanly
 openswap::integration restart::reboot::setup_failed_maker_stops_after_its_timelock_recovery
+openswap::integration restart::reboot::setup_failed_maker_waits_for_an_incoming_contract_in_the_mempool
 openswap::integration restart::reboot::taproot_crash_after_contract_exchange
 openswap::integration restart::reboot::taproot_maker_finishes_when_its_incoming_was_refunded
 openswap::integration restart::reboot::taproot_maker_reboot_preserves_funded_swapcoins
