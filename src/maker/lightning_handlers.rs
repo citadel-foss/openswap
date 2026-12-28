@@ -50,6 +50,7 @@ use crate::{
             LightningMakerMessage, LightningTakerMessage, LnHtlcFunded, LnReject, LnSwapInAccept,
             LnSwapInComplete, LnSwapInRequest, LnSwapOutAccept, LnSwapOutAuthorized,
             LnSwapOutComplete, LnSwapOutRequest, SWAP_OUT_AUTH_RETRY_REASON,
+            SWAP_OUT_UNPAID_REASON,
         },
         Hash160,
     },
@@ -1732,7 +1733,7 @@ fn handle_swap_out_paid<M: Maker>(
         }
     };
     let Some(claim_deadline) = held else {
-        return Ok(reject(swap_id, "held payment not observed"));
+        return Ok(reject(swap_id, SWAP_OUT_UNPAID_REASON));
     };
 
     // This is a liveness check, not the safety boundary. The claim branch
@@ -2319,12 +2320,28 @@ fn ln_watchdog_pass(maker: &Arc<MakerServer>, min_idle: Option<Duration>) -> usi
             // the right measure there.
             (_, LnMakerPhase::InAccepted) | (_, LnMakerPhase::OutAccepted) => {
                 if swap.updated_at.elapsed() > SWAP_OUT_PAYMENT_DEADLINE {
-                    log::info!("Lightning swap {swap_id} expired unfunded; forgetting");
-                    if swap.direction == LnDirection::SwapOut {
-                        let _ = ctx.ln.fail_held_payment(swap.payment_hash);
+                    // On the phase this pass read, as the swap-in expiry
+                    // does: the snapshot predates the pass, and a
+                    // connection handler funding the swap meanwhile runs
+                    // outside this lock. Removing it then would discard the
+                    // only copy of the refund key for an HTLC just
+                    // broadcast, and failing the held payment would give
+                    // away the hold that HTLC was funded against -- both
+                    // sides lost to a swap that was in fact working. The
+                    // wait for a third-party payer is what brings prompts
+                    // right up against this deadline.
+                    // An error leaves the swap alone and the payment held;
+                    // the next pass tries again.
+                    if matches!(
+                        maker.remove_ln_swap_if_phase(&swap_id, swap.phase),
+                        Ok(true)
+                    ) {
+                        log::info!("Lightning swap {swap_id} expired unfunded; forgetting");
+                        if swap.direction == LnDirection::SwapOut {
+                            let _ = ctx.ln.fail_held_payment(swap.payment_hash);
+                        }
+                        ctx.router.unsubscribe(&swap.payment_hash);
                     }
-                    ctx.router.unsubscribe(&swap.payment_hash);
-                    let _ = maker.remove_ln_swap(&swap_id);
                 }
                 Ok(())
             }
@@ -6710,6 +6727,76 @@ pub(crate) mod tests {
         )
         .expect_err("an out-of-range confirmation count must be refused");
         assert!(refusal.contains("min_confirmations"), "{}", refusal);
+        maker.watch_service.shutdown();
+    }
+
+    /// An invoice that can no longer be paid is refused before the swap is
+    /// taken on. Whose invoice it is makes no difference: a taker's own hold
+    /// invoice and the third-party invoice an `ln-pay` hands over both stop
+    /// being payable, and paying is the whole of the maker's side.
+    ///
+    /// Refusing matters more than it looks: accepting would store the swap,
+    /// wait out the funding's confirmations and only then fail at
+    /// `pay_invoice`, leaving the taker to wait out a refund for a payment
+    /// that was never possible.
+    #[test]
+    fn swap_in_request_refuses_an_invoice_that_can_no_longer_be_paid() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (maker, ln) = maker_with_capacity(dir.path());
+        let amount = Amount::from_sat(40_000);
+        // Expiring the moment it is written, so the check decides on the
+        // invoice rather than on how long the test takes to run.
+        let invoice = ln
+            .create_invoice(crate::lightning::InvoiceParams {
+                amount_msat: Some(amount.to_sat() * 1000),
+                description: "already expired".to_string(),
+                expiry_secs: 0,
+                min_final_cltv_expiry_delta: None,
+            })
+            .unwrap();
+        let swap_id = invoice.payment_hash.to_string();
+
+        let mut state = ConnectionState {
+            phase: SwapPhase::AwaitingOfferRequest,
+            ..ConnectionState::default()
+        };
+        let reply = handle_lightning_message(
+            &maker,
+            &mut state,
+            LightningTakerMessage::SwapInRequest(LnSwapInRequest {
+                swap_id: swap_id.clone(),
+                invoice: invoice.invoice,
+                payment_hash: invoice.payment_hash,
+                amount,
+                locktime: 90,
+                min_confirmations: 1,
+                taker_timelock_pubkey: generate_keypair().0,
+                features: vec!["ln-swap-in".to_string()],
+            }),
+        )
+        .unwrap();
+        match reply {
+            Some(MakerToTakerMessage::Lightning(msg)) => match *msg {
+                LightningMakerMessage::Reject(reject) => {
+                    assert_eq!(reject.swap_id, swap_id);
+                    assert!(
+                        reject.reason.contains("expired"),
+                        "unexpected refusal: {}",
+                        reject.reason
+                    );
+                }
+                other => panic!("expected a refusal, got {}", other),
+            },
+            other => panic!("expected a refusal, got {:?}", other),
+        }
+        assert!(
+            maker.get_ln_swap(&swap_id).unwrap().is_none(),
+            "a refused request must leave no swap record"
+        );
+        assert!(
+            state.swap_id.is_none(),
+            "a refused request must leave the connection unbound"
+        );
         maker.watch_service.shutdown();
     }
 

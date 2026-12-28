@@ -246,6 +246,7 @@ impl MockLightningBackend {
         payment_hash: sha256::Hash,
         amount_msat: Option<u64>,
         description: String,
+        expiry_secs: u32,
         min_final_cltv_expiry_delta: Option<u16>,
     ) -> String {
         use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
@@ -261,6 +262,10 @@ impl MockLightningBackend {
                     .duration_since(std::time::UNIX_EPOCH)
                     .expect("system clock after unix epoch"),
             )
+            // Honoured rather than left to the BOLT11 default, so a test
+            // can mint an invoice that is already past its expiry and see
+            // what the swap code does with one.
+            .expiry_time(std::time::Duration::from_secs(u64::from(expiry_secs)))
             // As LDK encodes it: the requested delta plus 3, or its 42 floor.
             .min_final_cltv_expiry_delta(
                 min_final_cltv_expiry_delta.map_or(42, |delta| u64::from(delta) + 3),
@@ -576,6 +581,7 @@ impl LightningBackend for MockLightningBackend {
             payment_hash,
             params.amount_msat,
             params.description,
+            params.expiry_secs,
             params.min_final_cltv_expiry_delta,
         );
         self.ledger.lock()?.invoices.insert(
@@ -686,6 +692,7 @@ impl LightningBackend for MockLightningBackend {
             payment_hash,
             params.amount_msat,
             params.description,
+            params.expiry_secs,
             params.min_final_cltv_expiry_delta,
         );
         let mut ledger = self.ledger.lock()?;
