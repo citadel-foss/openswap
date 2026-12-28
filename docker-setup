@@ -646,6 +646,20 @@ request_makerd_drain() {
             print_error "Cannot confirm makerd's RPC port. Leaving the stack running. Retry the command or use --now to stop immediately."
             return 1
         fi
+        # A replacement can exit before its RPC endpoint becomes ready.
+        remaining=$((deadline - SECONDS))
+        if (( remaining > 0 )); then
+            local running
+            if ! running=$("$timeout_cmd" --foreground -s KILL "$((remaining < 5 ? remaining : 5))" \
+                docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null); then
+                print_error "$unconfirmed"
+                return 1
+            fi
+            if [ "$running" = false ]; then
+                print_info "Replacement makerd exited during startup."
+                return 0
+            fi
+        fi
         # Retry readiness only. An ambiguous stop request must fail closed.
         if (( SECONDS < deadline )); then sleep 1; fi
     done
@@ -723,6 +737,14 @@ drain_makerd() {
     # and Compose's stop. Restore the policy if the operation is abandoned.
     if ! policy=$("${docker_probe[@]}" inspect -f '{{.Id}}|{{.HostConfig.RestartPolicy.Name}}{{if .HostConfig.RestartPolicy.MaximumRetryCount}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}}{{end}}' "$name"); then
         print_error "$unknown_state"
+        return 1
+    fi
+    # The fixed container name is shared across Compose projects. Only
+    # drain the maker that this project's stop/down will actually remove.
+    local project_maker
+    if ! project_maker=$("${docker_probe[@]}" compose ps -aq --no-trunc) ||
+        ! grep -Fxq "${policy%%|*}" <<< "$project_maker"; then
+        print_error "Cannot confirm makerd belongs to this Compose project. Leaving the stack running."
         return 1
     fi
     if [ -n "${policy#*|}" ] && [ "${policy#*|}" != no ]; then
@@ -869,15 +891,13 @@ wait_for_ibd_complete() {
         fi
     }
     
-    trap 'cleanup_logs; trap - EXIT INT TERM; exit 1' INT TERM
-    trap 'cleanup_logs' EXIT
+    trap 'exit 1' INT TERM HUP
+    trap 'cleanup_logs; release_lifecycle_lock' EXIT
     
     while true; do
         sleep 30
         
         if ! docker compose ps 2>/dev/null | grep -q "bitcoind"; then
-            cleanup_logs
-            trap - EXIT INT TERM
             print_error "bitcoind container stopped unexpectedly"
             exit 1
         fi
@@ -893,7 +913,8 @@ wait_for_ibd_complete() {
         if [ "$ibd_status" == "false" ]; then
             print_success "Bitcoin Initial Block Download complete!"
             cleanup_logs
-            trap - EXIT INT TERM
+            trap - INT TERM HUP
+            trap release_lifecycle_lock EXIT
             return 0
         fi
     done
@@ -942,6 +963,10 @@ start_makerd() {
         echo -e "${YELLOW}==============================================================${NC}"
         echo ""
 
+        # The lifecycle operation is complete. A log viewer must not block
+        # shutdown or seed commands from a second terminal.
+        release_lifecycle_lock
+        trap - EXIT
         docker compose logs -f makerd-internal makerd 2>/dev/null
     else
         print_error "Failed to start makerd service"
@@ -1107,6 +1132,10 @@ show_help() {
 release_lifecycle_lock() {
     if [ -n "${lifecycle_dir:-}" ]; then
         rmdir "$lifecycle_dir"
+        lifecycle_dir=""
+    elif [ "${lifecycle_flock:-}" = 1 ]; then
+        exec 9<&-
+        lifecycle_flock=""
     fi
 }
 
@@ -1114,6 +1143,7 @@ case "${1:-}" in
     start|stop|restart|show-seed|attach-seed)
         if command -v flock >/dev/null; then
             exec 9<"$SCRIPT_DIR"
+            lifecycle_flock=1
             if ! flock -n 9; then
                 print_error "Another OpenSwap lifecycle command is running."
                 exit 1

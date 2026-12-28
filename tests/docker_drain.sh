@@ -10,6 +10,7 @@ cp "$repo_dir/docker-setup" "$fixture_dir/docker-setup"
 cat > "$fixture_dir/.docker-config" <<'CONFIG'
 BITCOIN_DATADIR="$DRAIN_FIXTURE/bitcoin"
 USE_EXTERNAL_BITCOIND=true
+if [[ "$DRAIN_CASE" == ibd_* ]]; then USE_EXTERNAL_BITCOIND=false; fi
 USE_EXTERNAL_TOR=true
 export DRAIN_SCRIPT_PID=$$
 case "$DRAIN_CASE" in
@@ -44,7 +45,7 @@ case "$1:${2:-}" in
                         exit 1
                     fi
                     echo false ;;
-                restore_start|seed_cancel_drain|down_failed) echo false ;;
+                restore_start|seed_cancel_drain|down_failed|replacement_exited) echo false ;;
                 *) echo true ;;
             esac
         else
@@ -87,13 +88,13 @@ case "$1:${2:-}" in
                 post_drain_inspection_failed) exit 1 ;;
                 post_drain_inspection_timeout) stall; echo 'false|original-start'; exit 0 ;;
                 accepted_exit|down_failed|seed_graceful|seed_restarting|lookup_timeout|stop_timeout) echo 'false|original-start'; exit 0 ;;
-                accepted_restart)
+                accepted_restart|replacement_exited)
                     if [[ "$polls" == 1 ]]; then
                         touch "$DRAIN_FIXTURE/replacement"
                         rm "$DRAIN_FIXTURE/config.toml"
                         echo 'true|new-start'
                     else
-                        [[ -f "$DRAIN_FIXTURE/replacement-drained" ]] || exit 97
+                        [[ "$DRAIN_CASE" == replacement_exited || -f "$DRAIN_FIXTURE/replacement-drained" ]] || exit 97
                         echo 'false|new-start'
                     fi
                     exit 0
@@ -161,6 +162,7 @@ case "$1:${2:-}" in
                 if [[ "$DRAIN_CASE" == lookup_timeout ]]; then stall; fi
                 if [[ -f "$DRAIN_FIXTURE/replacement" ]]; then
                     case "$DRAIN_CASE" in
+                        replacement_exited) exit 1 ;;
                         accepted_restart)
                             if [[ ! -f "$DRAIN_FIXTURE/config.toml" ]]; then
                                 echo 'rpc_port = 6303' > "$DRAIN_FIXTURE/config.toml"
@@ -195,7 +197,7 @@ case "$1:${2:-}" in
                 [[ "$*" == 'exec openswap-makerd maker-cli -p 127.0.0.1:6203 stop' ]]
                 if [[ "$DRAIN_CASE" == stop_timeout ]]; then stall; fi
                 case "$DRAIN_CASE" in
-                    post_drain_inspection_failed|post_drain_inspection_timeout|lookup_timeout|stop_timeout|accepted_*|down_failed|deadline*|delayed_restart*|transient|seed_graceful|seed_restarting|seed_cancel_drain)
+                    post_drain_inspection_failed|post_drain_inspection_timeout|lookup_timeout|stop_timeout|accepted_*|replacement_exited|down_failed|deadline*|delayed_restart*|transient|seed_graceful|seed_restarting|seed_cancel_drain)
                         touch "$DRAIN_FIXTURE/drained"
                         echo 'drain accepted'
                         ;;
@@ -219,15 +221,29 @@ case "$1:${2:-}" in
             *) exit 97 ;;
         esac
         ;;
+    compose:exec) echo '{"initialblockdownload":false,"blocks":100}' ;;
     compose:ps)
-        if [[ "$DRAIN_CASE" != seed_restarting || "$*" == *'--status restarting'* ]]; then
+        if [[ "$DRAIN_CASE" == other_project ]]; then echo other-id; exit 0; fi
+        if [[ "$DRAIN_CASE" == ibd_* ]]; then
+            if [[ "$DRAIN_CASE" != ibd_stopped ]]; then echo bitcoind; fi
+            exit 0
+        fi
+        if [[ "$DRAIN_CASE" != seed_restarting || "$*" == *--no-trunc* || "$*" == *'--status restarting'* ]]; then
             echo 'maker-container-id'
         fi
         ;;
     compose:down)
         if [[ "$DRAIN_CASE" == down_failed ]]; then exit 1; fi
         ;;
-    compose:up|compose:stop|compose:logs|compose:run) ;;
+    compose:logs)
+        if [[ "$*" == *makerd* ]]; then
+            [[ ! -d "$DRAIN_FIXTURE/.docker-lifecycle.lock" ]] || exit 97
+            if command -v flock >/dev/null; then
+                exec 8<"$DRAIN_FIXTURE"
+                flock -n 8
+            fi
+        fi ;;
+    compose:up|compose:stop|compose:run) ;;
     compose:-f)
         [[ "$*" == *" --entrypoint makerd makerd -w openswap-maker "* ]]
         if [[ "$DRAIN_CASE" == seed_cancel_run ]]; then
@@ -248,12 +264,13 @@ DOCKER
 cat > "$fixture_dir/sleep" <<'SLEEP'
 #!/usr/bin/env bash
 printf 'sleep %s\n' "$*" >> "$DRAIN_FIXTURE/calls"
+if [[ "$DRAIN_CASE" == ibd_cancel && "$1" == 30 ]]; then kill -TERM "$DRAIN_SCRIPT_PID"; fi
 SLEEP
 chmod +x "$fixture_dir/docker" "$fixture_dir/sleep"
 
 # Exercise the real no-timeout path without depending on the host's tools.
 mkdir "$fixture_dir/no-timeout"
-for cmd in bash dirname grep mkdir rmdir; do
+for cmd in bash dirname grep mkdir rmdir cut tr; do
     ln -s "$(command -v "$cmd")" "$fixture_dir/no-timeout/$cmd"
 done
 ln -s ../docker ../sleep "$fixture_dir/no-timeout/"
@@ -313,7 +330,7 @@ run_case() {
         lookup_failed) rm "$fixture_dir/config.toml" ;;
         lookup_empty) printf 'network_port = 6102\n' > "$fixture_dir/config.toml" ;;
         lookup_invalid) printf 'rpc_port = 65536\n' > "$fixture_dir/config.toml" ;;
-        no_timeout) commands="$fixture_dir/no-timeout" ;;
+        no_timeout|ibd_*) commands="$fixture_dir/no-timeout" ;;
         *_timeout|delayed_restart_budget) commands="$fixture_dir/short-timeouts:$commands" ;;
     esac
     local -a runner=()
@@ -427,6 +444,20 @@ else
     expect_calls 0 '^container inspect |^compose down'
     rmdir "$fixture_dir/.docker-lifecycle.lock"
 fi
+run_case start_viewer 0 start
+expect_calls 1 "^compose logs -f makerd-internal makerd"
+run_case ibd_complete 0 start
+expect_output 'Bitcoin Initial Block Download complete!'
+[[ ! -d "$fixture_dir/.docker-lifecycle.lock" ]] || fail "IBD left a stale lock"
+run_case ibd_stopped 1 start
+expect_output 'bitcoind container stopped unexpectedly'
+[[ ! -d "$fixture_dir/.docker-lifecycle.lock" ]] || fail "Stopped bitcoind left a stale lock"
+run_case ibd_cancel 1 start
+[[ ! -d "$fixture_dir/.docker-lifecycle.lock" ]] || fail "Cancelled IBD left a stale lock"
+check_stop other_project 1 1 0 0
+expect_calls 0 '^update '
+check_stop replacement_exited 0 3 1 1
+expect_output 'Replacement makerd exited during startup.'
 check_stop policy_failed 1 1 0 0
 expect_calls 0 '^update '
 check_stop disable_failed 1 1 0 0
