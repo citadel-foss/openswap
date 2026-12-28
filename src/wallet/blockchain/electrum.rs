@@ -21,6 +21,7 @@ use bitcoin::{
     address::NetworkUnchecked,
     bip32::{ChildNumber, Xpub},
     block::Header,
+    blockdata::constants::COINBASE_MATURITY,
     consensus::encode::serialize,
     hashes::Hash,
     hex::DisplayHex,
@@ -29,7 +30,7 @@ use bitcoin::{
 };
 use bitcoind::bitcoincore_rpc::json::{
     Bip125Replaceable, GetBlockchainInfoResult, GetRawTransactionResult,
-    GetTransactionResultDetail, GetTransactionResultDetailCategory, GetTxOutResult,
+    GetTransactionResultDetail, GetTransactionResultDetailCategory as Category, GetTxOutResult,
     ListTransactionResult, ListUnspentResultEntry, WalletTxInfo,
 };
 use electrum_client::{
@@ -1680,7 +1681,7 @@ impl Blockchain for Electrum {
                 "hex": txout.script_pubkey.as_bytes().to_lower_hex_string(),
                 "type": null,
             },
-            "coinbase": false,
+            "coinbase": tx.is_coinbase(),
         });
         Ok(Some(serde_json::from_value(v)?))
     }
@@ -2010,6 +2011,18 @@ impl Blockchain for Electrum {
                 (None, None, None)
             };
 
+            // Core distinguishes mining rewards from ordinary receipts. A reward
+            // is still immature at exactly COINBASE_MATURITY confirmations.
+            let receive_category = if !is_coinbase {
+                Category::Receive
+            } else if confirmations < 1 {
+                Category::Orphan
+            } else if confirmations <= COINBASE_MATURITY as i32 {
+                Category::Immature
+            } else {
+                Category::Generate
+            };
+
             // A wallet-funded payment to a local receive address is both a
             // send and a receive. Internal change stays hidden.
             let wallet_funded = is_send && spent_by_us == input_total;
@@ -2024,9 +2037,9 @@ impl Blockchain for Electrum {
                     if is_send && !self_recipient {
                         continue;
                     }
-                    GetTransactionResultDetailCategory::Receive
+                    receive_category
                 } else if is_send {
-                    GetTransactionResultDetailCategory::Send
+                    Category::Send
                 } else {
                     continue;
                 };
@@ -2061,7 +2074,7 @@ impl Blockchain for Electrum {
                 };
                 if self_recipient {
                     let mut sent = row.clone();
-                    sent.detail.category = GetTransactionResultDetailCategory::Send;
+                    sent.detail.category = Category::Send;
                     sent.detail.amount = -value;
                     sent.detail.fee = fee.take();
                     out.push(sent);
@@ -4512,6 +4525,18 @@ pub(crate) mod tests {
         let error =
             history_output_total([half, half, Amount::ONE_SAT], Amount::MAX_MONEY).unwrap_err();
         assert!(error.to_string().contains("output total exceeds max money"));
+    }
+
+    #[test]
+    fn history_marks_a_coinbase_without_confirmations_as_orphan() {
+        let genesis = bitcoin::constants::genesis_block(Network::Regtest);
+        let tx = &genesis.txdata[0];
+        let backend = backend_over(&[(tx.clone(), 0)], &[]);
+        backend.watch_script(&tx.output[0].script_pubkey, None);
+
+        let rows = backend.list_transactions(None, None, None, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].detail.category, Category::Orphan);
     }
 
     #[test]
