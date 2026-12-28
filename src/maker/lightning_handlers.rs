@@ -1839,6 +1839,16 @@ fn handle_swap_out_paid<M: Maker>(
     // Writing unconditionally would then put the record back and broadcast
     // an HTLC funded against a hold that no longer exists.
     if !maker.store_ln_swap_if_phase(swap_id, LnMakerPhase::OutAccepted, swap.clone())? {
+        // The funding was built, and its inputs reserved, before this check.
+        // It will not be broadcast, so the coins have to be handed back here:
+        // the reservation is keyed by a swap that no longer exists, and
+        // nothing else releases one while the process runs.
+        if let Err(e) = maker.release_htlc_funding(swap_id) {
+            log::warn!(
+                "swap-out {swap_id}: could not release the coins its unbroadcast funding \
+                 reserved: {e:?}"
+            );
+        }
         return Err(MakerError::General(
             "swap-out is no longer awaiting payment; its funding was not broadcast",
         ));

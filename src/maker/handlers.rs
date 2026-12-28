@@ -1021,6 +1021,18 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
+    /// Hands back the coins [`Maker::fund_htlc`] reserved, for a funding
+    /// that is not going to be broadcast after all.
+    ///
+    /// `fund_htlc` reserves its inputs before it returns, so a caller that
+    /// then decides against broadcasting owns those coins until it says
+    /// otherwise: nothing else frees them while the process runs, and a
+    /// reservation that outlives its swap is liquidity lost until restart.
+    #[cfg(feature = "lightning")]
+    fn release_htlc_funding(&self, _swap_id: &str) -> Result<(), MakerError> {
+        Err(MakerError::General("lightning swaps not supported"))
+    }
+
     /// A fresh wallet receive address (Lightning HTLC sweeps/refunds land here).
     #[cfg(feature = "lightning")]
     fn get_receive_address(&self) -> Result<bitcoin::Address, MakerError> {

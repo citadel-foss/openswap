@@ -187,10 +187,14 @@ An invoice for another chain is refused the same way, before anything is
 committed: it would pass every other check a swap makes and fail only when the
 maker's node was finally asked to pay it.
 
-Paying the same invoice twice is refused outright once this wallet has seen the
-first HTLC taken. That memory lives in the wallet file, so it does not survive
-a restore from a backup or a seed — a restored wallet has no payment history
-and will not refuse. Taking it published the preimage on-chain, and a second HTLC
+Paying the same invoice twice is refused outright once this wallet has **seen**
+the first HTLC taken — that is, while `ln-pay` was still watching for it. A run
+that was interrupted, or whose maker swept later than the command waited, never
+saw it and records nothing, so the refusal is not a guarantee. The memory also
+lives in the wallet file, so it does not survive a restore from a backup or a
+seed. Treat an invoice you have already paid as spent regardless: its preimage
+is on the chain, and a second HTLC on the same hash can be swept by a maker
+that pays nothing. Taking it published the preimage on-chain, and a second HTLC
 on the same hash could be swept by a maker that never paid anything — the
 preimage it needs is already public. BOLT11 invoices are single-use; ask the
 payee for a new one.
@@ -202,7 +206,7 @@ $ ./taker ln-receive --amount 100000
 ```
 
 ```
-Ask your payer for 100503 sats (100000 on-chain plus 503 the maker charges), by paying this invoice within 60 minutes:
+Ask your payer for 100503 sats (100000 on-chain plus 503 the maker charges), by paying this invoice within 54 minutes:
 lnbcrt1005030n1p...
 Waiting for the payment. Leave this running.
 ```
@@ -215,7 +219,10 @@ payment received on-chain: 100000 sats via <maker> (fee 503 sats, claim <txid>)
 the maker's fee. The command blocks from the moment it has an invoice until
 someone pays it, the invoice expires, or `--wait-minutes` runs out (60 by
 default), so leave it running. The window printed for the payer is whichever of
-those comes first. Nothing is committed on either side until the payment
+those comes first, less a few minutes: the maker gives up on an unpaid swap on
+a clock that started before this one, so the wait stops short of it rather
+than spending its last prompts on a maker that has already forgotten the swap.
+That is why an hour-long invoice is offered to the payer as 54 minutes. Nothing is committed on either side until the payment
 arrives, so an invoice nobody pays costs you nothing.
 
 ### Common options

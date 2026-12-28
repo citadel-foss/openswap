@@ -4706,6 +4706,11 @@ impl MakerTrait for MakerServer {
     }
 
     #[cfg(feature = "lightning")]
+    fn release_htlc_funding(&self, swap_id: &str) -> Result<(), MakerError> {
+        self.release_swap_reservation(swap_id)
+    }
+
+    #[cfg(feature = "lightning")]
     fn fund_htlc(
         &self,
         swap_id: &str,

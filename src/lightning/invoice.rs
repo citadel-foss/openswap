@@ -91,8 +91,14 @@ pub fn window_for_confirmations(min_confirmations: u32) -> Duration {
 /// BOLT11 names a currency rather than a chain, and testnet3 and testnet4
 /// share the `tb` prefix: an invoice from a testnet4 node parses as plain
 /// testnet, so comparing the two networks outright would refuse every
-/// invoice a testnet4 wallet was ever handed. Nothing else is conflated --
-/// signet and regtest have prefixes of their own.
+/// invoice a testnet4 wallet was ever handed. The cost is that the two
+/// testnets are not told apart in either direction; on a wrong one the
+/// swap funds and then waits out its refund, since no route can be found.
+///
+/// Mainnet is never conflated with anything, which is what matters for
+/// funds. Simnet is a separate matter: `lightning-invoice` maps its `sb`
+/// prefix onto regtest before this is ever asked, so a simnet invoice
+/// reads as a regtest one whatever this does.
 pub fn payable_on(invoice: Network, wallet: Network) -> bool {
     invoice == wallet
         || matches!(

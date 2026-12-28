@@ -1153,8 +1153,13 @@ fn run() -> Result<(), TakerError> {
                 },
             )?;
             println!(
-                "routed swap complete: sent {} sats via {}, received {} sats via {} \
+                "routed swap {}: sent {} sats via {}, received {} sats via {} \
                  (fees {} + {} sats, claim {})",
+                if report.claim_confirmed {
+                    "complete"
+                } else {
+                    "claimed, awaiting confirmation"
+                },
                 report.sent.to_sat(),
                 report.first_maker,
                 report.received.to_sat(),
