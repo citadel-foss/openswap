@@ -16,7 +16,7 @@ use std::{sync::Arc, time::Duration};
 use bitcoin::Amount;
 use bitcoind::bitcoincore_rpc::RpcApi;
 use openswap::{
-    lightning::{InvoiceParams, LightningBackend, MockLightningBackend, Preimage},
+    lightning::{InvoiceParams, LightningBackend, LnEvent, MockLightningBackend, Preimage},
     taker::lightning_swap::{LnPayParams, LnReceiveParams},
     wallet::AddressType,
 };
@@ -104,6 +104,20 @@ fn lightning_taker_pays_an_invoice_with_onchain_coins(
         "the preimage must be the one this invoice locks on"
     );
     assert!(report.sweep_txid.is_some(), "the sweep that carried it");
+
+    // The payee was paid. The chain can only show that someone produced a
+    // preimage for this hash; only the payee's own node can say the payment
+    // arrived, and that is what the taker is buying.
+    wait_until!(
+        Duration::from_secs(60),
+        every Duration::from_secs(1),
+        "the payee's node to report the payment",
+        matches!(
+            payee_ln.poll_event(),
+            Ok(Some(LnEvent::PaymentReceived { payment_hash: Some(hash), .. }))
+                if hash == invoice.payment_hash
+        )
+    );
 
     // And the same thing read off the chain rather than the report: the
     // HTLC the taker funded is gone, taken by the maker.
@@ -194,13 +208,20 @@ fn lightning_taker_is_paid_onchain_by_a_lightning_payer(
                 maker_address: Some(maker.clone()),
                 locktime: Some(60),
                 min_confirmations: 1,
+                // Bounded, so a payer thread that fails takes the test down
+                // with it in minutes rather than leaving it prompting for
+                // the hour the command would otherwise allow.
+                wait: Some(Duration::from_secs(300)),
             },
             &move |ready| {
                 assert_eq!(ready.amount, amount);
-                assert!(
-                    ready.payable_for > Duration::from_secs(60),
-                    "a payer needs a usable window, got {:?}",
-                    ready.payable_for
+                // The window a payer is promised is the one the taker will
+                // sit through, not the invoice's own: here the 300s wait,
+                // which is shorter than the maker's hour-long invoice.
+                assert_eq!(
+                    ready.payable_for,
+                    Duration::from_secs(300),
+                    "the payer must be promised the window the taker honours"
                 );
                 invoices.send(ready.invoice.clone()).unwrap();
             },
@@ -225,7 +246,10 @@ fn lightning_taker_is_paid_onchain_by_a_lightning_payer(
             >= 1
     );
 
-    // The payer's money reached the taker as coins, which is the point.
+    // The payer's money reached the taker as coins, which is the point --
+    // and in the amount asked for, less what the claim paid in fees. A bare
+    // "went up" would pass on a single satoshi.
+    let claim_fee_ceiling = Amount::from_sat(2_000);
     wait_until!(
         Duration::from_secs(120),
         every Duration::from_secs(2),
@@ -235,9 +259,22 @@ fn lightning_taker_is_paid_onchain_by_a_lightning_payer(
             let _ = wallet.sync_and_save(&Default::default());
             wallet
                 .get_balances()
-                .map(|balances| balances.spendable > before)
+                .map(|balances| balances.spendable >= before + amount - claim_fee_ceiling)
                 .unwrap_or(false)
         }
+    );
+    let after = taker
+        .get_wallet()
+        .read()
+        .unwrap()
+        .get_balances()
+        .unwrap()
+        .spendable;
+    assert!(
+        after <= before + amount,
+        "the payout cannot exceed what the payer was asked for on this side: {} -> {}",
+        before,
+        after
     );
 
     // The maker settled the held payment with the preimage the claim
@@ -249,7 +286,7 @@ fn lightning_taker_is_paid_onchain_by_a_lightning_payer(
         "the payer's payment to settle",
         matches!(
             payer_ln.poll_event(),
-            Ok(Some(openswap::lightning::LnEvent::PaymentSuccessful { preimage: Some(_), .. }))
+            Ok(Some(LnEvent::PaymentSuccessful { preimage: Some(_), .. }))
         )
     );
 

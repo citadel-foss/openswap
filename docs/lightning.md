@@ -154,7 +154,7 @@ $ ./taker ln-pay --invoice lnbcrt400u1p...
 ```
 
 ```
-invoice paid: 40000 sats via <maker> (fee 750 sats, HTLC <outpoint>). Proof of payment (preimage): <64 hex chars>
+invoice paid: 40000 sats via <maker> (fee 501 sats, HTLC <outpoint>). Proof of payment (preimage): <64 hex chars>
 ```
 
 The amount comes from the invoice; the maker's fee is funded on top of it out
@@ -164,15 +164,33 @@ The preimage printed at the end is the invoice's proof of payment, the same
 thing a Lightning wallet would show you. It arrives on-chain: the maker has to
 publish it to take the HTLC you funded.
 
-If the command ends without one, it says so. That is not the payment having
-failed — the maker may still take the HTLC, and only the locktime passing with
-the HTLC unspent means it never paid. `ln-swaps` keeps the record until then,
-and `ln-recover` refunds it.
+If the command ends without one it says which case it is in, because the two
+are not the same:
+
+- **No spend of the HTLC seen.** The maker may still take it, or this wallet's
+  watcher may not have been able to say. Only the locktime passing with the
+  HTLC still unspent means the payment never happened. `ln-swaps` keeps the
+  record until then, and `ln-recover` refunds it.
+- **The HTLC is already taken, but the spend carried no preimage this wallet
+  could read.** The coins are gone and there is nothing to refund; the payee is
+  the one to ask whether the payment arrived.
 
 An invoice too close to its expiry is refused before any coins move: the
 funding has to confirm before the maker will pay, and an invoice that expires
-in the meantime leaves you with nothing to do but wait out a refund. Ask the
-payee for a longer-lived invoice.
+in the meantime leaves you with nothing to do but wait out a refund. The window
+required is **ten minutes per required confirmation plus ten minutes** to pay —
+20 minutes at the default `--min-confirmations 1` — so a short-lived invoice
+from a payee's checkout page may be refused. Ask for one with a longer expiry.
+
+An invoice for another chain is refused the same way, before anything is
+committed: it would pass every other check a swap makes and fail only when the
+maker's node was finally asked to pay it.
+
+Paying the same invoice twice is refused outright once this wallet has seen the
+first HTLC taken. Taking it published the preimage on-chain, and a second HTLC
+on the same hash could be swept by a maker that never paid anything — the
+preimage it needs is already public. BOLT11 invoices are single-use; ask the
+payee for a new one.
 
 ### Receive on-chain coins from a Lightning payer
 
@@ -181,20 +199,21 @@ $ ./taker ln-receive --amount 100000
 ```
 
 ```
-Ask your payer for 100750 sats (100000 on-chain plus 750 the maker charges), by paying this invoice within 60 minutes:
+Ask your payer for 100503 sats (100000 on-chain plus 503 the maker charges), by paying this invoice within 59 minutes:
 lnbcrt1007500n1p...
 Waiting for the payment. Leave this running.
 ```
 
 ```
-payment received on-chain: 100000 sats via <maker> (fee 750 sats, claim <txid>)
+payment received on-chain: 100000 sats via <maker> (fee 503 sats, claim <txid>)
 ```
 
 `--amount` is what you want to **receive**; the payer is asked for that plus
 the maker's fee. The command blocks from the moment it has an invoice until
-someone pays it or the invoice expires, so leave it running. Nothing is
-committed on either side until the payment arrives, so an invoice nobody pays
-costs you nothing.
+someone pays it, the invoice expires, or `--wait` runs out (60 minutes by
+default), so leave it running. The window printed for the payer is whichever of
+those comes first. Nothing is committed on either side until the payment
+arrives, so an invoice nobody pays costs you nothing.
 
 ### Common options
 
@@ -373,10 +392,25 @@ Lightning swap state lives in your wallet file. A build without Lightning refuse
   invoice it hands to a payer is a hold invoice, so a maker can only serve it
   with the patched sidecar. `ln-pay` does not — the maker pays an ordinary
   invoice there, and settles immediately.
+- If `ln-receive` exits before the maker funds — a dropped connection, a
+  Ctrl-C — the next `taker` command drops its record, because a swap-out
+  record with nothing on-chain behind it is one recovery is right to forget.
+  The invoice stays payable at the maker until it expires, so a payer who
+  pays after that point has their payment held and then failed back, and the
+  maker refunds its own HTLC. Nobody loses principal, but the payer's money
+  is tied up meanwhile: if the command stops, tell them not to pay.
 - `ln-receive` waits for a payer for as long as the maker's invoice stays
   payable, and at most an hour. It holds one of that maker's few concurrent
   Lightning swap slots while it waits, so it is not a standing payment
   address: run it when you expect to be paid.
+- `ln-pay`'s swap is keyed by the invoice's payment hash, which everyone the
+  invoice was shared with already knows — unlike every other flow, whose id
+  comes from a secret the taker generates. A maker will not take two swaps on
+  one id, so anyone holding the invoice can ask that maker for it first and
+  leave the honest payment refused until the maker's watchdog expires the
+  squat (25 to 36 blocks). The refusal names the maker's reason, so the
+  remedy is to retry with `--maker-address` elsewhere; nothing is at risk
+  either way.
 - `ln-pay` reports the preimage as the payment's receipt, and the receipt can
   be missing even when the payment happened — it is read from the maker's
   sweep, so a sweep the taker's watcher cannot produce leaves the payment
