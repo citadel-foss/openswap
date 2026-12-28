@@ -1,3 +1,5 @@
+#[cfg(feature = "lightning-core")]
+use bitcoin::hashes::hex::DisplayHex;
 use bitcoin::Amount;
 use bitcoind::bitcoincore_rpc::Auth;
 use clap::Parser;
@@ -269,6 +271,52 @@ enum Commands {
         min_confirmations: u32,
     },
 
+    /// Pay a Lightning invoice with on-chain BTC, through a maker. Needs no
+    /// Lightning node of your own: the maker pays the invoice, and the
+    /// preimage it publishes on-chain to take your coins is the payment's
+    /// receipt.
+    ///
+    /// The amount comes from the invoice. The maker's fee is funded on top
+    /// of it, out of the same wallet.
+    #[cfg(feature = "lightning-core")]
+    LnPay {
+        /// The BOLT11 invoice to pay.
+        #[clap(long, short = 'i')]
+        invoice: String,
+        /// Maker address; picked from the offerbook when omitted.
+        #[clap(long = "maker-address")]
+        maker_address: Option<String>,
+        /// On-chain refund locktime in blocks (default derived from the invoice CLTV).
+        #[clap(long)]
+        locktime: Option<u16>,
+        /// Confirmations required on the HTLC funding output.
+        #[clap(long, default_value = "1")]
+        min_confirmations: u32,
+    },
+
+    /// Receive on-chain BTC from someone paying over Lightning, through a
+    /// maker. Needs no Lightning node of your own: the maker writes the
+    /// invoice, you hand it to the payer, and you are paid on-chain.
+    ///
+    /// Prints the invoice and then waits for it to be paid, so leave it
+    /// running. Nothing is committed until the payment arrives.
+    #[cfg(feature = "lightning-core")]
+    LnReceive {
+        /// On-chain amount in sats to receive. The payer is asked for this
+        /// plus the maker's fee.
+        #[clap(long, short = 'a')]
+        amount: u64,
+        /// Maker address; picked from the offerbook when omitted.
+        #[clap(long = "maker-address")]
+        maker_address: Option<String>,
+        /// On-chain refund locktime in blocks.
+        #[clap(long)]
+        locktime: Option<u16>,
+        /// Confirmations required on the HTLC funding output.
+        #[clap(long, default_value = "1")]
+        min_confirmations: u32,
+    },
+
     /// List the Lightning swaps this wallet still has records for, without
     /// resolving any of them. `ln-recover` is what acts on them.
     ///
@@ -398,7 +446,9 @@ impl Commands {
             #[cfg(feature = "lightning")]
             Commands::LnSwapIn { .. } | Commands::LnSwapOut { .. } => true,
             #[cfg(feature = "lightning-core")]
-            Commands::LnSwapRouted { .. } => true,
+            Commands::LnSwapRouted { .. } | Commands::LnPay { .. } | Commands::LnReceive { .. } => {
+                true
+            }
             // Reads the wallet's own records; talks to nobody.
             #[cfg(feature = "lightning-core")]
             Commands::LnSwaps => false,
@@ -1125,6 +1175,83 @@ fn run() -> Result<(), TakerError> {
                 })?;
             println!(
                 "swap-out complete: {} sats to on-chain via {} (fee {} sats, claim {})",
+                report.amount.to_sat(),
+                report.maker,
+                report.fee.to_sat(),
+                report.claim_txid.map(|t| t.to_string()).unwrap_or_default()
+            );
+        }
+        #[cfg(feature = "lightning-core")]
+        Commands::LnPay {
+            invoice,
+            maker_address,
+            locktime,
+            min_confirmations,
+        } => {
+            let report =
+                taker.lightning_pay_invoice(openswap::taker::lightning_swap::LnPayParams {
+                    invoice: invoice.clone(),
+                    maker_address: maker_address.clone(),
+                    locktime: *locktime,
+                    min_confirmations: *min_confirmations,
+                })?;
+            match report.preimage {
+                Some(preimage) => println!(
+                    "invoice paid: {} sats via {} (fee {} sats, HTLC {}). Proof of payment \
+                     (preimage): {}",
+                    report.amount.to_sat(),
+                    report.maker,
+                    report.fee.to_sat(),
+                    report.funding_outpoint,
+                    preimage.to_lower_hex_string()
+                ),
+                // Said plainly, because the money is committed either way:
+                // the maker can still take the HTLC, and only the locktime
+                // passing with it unspent means the payment did not happen.
+                None => println!(
+                    "invoice paid for, but no receipt yet: {} sats via {} (fee {} sats, HTLC \
+                     {}). The maker has not been seen taking the HTLC. Ask the payee whether \
+                     the payment arrived; `ln-swaps` keeps the record, and `ln-recover` \
+                     refunds it only if the locktime passes with the HTLC unspent.",
+                    report.amount.to_sat(),
+                    report.maker,
+                    report.fee.to_sat(),
+                    report.funding_outpoint
+                ),
+            }
+        }
+        #[cfg(feature = "lightning-core")]
+        Commands::LnReceive {
+            amount,
+            maker_address,
+            locktime,
+            min_confirmations,
+        } => {
+            let report = taker.lightning_receive_onchain(
+                openswap::taker::lightning_swap::LnReceiveParams {
+                    amount: Amount::from_sat(*amount),
+                    maker_address: maker_address.clone(),
+                    locktime: *locktime,
+                    min_confirmations: *min_confirmations,
+                },
+                // Printed rather than returned: the command blocks from here
+                // until someone pays, and an invoice nobody can see is an
+                // invoice nobody can pay.
+                &|ready| {
+                    println!(
+                        "Ask your payer for {} sats ({} on-chain plus {} the maker charges), \
+                         by paying this invoice within {} minutes:",
+                        (ready.amount + ready.fee).to_sat(),
+                        ready.amount.to_sat(),
+                        ready.fee.to_sat(),
+                        ready.payable_for.as_secs() / 60
+                    );
+                    println!("{}", ready.invoice);
+                    println!("Waiting for the payment. Leave this running.");
+                },
+            )?;
+            println!(
+                "payment received on-chain: {} sats via {} (fee {} sats, claim {})",
                 report.amount.to_sat(),
                 report.maker,
                 report.fee.to_sat(),
