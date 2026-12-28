@@ -4947,6 +4947,9 @@ impl Wallet {
             }
             return Err(error);
         }
+        if let AnyBlockchain::CoreRPC(core) = &mut self.blockchain {
+            core.resumed_scan = false;
+        }
         log::info!("Synced & Saved {:?}", self.store.file_name);
         Ok(())
     }
@@ -5118,8 +5121,13 @@ impl Wallet {
         self.blockchain
             .prepare_backend_wallet(&self.store.file_name)?;
 
-        let resumed_scan = match &self.blockchain {
-            AnyBlockchain::CoreRPC(core) => core.resume_scan()?,
+        let resumed_scan = match &mut self.blockchain {
+            AnyBlockchain::CoreRPC(core) => {
+                if core.resume_scan()? {
+                    core.resumed_scan = true;
+                }
+                core.resumed_scan
+            }
             _ => false,
         };
         let mut descriptors_to_import = self.descriptors_to_import()?;
@@ -7553,6 +7561,7 @@ mod timelock_reconcile_tests {
             let shutdown = shutdown.clone();
             let recorded_checkpoint = recorded_checkpoint.clone();
             let imported = Mutex::new(Vec::<serde_json::Value>::new());
+            let fail_refresh = AtomicBool::new(timeout);
             move |method, args| match method {
                 "getnetworkinfo" => Ok(serde_json::json!({"version": 280100})),
                 "listwallets" => Ok(serde_json::json!(["timelock-reconcile-test"])),
@@ -7585,7 +7594,7 @@ mod timelock_reconcile_tests {
                         })
                         .collect();
                     if timeout {
-                        std::thread::sleep(Duration::from_millis(600));
+                        std::thread::sleep(Duration::from_millis(1300));
                     } else {
                         shutdown.store(true, Ordering::Relaxed);
                     }
@@ -7597,6 +7606,9 @@ mod timelock_reconcile_tests {
                 "rescanblockchain" => {
                     assert_eq!(args[0], serde_json::json!(101));
                     Ok(serde_json::json!({"start_height": 101, "stop_height": 105}))
+                }
+                "listunspent" if fail_refresh.swap(false, Ordering::Relaxed) => {
+                    Err(serde_json::json!({"code": -32603, "message": "refresh failed"}))
                 }
                 "listunspent" => Ok(serde_json::json!([])),
                 other => Err(
@@ -7634,14 +7646,21 @@ mod timelock_reconcile_tests {
         if timeout {
             wallet.sweep_needs_sync = true;
             assert!(matches!(
-                wallet.sync_before_spend_with_timeout(Duration::from_millis(300)),
+                wallet.sync_before_spend_with_timeout(Duration::from_secs(1)),
                 Err(WalletError::Interrupted(
                     "Core rescan timed out before spending"
                 ))
             ));
             assert!(wallet.sweep_needs_sync);
             assert_eq!(wallet.store.pending_core_rescan, Some(101));
-            std::thread::sleep(Duration::from_millis(600));
+            std::thread::sleep(Duration::from_millis(1300));
+            assert!(wallet
+                .sync_before_spend()
+                .unwrap_err()
+                .to_string()
+                .contains("refresh failed"));
+            assert!(wallet.sweep_needs_sync);
+            assert_eq!(wallet.store.pending_core_rescan, Some(101));
             wallet.sync_before_spend().unwrap();
             assert!(!wallet.sweep_needs_sync);
             assert_eq!(wallet.store.pending_core_rescan, None);
@@ -7654,7 +7673,11 @@ mod timelock_reconcile_tests {
                     .count(),
                 1
             );
-            assert!(!calls.iter().any(|call| call == "rescanblockchain"));
+            assert!(
+                !calls.iter().any(|call| call == "rescanblockchain"),
+                "{:?}",
+                calls
+            );
             assert!(calls.iter().any(|call| call == "listunspent"));
             return;
         }

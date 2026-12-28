@@ -795,6 +795,7 @@ openswap wallet::storage::tests::sealed_master_key_roundtrips
 openswap wallet::storage::tests::sealed_master_key_survives_encrypted_store_roundtrip
 openswap wallet::storage::tests::sealed_mnemonic_survives_save_and_load_unopened
 openswap wallet::storage::tests::secret_entropy_roundtrips_every_phrase_length
+openswap wallet::storage::tests::stale_wallet_cannot_overwrite_saved_swap_sweep_outputs
 openswap wallet::storage::tests::swap_out_records_with_a_claim_refuse_builds_without_the_field
 openswap wallet::storage::tests::test_write_and_read_wallet_to_disk
 openswap wallet::storage::tests::unknown_fields_survive_and_unreadable_cache_entries_drop
@@ -1219,6 +1220,7 @@ openswap::integration swap::spare_maker::taproot_middle_maker_drops_after_ack
 openswap::integration swap::spare_pricing::heterogeneous_substitution_aborts_without_cascade
 openswap::integration swap::spare_pricing::last_hop_equal_priced_spare_completes
 openswap::integration swap::spare_pricing::last_hop_expensive_spare_aborts_instead_of_repricing
+openswap::integration swap::standard::backup_restore_keeps_a_swap_self_sweep_in_its_pool
 openswap::integration swap::standard::legacy_payment_cannot_take_planned_funding_coins
 openswap::integration swap::standard::legacy_swap_at_custom_feerate
 openswap::integration swap::standard::legacy_two_maker_swap_completes

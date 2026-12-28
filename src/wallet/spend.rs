@@ -158,10 +158,11 @@ fn payable_sweep_coins(
     let pool_count = pool.len();
     // A marginal input can lower the output when the extra weight rounds up.
     // For these pools, examine all prefix lengths, including the full pool.
-    let marginal = pool.iter().any(|(utxo, info)| {
-        utxo.amount.to_sat() as f64
-            <= fee_rate * (41 * 4 + info.estimate_witness_size()) as f64 / 4.0
-    });
+    let needs_rounding = |(utxo, info): &(ListUnspentResultEntry, UTXOSpendInfo)| {
+        (utxo.amount.to_sat() as f64)
+            < fee_rate * (41 * 4 + info.estimate_witness_size()).div_ceil(4) as f64
+    };
+    let marginal = pool.iter().any(needs_rounding);
     if !marginal
         && sweep_weight(pool_count, witness, spk_len) <= max_weight
         && sweep_value(pool_count, witness, total, fee_rate, spk_len)
@@ -190,10 +191,18 @@ fn payable_sweep_coins(
     };
     let first_sums = prefix_sums(&mut first);
     let second_sums = prefix_sums(&mut second);
+    let first_full = first
+        .iter()
+        .take_while(|coin| !needs_rounding(coin))
+        .count();
+    let second_full = second
+        .iter()
+        .take_while(|coin| !needs_rounding(coin))
+        .count();
 
     let mut best = None;
     let mut max_fit = 0;
-    for (first_count, first_total) in first_sums.into_iter().enumerate() {
+    for (first_count, &first_total) in first_sums.iter().enumerate() {
         let first_witness = first_count * first_weight;
         if sweep_weight(first_count, first_witness, spk_len) > max_weight {
             break;
@@ -236,14 +245,24 @@ fn payable_sweep_coins(
                 if let Some(value) = sweep_value(count, witness, total, fee_rate, spk_len)
                     .filter(|&value| value >= dust)
                 {
-                    // Prefer the highest output for marginal pools. For
-                    // ordinary sweeps keep the largest payable subset.
-                    let rank = if marginal {
-                        (value, count as u64)
-                    } else {
-                        (count as u64, value)
-                    };
-                    let candidate = (rank, first_count, second_count);
+                    // Price the marginal tail together. Fractional inputs
+                    // can pay for each other even when one rounds up alone.
+                    let base_first = first_count.min(first_full);
+                    let base_second = second_count.min(second_full);
+                    let base_count = base_first + base_second;
+                    if base_count > 0 && base_count < count {
+                        let base_value = sweep_value(
+                            base_count,
+                            base_first * first_weight + base_second * second_weight,
+                            first_sums[base_first] + second_sums[base_second],
+                            fee_rate,
+                            spk_len,
+                        );
+                        if base_value.is_some_and(|base| value < base) {
+                            continue;
+                        }
+                    }
+                    let candidate = (count, value, first_count, second_count);
                     if best.is_none_or(|best| candidate > best) {
                         best = Some(candidate);
                     }
@@ -253,7 +272,7 @@ fn payable_sweep_coins(
     }
 
     match best {
-        Some((_, first_count, second_count)) => {
+        Some((_, _, first_count, second_count)) => {
             let coins = first
                 .into_iter()
                 .take(first_count)
@@ -969,16 +988,18 @@ mod tests {
 
     #[test]
     fn marginal_input_stays_when_it_reduces_the_output() {
-        let pick = pick_sweep_pool(
-            vec![seed(1, 50_000), seed(2, 1_150)],
-            Vec::new(),
-            20.0,
-            P2TR_SPK,
-            DUST,
-        )
-        .unwrap();
-        assert_eq!(amounts(&pick.coins), [50_000]);
-        assert_eq!(pick.uneconomic, 1);
+        for value in [1_150, 1_151] {
+            let pick = pick_sweep_pool(
+                vec![seed(1, 50_000), seed(2, value)],
+                Vec::new(),
+                20.0,
+                P2TR_SPK,
+                DUST,
+            )
+            .unwrap();
+            assert_eq!(amounts(&pick.coins), [50_000]);
+            assert_eq!(pick.uneconomic, 1);
+        }
     }
 
     #[test]

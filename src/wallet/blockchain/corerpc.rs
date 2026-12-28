@@ -234,6 +234,9 @@ pub struct CoreRPC {
     shutdown: Arc<AtomicBool>,
     /// Only set while the wallet is refreshing its coins before a spend.
     pub(crate) scan_deadline: Option<Instant>,
+    /// A completed background scan remains valid across failed cache refreshes
+    /// until the wallet saves the corresponding checkpoint.
+    pub(crate) resumed_scan: bool,
     /// A timed-out spend can rejoin this scan and check its actual result.
     pending_scan: Mutex<Option<mpsc::Receiver<Result<(), WalletError>>>>,
 }
@@ -286,6 +289,7 @@ impl CoreRPC {
             zmq: ZmqSubscriber::new(config.zmq_addr.clone()),
             shutdown,
             scan_deadline: None,
+            resumed_scan: false,
             pending_scan: Mutex::new(None),
         })
     }

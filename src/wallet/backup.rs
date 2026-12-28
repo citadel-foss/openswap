@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::HashSet, env, ffi::OsStr, fs, io::Write, path::PathBuf};
 
 use crate::{
-    protocol::features::{check_requires, supported},
+    protocol::features::{check_requires, supported, SWAP_SWEEP_OUTPUTS},
     security::{encrypt_struct, load_sensitive_struct, KeyMaterial, SecurityError, SerdeJson},
     utill::prompt_password,
     wallet::{Blockchain, Wallet, WalletError},
@@ -201,7 +201,11 @@ impl WalletBackup {
                 .as_ref()
                 .map(|o| (o.address_gap, o.bond_gap)),
             mnemonic,
-            requires: Vec::new(),
+            requires: if wallet.store.swap_sweep_outputs.is_empty() {
+                Vec::new()
+            } else {
+                vec![SWAP_SWEEP_OUTPUTS.to_string()]
+            },
         })
     }
 }
@@ -955,6 +959,13 @@ mod tests {
         );
         assert_eq!(v2.swept_incoming_swapcoins, swept);
         assert_eq!(v2.swap_sweep_outputs, HashSet::from([OutPoint::null()]));
+        assert_eq!(v2.requires, [SWAP_SWEEP_OUTPUTS]);
+        let older: Vec<_> = supported()
+            .into_iter()
+            .filter(|name| *name != SWAP_SWEEP_OUTPUTS)
+            .collect();
+        assert!(check_requires(&v2.requires, &older).is_err());
+        assert!(check_requires(&v2.requires, &supported()).is_ok());
         assert_eq!((v2.external_index, v2.internal_index), (30, 7));
         assert_eq!(v2.pending_gaps, Some((500, 40)));
 
