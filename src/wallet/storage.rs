@@ -332,6 +332,22 @@ pub(crate) struct WalletStore {
     #[serde(default)]
     pub(crate) ln_pending_swaps: HashMap<String, LnPendingSwap>,
 
+    /// Payment hashes this wallet funded an HTLC for and then saw taken,
+    /// hex-encoded.
+    ///
+    /// Taking the HTLC publishes the preimage, so these are the hashes
+    /// whose preimage is now public knowledge. Funding a second HTLC on one
+    /// of them would offer any maker coins it can take without paying
+    /// anything: the preimage it needs is already on the chain. A Lightning
+    /// wallet refuses to pay the same invoice twice from its own payment
+    /// history; this is that history for a wallet with no node.
+    ///
+    /// Only outcomes this wallet actually observed are here. An attempt
+    /// whose end it never saw leaves no entry, so this narrows the window
+    /// rather than closing it.
+    #[serde(default)]
+    pub(crate) ln_spent_payment_hashes: HashSet<String>,
+
     /// Maker-side Lightning swaps in progress, by swap_id. Restored into the
     /// maker's live swap map on startup so a restart mid-swap can still
     /// sweep or refund.
@@ -394,6 +410,11 @@ impl Requires for WalletStore {
             // An older build that drops it can read a replaced output back in.
             retired_outputs: _,
             ln_pending_swaps,
+            // A guard against re-paying an invoice whose preimage is public,
+            // not a claim on any coin. An older build that drops it loses
+            // the guard and nothing else, and refusing the wallet over it
+            // would cost more than it protects.
+            ln_spent_payment_hashes: _,
             ln_maker_swaps,
             // Fee bookkeeping only. An older build that drops it still knows
             // the latest refund from the record.
@@ -925,6 +946,7 @@ impl WalletStore {
             swap_locks: HashMap::new(),
             retired_outputs: HashSet::new(),
             ln_pending_swaps: HashMap::new(),
+            ln_spent_payment_hashes: HashSet::new(),
             ln_maker_swaps: HashMap::new(),
             ln_maker_refunds: HashMap::new(),
             sealed_mnemonic: None,

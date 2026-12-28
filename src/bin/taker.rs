@@ -309,12 +309,17 @@ enum Commands {
         /// Maker address; picked from the offerbook when omitted.
         #[clap(long = "maker-address")]
         maker_address: Option<String>,
-        /// On-chain refund locktime in blocks.
+        /// On-chain refund locktime in blocks (default 144, about a day).
         #[clap(long)]
         locktime: Option<u16>,
         /// Confirmations required on the HTLC funding output.
         #[clap(long, default_value = "1")]
         min_confirmations: u32,
+        /// Longest to wait for the payer, in minutes. The maker's invoice
+        /// expires on its own schedule, so the wait ends at whichever comes
+        /// first.
+        #[clap(long, default_value = "60")]
+        wait_minutes: u32,
     },
 
     /// List the Lightning swaps this wallet still has records for, without
@@ -1195,8 +1200,8 @@ fn run() -> Result<(), TakerError> {
                     locktime: *locktime,
                     min_confirmations: *min_confirmations,
                 })?;
-            match report.preimage {
-                Some(preimage) => println!(
+            match (report.preimage, report.sweep_txid) {
+                (Some(preimage), _) => println!(
                     "invoice paid: {} sats via {} (fee {} sats, HTLC {}). Proof of payment \
                      (preimage): {}",
                     report.amount.to_sat(),
@@ -1205,14 +1210,31 @@ fn run() -> Result<(), TakerError> {
                     report.funding_outpoint,
                     preimage.to_lower_hex_string()
                 ),
+                // The HTLC is gone but the witness could not be read, so
+                // the coins are spent and only the payee can say whether
+                // that bought anything. Never printed as a refundable
+                // state: there is nothing left to refund.
+                (None, Some(sweep)) => println!(
+                    "no receipt, and the HTLC is already taken: {} sats via {} (fee {} sats, \
+                     HTLC {}, taken in {}). The spend carried no preimage this wallet could \
+                     read, so there is no proof of payment to show -- ask the payee whether it \
+                     arrived. The coins are spent either way.",
+                    report.amount.to_sat(),
+                    report.maker,
+                    report.fee.to_sat(),
+                    report.funding_outpoint,
+                    sweep
+                ),
                 // Said plainly, because the money is committed either way:
                 // the maker can still take the HTLC, and only the locktime
                 // passing with it unspent means the payment did not happen.
-                None => println!(
+                (None, None) => println!(
                     "invoice paid for, but no receipt yet: {} sats via {} (fee {} sats, HTLC \
-                     {}). The maker has not been seen taking the HTLC. Ask the payee whether \
-                     the payment arrived; `ln-swaps` keeps the record, and `ln-recover` \
-                     refunds it only if the locktime passes with the HTLC unspent.",
+                     {}). No spend of the HTLC has been seen -- the maker may still take it, \
+                     or this wallet's watcher may not have been able to say. Ask the payee \
+                     whether the payment arrived; `ln-swaps` keeps the record, and \
+                     `ln-recover` refunds it only if the locktime passes with the HTLC still \
+                     unspent.",
                     report.amount.to_sat(),
                     report.maker,
                     report.fee.to_sat(),
@@ -1226,6 +1248,7 @@ fn run() -> Result<(), TakerError> {
             maker_address,
             locktime,
             min_confirmations,
+            wait_minutes,
         } => {
             let report = taker.lightning_receive_onchain(
                 openswap::taker::lightning_swap::LnReceiveParams {
@@ -1233,6 +1256,7 @@ fn run() -> Result<(), TakerError> {
                     maker_address: maker_address.clone(),
                     locktime: *locktime,
                     min_confirmations: *min_confirmations,
+                    wait: Some(Duration::from_secs(u64::from(*wait_minutes) * 60)),
                 },
                 // Printed rather than returned: the command blocks from here
                 // until someone pays, and an invoice nobody can see is an
@@ -1349,6 +1373,18 @@ mod tests {
             assert!(!needs(&[cmd]), "{} must not need Tor", cmd);
         }
         assert!(!needs(&["blocklist-remove", "bcrt1qxyz"]));
+        // The Lightning commands that reach a maker need it too, and the
+        // ones that only read the wallet do not. Named here because the
+        // match is exhaustive: a new command must be classified, but
+        // nothing makes it classified correctly.
+        #[cfg(feature = "lightning-core")]
+        {
+            assert!(needs(&["ln-pay", "--invoice", "lnbcrt1"]));
+            assert!(needs(&["ln-receive", "--amount", "40000"]));
+            assert!(needs(&["ln-swap-routed", "--amount", "40000"]));
+            assert!(!needs(&["ln-swaps"]));
+            assert!(!needs(&["ln-recover"]));
+        }
     }
 
     #[test]
