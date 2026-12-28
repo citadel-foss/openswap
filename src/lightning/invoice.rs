@@ -12,7 +12,10 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bitcoin::hashes::{sha256, Hash};
+use bitcoin::{
+    hashes::{sha256, Hash},
+    Amount,
+};
 
 /// Facts extracted from a verified invoice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +85,48 @@ pub fn window_for_confirmations(min_confirmations: u32) -> Duration {
         .saturating_add(PAYMENT_MARGIN)
 }
 
+/// What an invoice asks for, read from the invoice itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvoiceDemands {
+    /// The hash the payment, and so the swap, locks on.
+    pub payment_hash: sha256::Hash,
+    /// The amount the payee asks for.
+    pub amount: Amount,
+    /// The rest of what [`verify_invoice`] reads.
+    pub verified: VerifiedInvoice,
+}
+
+/// Reads an invoice the swap did not write.
+///
+/// [`verify_invoice`] answers "is this the invoice we agreed on?", which
+/// needs the hash and amount already in hand. This answers the question that
+/// comes before it, for an invoice written by whoever is being paid: what is
+/// it asking for? Both read the invoice string itself, never a peer's
+/// account of it.
+///
+/// Refused here rather than later: an invoice naming no amount, which leaves
+/// the swap nothing to size itself from, and one naming an amount finer than
+/// a satoshi, which an on-chain HTLC cannot pay exactly.
+pub fn invoice_demands(invoice: &str) -> Result<InvoiceDemands, String> {
+    let parsed: lightning_invoice::Bolt11Invoice = invoice
+        .parse()
+        .map_err(|e| format!("invoice does not parse: {e:?}"))?;
+    let msat = parsed
+        .amount_milli_satoshis()
+        .ok_or_else(|| "invoice names no amount, so there is nothing to swap for".to_string())?;
+    if msat % 1000 != 0 {
+        return Err(format!(
+            "invoice asks for {msat} msat, which is not a whole number of satoshis; an on-chain              swap cannot pay it exactly"
+        ));
+    }
+    let payment_hash = sha256::Hash::from_byte_array(parsed.payment_hash().to_byte_array());
+    Ok(InvoiceDemands {
+        payment_hash,
+        amount: Amount::from_sat(msat / 1000),
+        verified: verify_invoice(invoice, &payment_hash, msat)?,
+    })
+}
+
 /// Parses `invoice` and checks it commits to `payment_hash` and exactly
 /// `expected_msat`.
 pub fn verify_invoice(
@@ -140,5 +185,24 @@ mod tests {
             Duration::MAX,
             "an expiry that never arrives covers any window a caller asks for"
         );
+    }
+
+    /// The window a swap needs from an invoice grows with the
+    /// confirmations it waits for, and never collapses to nothing: a
+    /// request for zero confirmations still has to pay after the funding
+    /// is seen.
+    #[test]
+    fn the_window_a_swap_needs_covers_its_confirmations_and_the_payment() {
+        assert_eq!(window_for_confirmations(1), BLOCK_INTERVAL + PAYMENT_MARGIN);
+        assert_eq!(
+            window_for_confirmations(0),
+            window_for_confirmations(1),
+            "a funding still has to be seen before it can be paid against"
+        );
+        assert_eq!(
+            window_for_confirmations(3),
+            BLOCK_INTERVAL * 3 + PAYMENT_MARGIN
+        );
+        assert!(window_for_confirmations(u32::MAX) > window_for_confirmations(6));
     }
 }

@@ -35,10 +35,10 @@ use bitcoin::{
 use crate::{
     bip324_stream::PeerStream,
     lightning::{
-        invoice::verify_invoice,
+        invoice::{invoice_demands, unix_now, verify_invoice, window_for_confirmations},
         swap::{
             htlc_funding_feerate, htlc_spend_feerate, pending_htlc_spend, spend_at_estimate,
-            SwapHtlc,
+            SwapHtlc, SPEND_FEE_RATE,
         },
         swap_out::{swap_out_route_cltv_bound, CLAIM_CONF_BUDGET},
         Preimage,
@@ -53,10 +53,11 @@ use crate::{
         },
         Hash160,
     },
-    utill::{fee_at_rate_sats, funding_tx_vsize, generate_keypair},
+    utill::{fee_at_rate_sats, funding_tx_vsize, generate_keypair, MIN_RELAY_FEE_RATE},
     wallet::{
         funding::SplitPlan, AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap,
     },
+    watch_tower::watcher::WatcherEvent,
 };
 
 use super::{api::Taker, error::TakerError, offers::OfferAndAddress};
@@ -67,7 +68,6 @@ use super::{api::Taker, error::TakerError, offers::OfferAndAddress};
 use super::api::TakerInitConfig;
 #[cfg(feature = "lightning")]
 use crate::lightning::{InvoiceParams, LightningBackend, LnEvent};
-#[cfg(feature = "lightning")]
 use bitcoin::hashes::sha256;
 #[cfg(feature = "lightning")]
 use std::sync::Arc;
@@ -81,7 +81,6 @@ const LN_STEP_TIMEOUT: Duration = Duration::from_secs(300);
 const CLTV_SAFETY_MARGIN: u16 = 12;
 
 /// Default headroom over the CLTV floor for the swap-in refund locktime.
-#[cfg(feature = "lightning")]
 const DEFAULT_LOCKTIME_HEADROOM: u16 = 48;
 
 /// Default swap-out refund locktime (maker's branch) in blocks.
@@ -131,6 +130,27 @@ const AUTH_RETRY_PAUSE: Duration = Duration::from_secs(2);
 /// settled on-chain, and waiting on a maker that never answers would hold
 /// back the monitoring that rebroadcasts and fee-bumps the claim.
 const CLOSING_NOTICE_WAIT: Duration = Duration::from_secs(30);
+
+/// Longest a receive waits for someone to pay the maker's invoice, whatever
+/// expiry that invoice carries. A wait this side of an hour costs only
+/// patience -- nothing is committed until the payment arrives -- but it
+/// holds one of the maker's few concurrent swap slots, so it is not ours to
+/// extend indefinitely.
+const MAX_PAYER_WAIT: Duration = Duration::from_secs(3600);
+
+/// Pause between prompts to the maker to look for the payment. Short
+/// relative to the maker's own wait for the event, which is what actually
+/// spans the gap between prompts.
+const PAYER_POLL_PAUSE: Duration = Duration::from_secs(5);
+
+/// How long a payment waits for the maker to take the HTLC once the funding
+/// has confirmed. The maker pays as soon as it sees that confirmation and
+/// sweeps as soon as the payment settles, so this bounds those two steps
+/// rather than any wait for a block.
+const PAYMENT_PROOF_WAIT: Duration = Duration::from_secs(600);
+
+/// How often that wait asks the watcher about the funded HTLC.
+const PAYMENT_PROOF_POLL: Duration = Duration::from_secs(2);
 
 /// Hard ceiling on a maker's fee, as a percentage of the swap amount.
 ///
@@ -241,6 +261,79 @@ pub struct LnRoutedSwapReport {
     pub funding_outpoint: OutPoint,
     /// The taker's claim of the second hop's HTLC.
     pub claim_txid: Txid,
+}
+
+/// Parameters of a Lightning payment funded with on-chain coins.
+#[derive(Debug, Clone)]
+pub struct LnPayParams {
+    /// The BOLT11 invoice to pay. The amount and the payment hash the swap
+    /// locks on are the invoice's to state, so neither is passed alongside
+    /// it.
+    pub invoice: String,
+    /// Maker address; `None` picks the first suitable maker from the
+    /// offerbook.
+    pub maker_address: Option<String>,
+    /// On-chain refund locktime override (blocks, CSV).
+    pub locktime: Option<u16>,
+    /// Confirmations required on the HTLC funding output.
+    pub min_confirmations: u32,
+}
+
+/// Outcome of a Lightning payment funded with on-chain coins.
+#[derive(Debug, Clone)]
+pub struct LnPayReport {
+    /// Swap identifier, which is the invoice's payment hash.
+    pub swap_id: String,
+    /// Maker that paid the invoice.
+    pub maker: String,
+    /// What the invoice asked for, which is what the payee receives.
+    pub amount: Amount,
+    /// Fee the maker charged, funded on top of the amount.
+    pub fee: Amount,
+    /// The on-chain HTLC funding outpoint.
+    pub funding_outpoint: OutPoint,
+    /// The preimage the maker published on-chain to take the HTLC: the
+    /// invoice's proof of payment.
+    ///
+    /// `None` when no sweep had been seen by the time the command returned.
+    /// That is not the payment failing — the maker may be about to sweep, or
+    /// may have swept where we could not read it — so the record is kept
+    /// either way, and `ln-recover` refunds it only if the locktime passes
+    /// with the HTLC still unspent.
+    pub preimage: Option<[u8; 32]>,
+    /// The maker's sweep of the HTLC, once seen.
+    pub sweep_txid: Option<Txid>,
+}
+
+/// Parameters of an on-chain payout taken from a Lightning payer.
+#[derive(Debug, Clone)]
+pub struct LnReceiveParams {
+    /// On-chain amount to receive. The payer is asked for this plus the
+    /// maker's fee.
+    pub amount: Amount,
+    /// Maker address; `None` picks the first suitable maker from the
+    /// offerbook.
+    pub maker_address: Option<String>,
+    /// On-chain refund locktime override (blocks, CSV).
+    pub locktime: Option<u16>,
+    /// Confirmations required on the HTLC funding output.
+    pub min_confirmations: u32,
+}
+
+/// The invoice a payer must settle for the taker to be paid on-chain,
+/// handed to the caller as soon as the maker has written it.
+#[derive(Debug, Clone)]
+pub struct LnReceiveInvoice {
+    /// Swap identifier (hex payment hash).
+    pub swap_id: String,
+    /// The maker's hold invoice, for the payer.
+    pub invoice: String,
+    /// On-chain amount the taker receives.
+    pub amount: Amount,
+    /// Fee the maker charges, which the payer covers on top of `amount`.
+    pub fee: Amount,
+    /// How long the payer has before the invoice stops being payable.
+    pub payable_for: Duration,
 }
 
 #[cfg(feature = "lightning")]
@@ -366,7 +459,6 @@ fn total_with_fee(amount: Amount, fee: Amount) -> Result<Amount, TakerError> {
         .ok_or_else(|| general(format!("{amount} plus a fee of {fee} overflows")))
 }
 
-#[cfg(feature = "lightning")]
 /// An invoice's final CLTV delta as a locktime-sized value. The wire
 /// locktime is a `u16`, so a delta that does not fit cannot be covered by
 /// any locktime we could send. Reject it rather than truncate: `as u16`
@@ -649,6 +741,51 @@ fn authorize_with_retries(
 /// the in-memory record. A first claim recorded but not saved is never
 /// sent, and a pass that found it in memory would treat it as broadcast,
 /// skipping the refund-proximity check a first claim must pass.
+/// Waits for someone to pay the maker's invoice, and answers with the
+/// funding the maker put up once they did.
+///
+/// The maker funds on its own sight of the held payment, never on the
+/// taker's word, so a prompt is a request to look rather than a claim that
+/// there is something to see: it looks for as long as its own inline wait
+/// allows, then answers that it saw nothing. A payer who pays between two
+/// prompts is picked up by the next one.
+///
+/// A refusal is therefore the ordinary answer here, and ends the wait only
+/// once `deadline` has passed -- which the caller sets from how long the
+/// invoice stays payable, because past that nobody can pay it any more.
+fn await_lightning_payer(
+    swap_id: &str,
+    deadline: Instant,
+    pause: Duration,
+    mut prompt: impl FnMut() -> Result<LightningMakerMessage, TakerError>,
+) -> Result<LnHtlcFunded, TakerError> {
+    loop {
+        match prompt()? {
+            LightningMakerMessage::SwapOutFunded(funded) if funded.swap_id == swap_id => {
+                return Ok(funded)
+            }
+            LightningMakerMessage::SwapOutFunded(_) => {
+                return Err(general("funding announced for a different swap"))
+            }
+            LightningMakerMessage::Reject(rejection) => {
+                if Instant::now() + pause >= deadline {
+                    return Err(general(format!(
+                        "nobody paid the invoice while it was payable; the maker's last answer \
+                         was: {}",
+                        rejection.reason
+                    )));
+                }
+                log::debug!(
+                    "ln-receive {swap_id}: still waiting for a payer: {}",
+                    rejection.reason
+                );
+                std::thread::sleep(pause);
+            }
+            other => return Err(general(format!("expected SwapOutFunded, got {other}"))),
+        }
+    }
+}
+
 fn update_pending_swap(
     wallet: &mut crate::wallet::Wallet,
     swap_id: &str,
@@ -723,6 +860,62 @@ fn confirmed_spend_state(
         }
     }
     Ok(Some(RecordState::LostToRefund))
+}
+
+/// What the taker can tell about a maker's claim on the HTLC it funded to
+/// pay an invoice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PaymentProof {
+    /// The maker took the HTLC by publishing a preimage for this invoice,
+    /// which is the payment's proof: the hashlock branch is the maker's
+    /// alone, and the only preimage that satisfies it is the one the payee
+    /// releases when the invoice is paid.
+    Paid {
+        /// The maker's sweep.
+        sweep_txid: Txid,
+        /// The preimage its witness carried.
+        preimage: [u8; 32],
+    },
+    /// The HTLC is spent, by something no preimage could be read from. The
+    /// payment may well have happened; what is missing is the proof of it.
+    Swept {
+        /// The spend, when the watcher could name it.
+        sweep_txid: Option<Txid>,
+    },
+    /// Nothing has spent the HTLC yet.
+    Unspent,
+}
+
+/// Reads the watcher's answer about a funded HTLC as the payment's proof.
+///
+/// Anything short of a spend reads as unspent, errors included: the watcher
+/// not knowing is not the HTLC being gone, and the caller's own deadline is
+/// what ends the wait.
+fn read_payment_proof(
+    htlc: &SwapHtlc,
+    payment_hash: &sha256::Hash,
+    answer: WatcherEvent,
+) -> PaymentProof {
+    let WatcherEvent::UtxoSpent { spending_tx, .. } = answer else {
+        return PaymentProof::Unspent;
+    };
+    let Some(tx) = spending_tx else {
+        return PaymentProof::Swept { sweep_txid: None };
+    };
+    let sweep_txid = tx.compute_txid();
+    match htlc.extract_preimage(&tx) {
+        Some(preimage) if preimage.payment_hash() == *payment_hash => PaymentProof::Paid {
+            sweep_txid,
+            preimage: preimage.0,
+        },
+        // The script commits to this invoice's hash, so a witness that
+        // satisfies the hashlock branch cannot carry a preimage for another
+        // one. Checking anyway costs nothing and keeps the report's proof
+        // tied to the invoice it is offered as proof of.
+        _ => PaymentProof::Swept {
+            sweep_txid: Some(sweep_txid),
+        },
+    }
 }
 
 /// The record of `tx` replacing `claim` at `rate`, written before `tx` is
@@ -2572,39 +2765,18 @@ impl Taker {
             return Err(general("funding for a different swap"));
         }
 
-        // Verify the funding against our own script derivation, then claim.
-        self.wait_for_confirmations(&[funded.outpoint.txid], params.min_confirmations)?;
-        let funding_tx = self
-            .ln_chain()?
-            .get_raw_transaction(&funded.outpoint.txid, None)?;
-        let output = funding_tx
-            .output
-            .get(funded.outpoint.vout as usize)
-            .ok_or_else(|| general("funding vout out of range"))?
-            .clone();
-        if funded.value != output.value {
-            return Err(general("announced funding value mismatch"));
-        }
-        htlc.validate_funding_output(&output, params.amount)
-            .map_err(|e| general(format!("bad funding output: {e}")))?;
-        // Screen the transaction that confirmed, before recording its outpoint:
-        // recovery claims any recorded outpoint, so a refused one must never
-        // reach the record.
-        self.screen_funding_tx(&funding_tx)?;
-        {
-            let mut wallet = self.write_wallet()?;
-            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(&swap_id) {
-                record.outpoint = Some(funded.outpoint);
-                record.value = Some(output.value);
-            }
-            wallet.save_to_disk()?;
-        }
-
-        // The funding is confirmed and verified, so ask the maker to release
-        // the authorization secret. Until it does, the claim branch cannot be
-        // satisfied at all; a refusal means the swap unwinds through our
-        // Lightning refund and the maker's timelock.
-        self.wait_for_authorization_depth(&funded.outpoint.txid, params.min_confirmations)?;
+        // Verify the funding against our own script derivation and record
+        // it. That done, the funding is confirmed and verified, so ask the
+        // maker to release the authorization secret. Until it does, the
+        // claim branch cannot be satisfied at all; a refusal means the swap
+        // unwinds through our Lightning refund and the maker's timelock.
+        self.take_swap_out_funding(
+            &htlc,
+            &funded,
+            &swap_id,
+            params.amount,
+            params.min_confirmations,
+        )?;
         let auth_secret = match self.request_swap_out_authorization(&mut conn, &swap_id)? {
             Ok(secret) => secret,
             Err(reason) => {
@@ -2891,39 +3063,23 @@ impl Taker {
         if funded2.swap_id != swap_id {
             return Err(general("funding announced for a different swap"));
         }
-        self.wait_for_confirmations(&[funded2.outpoint.txid], params.min_confirmations)?;
-        let funding_tx = self
-            .ln_chain()?
-            .get_raw_transaction(&funded2.outpoint.txid, None)?;
-        let output2 = funding_tx
-            .output
-            .get(funded2.outpoint.vout as usize)
-            .ok_or_else(|| general("funding vout out of range"))?
-            .clone();
-        if funded2.value != output2.value {
-            return Err(general("announced funding value mismatch"));
-        }
-        htlc2
-            .validate_funding_output(&output2, params.amount)
-            .map_err(|e| general(format!("bad funding output: {e}")))?;
-        // As in a swap-out: screen before recording, so recovery never claims
-        // a refused hop 2. Not claiming keeps the preimage from maker 1.
-        self.screen_funding_tx(&funding_tx)?;
-        {
-            let mut wallet = self.write_wallet()?;
-            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(&out_key) {
-                record.outpoint = Some(funded2.outpoint);
-                record.value = Some(output2.value);
-            }
-            wallet.save_to_disk()?;
-        }
+        // As in a swap-out, and by the same code: verified and screened
+        // before it reaches the record, because recovery claims any outpoint
+        // the record holds. Not claiming is what keeps the preimage from
+        // maker 1.
+        self.take_swap_out_funding(
+            &htlc2,
+            &funded2,
+            &out_key,
+            params.amount,
+            params.min_confirmations,
+        )?;
 
         // ---- Authorize hop 2 ----
         // Hop 2's funding is confirmed and verified, so ask maker 2 to
         // release the secret. A refusal means hop 2 unwinds through its own
         // refund paths; hop 1 is unaffected because the preimage stays
         // unpublished.
-        self.wait_for_authorization_depth(&funded2.outpoint.txid, params.min_confirmations)?;
         let auth_secret2 = match self.request_swap_out_authorization(&mut conn2, &swap_id)? {
             Ok(secret) => secret,
             Err(reason) => {
@@ -2993,6 +3149,470 @@ impl Taker {
             funding_outpoint: outpoint1,
             claim_txid,
         })
+    }
+
+    /// Waits for the maker's claim on the HTLC this payment funded, and
+    /// reads the preimage out of it.
+    ///
+    /// Asks the watcher, which already holds a watch on the outpoint from
+    /// the funding, rather than the chain: the chain can say the output is
+    /// gone, but only the spending transaction carries the preimage, and the
+    /// preimage is the whole point of waiting.
+    fn await_payment_proof(
+        &self,
+        htlc: &SwapHtlc,
+        outpoint: OutPoint,
+        payment_hash: &sha256::Hash,
+        deadline: Instant,
+    ) -> PaymentProof {
+        loop {
+            let answer = match self.watch_service.watch_request(outpoint) {
+                Ok(answer) => answer,
+                Err(e) => {
+                    log::warn!("ln-pay: the watcher could not be asked about {outpoint}: {e:?}");
+                    WatcherEvent::NoOutpoint
+                }
+            };
+            match read_payment_proof(htlc, payment_hash, answer) {
+                PaymentProof::Unspent if Instant::now() < deadline => {
+                    std::thread::sleep(PAYMENT_PROOF_POLL)
+                }
+                proof => return proof,
+            }
+        }
+    }
+
+    /// Pays a Lightning invoice with on-chain coins, through a maker.
+    ///
+    /// The invoice is written by whoever is being paid, so the preimage
+    /// behind it is theirs and not ours. That is what makes this a payment
+    /// rather than a swap-in: the maker pays the invoice, the payee releases
+    /// the preimage to settle it, and the preimage is exactly what lets the
+    /// maker take the on-chain HTLC we funded. It cannot have the coins
+    /// without having paid, and if it never pays, the HTLC comes back to us
+    /// through the refund branch.
+    ///
+    /// Needs no Lightning node of our own. Nothing in the flow touches one:
+    /// the invoice arrives as a string and the proof of payment comes back
+    /// on-chain, in the witness of the maker's sweep.
+    pub fn lightning_pay_invoice(
+        &mut self,
+        params: LnPayParams,
+    ) -> Result<LnPayReport, TakerError> {
+        let demands =
+            invoice_demands(&params.invoice).map_err(|e| general(format!("invoice: {e}")))?;
+        let amount = demands.amount;
+        let payment_hash = demands.payment_hash;
+        let swap_id = payment_hash.to_string();
+
+        // An invoice is payable for only so long, and the swap spends that
+        // window: the funding has to confirm before the maker will pay, and
+        // the payment has to be attempted after that. An invoice too close
+        // to its expiry to survive both buys nothing but an HTLC to refund,
+        // so refuse before any coins are committed rather than after.
+        let needed = window_for_confirmations(params.min_confirmations);
+        let payable_for = demands.verified.payable_for(unix_now());
+        if payable_for < needed {
+            return Err(general(format!(
+                "the invoice stays payable for another {}s, and a swap for it needs {}s: long \
+                 enough for the funding to reach {} confirmation(s) and for the maker to pay \
+                 after that. Ask the payee for an invoice with a longer expiry.",
+                payable_for.as_secs(),
+                needed.as_secs(),
+                params.min_confirmations
+            )));
+        }
+
+        // The swap is keyed by the invoice's payment hash, so paying the same
+        // invoice twice would write over the first attempt's record -- which
+        // holds the only key that can refund the HTLC it funded.
+        if self.pending_swap(&swap_id)?.is_some() {
+            return Err(general(format!(
+                "this invoice already has a swap on record ({swap_id}); `ln-swaps` shows it \
+                 and `ln-recover` resolves it"
+            )));
+        }
+
+        // The maker's Lightning limits apply to what it pays over Lightning,
+        // which is the invoice's amount; its fee is funded on-chain on top.
+        let address =
+            self.select_lightning_maker(params.maker_address.clone(), true, amount, None)?;
+        let mut conn = self.connect_ln_maker(&address, true, amount)?;
+        let expected_fee = advertised_fee(&conn.ln_offer, amount);
+
+        let (timelock_pubkey, timelock_privkey) = generate_keypair();
+        // Our refund must not open while the payee can still be paid: the
+        // maker pays over a route bounded by the invoice's own final delta,
+        // and a refund spendable inside that window would let us take the
+        // coins back from under a payment still in flight. The maker checks
+        // the same bound before it accepts.
+        let cltv_delta = cltv_delta_blocks(demands.verified.min_final_cltv_expiry_delta)?;
+        let locktime = match params.locktime {
+            Some(locktime) => locktime,
+            None => cltv_delta
+                .checked_add(DEFAULT_LOCKTIME_HEADROOM)
+                .ok_or_else(|| {
+                    general(format!(
+                        "invoice cltv delta {cltv_delta} leaves no room for a default locktime"
+                    ))
+                })?,
+        };
+        if locktime < cltv_delta.saturating_add(CLTV_SAFETY_MARGIN) {
+            return Err(general(format!(
+                "locktime {locktime} too short for invoice cltv delta {cltv_delta}"
+            )));
+        }
+
+        conn.send(LightningTakerMessage::SwapInRequest(LnSwapInRequest {
+            swap_id: swap_id.clone(),
+            invoice: params.invoice.clone(),
+            payment_hash,
+            amount,
+            locktime,
+            min_confirmations: params.min_confirmations,
+            taker_timelock_pubkey: timelock_pubkey,
+            features: conn.pins.clone(),
+        }))?;
+        let accept = match conn.read_ln()? {
+            LightningMakerMessage::SwapInAccept(accept) => accept,
+            other => return Err(general(format!("expected SwapInAccept, got {other}"))),
+        };
+        if accept.swap_id != swap_id
+            || accept.locktime != locktime
+            || accept.min_confirmations != params.min_confirmations
+        {
+            return Err(general("maker echoed different terms"));
+        }
+        check_fee(accept.fee, expected_fee, amount)?;
+
+        let htlc = SwapHtlc::new(
+            &accept.maker_hashlock_pubkey,
+            &timelock_pubkey,
+            &payment_hash,
+            locktime,
+        );
+        // Recovery record first, then commit funds. The preimage is the
+        // payee's, so this record holds none: its only branch is the refund,
+        // which is all this side can ever spend.
+        self.save_pending_swap(
+            &swap_id,
+            LnPendingSwap {
+                is_swap_in: true,
+                preimage: None,
+                redeemscript: htlc.redeemscript().clone(),
+                locktime,
+                privkey: timelock_privkey,
+                outpoint: None,
+                value: None,
+                auth_secret: None,
+                claim: None,
+            },
+        )?;
+        let funding_value = total_with_fee(amount, accept.fee)?;
+        let (outpoint, value) =
+            self.fund_htlc_output(&htlc, funding_value, params.min_confirmations, &swap_id)?;
+        conn.send(LightningTakerMessage::SwapInFunded(LnHtlcFunded {
+            swap_id: swap_id.clone(),
+            outpoint,
+            value,
+        }))?;
+        log::info!("ln-pay {swap_id}: HTLC funded at {outpoint} with {value}");
+
+        // Until the maker has paid, the only thing it has to say is a
+        // refusal -- and a refusal is worth waiting for, because it means
+        // the invoice will not be paid at all and the HTLC is ours to
+        // refund. Its completion note arrives once it has paid and swept.
+        let deadline = Instant::now() + PAYMENT_PROOF_WAIT;
+        match conn.read_ln_reply_until(deadline) {
+            Ok(LightningMakerMessage::SwapInComplete(_)) => {
+                log::info!("ln-pay {swap_id}: the maker reports the invoice paid")
+            }
+            Ok(LightningMakerMessage::Reject(rejection)) => {
+                return Err(general(format!(
+                    "the maker refused the funded swap: {}. Nothing was paid; the HTLC is ours \
+                     to refund once its {locktime}-block locktime passes, which `ln-recover` \
+                     does.",
+                    rejection.reason
+                )))
+            }
+            Ok(other) => log::warn!("ln-pay {swap_id}: unexpected message from the maker: {other}"),
+            Err(e) => log::debug!("ln-pay {swap_id}: no word from the maker: {e:?}"),
+        }
+
+        let proof = self.await_payment_proof(&htlc, outpoint, &payment_hash, deadline);
+        let (preimage, sweep_txid) = match proof {
+            PaymentProof::Paid {
+                sweep_txid,
+                preimage,
+            } => {
+                // Logged in the clear on purpose: the maker put it in a
+                // witness to take the HTLC, so it is public already, and it
+                // is the one thing the payee will recognise as a receipt.
+                log::info!(
+                    "ln-pay {swap_id}: paid. The maker's sweep {sweep_txid} published the \
+                     preimage {}, which is this invoice's receipt.",
+                    Preimage(preimage).to_hex()
+                );
+                (Some(preimage), Some(sweep_txid))
+            }
+            PaymentProof::Swept { sweep_txid } => {
+                log::warn!(
+                    "ln-pay {swap_id}: the HTLC is spent, but no preimage could be read from \
+                     the spend, so this reports no receipt. The payee is the one to ask \
+                     whether the payment arrived."
+                );
+                (None, sweep_txid)
+            }
+            PaymentProof::Unspent => {
+                log::warn!(
+                    "ln-pay {swap_id}: the maker has not taken the HTLC yet. It still can, at \
+                     any time before the locktime passes, so the record is kept: `ln-swaps` \
+                     shows it, and `ln-recover` refunds it only if the locktime passes with \
+                     the HTLC unspent."
+                );
+                (None, None)
+            }
+        };
+        // The record goes when a spend of the HTLC has *confirmed*, which is
+        // recovery's rule rather than ours to shortcut here: a sweep sitting
+        // in a mempool can still be evicted, and this record holds the only
+        // key that could refund the HTLC if it were.
+        self.run_ln_recovery("after paying an invoice");
+
+        Ok(LnPayReport {
+            swap_id,
+            maker: conn.address,
+            amount,
+            fee: accept.fee,
+            funding_outpoint: outpoint,
+            preimage,
+            sweep_txid,
+        })
+    }
+
+    /// Receives on-chain coins from a Lightning payer, through a maker.
+    ///
+    /// The mirror of [`Self::lightning_pay_invoice`]: here the preimage is
+    /// ours, the maker writes a hold invoice on it, and whoever pays that
+    /// invoice pays the maker. The maker funds an on-chain HTLC to us, we
+    /// claim it with the preimage, and the preimage we publish doing so is
+    /// what lets the maker settle the payment it is holding. If we never
+    /// claim, the maker refunds and the payer's money fails back to them.
+    ///
+    /// Needs no Lightning node of our own: the invoice is the maker's, and
+    /// `invoice_ready` is called with it as soon as it exists, which is
+    /// before this blocks waiting for someone to pay it.
+    ///
+    /// The payer is a stranger to the swap and may never pay. The wait is
+    /// bounded by the invoice's own expiry, after which the maker's node
+    /// stops accepting the payment and nothing was committed on either side.
+    pub fn lightning_receive_onchain(
+        &mut self,
+        params: LnReceiveParams,
+        invoice_ready: &dyn Fn(&LnReceiveInvoice),
+    ) -> Result<LnSwapReport, TakerError> {
+        let address =
+            self.select_lightning_maker(params.maker_address.clone(), false, params.amount, None)?;
+        let mut conn = self.connect_ln_maker(&address, false, params.amount)?;
+        let expected_fee = advertised_fee(&conn.ln_offer, params.amount);
+
+        let mut preimage_bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut preimage_bytes);
+        let preimage = Preimage(preimage_bytes);
+        let payment_hash = preimage.payment_hash();
+        let swap_id = payment_hash.to_string();
+        let (hashlock_pubkey, hashlock_privkey) = generate_keypair();
+        let locktime = params.locktime.unwrap_or(DEFAULT_SWAP_OUT_LOCKTIME);
+
+        conn.send(LightningTakerMessage::SwapOutRequest(LnSwapOutRequest {
+            swap_id: swap_id.clone(),
+            payment_hash,
+            amount: params.amount,
+            locktime,
+            min_confirmations: params.min_confirmations,
+            taker_hashlock_pubkey: hashlock_pubkey,
+            features: conn.pins.clone(),
+        }))?;
+        let accept = match conn.read_ln()? {
+            LightningMakerMessage::SwapOutAccept(accept) => accept,
+            other => return Err(general(format!("expected SwapOutAccept, got {other}"))),
+        };
+        if accept.swap_id != swap_id
+            || accept.locktime != locktime
+            || accept.min_confirmations != params.min_confirmations
+        {
+            return Err(general("maker echoed different terms"));
+        }
+        check_fee(accept.fee, expected_fee, params.amount)?;
+        // The invoice we are about to hand to a payer must commit to OUR
+        // payment hash and the agreed amount. One committing to another hash
+        // would let the maker take the payer's money and settle it without
+        // funding anything to us.
+        let asked = total_with_fee(params.amount, accept.fee)?;
+        let verified = verify_invoice(&accept.invoice, &payment_hash, msat(asked)?)
+            .map_err(|e| general(format!("maker invoice failed verification: {e}")))?;
+        // The same hold-window check a swap-out makes before paying. We are
+        // not the payer here, but the window is the maker's promise about
+        // how long it can still settle, and our claim has to fit inside it.
+        swap_out_route_cltv_bound(verified.min_final_cltv_expiry_delta, locktime)
+            .map_err(|e| general(format!("maker invoice hold window: {e}")))?;
+        let auth_hashvalue = accept.auth_hashvalue.ok_or_else(|| {
+            general("maker offered a swap-out without an authorization commitment")
+        })?;
+        let htlc = SwapHtlc::new_swap_out(
+            &hashlock_pubkey,
+            &accept.maker_timelock_pubkey,
+            &payment_hash,
+            &auth_hashvalue,
+            locktime,
+        );
+        self.save_pending_swap(
+            &swap_id,
+            LnPendingSwap {
+                is_swap_in: false,
+                preimage: Some(preimage.0),
+                redeemscript: htlc.redeemscript().clone(),
+                locktime,
+                privkey: hashlock_privkey,
+                outpoint: None,
+                value: None,
+                auth_secret: None,
+                claim: None,
+            },
+        )?;
+
+        // The invoice is the whole product of the exchange so far: without
+        // it reaching a payer, nothing else can happen. Hand it over before
+        // blocking on anyone paying it.
+        let payable_for = verified.payable_for(unix_now());
+        invoice_ready(&LnReceiveInvoice {
+            swap_id: swap_id.clone(),
+            invoice: accept.invoice.clone(),
+            amount: params.amount,
+            fee: accept.fee,
+            payable_for,
+        });
+        log::info!(
+            "ln-receive {swap_id}: waiting for a payer; the invoice is payable for {}s",
+            payable_for.as_secs()
+        );
+
+        let funded = await_lightning_payer(
+            &swap_id,
+            Instant::now() + payable_for.min(MAX_PAYER_WAIT),
+            PAYER_POLL_PAUSE,
+            || {
+                conn.send(LightningTakerMessage::SwapOutPaid(LnSwapOutPaid {
+                    swap_id: swap_id.clone(),
+                }))?;
+                conn.read_ln()
+            },
+        )?;
+        let outpoint = self.take_swap_out_funding(
+            &htlc,
+            &funded,
+            &swap_id,
+            params.amount,
+            params.min_confirmations,
+        )?;
+        let auth_secret = match self.request_swap_out_authorization(&mut conn, &swap_id)? {
+            Ok(secret) => secret,
+            Err(reason) => {
+                return Err(general(format!(
+                    "the maker refused to authorize the claim: {reason}; the payment it holds \
+                     will fail back to the payer and the maker will refund its HTLC on-chain"
+                )))
+            }
+        };
+        if Hash160::hash(&auth_secret) != auth_hashvalue {
+            return Err(general(
+                "maker released a secret that does not match the hash the HTLC commits to",
+            ));
+        }
+        {
+            let mut wallet = self.write_wallet()?;
+            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(&swap_id) {
+                record.auth_secret = Some(auth_secret);
+            }
+            wallet.save_to_disk()?;
+        }
+
+        let claim_txid = self.claim_swap_out(&swap_id)?;
+        log::info!("ln-receive {swap_id}: on-chain claim broadcast: {claim_txid}");
+        let _ = conn.send(LightningTakerMessage::SwapOutClaimed(LnSwapOutClaimed {
+            swap_id: swap_id.clone(),
+            claim_txid,
+        }));
+        match conn.read_ln_reply_until(Instant::now() + CLOSING_NOTICE_WAIT) {
+            Ok(LightningMakerMessage::SwapOutComplete(_)) => {}
+            Ok(other) => log::warn!("unexpected closing message: {other}"),
+            Err(e) => log::debug!("no completion message from maker: {e:?}"),
+        }
+
+        let waited = self.await_swap_out_claim(&swap_id)?;
+        self.run_ln_recovery("after a received payment");
+        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        let claim_txid = match waited {
+            ClaimWait::Confirmed(txid) => txid,
+            ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
+            ClaimWait::LostToRefund => {
+                return Err(general(format!(
+                    "ln-receive {swap_id}: the maker's refund confirmed instead of our claim \
+                     {claim_txid}; nothing was received on-chain, and the payer's money fails \
+                     back to them"
+                )))
+            }
+        };
+        Ok(LnSwapReport {
+            swap_id,
+            maker: conn.address,
+            amount: params.amount,
+            fee: accept.fee,
+            funding_outpoint: outpoint,
+            claim_txid: Some(claim_txid),
+        })
+    }
+
+    /// Checks the maker's HTLC against the script we derived, screens the
+    /// transaction that carries it, and records the outpoint the claim will
+    /// spend.
+    ///
+    /// Recovery claims any outpoint this records, so nothing reaches the
+    /// record until it has been shown to be the agreed HTLC for the agreed
+    /// value and to come from a source the wallet accepts.
+    fn take_swap_out_funding(
+        &self,
+        htlc: &SwapHtlc,
+        funded: &LnHtlcFunded,
+        swap_id: &str,
+        amount: Amount,
+        min_confirmations: u32,
+    ) -> Result<OutPoint, TakerError> {
+        self.wait_for_confirmations(&[funded.outpoint.txid], min_confirmations)?;
+        let funding_tx = self
+            .ln_chain()?
+            .get_raw_transaction(&funded.outpoint.txid, None)?;
+        let output = funding_tx
+            .output
+            .get(funded.outpoint.vout as usize)
+            .ok_or_else(|| general("funding vout out of range"))?
+            .clone();
+        if funded.value != output.value {
+            return Err(general("announced funding value mismatch"));
+        }
+        htlc.validate_funding_output(&output, amount)
+            .map_err(|e| general(format!("bad funding output: {e}")))?;
+        self.screen_funding_tx(&funding_tx)?;
+        {
+            let mut wallet = self.write_wallet()?;
+            if let Some(record) = wallet.store.ln_pending_swaps.get_mut(swap_id) {
+                record.outpoint = Some(funded.outpoint);
+                record.value = Some(output.value);
+            }
+            wallet.save_to_disk()?;
+        }
+        self.wait_for_authorization_depth(&funded.outpoint.txid, min_confirmations)?;
+        Ok(funded.outpoint)
     }
 
     /// Runs [`Self::recover_lightning_swaps`] if the wallet holds any
@@ -3952,6 +4572,158 @@ mod tests {
     /// A maker connection whose peer sends `message` one byte every 3 s,
     /// starting at once. The connection's read timeout is 5 s, so each byte
     /// lands inside it. The peer stops once the reader hangs up.
+    /// An HTLC of the shape a payment funds, with the keys both branches
+    /// need, so a test can build the maker's sweep of it.
+    fn pay_htlc(payment_hash: &sha256::Hash) -> (SwapHtlc, bitcoin::secp256k1::SecretKey) {
+        let (hashlock_pubkey, hashlock_privkey) = generate_keypair();
+        let (timelock_pubkey, _) = generate_keypair();
+        (
+            SwapHtlc::new(&hashlock_pubkey, &timelock_pubkey, payment_hash, 100),
+            hashlock_privkey,
+        )
+    }
+
+    fn funding() -> (OutPoint, Amount) {
+        (
+            OutPoint::new(
+                "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
+                    .parse()
+                    .unwrap(),
+                0,
+            ),
+            Amount::from_sat(100_000),
+        )
+    }
+
+    /// A payment's receipt is the preimage in the maker's sweep, and
+    /// nothing else: the sweep is the only place it can come from, because
+    /// the hashlock branch is the maker's and satisfying it publishes the
+    /// preimage the payee released. A spend we cannot read one from is
+    /// reported as a spend, never as a payment.
+    #[test]
+    fn the_receipt_is_the_preimage_the_makers_sweep_publishes() {
+        let preimage = Preimage([3; 32]);
+        let payment_hash = preimage.payment_hash();
+        let (htlc, hashlock_privkey) = pay_htlc(&payment_hash);
+        let (outpoint, value) = funding();
+        let sweep = htlc
+            .create_hashlock_spend(
+                outpoint,
+                value,
+                &hashlock_privkey,
+                &preimage,
+                bitcoin::ScriptBuf::new_op_return([]),
+            )
+            .unwrap();
+        let spent = |spending_tx| WatcherEvent::UtxoSpent {
+            outpoint,
+            spending_tx,
+        };
+
+        assert_eq!(
+            read_payment_proof(&htlc, &payment_hash, spent(Some(sweep.clone()))),
+            PaymentProof::Paid {
+                sweep_txid: sweep.compute_txid(),
+                preimage: preimage.0,
+            }
+        );
+
+        // The watcher knows of a spend but cannot produce it: a sweep
+        // without a receipt, which is not the same as no sweep.
+        assert_eq!(
+            read_payment_proof(&htlc, &payment_hash, spent(None)),
+            PaymentProof::Swept { sweep_txid: None }
+        );
+
+        // A spend of some other shape -- here our own refund, the one spend
+        // of this HTLC that carries no preimage at all.
+        let (_, refund_privkey) = generate_keypair();
+        let refund = htlc
+            .create_timelock_spend(
+                outpoint,
+                value,
+                &refund_privkey,
+                bitcoin::ScriptBuf::new_op_return([]),
+            )
+            .unwrap();
+        assert_eq!(
+            read_payment_proof(&htlc, &payment_hash, spent(Some(refund.clone()))),
+            PaymentProof::Swept {
+                sweep_txid: Some(refund.compute_txid()),
+            }
+        );
+
+        // Nothing has spent it, and an unanswerable watcher says no more
+        // than that: both must leave the caller waiting rather than
+        // concluding anything.
+        for answer in [
+            WatcherEvent::NoOutpoint,
+            WatcherEvent::Error("the backend did not answer".to_string()),
+        ] {
+            assert_eq!(
+                read_payment_proof(&htlc, &payment_hash, answer),
+                PaymentProof::Unspent
+            );
+        }
+    }
+
+    fn funded(swap_id: &str) -> LightningMakerMessage {
+        LightningMakerMessage::SwapOutFunded(LnHtlcFunded {
+            swap_id: swap_id.to_string(),
+            outpoint: funding().0,
+            value: funding().1,
+        })
+    }
+
+    /// Waiting for a stranger to pay is a loop over refusals: the maker
+    /// answering "no payment held" is the normal state of affairs, not an
+    /// error, and only the invoice running out ends the wait.
+    #[test]
+    fn waiting_for_a_payer_ends_at_the_funding_or_the_invoices_expiry() {
+        let pause = Duration::from_millis(1);
+        let window = Duration::from_secs(5);
+
+        let mut replies = vec![
+            refused("held payment not observed"),
+            refused("held payment not observed"),
+            funded("s"),
+        ]
+        .into_iter();
+        let mut prompts = 0;
+        let got = await_lightning_payer("s", Instant::now() + window, pause, || {
+            prompts += 1;
+            Ok(replies.next().unwrap())
+        })
+        .unwrap();
+        assert_eq!(got.swap_id, "s");
+        assert_eq!(prompts, 3, "each refusal is prompted past, not given up on");
+
+        // An expiry already behind us: the refusal becomes the answer, and
+        // the maker is asked exactly once, since asking again could only
+        // reach it after nobody can pay any more.
+        let mut prompts = 0;
+        let expired = await_lightning_payer("s", Instant::now(), pause, || {
+            prompts += 1;
+            Ok(refused("held payment not observed"))
+        });
+        assert!(
+            matches!(&expired, Err(e) if format!("{e:?}").contains("nobody paid the invoice")),
+            "{:?}",
+            expired
+        );
+        assert_eq!(prompts, 1);
+
+        // Another swap's funding is not ours to take, however it arrives.
+        assert!(
+            await_lightning_payer("s", Instant::now() + window, pause, || Ok(funded("t"))).is_err()
+        );
+        // Nor is a message from another part of the protocol an answer here.
+        assert!(
+            await_lightning_payer("s", Instant::now() + window, pause, || Ok(authorized("s")))
+                .is_err()
+        );
+    }
+
     fn slow_maker(message: LightningMakerMessage) -> (LnMakerConn, std::thread::JoinHandle<()>) {
         let (socket, peer) = slow_peer(MakerToTakerMessage::Lightning(Box::new(message)));
         (maker_conn(socket), peer)
