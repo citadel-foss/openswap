@@ -34,6 +34,8 @@ openswap compat_fixtures::wire::compat_fixtures_wire_frame_and_hello_prefix_are_
 openswap lightning::config::tests::config_defaults
 openswap lightning::config::tests::default_cert_path_ends_with_tls_crt
 openswap lightning::error::tests::display_and_kind_coverage
+openswap lightning::invoice::tests::the_window_a_swap_needs_covers_its_confirmations_and_the_payment
+openswap lightning::invoice::tests::the_window_left_on_an_invoice_runs_out_at_its_expiry
 openswap lightning::ldk_server::tests::converts_channel
 openswap lightning::ldk_server::tests::converts_channel_state_changed_event
 openswap lightning::ldk_server::tests::converts_empty_envelope_and_unknown_state
@@ -406,6 +408,8 @@ openswap taker::lightning_swap::tests::routed_auto_pick_checks_the_first_hop_aga
 openswap taker::lightning_swap::tests::routed_auto_pick_leaves_the_only_swap_in_maker_for_the_first_hop
 openswap taker::lightning_swap::tests::routed_auto_pick_skips_the_caller_chosen_maker
 openswap taker::lightning_swap::tests::routed_auto_pick_uses_two_distinct_dual_direction_makers
+openswap taker::lightning_swap::tests::the_receipt_is_the_preimage_the_makers_sweep_publishes
+openswap taker::lightning_swap::tests::waiting_for_a_payer_ends_at_the_funding_or_the_invoices_expiry
 openswap taker::offers::tests::a_ban_is_never_pruned_or_polled
 openswap taker::offers::tests::a_ban_is_terminal_and_persists
 openswap taker::offers::tests::a_ban_is_visible_by_address_wherever_it_sits
@@ -1128,6 +1132,8 @@ openswap::integration lightning::maker_restart::watchdog_outbids_a_wide_taker_re
 openswap::integration lightning::maker_restart::watchdog_outbids_a_wide_taker_refund_on_electrum
 openswap::integration lightning::maker_restart::watchdog_releases_swap_in_missing_funding_height
 openswap::integration lightning::offer_limits::maker_serves_only_the_direction_it_has_capacity_for
+openswap::integration lightning::payswap::lightning_taker_is_paid_onchain_by_a_lightning_payer
+openswap::integration lightning::payswap::lightning_taker_pays_an_invoice_with_onchain_coins
 openswap::integration lightning::routed::lightning_routed_swap_e2e
 openswap::integration lightning::routed::lightning_routed_swap_refuses_blocklisted_second_hop
 openswap::integration lightning::swap_in::swap_in_happy_path

@@ -8,6 +8,7 @@ mod fund_channel;
 mod live_ldk;
 mod maker_restart;
 mod offer_limits;
+mod payswap;
 mod routed;
 mod swap_in;
 mod swap_out;
