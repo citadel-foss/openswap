@@ -180,6 +180,7 @@ fn run_maker_partial_broadcast<B: TestBackend>(
     swap(protocol = protocol, sats = 500_000, makers = 1),
     cases = [
         lost_legacy_funding_reply_is_reported(backend = BitcoindBackend, protocol = ProtocolVersion::Legacy),
+        lost_legacy_funding_reply_is_reported_electrum(backend = ElectrumBackend, protocol = ProtocolVersion::Legacy),
         lost_taproot_funding_reply_is_reported(backend = BitcoindBackend, protocol = ProtocolVersion::Taproot),
     ],
 )]
@@ -205,6 +206,35 @@ fn run_lost_funding_reply_is_reported(world: &mut World, params: SwapParams) {
         report.input_utxos[0] - report.output_change_amounts[0],
         report.fee_paid
     );
+}
+
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [LoseFundingReplyAndLookup],
+    setup = [fund_taker_default(3), fund_makers_default(), spawn_ready_makers_and_mine()],
+    swap(protocol = Taproot, sats = 500_000, makers = 1),
+)]
+fn unresolved_funding_is_reported_without_counting_a_spend(world: &mut World, params: SwapParams) {
+    let id = world.taker_mut().prepare(params).unwrap().swap_id;
+    let error = world.taker_mut().start(&id).unwrap_err();
+    assert!(format!("{error:?}").contains("test-injected lost funding reply"));
+    let wallet = openswap::wallet::Wallet::open_offline(
+        &world.temp_dir().join("taker1/wallets/taker1"),
+        zeroize::Zeroizing::new("integration-test".to_string()),
+    )
+    .unwrap();
+    let reports = wallet.swap_reports();
+    let report = reports.taker.iter().find(|r| r.swap_id == id).unwrap();
+    let message = report.error_message.as_ref().unwrap();
+    assert!(message.contains("could not be verified"));
+    assert!(message.contains("Reserved inputs"));
+    assert!(message.contains("Potential change"));
+    assert!(message.contains("sats to"));
+    assert!(report.input_utxos.is_empty());
+    assert!(report.outgoing_utxos.is_empty());
+    assert!(report.output_change_utxos.is_empty());
+    assert_eq!(report.fee_paid, 0);
 }
 
 /// The taker's second funding broadcast fails with the first split already in

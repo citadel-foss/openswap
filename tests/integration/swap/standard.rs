@@ -178,6 +178,26 @@ fn run_swap_with_deposit(world: &mut World, protocol: ProtocolVersion) {
     assert_eq!(history.totals.fees_paid, cost.to_sat());
 }
 
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [SpendSweepBeforeReport],
+    setup = [fund_taker_default(3), fund_makers_default(), start_makers(120), mine(1)],
+    swap(protocol = Taproot, sats = 500_000, makers = 1, tx_count = 2),
+)]
+fn report_keeps_spent_sweep_proceeds(world: &mut World, params: SwapParams) {
+    let report = world.taker_mut().swap(params).unwrap();
+    assert_eq!(report.output_swap_utxos.len(), 2);
+    assert_eq!(report.output_swap_amounts.len(), 2);
+    assert_eq!(
+        report.fee_paid,
+        report.input_utxos.iter().sum::<u64>()
+            - report.output_change_amounts.iter().sum::<u64>()
+            - report.output_swap_amounts.iter().sum::<u64>()
+    );
+    assert!(report.fee_paid < 10_000);
+}
+
 /// A swap at 3 sats/vB: every swap transaction is built and priced at the
 /// negotiated rate, so the taker pays more than at the 1 sat/vB floor and the
 /// swap still completes.

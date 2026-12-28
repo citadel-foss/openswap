@@ -1110,6 +1110,7 @@ openswap::integration rejection::keepalive::stale_connection_cannot_drive_a_read
 openswap::integration rejection::partial_broadcast::failed_first_send_frees_inputs_and_keeps_keys
 openswap::integration rejection::partial_broadcast::failed_first_send_frees_inputs_and_keeps_keys_taproot
 openswap::integration rejection::partial_broadcast::lost_legacy_funding_reply_is_reported
+openswap::integration rejection::partial_broadcast::lost_legacy_funding_reply_is_reported_electrum
 openswap::integration rejection::partial_broadcast::lost_taproot_funding_reply_is_reported
 openswap::integration rejection::partial_broadcast::maker_recovers_partial_broadcast_electrum
 openswap::integration rejection::partial_broadcast::maker_recovers_partial_broadcast_legacy
@@ -1122,6 +1123,7 @@ openswap::integration rejection::partial_broadcast::seen_failed_send_is_refunded
 openswap::integration rejection::partial_broadcast::seen_failed_send_is_refunded_never_released_taproot
 openswap::integration rejection::partial_broadcast::taker_recovers_partial_broadcast_with_spare_maker
 openswap::integration rejection::partial_broadcast::taker_recovers_partial_broadcast_with_spare_maker_electrum
+openswap::integration rejection::partial_broadcast::unresolved_funding_is_reported_without_counting_a_spend
 openswap::integration rejection::replay::maker_refuses_a_concurrent_funding_step
 openswap::integration rejection::replay::maker_rejects_concurrent_replayed_legacy_proof_of_funding
 openswap::integration rejection::replay::maker_rejects_concurrent_replayed_taproot_contract_data
@@ -1200,6 +1202,7 @@ openswap::integration swap::standard::legacy_payment_cannot_take_planned_funding
 openswap::integration swap::standard::legacy_report_excludes_unrelated_deposit
 openswap::integration swap::standard::legacy_swap_at_custom_feerate
 openswap::integration swap::standard::legacy_two_maker_swap_completes
+openswap::integration swap::standard::report_keeps_spent_sweep_proceeds
 openswap::integration swap::standard::taproot_payment_cannot_take_planned_funding_coins
 openswap::integration swap::standard::taproot_report_excludes_unrelated_deposit
 openswap::integration swap::standard::taproot_swap_at_custom_feerate

@@ -362,6 +362,9 @@ pub(crate) fn infer_address_type(script_pubkey: &Script) -> AddressType {
 pub struct RecoveryOutcome {
     /// (contract_txid, spending_txid) for contracts we successfully spent.
     pub resolved: Vec<(Txid, Txid)>,
+    /// Wallet proceeds of confirmed inbound sweeps, keyed by contract.
+    /// These remain available after a later spend removes the UTXO.
+    pub sweep_outputs: HashMap<Txid, bitcoin::TxOut>,
     /// Contract txids that were discarded (never broadcast, or their funding is gone).
     pub discarded: Vec<Txid>,
 }
@@ -2105,6 +2108,13 @@ impl Wallet {
                             .entry((id, true))
                             .or_default()
                             .push(txid.to_string());
+                    }
+                }
+                if coin.payment_target.is_none() {
+                    if let Some(tx) = coin.spending_tx.filter(|tx| tx.compute_txid() == txid) {
+                        if let [output] = tx.output.as_slice() {
+                            incoming.sweep_outputs.insert(contract_txid, output.clone());
+                        }
                     }
                 }
                 incoming.resolved.push((contract_txid, txid));

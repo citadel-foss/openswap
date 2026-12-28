@@ -1741,6 +1741,24 @@ impl Taker {
             return Err(err);
         }
 
+        #[cfg(feature = "integration-test")]
+        if self.behavior == TakerBehavior::SpendSweepBeforeReport {
+            let mut wallet = self.write_wallet()?;
+            let coins = wallet.list_swept_incoming_swap_utxos();
+            let address = wallet.get_next_external_address(crate::wallet::AddressType::P2TR)?;
+            let tx = wallet.spend_from_wallet(
+                1.0,
+                crate::wallet::Destination::Sweep(address),
+                &coins[..1],
+            )?;
+            wallet.send_tx(&tx)?;
+            wallet.sync_and_save(&crate::utill::NO_SHUTDOWN)?;
+            assert_eq!(
+                wallet.list_swept_incoming_swap_utxos().len(),
+                coins.len() - 1
+            );
+        }
+
         // Generate, save, and return the SwapReport
         let report = self.generate_swap_report(
             initial_utxos,
@@ -3769,7 +3787,11 @@ impl Taker {
         })?;
         let result = wallet.send_tx(tx);
         #[cfg(feature = "integration-test")]
-        let result = if self.behavior == TakerBehavior::LoseFundingReply && result.is_ok() {
+        let result = if matches!(
+            self.behavior,
+            TakerBehavior::LoseFundingReply | TakerBehavior::LoseFundingReplyAndLookup
+        ) && result.is_ok()
+        {
             Err(crate::wallet::WalletError::General(
                 "test-injected lost funding reply".to_string(),
             ))
@@ -3804,21 +3826,46 @@ impl Taker {
         let swap = self.swap_state()?;
         let swap_duration = start_time.elapsed();
 
-        // Query only the attempted split, outside the wallet lock. Missing
-        // evidence must not prevent the report for other accepted splits.
-        let seen = swap.ambiguous_funding.filter(|txid| {
-            match self
-                .backend
-                .connect()
-                .and_then(|chain| chain.is_tx_unknown(txid))
-            {
-                Ok(unknown) => !unknown,
+        // Query only the attempted split, outside the wallet lock.
+        let mut error_message = error_message;
+        let mut seen = None;
+        let mut unresolved = None;
+        if let Some(txid) = swap.ambiguous_funding {
+            // A stalled connection must not hold up recovery handoff.
+            let backend = self.backend.clone();
+            let (send, receive) = mpsc::channel();
+            let lookup = thread::Builder::new()
+                .name("report-funding".into())
+                .spawn(move || {
+                    let _ = send.send(
+                        backend
+                            .connect()
+                            .and_then(|chain| chain.is_tx_unknown(&txid)),
+                    );
+                })
+                .map_err(crate::wallet::WalletError::IO)
+                .and_then(|_| {
+                    receive.recv_timeout(Duration::from_secs(5)).map_err(|e| {
+                        crate::wallet::WalletError::General(format!("Funding lookup failed: {e}"))
+                    })?
+                });
+            #[cfg(feature = "integration-test")]
+            let lookup = if self.behavior == TakerBehavior::LoseFundingReplyAndLookup {
+                Err(crate::wallet::WalletError::General(
+                    "test-injected lookup failure".into(),
+                ))
+            } else {
+                lookup
+            };
+            match lookup {
+                Ok(false) => seen = Some(txid),
+                Ok(true) => {}
                 Err(error) => {
                     log::warn!("Could not verify funding {txid} for the report: {error}");
-                    false
+                    unresolved = Some(txid);
                 }
             }
-        });
+        }
 
         let wallet = self.read_wallet()?;
 
@@ -3830,6 +3877,37 @@ impl Taker {
             .iter()
             .filter_map(Wallet::own_funding)
         {
+            // Keep tentative amounts in the saved error, separate from
+            // spent inputs, received change and fee calculations.
+            if unresolved == Some(tx.compute_txid()) {
+                let inputs = tx
+                    .input
+                    .iter()
+                    .map(|input| {
+                        let prev = input.previous_output;
+                        let value = initial_utxos
+                            .iter()
+                            .find(|u| u.txid == prev.txid && u.vout == prev.vout)
+                            .map(|u| format!("{} sats", u.amount.to_sat()))
+                            .unwrap_or_else(|| "unknown amount".to_string());
+                        format!("{prev} ({value})")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let change = tx
+                    .output
+                    .get(1)
+                    .map(|output| {
+                        let address = bitcoin::Address::from_script(&output.script_pubkey, network)
+                            .map(|addr| addr.to_string())
+                            .unwrap_or_else(|_| "Unknown".to_string());
+                        format!("{} sats to {address}", output.value.to_sat())
+                    })
+                    .unwrap_or_else(|| "none".to_string());
+                let message = error_message.get_or_insert_with(String::new);
+                message.push_str(&format!(" Funding {} could not be verified. Reserved inputs {inputs}. Potential change {change}.", tx.compute_txid()));
+                continue;
+            }
             // We reserve inputs before signing and release each split's claim
             // as soon as the backend accepts it, even before the next sync.
             if seen != Some(tx.compute_txid())
@@ -3864,31 +3942,17 @@ impl Taker {
             .map(|(amount, _)| *amount)
             .collect();
 
-        let incoming_contract_txids: HashSet<_> = swap
+        // Account for the confirmed sweep itself, even if a self-transfer
+        // has already spent its output while another split was confirming.
+        let output_swap_utxos: Vec<(u64, String)> = swap
             .incoming_swapcoins
             .iter()
-            .map(|swapcoin| swapcoin.contract_tx.compute_txid())
-            .collect();
-        let resolved_sweep_txids: HashSet<_> = swept
-            .into_iter()
-            .flat_map(|outcome| outcome.resolved.iter())
-            .filter(|(contract_txid, _)| incoming_contract_txids.contains(contract_txid))
-            .map(|(_, sweep_txid)| *sweep_txid)
-            .collect();
-
-        let output_swap_utxos: Vec<(u64, String)> = wallet
-            .list_swept_incoming_swap_utxos()
-            .iter()
-            .filter(|(utxo, _)| resolved_sweep_txids.contains(&utxo.txid))
-            .map(|(utxo, _)| {
-                let address = utxo
-                    .address
-                    .as_ref()
-                    .and_then(|address| address.clone().require_network(network).ok())
-                    .or_else(|| bitcoin::Address::from_script(&utxo.script_pub_key, network).ok())
+            .filter_map(|coin| swept?.sweep_outputs.get(&coin.contract_tx.compute_txid()))
+            .map(|output| {
+                let address = bitcoin::Address::from_script(&output.script_pubkey, network)
                     .map(|address| address.to_string())
-                    .unwrap_or_else(|| "Unknown".to_string());
-                (utxo.amount.to_sat(), address)
+                    .unwrap_or_else(|_| "Unknown".to_string());
+                (output.value.to_sat(), address)
             })
             .collect();
         // Released here: the report is saved through the write lock below.
@@ -4572,6 +4636,10 @@ pub enum TakerBehavior {
     FailSecondFundingBroadcast,
     /// Lose the backend reply after it accepts the first funding transaction.
     LoseFundingReply,
+    /// Lose the reply and fail the subsequent funding lookup.
+    LoseFundingReplyAndLookup,
+    /// Spend a confirmed sweep before the final report is generated.
+    SpendSweepBeforeReport,
     /// Re-send the previous swap's Taproot contract data under the new swap id.
     /// The maker must reject the replay instead of funding a second hop.
     ReplayTaprootContractData,
