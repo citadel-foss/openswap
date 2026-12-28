@@ -830,17 +830,28 @@ fn handle_swap_in_request<M: Maker>(
         Err(reason) => return Ok(reject(&req.swap_id, reason)),
     };
 
-    // The taker's hold invoice must commit to the hash and amount we swap
-    // on, and the on-chain locktime must outlast the Lightning claim window
-    // or the taker could claim the payment while its refund is spendable.
-    let cltv_delta = match crate::lightning::invoice::verify_invoice(
+    // The invoice must commit to the hash and amount we swap on, and the
+    // on-chain locktime must outlast the Lightning claim window or the taker
+    // could claim the payment while its refund is spendable.
+    let verified = match crate::lightning::invoice::verify_invoice(
         &req.invoice,
         &req.payment_hash,
         req.amount.to_sat() * 1000,
     ) {
-        Ok(verified) => verified.min_final_cltv_expiry_delta,
+        Ok(verified) => verified,
         Err(reason) => return Ok(reject(&req.swap_id, reason)),
     };
+    // An expired invoice cannot be paid, so taking the swap on would promise
+    // the taker a payment that no route can deliver and leave it waiting out
+    // a refund for nothing. Whose invoice it is makes no difference here: a
+    // taker's own hold invoice and a third party's both stop being payable.
+    if verified
+        .payable_for(crate::lightning::invoice::unix_now())
+        .is_zero()
+    {
+        return Ok(reject(&req.swap_id, "the invoice has expired"));
+    }
+    let cltv_delta = verified.min_final_cltv_expiry_delta;
     if (req.locktime as u64) < cltv_delta.saturating_add(CLTV_SAFETY_MARGIN) {
         return Ok(reject(
             &req.swap_id,
@@ -985,14 +996,32 @@ fn handle_swap_in_funded<M: Maker>(
     // under the invoice's own final delta no route can satisfy it, so the
     // payment would fail and leave the swap idling until the watchdog drops
     // it. Refuse now instead, while the taker can still refund promptly.
-    let invoice_delta = crate::lightning::invoice::verify_invoice(
+    let verified = crate::lightning::invoice::verify_invoice(
         &swap.invoice,
         &swap.payment_hash,
         swap.amount.to_sat() * 1000,
-    )
-    .map(|verified| verified.min_final_cltv_expiry_delta)
-    // Saturate: a truncated delta could wrap to 0 and pass the check below.
-    .map_or(0u32, |delta| u32::try_from(delta).unwrap_or(u32::MAX));
+    );
+    // The invoice was payable when the swap was accepted; the confirmation
+    // wait we just came out of is time its clock was running down. Paying is
+    // the next step, so an invoice that has expired since cannot be paid at
+    // all: refuse while the taker can still refund promptly, rather than
+    // reach `pay_invoice` and fail there, which would leave the swap idling
+    // until the watchdog drops it.
+    if verified.as_ref().is_ok_and(|verified| {
+        verified
+            .payable_for(crate::lightning::invoice::unix_now())
+            .is_zero()
+    }) {
+        return refuse_swap_in(
+            maker,
+            &funded.swap_id,
+            "the invoice expired while the funding was confirming",
+        );
+    }
+    let invoice_delta = verified
+        .map(|verified| verified.min_final_cltv_expiry_delta)
+        // Saturate: a truncated delta could wrap to 0 and pass the check below.
+        .map_or(0u32, |delta| u32::try_from(delta).unwrap_or(u32::MAX));
     if remaining < invoice_delta.saturating_add(CLTV_SAFETY_MARGIN as u32) {
         return refuse_swap_in(
             maker,

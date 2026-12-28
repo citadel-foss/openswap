@@ -5,6 +5,12 @@
 //! pays the taker's invoice) and the taker (swap-out: pays the maker's
 //! invoice) must verify the invoice string itself — never a peer-asserted
 //! echo of its fields.
+//!
+//! An invoice also says how long it stays payable. That matters wherever the
+//! swap pays an invoice someone else wrote: an expired one cannot be paid at
+//! all, so funding an HTLC against it buys nothing but a refund to wait for.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::hashes::{sha256, Hash};
 
@@ -14,6 +20,66 @@ pub struct VerifiedInvoice {
     /// The invoice's `min_final_cltv_expiry_delta` — the Lightning claim
     /// window that on-chain locktimes must be measured against.
     pub min_final_cltv_expiry_delta: u64,
+    /// When the invoice stops being payable, as a duration since the Unix
+    /// epoch. `None` for one whose timestamp plus expiry overflows, which
+    /// `lightning-invoice` itself reads as an expiry that never arrives.
+    pub expires_at: Option<Duration>,
+}
+
+impl VerifiedInvoice {
+    /// How much longer the invoice can be paid, measured at `now` (a
+    /// duration since the Unix epoch).
+    ///
+    /// [`Duration::MAX`] for an invoice that never expires, so a caller can
+    /// compare this against the window it needs without special-casing one.
+    pub fn payable_for(&self, now: Duration) -> Duration {
+        match self.expires_at {
+            Some(expires_at) => expires_at.saturating_sub(now),
+            None => Duration::MAX,
+        }
+    }
+}
+
+/// Now, as the duration since the Unix epoch that [`VerifiedInvoice::payable_for`]
+/// measures against.
+///
+/// A clock set before the epoch answers zero, which reads every invoice as
+/// having its whole window left. Nothing here can do better: an invoice
+/// carries absolute times, so a wrong clock misreads them whichever way we
+/// round.
+pub fn unix_now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+}
+
+/// What a block is worth when an invoice's expiry, which is a time, has to be
+/// weighed against a confirmation wait, which is a number of blocks.
+///
+/// Ten minutes is the interval difficulty targets, not one any single block
+/// keeps to, so a window sized with it is an estimate — which is why the
+/// margin below is added on top rather than relied on to come out of the
+/// rounding.
+const BLOCK_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Slack added to a funding wait: the negotiation before it, and the
+/// payment attempt after it, both take time that the invoice's clock is
+/// also running down.
+const PAYMENT_MARGIN: Duration = Duration::from_secs(600);
+
+/// The window an invoice must still have left before on-chain funds are
+/// committed to paying it: long enough for the funding to reach
+/// `min_confirmations`, and for the payment to be attempted after that.
+///
+/// This is the taker's check rather than the maker's. Both lose something
+/// when an invoice expires mid-swap, but only the taker has locked coins
+/// behind it, so only the taker needs to refuse before committing them. A
+/// maker that has already been handed a funded HTLC refuses on the narrower
+/// ground that the invoice cannot be paid at all.
+pub fn window_for_confirmations(min_confirmations: u32) -> Duration {
+    BLOCK_INTERVAL
+        .saturating_mul(min_confirmations.max(1))
+        .saturating_add(PAYMENT_MARGIN)
 }
 
 /// Parses `invoice` and checks it commits to `payment_hash` and exactly
@@ -40,5 +106,39 @@ pub fn verify_invoice(
     }
     Ok(VerifiedInvoice {
         min_final_cltv_expiry_delta: parsed.min_final_cltv_expiry_delta(),
+        expires_at: parsed.expires_at(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window left on an invoice is what callers size their own waits
+    /// against, so the two ends of it matter: an invoice already past its
+    /// expiry has nothing left, and one whose expiry never arrives must not
+    /// read as expired.
+    #[test]
+    fn the_window_left_on_an_invoice_runs_out_at_its_expiry() {
+        let now = Duration::from_secs(1_700_000_000);
+        let invoice = |expires_at| VerifiedInvoice {
+            min_final_cltv_expiry_delta: 18,
+            expires_at,
+        };
+        assert_eq!(
+            invoice(Some(now + Duration::from_secs(600))).payable_for(now),
+            Duration::from_secs(600)
+        );
+        assert_eq!(invoice(Some(now)).payable_for(now), Duration::ZERO);
+        assert_eq!(
+            invoice(Some(now - Duration::from_secs(1))).payable_for(now),
+            Duration::ZERO,
+            "an expired invoice has no window left, rather than a huge one"
+        );
+        assert_eq!(
+            invoice(None).payable_for(now),
+            Duration::MAX,
+            "an expiry that never arrives covers any window a caller asks for"
+        );
+    }
 }
