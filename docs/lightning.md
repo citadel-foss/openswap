@@ -187,14 +187,14 @@ An invoice for another chain is refused the same way, before anything is
 committed: it would pass every other check a swap makes and fail only when the
 maker's node was finally asked to pay it.
 
-Paying the same invoice twice is refused outright once this wallet has **seen**
-the first HTLC taken — that is, while `ln-pay` was still watching for it. A run
-that was interrupted, or whose maker swept later than the command waited, never
-saw it and records nothing, so the refusal is not a guarantee. The memory also
-lives in the wallet file, so it does not survive a restore from a backup or a
-seed. Treat an invoice you have already paid as spent regardless: its preimage
-is on the chain, and a second HTLC on the same hash can be swept by a maker
-that pays nothing. Taking it published the preimage on-chain, and a second HTLC
+Paying the same invoice twice is refused once this wallet knows the first HTLC
+was spent — either because `ln-pay` watched it happen, or because `ln-recover`
+later found it spent and recorded the hash on its way to dropping the record.
+An interrupted run is therefore still covered, as long as recovery runs before
+the retry; a wallet restored from a backup or a seed is not, since the memory
+lives in the wallet file. Treat an invoice you have already paid as spent in
+any case: its preimage is on the chain, and a second HTLC on the same hash can
+be swept by a maker that pays nothing. Taking it published the preimage on-chain, and a second HTLC
 on the same hash could be swept by a maker that never paid anything — the
 preimage it needs is already public. BOLT11 invoices are single-use; ask the
 payee for a new one.

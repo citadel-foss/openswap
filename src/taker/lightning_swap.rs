@@ -800,11 +800,11 @@ fn await_lightning_payer(
     deadline: Instant,
     pause: Duration,
     timeout_advice: &str,
-    mut prompt: impl FnMut() -> Result<LightningMakerMessage, TakerError>,
+    mut prompt: impl FnMut(bool) -> Result<LightningMakerMessage, TakerError>,
 ) -> Result<LnHtlcFunded, TakerError> {
     let mut failures = 0;
     loop {
-        let answer = match prompt() {
+        let answer = match prompt(failures > 0) {
             Ok(answer) => {
                 failures = 0;
                 answer
@@ -816,10 +816,15 @@ fn await_lightning_payer(
             // maker answers a repeated prompt out of its stored phase, and
             // a swap it has already funded announces that funding again.
             //
-            // Giving up here instead would leave this side holding a record
-            // with no outpoint, which recovery is right to drop -- taking
-            // with it the only copy of the key that could claim an HTLC the
-            // maker did fund.
+            // Giving up here instead abandons a swap the maker may have
+            // funded, and this side cannot claim an HTLC whose outpoint it
+            // never learned, so the payer's money then sits held until the
+            // maker's hold expires.
+            //
+            // The retry asks for a reconnect, because the failure may well
+            // be the connection: a dropped socket stays dropped, and a read
+            // that died partway through a frame leaves nothing the next
+            // read can resume from.
             Err(e) if failures + 1 < PAYER_PROMPT_ATTEMPTS && Instant::now() + pause < deadline => {
                 failures += 1;
                 log::warn!("ln-receive {swap_id}: asking the maker again after {e:?}");
@@ -957,6 +962,18 @@ fn confirmed_spend_state(
         }
     }
     Ok(Some(RecordState::LostToRefund))
+}
+
+/// Whether `record` belongs to a payment of somebody else's invoice rather
+/// than a swap-in of the taker's own.
+///
+/// The preimage is what tells them apart: a swap-in generates it, so its
+/// record carries it, while a payment locks onto a hash whose preimage is
+/// the payee's and never this side's. Both fund an HTLC whose only branch
+/// for this side is the refund, so nothing else in the record distinguishes
+/// them.
+fn pays_someone_elses_invoice(record: &LnPendingSwap) -> bool {
+    record.is_swap_in && record.preimage.is_none()
 }
 
 /// What the taker can tell about a maker's claim on the HTLC it funded to
@@ -2454,6 +2471,27 @@ impl Taker {
             // The HTLC is spent for good, so the key in the record reaches
             // nothing any more, whichever way it went.
             Ok(Some(Some(state))) => {
+                // A record this side holds no preimage for is a payment of
+                // somebody else's invoice, and the record is about to go.
+                // Whatever spent the HTLC, the hash must be remembered
+                // before it does: if the maker swept it, the preimage is
+                // public and a second payment of that invoice would be free
+                // for any maker to take, and this is the last moment anyone
+                // asks about this swap.
+                //
+                // A spend that was in fact our own refund is remembered too,
+                // which costs a retry of an invoice that is almost certainly
+                // expired by then -- the refund branch only opens a
+                // locktime's worth of blocks after the funding. Cheap, next
+                // to funding an HTLC against a published preimage.
+                if pays_someone_elses_invoice(record) {
+                    if let Err(e) = self.remember_spent_payment_hash(swap_id) {
+                        log::warn!(
+                            "{swap_id}: could not record that this invoice's preimage may now be \
+                             public: {e:?}. Paying it again would not be refused."
+                        );
+                    }
+                }
                 self.remove_pending_swap(swap_id)?;
                 let line = match (state, step) {
                     (RecordState::ClaimConfirmed(txid), _) => {
@@ -3791,12 +3829,21 @@ impl Taker {
             "This run stopped a few minutes short of the maker's invoice expiring, so it may \
              still be payable for a moment: tell your payer not to pay it."
         };
+        let wait_until = Instant::now() + payable_for;
         let funded = await_lightning_payer(
             &swap_id,
-            Instant::now() + payable_for,
+            wait_until,
             PAYER_POLL_PAUSE,
             timeout_advice,
-            || conn.prompt_for_payment(&swap_id),
+            |reconnect| {
+                if reconnect {
+                    // Within the wait, not the prompt's own budget: a
+                    // reconnect that cannot be made before the payer window
+                    // closes has nothing left to ask for.
+                    self.reconnect_ln_maker(&mut conn, wait_until)?;
+                }
+                conn.prompt_for_payment(&swap_id)
+            },
         )?;
         let outpoint = self.take_swap_out_funding(
             &htlc,
@@ -4971,6 +5018,35 @@ mod tests {
         })
     }
 
+    /// A payment's record is told from a swap-in's by the preimage, and
+    /// recovery decides on that alone when it remembers a hash whose
+    /// preimage may now be public. If a payment ever started storing one,
+    /// recovery would stop recording it and a second payment of the same
+    /// invoice would go through unrefused.
+    #[test]
+    fn a_payment_record_is_the_one_holding_no_preimage() {
+        let record = |is_swap_in, preimage| LnPendingSwap {
+            is_swap_in,
+            preimage,
+            redeemscript: bitcoin::ScriptBuf::new(),
+            locktime: 90,
+            privkey: generate_keypair().1,
+            outpoint: None,
+            value: None,
+            auth_secret: None,
+            claim: None,
+        };
+        assert!(pays_someone_elses_invoice(&record(true, None)));
+        assert!(
+            !pays_someone_elses_invoice(&record(true, Some([7; 32]))),
+            "a swap-in generates its own preimage, and its invoice is its own"
+        );
+        assert!(
+            !pays_someone_elses_invoice(&record(false, None)),
+            "a swap-out claims the HTLC rather than funding it"
+        );
+    }
+
     /// The prompt must hand a refusal back as a message. `read_ln` turns a
     /// `Reject` into an error, and the maker's answer for most of a wait on
     /// a stranger *is* a refusal -- "nobody has paid yet" -- so a prompt
@@ -5004,7 +5080,7 @@ mod tests {
         ]
         .into_iter();
         let mut prompts = 0;
-        let got = await_lightning_payer("s", Instant::now() + window, pause, "", || {
+        let got = await_lightning_payer("s", Instant::now() + window, pause, "", |_| {
             prompts += 1;
             Ok(replies.next().unwrap())
         })
@@ -5022,7 +5098,7 @@ mod tests {
             Instant::now(),
             pause,
             "tell your payer not to pay it",
-            || {
+            |_| {
                 prompts += 1;
                 Ok(refused(SWAP_OUT_UNPAID_REASON))
             },
@@ -5035,12 +5111,32 @@ mod tests {
         );
         assert_eq!(prompts, 1);
 
+        // A prompt that fails is asked again, and asked over a fresh
+        // connection: the failure is as likely to be the socket as the
+        // maker, and a dropped one stays dropped. Without the reconnect the
+        // retry asks a dead connection six times and abandons a swap the
+        // maker may already have funded.
+        let mut asked = Vec::new();
+        let mut replies = vec![Err(general("read from maker failed")), Ok(funded("s"))].into_iter();
+        let recovered =
+            await_lightning_payer("s", Instant::now() + window, pause, "", |reconnect| {
+                asked.push(reconnect);
+                replies.next().unwrap()
+            })
+            .expect("the retry must recover the funding the maker already sent");
+        assert_eq!(recovered.swap_id, "s");
+        assert_eq!(
+            asked,
+            vec![false, true],
+            "the first ask is on the open connection, the retry on a fresh one"
+        );
+
         // Any other refusal ends the wait there and then: the maker has
         // forgotten the swap or failed the payment back, and prompting a
         // maker that has already given up would only end in "nobody paid",
         // which would not be what happened.
         let mut prompts = 0;
-        let gone = await_lightning_payer("s", Instant::now() + window, pause, "", || {
+        let gone = await_lightning_payer("s", Instant::now() + window, pause, "", |_| {
             prompts += 1;
             Ok(refused("unknown swap"))
         });
@@ -5058,7 +5154,7 @@ mod tests {
         // running out is also an error, which a weaker assertion would
         // accept.
         let mut prompts = 0;
-        let elsewhere = await_lightning_payer("s", Instant::now() + window, pause, "", || {
+        let elsewhere = await_lightning_payer("s", Instant::now() + window, pause, "", |_| {
             prompts += 1;
             Ok(refused_for("t", SWAP_OUT_UNPAID_REASON))
         });
@@ -5069,12 +5165,12 @@ mod tests {
         );
         assert_eq!(prompts, 1);
         assert!(
-            await_lightning_payer("s", Instant::now() + window, pause, "", || Ok(funded("t")))
+            await_lightning_payer("s", Instant::now() + window, pause, "", |_| Ok(funded("t")))
                 .is_err()
         );
         // Nor is a message from another part of the protocol an answer here.
         assert!(
-            await_lightning_payer("s", Instant::now() + window, pause, "", || Ok(authorized(
+            await_lightning_payer("s", Instant::now() + window, pause, "", |_| Ok(authorized(
                 "s"
             )))
             .is_err()
