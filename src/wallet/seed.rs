@@ -137,6 +137,8 @@ impl Wallet {
             store,
             store_enc_material,
             locked_utxos: HashSet::new(),
+            sync_lock: Default::default(),
+            core_scan_active: false,
             electrum_coinbase: Default::default(),
             _in_use: None,
         })

@@ -87,6 +87,9 @@ pub enum MakerBehavior {
     /// Hold each funding step open long enough for a test to race a
     /// duplicate of its message in on a second connection.
     PauseInFundingStep,
+    /// Hold the Legacy signature handler at its funding step until the test
+    /// calls [`release_funding_step`], or for a minute if it never does.
+    HoldSignaturesInFundingStep,
     /// Close connection when receiving RespContractSigsForRecvrAndSender (abort3 scenario).
     CloseAtContractSigsForRecvrAndSender,
     /// Close connection when receiving ReqContractSigsForRecvr (abort3 scenario).
@@ -421,6 +424,37 @@ pub(crate) fn pause_in_funding_step<M: Maker>(maker: &M, swap_id: &str) {
     }
 }
 
+/// Swap ids whose held funding step may go on.
+#[cfg(feature = "integration-test")]
+static RELEASED_FUNDING_STEPS: (Mutex<Vec<String>>, std::sync::Condvar) =
+    (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+/// Holds `swap_id`'s funding step under
+/// [`MakerBehavior::HoldSignaturesInFundingStep`].
+#[cfg(feature = "integration-test")]
+pub(crate) fn hold_funding_step<M: Maker>(maker: &M, swap_id: &str) {
+    if maker.behavior() == MakerBehavior::HoldSignaturesInFundingStep {
+        log::warn!("Test behavior: holding the funding step until released");
+        let (released, changed) = &RELEASED_FUNDING_STEPS;
+        let released = released.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = std::time::Duration::from_secs(60);
+        let _ = changed.wait_timeout_while(released, limit, |released| {
+            !released.iter().any(|id| id == swap_id)
+        });
+    }
+}
+
+/// Lets `swap_id`'s held funding step go on.
+#[cfg(feature = "integration-test")]
+pub fn release_funding_step(swap_id: &str) {
+    let (released, changed) = &RELEASED_FUNDING_STEPS;
+    released
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(swap_id.to_string());
+    changed.notify_all();
+}
+
 /// Marks one swap's funding step as running, from claiming the coins through
 /// the last persisted state. A second handler for the same swap is refused while
 /// it is held, so two handlers never build different batches for one swap.
@@ -540,7 +574,20 @@ pub trait Maker: Send + Sync {
     /// Whether the backend still reports this contract outpoint unspent
     /// (mempool spends count). A lock or backend failure is an error, never
     /// `false` — a spent contract output must not fund another hop.
-    fn contract_output_unspent(&self, outpoint: &OutPoint) -> Result<bool, MakerError>;
+    fn contract_output_unspent(&self, outpoint: &OutPoint) -> Result<bool, MakerError> {
+        Ok(self.contract_output_confirmations(outpoint)?.is_some())
+    }
+
+    /// Confirmation depth of an unspent contract or funding output. The
+    /// default is an error, so an implementor without it fails closed.
+    fn contract_output_confirmations(
+        &self,
+        _outpoint: &OutPoint,
+    ) -> Result<Option<u32>, MakerError> {
+        Err(MakerError::General(
+            "contract_output_confirmations is not implemented",
+        ))
+    }
 
     /// True if any other live swap or any wallet swapcoin already references
     /// this contract txid. Replayed contract data must not fund a second swap.
@@ -909,8 +956,18 @@ pub trait Maker: Send + Sync {
         Err(MakerError::General("lightning swaps not supported"))
     }
 
+    /// Waits, within the funding scan budget, for a pending Core scan to
+    /// finish, since funding fails during one. `Ok(false)` when none was
+    /// pending.
+    #[cfg(feature = "lightning")]
+    fn wait_out_core_scan(&self) -> Result<bool, MakerError> {
+        Ok(false)
+    }
+
     /// Funds `address` with exactly `amount` for a Lightning HTLC, returning
-    /// the transaction and the output's index.
+    /// the transaction and the output's index. Returns
+    /// `WalletError::CoreScanPending` during a wallet scan; only then does
+    /// the caller wait one out and retry.
     ///
     /// Separate from the coinswap funding path, which executes a plan frozen
     /// at admission: a Lightning HTLC is one exact output with no hop to
@@ -1855,5 +1912,229 @@ mod tests {
             None,
             u32::MAX
         ));
+    }
+
+    /// An implementor written against the trait before
+    /// `contract_output_confirmations` existed: it provides only the methods
+    /// that were required then. If a method added since loses its default,
+    /// this stops compiling.
+    ///
+    /// The baseline is the trait on master before #1281, not v0.2.3: #1116,
+    /// #1137 and #1221 already changed the required set after that release.
+    struct OldMaker;
+
+    impl Maker for OldMaker {
+        fn network_port(&self) -> u16 {
+            unimplemented!()
+        }
+        fn network(&self) -> bitcoin::Network {
+            unimplemented!()
+        }
+        fn is_watchtower_alive(&self) -> bool {
+            unimplemented!()
+        }
+        fn get_tweakable_keypair(
+            &self,
+        ) -> Result<(bitcoin::secp256k1::SecretKey, PublicKey, ChainCode), MakerError> {
+            unimplemented!()
+        }
+        fn sign_session_id(&self, _: &bip324::SessionId) -> bitcoin::secp256k1::ecdsa::Signature {
+            unimplemented!()
+        }
+        fn get_fidelity_proof(&self) -> Result<FidelityProof, MakerError> {
+            unimplemented!()
+        }
+        fn get_config(&self) -> MakerConfig {
+            unimplemented!()
+        }
+        fn lightning_offer(&self) -> Option<crate::protocol::lightning_messages::LightningOffer> {
+            unimplemented!()
+        }
+        fn validate_swap_parameters(&self, _: &SwapDetails) -> Result<u16, MakerError> {
+            unimplemented!()
+        }
+        fn calculate_swap_fee(&self, _: Amount, _: u32) -> Amount {
+            unimplemented!()
+        }
+        fn create_funding_transactions(
+            &self,
+            _: &str,
+            _: Amount,
+            _: &[bitcoin::Address],
+            _: f64,
+        ) -> Result<(Vec<Transaction>, Vec<u32>), MakerError> {
+            unimplemented!()
+        }
+        fn begin_funding(&self, _: &str) -> Result<FundingGuard<'_>, MakerError> {
+            unimplemented!()
+        }
+        fn broadcast_transaction(&self, _: &Transaction) -> Result<Txid, MakerError> {
+            unimplemented!()
+        }
+        fn screen_funding_tx(&self, _: &Transaction) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn is_transaction_known(&self, _: &Txid) -> Result<bool, MakerError> {
+            unimplemented!()
+        }
+        fn record_funding_broadcast(&self, _: &str, _: &Txid) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn contract_output_unspent(&self, _: &OutPoint) -> Result<bool, MakerError> {
+            Ok(true)
+        }
+        fn contract_txid_seen(&self, _: &Txid, _: &str) -> Result<bool, MakerError> {
+            unimplemented!()
+        }
+        fn claim_incoming_contract_txids(&self, _: &str, _: &[Txid]) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn save_incoming_swapcoin(&self, _: &IncomingSwapCoin) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn save_outgoing_swapcoin(&self, _: &OutgoingSwapCoin) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn save_funding_batch(
+            &self,
+            _: &[IncomingSwapCoin],
+            _: &[OutgoingSwapCoin],
+        ) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn restart_funding_grace(&self, _: &str) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn register_watch_outpoint(
+            &self,
+            _: OutPoint,
+            _: bitcoin::ScriptBuf,
+        ) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn unwatch_outpoint(&self, _: OutPoint, _: bitcoin::ScriptBuf) {
+            unimplemented!()
+        }
+        fn sync_and_save_wallet(&self) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn get_raw_transaction(&self, _: &Txid) -> Result<Transaction, MakerError> {
+            unimplemented!()
+        }
+        fn sweep_incoming_swapcoins(
+            &self,
+            _: &[IncomingSwapCoin],
+        ) -> Result<RecoveryOutcome, MakerError> {
+            unimplemented!()
+        }
+        fn finalize_successful_swap(&self, _: &str, _: usize) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn store_connection_state(
+            &self,
+            _: &str,
+            _: &ConnectionState,
+            _: bool,
+        ) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn get_connection_state(&self, _: &str) -> Result<Option<ConnectionState>, MakerError> {
+            unimplemented!()
+        }
+        fn touch_connection_state(&self, _: &str) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn remove_connection_state(&self, _: &str) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn save_report(&self, _: &MakerReport) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn get_current_height(&self) -> Result<u32, MakerError> {
+            unimplemented!()
+        }
+        fn swap_past_refund_deadline(&self, _: &str) -> Result<bool, MakerError> {
+            unimplemented!()
+        }
+        fn claimed_funding_unseen(&self, _: &str) -> Result<bool, MakerError> {
+            unimplemented!()
+        }
+        fn incoming_contract_breached(&self, _: &str) -> Result<Option<Txid>, MakerError> {
+            unimplemented!()
+        }
+        fn wait_for_txs_on_chain(&self, _: &str, _: &[Txid], _: u32) -> Result<(), MakerError> {
+            unimplemented!()
+        }
+        fn verify_and_sign_sender_contract_txs(
+            &self,
+            _: &[crate::protocol::legacy_messages::ContractTxInfoForSender],
+            _: &crate::protocol::Hash160,
+            _: u16,
+        ) -> Result<Vec<bitcoin::ecdsa::Signature>, MakerError> {
+            unimplemented!()
+        }
+        fn verify_proof_of_funding(
+            &self,
+            _: &crate::protocol::legacy_messages::ProofOfFunding,
+        ) -> Result<crate::protocol::Hash160, MakerError> {
+            unimplemented!()
+        }
+        fn initialize_swap(
+            &self,
+            _: &str,
+            _: Amount,
+            _: &[PublicKey],
+            _: &[PublicKey],
+            _: crate::protocol::Hash160,
+            _: u16,
+            _: f64,
+        ) -> Result<(Vec<Transaction>, Vec<OutgoingSwapCoin>, Amount), MakerError> {
+            unimplemented!()
+        }
+        fn find_outgoing_swapcoin(&self, _: &bitcoin::ScriptBuf) -> Option<OutgoingSwapCoin> {
+            unimplemented!()
+        }
+        #[cfg(feature = "integration-test")]
+        fn behavior(&self) -> MakerBehavior {
+            unimplemented!()
+        }
+    }
+
+    /// An old implementor keeps its own `contract_output_unspent`, and the
+    /// confirmation lookup it never provided errs instead of reporting a depth.
+    #[test]
+    fn maker_without_confirmation_lookup_fails_closed() {
+        let outpoint = OutPoint::null();
+        assert!(OldMaker.contract_output_unspent(&outpoint).unwrap());
+        assert!(OldMaker.contract_output_confirmations(&outpoint).is_err());
+    }
+
+    /// A Legacy handover needs the funding unspent, not a depth, so it works
+    /// for that same maker. The final broadcast needs a depth and is refused.
+    #[test]
+    fn maker_without_confirmation_lookup_can_hand_over_legacy_keys() {
+        use crate::{maker::legacy_handlers::verify_incoming_funding, utill::generate_keypair};
+
+        let (other_pubkey, privkey) = generate_keypair();
+        let contract_tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![],
+        };
+        let state = ConnectionState {
+            incoming_swapcoins: vec![IncomingSwapCoin::new_legacy(
+                privkey,
+                other_pubkey,
+                contract_tx,
+                bitcoin::ScriptBuf::new(),
+                privkey,
+                Amount::from_sat(50_000),
+                1,
+            )],
+            ..Default::default()
+        };
+        verify_incoming_funding(&OldMaker, &state, "swap", 0).unwrap();
+        assert!(verify_incoming_funding(&OldMaker, &state, "swap", 1).is_err());
     }
 }

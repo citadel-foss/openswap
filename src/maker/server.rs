@@ -25,7 +25,10 @@ use crate::{
         message_name, MakerToTakerMessage, ProtocolVersion, TakerToMakerMessage, UnsupportedMessage,
     },
     utill::{now_secs, HEART_BEAT_INTERVAL, MIN_RELAY_FEE_RATE, UNBROADCAST_DISCARD_GRACE},
-    wallet::{AnyBlockchain, Blockchain, RecoveryOutcome, RecoveryReport, SwapRole, Wallet},
+    wallet::{
+        AddressType, AnyBlockchain, Blockchain, RecoveryOutcome, RecoveryReport, SwapRole, Wallet,
+        WalletError,
+    },
     watch_tower::{service::WatchService, watcher::WatcherEvent},
 };
 
@@ -1088,8 +1091,6 @@ fn check_for_idle_states(maker: Arc<MakerServer>) -> Result<(), MakerError> {
 
 /// Periodically check for expired fidelity bonds and renew them.
 fn fidelity_renewal_loop(maker: Arc<MakerServer>, maker_address: &str) -> Result<(), MakerError> {
-    use crate::wallet::AddressType;
-
     let tick = Duration::from_secs(2);
     let mut elapsed = Duration::ZERO;
 
@@ -1125,10 +1126,10 @@ fn fidelity_renewal_loop(maker: Arc<MakerServer>, maker_address: &str) -> Result
         );
 
         // Redeem any expired bonds
-        if let Err(e) = lock_debug!(maker.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-            .redeem_expired_fidelity_bonds(MIN_RELAY_FEE_RATE, AddressType::P2TR)
-        {
+        if let Err(e) = redeem_expired_bonds(&maker) {
+            if matches!(e, WalletError::SyncLockPoisoned) {
+                return Err(MakerError::General("Failed to lock wallet"));
+            }
             log::warn!(
                 "[{}] Failed to redeem expired fidelity bonds: {:?}",
                 maker.config.network_port,
@@ -1148,6 +1149,15 @@ fn fidelity_renewal_loop(maker: Arc<MakerServer>, maker_address: &str) -> Result
     }
 
     Ok(())
+}
+
+/// Redeems every expired bond, waiting out a pending Core scan. Each bond takes
+/// its address before it is spent, and a spent bond is skipped, so a retry
+/// redeems none twice.
+fn redeem_expired_bonds(maker: &MakerServer) -> Result<(), WalletError> {
+    Wallet::allocate_after_scan(&maker.wallet, &maker.shutdown, |wallet| {
+        wallet.redeem_expired_fidelity_bonds(MIN_RELAY_FEE_RATE, AddressType::P2TR)
+    })
 }
 
 /// Corrects the advertised confirmation height of every unspent bond after a
@@ -2150,6 +2160,37 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use serde_cbor::{value::to_value, Value};
     use std::{collections::BTreeMap, net::Shutdown};
+
+    /// Redeeming an expired bond takes a fresh address, so it waits out a
+    /// pending Core scan instead of leaving the bond to the next check.
+    #[test]
+    fn expired_bond_redemption_waits_out_a_pending_core_scan() {
+        use crate::wallet::{pend_core_import, FidelityBond};
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        {
+            let mut wallet = maker.wallet.write().unwrap();
+            let pubkey = wallet
+                .with_fidelity_keypair(0, |key| Ok(key.public_key()))
+                .unwrap();
+            wallet.store.fidelity_bond.push(FidelityBond {
+                outpoint: OutPoint::null(),
+                amount: bitcoin::Amount::from_sat(50_000),
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                pubkey: bitcoin::PublicKey::new(pubkey),
+                conf_height: Some(1),
+                is_spent: false,
+                bond_index: 0,
+                tx: None,
+                extra: Default::default(),
+            });
+            pend_core_import(&mut wallet);
+        }
+
+        redeem_expired_bonds(&maker).unwrap();
+        // Core lists no coin for the bond, so redemption records it as spent.
+        assert!(maker.wallet.read().unwrap().store.fidelity_bond[0].is_spent);
+    }
 
     // The handshake variants and fields from v0.2.3 stay independent of
     // the new enums so removing the deliberate refusal breaks this test.

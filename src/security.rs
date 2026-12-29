@@ -565,6 +565,9 @@ pub(crate) fn decrypt_with_password<T: DeserializeOwned>(
 /// refuse any nonempty `requires`, preventing a downgrade from dropping them.
 pub(crate) const WALLET_STORE_FORMAT: &str = "wallet-store-2";
 
+/// Required only while a wallet has an unfinished Core descriptor import.
+pub(crate) const CORE_IMPORT_RECOVERY: &str = "core-import-recovery";
+
 /// Requirements written on every wallet save, alongside record requirements.
 pub(crate) const FORMAT_NAMES: &[&str] = &[WALLET_STORE_FORMAT];
 
@@ -670,7 +673,9 @@ fn decrypt_v2<T: DeserializeOwned, F: SerdeFormat>(
     }
     let data = F::from_slice::<EncryptedDataV2>(content)
         .map_err(|err| SecurityError::Format(format!("invalid encrypted file {file:?}: {err}")))?;
-    check_requires(&data.requires, &supported()).map_err(SecurityError::NeedsUpgrade)?;
+    let mut supported_on_disk = supported();
+    supported_on_disk.push(CORE_IMPORT_RECOVERY);
+    check_requires(&data.requires, &supported_on_disk).map_err(SecurityError::NeedsUpgrade)?;
     let Some(mut password) = password.filter(|p| !p.is_empty()) else {
         return Err(SecurityError::PasswordRequired);
     };

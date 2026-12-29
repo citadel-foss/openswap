@@ -3,6 +3,7 @@
 //! before the maker funds anything.
 
 use bitcoin::Amount;
+use bitcoind::bitcoincore_rpc::RpcApi;
 use openswap::{
     protocol::common_messages::ProtocolVersion,
     taker::{SwapParams, TakerBehavior},
@@ -453,4 +454,102 @@ fn maker_refuses_a_concurrent_funding_step(world: &mut World) {
             count("Funding for this swap is already in progress") == duplicates,
         });
     }
+}
+
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [HoldSignaturesInFundingStep],
+    takers = [Normal],
+    setup = [fund_taker_default(4), fund_makers_default()],
+)]
+fn legacy_maker_refuses_unspent_funding_that_lost_depth(world: &mut World) {
+    world.maker_mut(0).config.required_confirms = 2;
+    world.start_makers(120);
+    world.mine(1);
+    let framework = world.framework().clone();
+    framework.set_block_gen_paused(true);
+    let core = &framework.bitcoind.client;
+    let before = core.get_raw_mempool().unwrap();
+    let mining_address = core.get_new_address(None, None).unwrap().assume_checked();
+    let offset = log_mark(world) as usize;
+    let path = world.log_path();
+    let mut taker = world.take_taker();
+    let summary = taker
+        .prepare(
+            SwapParams::new(ProtocolVersion::Legacy, Amount::from_sat(500_000), 1)
+                .with_tx_count(1)
+                .with_required_confirms(2),
+        )
+        .unwrap();
+    let swap_id = summary.swap_id;
+    let swap = thread::spawn({
+        let swap_id = swap_id.clone();
+        move || taker.start(&swap_id)
+    });
+
+    let funding = wait_for!(Duration::from_secs(60), every Duration::from_millis(50), "taker funding", {
+        core.get_raw_mempool().unwrap().into_iter().find(|txid| !before.contains(txid))
+    });
+    let tx = core.get_raw_transaction(&funding, None).unwrap();
+    let vout = tx
+        .output
+        .iter()
+        .position(|output| output.script_pubkey.is_p2wsh())
+        .unwrap() as u32;
+    world.mine(2);
+    let original_height = core.get_block_count().unwrap();
+    let funding_block = core.get_block_hash(original_height - 1).unwrap();
+    assert_eq!(
+        core.get_tx_out(&funding, vout, Some(true))
+            .unwrap()
+            .unwrap()
+            .confirmations,
+        2
+    );
+    let log_tail = || std::fs::read_to_string(&path).unwrap().split_off(offset);
+    wait_for!(Duration::from_secs(60), every Duration::from_millis(20), "accepted proof and signature handler at the funding gate", {
+        let log = log_tail();
+        (log.contains("Proof of funding verified successfully") &&
+            log.contains("Test behavior: holding the funding step until released")).then_some(())
+    });
+    // Move funding to the replacement tip at the original height. Leaving
+    // the chain shorter would make the maker's already-built transaction
+    // non-final due to its anti-fee-sniping locktime.
+    core.invalidate_block(&funding_block).unwrap();
+    let _: serde_json::Value = core
+        .call(
+            "generateblock",
+            &[
+                serde_json::json!(mining_address.to_string()),
+                serde_json::json!([]),
+            ],
+        )
+        .unwrap();
+    world.mine(1);
+    assert_eq!(core.get_block_count().unwrap(), original_height);
+    assert_eq!(
+        core.get_tx_out(&funding, vout, Some(true))
+            .unwrap()
+            .unwrap()
+            .confirmations,
+        1
+    );
+    openswap::maker::handlers::release_funding_step(&swap_id);
+    let rejected = wait_for!(Duration::from_secs(30), every Duration::from_millis(20), "maker funding decision", {
+        let log = log_tail();
+        if log.contains("Incoming Legacy funding is below the required confirmation depth") {
+            Some(true)
+        } else if log.contains("Broadcast Legacy funding tx:") {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    framework.set_block_gen_paused(false);
+    assert!(
+        rejected,
+        "maker broadcast after incoming funding dropped to depth one"
+    );
+    assert!(!log_tail().contains("Broadcast Legacy funding tx:"));
+    assert!(swap.join().unwrap().is_err());
 }
