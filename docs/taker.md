@@ -352,6 +352,7 @@ $ taker list-offers
 ```
 
 This prints the same per-maker display as `fetch-offers`, but reads only the locally cached offerbook.
+If a cached offer's bond has expired, both commands show `Expired` in the bond's value field and continue listing makers.
 
 ### Poll or Remove a Single Maker
 
