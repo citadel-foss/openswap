@@ -7,8 +7,9 @@ use bitcoind::bitcoincore_rpc::RpcApi;
 use openswap::{
     taker::{SwapParams, TakerBehavior},
     utill::TX_BROADCAST_TIMEOUT,
-    wallet::{AddressType, Destination},
+    wallet::{AddressType, Destination, SwapStatus, Wallet},
 };
+use zeroize::Zeroizing;
 
 use crate::test_framework::*;
 
@@ -246,10 +247,37 @@ fn maker_rejects_proof_of_funding_with_missing_contract_cache(
     swap(protocol = Taproot, sats = 500_000, makers = 2, tx_count = 3),
 )]
 fn taproot_maker_rejects_contract_amount_mismatch(world: &mut World, params: SwapParams) {
-    world.taker_mut().swap_fails(
-        params,
-        "Taproot swap should fail when taker lies about contract amount",
-    );
+    let summary = world
+        .taker_mut()
+        .prepare(params)
+        .expect("prepare Taproot swap");
+    let swap_start_height = chain_tip(world.bitcoind()) + 1;
+    world
+        .taker_mut()
+        .start(&summary.swap_id)
+        .expect_err("Taproot swap should fail when taker lies about contract amount");
 
     assert_log!(world; { has "does not match output value" });
+
+    // The first maker rejects before funding, so only the taker's splits are mined.
+    let depths = txs_by_spend_depth(world.bitcoind(), swap_start_height);
+    let funding = depths.first().expect("confirmed taker funding");
+    assert_eq!(funding.len(), 3);
+    let mut expected: Vec<_> = funding.iter().map(ToString::to_string).collect();
+    expected.sort_unstable();
+
+    // Reopen the wallet to check the report saved on failure.
+    let wallet = Wallet::open_offline(
+        &world.temp_dir().join("taker1/wallets/taker1"),
+        Zeroizing::new("integration-test".to_string()),
+    )
+    .expect("read the taker wallet");
+    let mut reports = wallet.swap_reports().taker;
+    assert_eq!(reports.len(), 1);
+    let report = &mut reports[0];
+    assert_eq!(report.swap_id, summary.swap_id);
+    assert_eq!(report.status, SwapStatus::Failed);
+    assert_eq!(report.funding_txids.len(), 1);
+    report.funding_txids[0].sort_unstable();
+    assert_eq!(report.funding_txids[0], expected);
 }
