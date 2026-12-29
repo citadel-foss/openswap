@@ -485,7 +485,12 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
         let Some(listener) = listener.as_ref() else {
             // A setup error needs the operator, so once nothing is left to
             // recover, stop and report it rather than idle unnoticed.
-            if setup_error.is_some() && recovery_finished(&maker, &reboot_recoveries_left) {
+            // The drain check above can set the shutdown flag, so recheck it:
+            // an operator stop ends cleanly even when recovery finished meanwhile.
+            if setup_error.is_some()
+                && recovery_finished(&maker, &reboot_recoveries_left)
+                && !maker.is_shutdown()
+            {
                 log::info!(
                     "[{}] Recovery finished; stopping on the setup error",
                     maker.config.network_port
@@ -1549,10 +1554,192 @@ fn recover_from_swap(
                             }
                         } else {
                             drop(wallet);
-                            log::info!(
-                                "[{}] Swap {swap_id} is not settled yet; retrying on the next block",
-                                maker.config.network_port
-                            );
+                            // The sender may already have refunded a retained
+                            // incoming contract by timelock. The sweep skips that
+                            // spent output and no maker timelock report exists, so
+                            // the checks above never settle it. A confirmed spend
+                            // of every remaining incoming contract is terminal:
+                            // the contract pays only our hashlock or the sender's
+                            // timelock. Unconfirmed contracts and spends keep retrying.
+                            let remaining: Vec<_> = {
+                                let wallet = lock_debug!(maker.wallet.read())
+                                    .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+                                incoming_swapcoins
+                                    .iter()
+                                    .filter(|incoming| {
+                                        let key = incoming.contract_tx.compute_txid().to_string();
+                                        wallet.find_incoming_swapcoin(&key).is_some()
+                                    })
+                                    .cloned()
+                                    .collect()
+                            };
+                            // Each remaining coin's confirmed settling spend, or `None`
+                            // while one is unspent or cannot be read. The contract
+                            // output pays only our hashlock or the sender's timelock.
+                            // A Legacy cooperative sweep spends the funding output
+                            // instead, so a confirmed funding spend other than the
+                            // contract tx settles that coin too.
+                            let settling_spends: Option<Vec<_>> = (!remaining.is_empty())
+                                .then(|| maker.backend.connect())
+                                .and_then(|connected| {
+                                    connected
+                                        .inspect_err(|e| {
+                                            log::warn!(
+                                                "[{}] Could not connect to check swap {swap_id} for settling spends: {:?}",
+                                                maker.config.network_port,
+                                                e
+                                            )
+                                        })
+                                        .ok()
+                                })
+                                .and_then(|chain| {
+                                    remaining
+                                        .iter()
+                                        .map(|incoming| {
+                                            let contract_txid =
+                                                incoming.contract_tx.compute_txid();
+                                            let outpoint = OutPoint::new(
+                                                contract_txid,
+                                                incoming.get_contract_output_vout(),
+                                            );
+                                            let contract_spend = incoming
+                                                .contract_tx
+                                                .output
+                                                .get(outpoint.vout as usize)
+                                                .and_then(|output| {
+                                                    chain
+                                                        .confirmed_spending_transaction(
+                                                            &outpoint,
+                                                            &output.script_pubkey,
+                                                        )
+                                                        .inspect_err(|e| {
+                                                            log::warn!(
+                                                                "[{}] Could not check {} for a settling spend: {:?}",
+                                                                maker.config.network_port,
+                                                                outpoint,
+                                                                e
+                                                            )
+                                                        })
+                                                        .ok()
+                                                        .flatten()
+                                                });
+                                            if let Some(tx) = contract_spend {
+                                                let ours = !incoming.is_timelock_spend(&tx);
+                                                return Some((tx, ours));
+                                            }
+                                            if incoming.protocol != ProtocolVersion::Legacy
+                                                || incoming.other_privkey.is_none()
+                                            {
+                                                return None;
+                                            }
+                                            let funding_outpoint =
+                                                incoming.contract_tx.input.first()?.previous_output;
+                                            let funding_script = match incoming
+                                                .multisig_redeemscript
+                                                .as_ref()
+                                            {
+                                                Some(redeemscript) => bitcoin::ScriptBuf::new_p2wsh(
+                                                    &redeemscript.wscript_hash(),
+                                                ),
+                                                None => chain
+                                                    .get_raw_transaction(
+                                                        &funding_outpoint.txid,
+                                                        None,
+                                                    )
+                                                    .ok()?
+                                                    .output
+                                                    .get(funding_outpoint.vout as usize)?
+                                                    .script_pubkey
+                                                    .clone(),
+                                            };
+                                            chain
+                                                .confirmed_spending_transaction(
+                                                    &funding_outpoint,
+                                                    &funding_script,
+                                                )
+                                                .inspect_err(|e| {
+                                                    log::warn!(
+                                                        "[{}] Could not check {} for a settling spend: {:?}",
+                                                        maker.config.network_port,
+                                                        funding_outpoint,
+                                                        e
+                                                    )
+                                                })
+                                                .ok()
+                                                .flatten()
+                                                .filter(|tx| tx.compute_txid() != contract_txid)
+                                                // A cooperative sweep is not a hashlock recovery.
+                                                .map(|tx| (tx, false))
+                                        })
+                                        .collect()
+                                });
+                            // A spend that is not the sender's refund is an earlier
+                            // sweep of ours. Record it with the cleanup, as the
+                            // hashlock path does, so the coins cannot go without it.
+                            if let Some(spends) = settling_spends {
+                                let saved = {
+                                    let mut wallet =
+                                        lock_debug!(maker.wallet.write()).map_err(|_| {
+                                            MakerError::General("Failed to lock wallet")
+                                        })?;
+                                    let mut recorded: HashSet<_> = wallet
+                                        .swap_reports()
+                                        .recovery
+                                        .into_iter()
+                                        .filter(|report| {
+                                            report.swap_id == swap_id
+                                                && report.role == SwapRole::Maker
+                                                && report.recovery_type == "hashlock"
+                                        })
+                                        .flat_map(|report| report.recovery_txids)
+                                        .collect();
+                                    let mut earlier_sweeps = Vec::new();
+                                    for (tx, ours) in &spends {
+                                        let txid = tx.compute_txid().to_string();
+                                        if *ours && recorded.insert(txid.clone()) {
+                                            earlier_sweeps.push(txid);
+                                        }
+                                    }
+                                    let previous_reports = wallet.store.reports.clone();
+                                    let saved = (|| {
+                                        if !earlier_sweeps.is_empty() {
+                                            RecoveryReport {
+                                                swap_id: swap_id.clone(),
+                                                role: SwapRole::Maker,
+                                                node: maker
+                                                    .data_dir
+                                                    .file_name()
+                                                    .and_then(|name| name.to_str())
+                                                    .map(str::to_owned),
+                                                recovery_type: "hashlock".to_string(),
+                                                recovery_txids: earlier_sweeps,
+                                                network: wallet.store.network.to_string(),
+                                                timestamp: crate::utill::now_secs(),
+                                            }
+                                            .store_in_wallet(&mut wallet)?;
+                                        }
+                                        wallet.remove_swap_coins_and_save(&swap_id, true, true)
+                                    })();
+                                    if saved.is_err() {
+                                        wallet.store.reports = previous_reports;
+                                    }
+                                    saved
+                                };
+                                match saved {
+                                    Ok(()) => return Ok(()),
+                                    Err(error) => {
+                                        log::warn!(
+                                            "Cannot save cleanup for swap {swap_id}: {error:?}; retrying"
+                                        );
+                                        tried_at = None;
+                                    }
+                                }
+                            } else {
+                                log::info!(
+                                    "[{}] Swap {swap_id} is not settled yet; retrying on the next block",
+                                    maker.config.network_port
+                                );
+                            }
                         }
                     }
                     Err(e) => log::warn!(
