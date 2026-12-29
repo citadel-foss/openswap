@@ -5694,6 +5694,10 @@ mod restore_history_probe_tests {
     /// The smallest Electrum server that `Electrum::new` and a history probe need:
     /// a handshake, plus a scripted `get_history` answer per scripthash.
     fn start_stub(with_history: StdHashSet<String>) -> String {
+        start_stub_at_height(with_history, 0)
+    }
+
+    fn start_stub_at_height(with_history: StdHashSet<String>, height: u64) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
         let url = format!("tcp://{}", listener.local_addr().unwrap());
         let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
@@ -5732,7 +5736,7 @@ mod restore_history_probe_tests {
                                 "pruning": Value::Null,
                             }),
                             "blockchain.headers.subscribe" => {
-                                json!({"height": 0, "hex": header})
+                                json!({"height": height, "hex": header})
                             }
                             "blockchain.scripthash.get_history" => {
                                 let sh = req["params"][0].as_str().unwrap_or_default();
@@ -5972,6 +5976,39 @@ mod restore_history_probe_tests {
             assert_eq!(saved.last_synced_height, Some(0));
             assert!(saved.pending_restore.is_none());
         }
+    }
+
+    fn saved_height_after_first_electrum_sync(birthday: Option<u64>) -> Option<u64> {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("restored");
+        let url = start_stub_at_height(StdHashSet::new(), 100);
+        let password = "test-password".to_string();
+        let wallet = Wallet::restore_from_mnemonic(
+            Zeroizing::new(Mnemonic::generate(12).unwrap().to_string()),
+            &path,
+            &BackendConfig::Electrum(electrum_config(url)),
+            RestoreOptions {
+                birthday,
+                ..Default::default()
+            },
+            Zeroizing::new(password.clone()),
+        )
+        .unwrap();
+        assert_eq!(wallet.blockchain.get_block_count().unwrap(), 100);
+        drop(wallet);
+
+        let (saved, _) = WalletStore::read_from_disk(&path, Some(password)).unwrap();
+        saved.last_synced_height
+    }
+
+    #[test]
+    fn first_electrum_sync_starts_core_at_genesis_without_a_birthday() {
+        assert_eq!(saved_height_after_first_electrum_sync(None), Some(0));
+    }
+
+    #[test]
+    fn first_electrum_sync_starts_core_at_the_wallet_birthday() {
+        assert_eq!(saved_height_after_first_electrum_sync(Some(42)), Some(42));
     }
 
     /// `init-wallet` on an existing wallet must reject a wrong passphrase
