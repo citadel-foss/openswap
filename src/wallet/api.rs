@@ -1479,7 +1479,9 @@ impl Wallet {
 
     /// The tx our own wallet sends for this coin: Legacy's funding tx, or
     /// Taproot's contract tx, which is its funding.
-    fn own_funding(swapcoin: &super::swapcoin::OutgoingSwapCoin) -> Option<&Transaction> {
+    pub(crate) fn own_funding(
+        swapcoin: &super::swapcoin::OutgoingSwapCoin,
+    ) -> Option<&Transaction> {
         match swapcoin.protocol {
             ProtocolVersion::Taproot => Some(&swapcoin.contract_tx),
             ProtocolVersion::Legacy => swapcoin.funding_tx.as_ref(),
