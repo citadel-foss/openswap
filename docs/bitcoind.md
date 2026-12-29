@@ -43,7 +43,11 @@ This reference configuration contains the settings required to run `bitcoind` fo
 
 When OpenSwap rebuilds its watch-only wallet on Bitcoin Core, it scans from the
 OpenSwap wallet's creation height. The first sync can take longer than usual.
-If an earlier build already rebuilt the wallet and missed deposits, run
+When you switch back from Electrum, Core scans any newly watched addresses
+from the last Core sync. This includes deposits received while using Electrum.
+
+If deposits are missing after a rebuild or after using Electrum on an older
+OpenSwap version, run
 `bitcoin-cli -rpcwallet=<wallet-name> rescanblockchain` with the flags for your
 node and network, then sync the OpenSwap wallet again.
 

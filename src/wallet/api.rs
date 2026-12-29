@@ -5064,15 +5064,23 @@ impl Wallet {
         self.post_sync_updates(shutdown)
     }
 
-    /// Shared tail of both sync paths: record the synced tip, advance the
-    /// keychain indices, and recompute the offer-max cache. Both callers
-    /// refresh the UTXO cache inside their gap-limit loops before calling this.
+    /// Advance the keychain indices and recompute the offer-max cache after
+    /// either backend has refreshed the UTXO cache.
     fn post_sync_updates(
         &mut self,
         shutdown: &std::sync::atomic::AtomicBool,
     ) -> Result<(), WalletError> {
         Self::check_shutdown(shutdown)?;
-        self.store.last_synced_height = Some(self.blockchain.get_block_count()?);
+        if self.blockchain.is_electrum() {
+            // Electrum doesn't extend Core's watched range. Keep Core's scan
+            // start for the next import. None means an unfinished restore, so
+            // a wallet first synced on Electrum starts Core at its birthday.
+            self.store
+                .last_synced_height
+                .get_or_insert(self.store.wallet_birthday.unwrap_or(0));
+        } else {
+            self.store.last_synced_height = Some(self.blockchain.get_block_count()?);
+        }
         // Monotonic: on-chain discovery may advance the indices but never
         // rewind them below addresses already handed out (they may be funded
         // later). Internal only lags after a seed restore; advancing it there
@@ -5959,7 +5967,9 @@ mod restore_history_probe_tests {
 
             let (saved, _) = WalletStore::read_from_disk(&path, Some(password)).unwrap();
             assert_eq!(saved.external_index, expected);
-            assert!(saved.last_synced_height.is_some());
+            // Electrum finished the restore, but Core still needs to scan
+            // from genesis for this wallet with no recorded birthday.
+            assert_eq!(saved.last_synced_height, Some(0));
             assert!(saved.pending_restore.is_none());
         }
     }
