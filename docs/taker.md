@@ -209,7 +209,9 @@ The balance categories are explained as follows:
 - **spendable**: Total spendable amount in wallet (regular + swap balance)
 - **swap**: All 2of2 multisig coins received in swaps
 
-Mining rewards enter the spendable balance at 101 confirmations.
+Mining rewards enter the spendable balance at 101 confirmations. In wallet
+transaction history, both Core and Electrum label a confirmed reward
+`immature` through 100 confirmations and `generate` from 101 onward.
 
 ### List All UTXOs
 
