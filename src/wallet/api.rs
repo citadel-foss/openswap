@@ -5064,15 +5064,23 @@ impl Wallet {
         self.post_sync_updates(shutdown)
     }
 
-    /// Shared tail of both sync paths: record the synced tip, advance the
-    /// keychain indices, and recompute the offer-max cache. Both callers
-    /// refresh the UTXO cache inside their gap-limit loops before calling this.
+    /// Advance the keychain indices and recompute the offer-max cache after
+    /// either backend has refreshed the UTXO cache.
     fn post_sync_updates(
         &mut self,
         shutdown: &std::sync::atomic::AtomicBool,
     ) -> Result<(), WalletError> {
         Self::check_shutdown(shutdown)?;
-        self.store.last_synced_height = Some(self.blockchain.get_block_count()?);
+        if self.blockchain.is_electrum() {
+            // Electrum doesn't extend Core's watched range. Keep Core's scan
+            // start for the next import. None means an unfinished restore, so
+            // a wallet first synced on Electrum starts Core at its birthday.
+            self.store
+                .last_synced_height
+                .get_or_insert(self.store.wallet_birthday.unwrap_or(0));
+        } else {
+            self.store.last_synced_height = Some(self.blockchain.get_block_count()?);
+        }
         // Monotonic: on-chain discovery may advance the indices but never
         // rewind them below addresses already handed out (they may be funded
         // later). Internal only lags after a seed restore; advancing it there
@@ -5686,6 +5694,10 @@ mod restore_history_probe_tests {
     /// The smallest Electrum server that `Electrum::new` and a history probe need:
     /// a handshake, plus a scripted `get_history` answer per scripthash.
     fn start_stub(with_history: StdHashSet<String>) -> String {
+        start_stub_at_height(with_history, 0)
+    }
+
+    fn start_stub_at_height(with_history: StdHashSet<String>, height: u64) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
         let url = format!("tcp://{}", listener.local_addr().unwrap());
         let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
@@ -5724,7 +5736,7 @@ mod restore_history_probe_tests {
                                 "pruning": Value::Null,
                             }),
                             "blockchain.headers.subscribe" => {
-                                json!({"height": 0, "hex": header})
+                                json!({"height": height, "hex": header})
                             }
                             "blockchain.scripthash.get_history" => {
                                 let sh = req["params"][0].as_str().unwrap_or_default();
@@ -5959,9 +5971,44 @@ mod restore_history_probe_tests {
 
             let (saved, _) = WalletStore::read_from_disk(&path, Some(password)).unwrap();
             assert_eq!(saved.external_index, expected);
-            assert!(saved.last_synced_height.is_some());
+            // Electrum finished the restore, but Core still needs to scan
+            // from genesis for this wallet with no recorded birthday.
+            assert_eq!(saved.last_synced_height, Some(0));
             assert!(saved.pending_restore.is_none());
         }
+    }
+
+    fn saved_height_after_first_electrum_sync(birthday: Option<u64>) -> Option<u64> {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("restored");
+        let url = start_stub_at_height(StdHashSet::new(), 100);
+        let password = "test-password".to_string();
+        let wallet = Wallet::restore_from_mnemonic(
+            Zeroizing::new(Mnemonic::generate(12).unwrap().to_string()),
+            &path,
+            &BackendConfig::Electrum(electrum_config(url)),
+            RestoreOptions {
+                birthday,
+                ..Default::default()
+            },
+            Zeroizing::new(password.clone()),
+        )
+        .unwrap();
+        assert_eq!(wallet.blockchain.get_block_count().unwrap(), 100);
+        drop(wallet);
+
+        let (saved, _) = WalletStore::read_from_disk(&path, Some(password)).unwrap();
+        saved.last_synced_height
+    }
+
+    #[test]
+    fn first_electrum_sync_starts_core_at_genesis_without_a_birthday() {
+        assert_eq!(saved_height_after_first_electrum_sync(None), Some(0));
+    }
+
+    #[test]
+    fn first_electrum_sync_starts_core_at_the_wallet_birthday() {
+        assert_eq!(saved_height_after_first_electrum_sync(Some(42)), Some(42));
     }
 
     /// `init-wallet` on an existing wallet must reject a wrong passphrase

@@ -8,7 +8,7 @@ use openswap::{
     security::{encrypt_struct_v2, load_sensitive_struct, SerdeCbor},
     taker::{Taker, TakerInitConfig},
     utill::{MIN_RELAY_FEE_RATE, NO_SHUTDOWN},
-    wallet::{AddressType, AnyBlockchain, Destination, Wallet},
+    wallet::{AddressType, AnyBlockchain, BackendConfig, Destination, Wallet},
 };
 use serde::Deserialize;
 use serde_cbor::Value as CborValue;
@@ -18,6 +18,83 @@ use zeroize::Zeroizing;
 use crate::test_framework::*;
 
 const PASSWORD: &str = "regtest-password";
+
+fn open_taker(node: &Node, name: &str, backend: BackendConfig) -> Taker {
+    Taker::init(TakerInitConfig {
+        data_dir: Some(node.temp_dir().to_path_buf()),
+        wallet_name: name.to_string(),
+        password: Some(PASSWORD.to_string()),
+        backend,
+        check_tor: false,
+        nostr_relays: Vec::new(),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+#[world_test(backend = ElectrumBackend, keypool = 1)]
+fn core_finds_deposits_after_electrum(node: &mut Node) {
+    let name = "switch-wallet";
+    let core = node.backend_config::<BitcoindBackend>(name);
+    let taker = open_taker(node, name, core.clone());
+    taker
+        .get_wallet()
+        .write()
+        .unwrap()
+        .sync_and_save(&NO_SHUTDOWN)
+        .unwrap();
+    drop(taker);
+
+    // With keypool=1 Core watches the initial 20 addresses. Leave that
+    // wallet in place and receive on the first address outside its range.
+    let taker = open_taker(node, name, node.backend_config::<ElectrumBackend>(name));
+    let mut wallet = taker.get_wallet().write().unwrap();
+    for _ in 0..20 {
+        wallet.get_next_external_address(AddressType::P2TR).unwrap();
+    }
+    let address = wallet.get_next_external_address(AddressType::P2TR).unwrap();
+    let amount = Amount::from_sat(1_000_000);
+    let txid = send_to_address(node.bitcoind(), &address, amount);
+    node.mine(1);
+    wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+    assert_eq!(wallet.get_balances().unwrap().regular, amount);
+
+    // Advance Electrum's synced tip beyond Core's import lookback.
+    let client = &node.bitcoind().client;
+    let time = client
+        .get_block_header_info(&client.get_best_block_hash().unwrap())
+        .unwrap()
+        .time;
+    let _: () = client
+        .call("setmocktime", &[json!(time + 4 * 3600)])
+        .unwrap();
+    node.mine(12);
+    wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+    assert_eq!(wallet.get_balances().unwrap().regular, amount);
+    drop(wallet);
+    drop(taker);
+
+    let watch = Client::new(
+        &node.bitcoind().rpc_url_with_wallet(name),
+        node.rpc_config().auth,
+    )
+    .unwrap();
+    let core_has_deposit = || {
+        watch
+            .list_unspent(None, None, None, None, None)
+            .unwrap()
+            .iter()
+            .any(|coin| coin.txid == txid)
+    };
+    assert!(!core_has_deposit());
+
+    let taker = open_taker(node, name, core);
+    let mut wallet = taker.get_wallet().write().unwrap();
+    wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
+    assert!(core_has_deposit());
+    assert_eq!(wallet.get_balances().unwrap().regular, amount);
+    assert!(wallet.list_all_utxo().iter().any(|coin| coin.txid == txid));
+}
 
 #[world_test(backend = BitcoindBackend)]
 fn rebuilt_core_wallet_finds_old_deposits(node: &mut Node) {
@@ -170,16 +247,7 @@ fn check_core_wallet_rebuild(node: &mut Node, resume_after_import: bool) {
         fs::write(&wallet_path, serde_cbor::to_vec(&encrypted).unwrap()).unwrap();
     }
 
-    let taker = Taker::init(TakerInitConfig {
-        data_dir: Some(node.temp_dir().to_path_buf()),
-        wallet_name: name.to_string(),
-        password: Some(PASSWORD.to_string()),
-        backend,
-        check_tor: false,
-        nostr_relays: Vec::new(),
-        ..Default::default()
-    })
-    .unwrap();
+    let taker = open_taker(node, name, backend);
     let mut wallet = taker.get_wallet().write().unwrap();
     if !resume_after_import {
         wallet.sync_and_save(&NO_SHUTDOWN).unwrap();
