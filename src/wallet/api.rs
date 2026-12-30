@@ -2500,6 +2500,14 @@ impl Wallet {
         self.locked_utxos.extend(outpoints.iter().copied());
     }
 
+    /// Takes `outpoints` back out of the lock set; see [`Self::lock_utxos`].
+    #[cfg(feature = "lightning-core")]
+    pub(crate) fn unlock_utxos(&mut self, outpoints: &[OutPoint]) {
+        for outpoint in outpoints {
+            self.locked_utxos.remove(outpoint);
+        }
+    }
+
     /// Outpoints currently held in the wallet-side lock set (see
     /// [`Wallet::locked_utxos`]).
     pub(crate) fn list_lock_unspent(&self) -> Vec<OutPoint> {

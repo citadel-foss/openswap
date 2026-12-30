@@ -1782,7 +1782,7 @@ impl Taker {
         // a broadcast and its record would strand the HTLC: recovery treats a
         // record without an outpoint as "nothing was committed" and discards
         // the only copy of our branch key.
-        let (outpoint, actual_value) = {
+        let (outpoint, actual_value, inputs) = {
             let mut wallet = self.write_wallet()?;
             // One split, one destination: an HTLC output is a single exact
             // payment, with no hop to reimburse and nothing to randomize.
@@ -1824,12 +1824,17 @@ impl Taker {
             }
             wallet.save_to_disk()?;
             broadcast_funding(&mut wallet, swap_id, &tx)?;
-            (outpoint, actual_value)
+            (outpoint, actual_value, spent_inputs(&tx))
         };
         let _ = self.watch_service.register_watch_request(outpoint, spk);
 
         log::info!("HTLC funding broadcast: {outpoint}, waiting for {min_confirmations} conf");
-        self.wait_for_confirmations(&[outpoint.txid], min_confirmations)?;
+        let waited = self.wait_for_confirmations(&[outpoint.txid], min_confirmations);
+        // The lock covers a backend that has yet to notice the spend. After the
+        // wait its listing can be trusted, and if the funding was evicted, the
+        // next sync gives the coins back.
+        self.write_wallet()?.unlock_utxos(&inputs);
+        waited?;
         Ok((outpoint, actual_value))
     }
 
@@ -3589,6 +3594,10 @@ mod tests {
         // A sync from a server that has not seen the spend lists the coin again.
         add_seed_coin(&mut wallet, coin, Amount::from_sat(200_000));
         assert!(plan(&wallet).is_err(), "a re-listed spent coin was planned");
+
+        // Listed once the wait is over, it is back because the funding is gone.
+        wallet.unlock_utxos(&[coin]);
+        assert!(plan(&wallet).is_ok(), "an evicted funding kept its coin");
     }
 
     /// An offer reply sent one byte at a time, each inside the read timeout,
