@@ -4809,9 +4809,10 @@ impl Wallet {
     }
 
     /// [`Self::sync_and_save`] with a single sync attempt, for callers that
-    /// can go on without a fresh sync. A failed attempt is returned before
-    /// anything is saved. The attempt still waits for its own backend calls,
-    /// which on Core can include a descriptor rescan.
+    /// can go on without a fresh sync. A failed attempt returns without the
+    /// final save. On Core, the pending-rescan marker may already be on disk,
+    /// so that a later sync resumes the rescan. The attempt still waits for its
+    /// own backend calls, which on Core can include a descriptor rescan.
     #[cfg(feature = "lightning-core")]
     pub(crate) fn sync_and_save_once(
         &mut self,
