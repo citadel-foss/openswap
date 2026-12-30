@@ -41,6 +41,14 @@ use super::{
     },
 };
 
+/// The chain tip as (height, block hash), or `None` if it cannot be read.
+/// Recovery reads it before and after checking settling spends, so spends seen
+/// on different tips, as after a reorg, never settle a swap.
+fn chain_tip(chain: &AnyBlockchain) -> Option<(u64, bitcoin::BlockHash)> {
+    let height = chain.get_block_count().ok()?;
+    Some((height, chain.get_block_hash(height).ok()?))
+}
+
 /// A live swap normally owns a route-heartbeat connection and one protocol
 /// connection. The third slot allows a replacement connection to arrive before
 /// the dead one has noticed the disconnect.
@@ -1593,7 +1601,13 @@ fn recover_from_swap(
                                         .ok()
                                 })
                                 .and_then(|chain| {
-                                    remaining
+                                    // Spends are read one coin at a time. A reorg
+                                    // between two reads can orphan an earlier
+                                    // spend, so the tip must be the same before
+                                    // and after all reads; otherwise keep the
+                                    // coins and retry on the next block.
+                                    let tip_before = chain_tip(&chain);
+                                    let spends: Option<Vec<_>> = remaining
                                         .iter()
                                         .map(|incoming| {
                                             let contract_txid =
@@ -1671,7 +1685,22 @@ fn recover_from_swap(
                                                 // A cooperative sweep is not a hashlock recovery.
                                                 .map(|tx| (tx, false))
                                         })
-                                        .collect()
+                                        .collect();
+                                    spends.filter(|_| {
+                                        // Nothing was read for an empty list.
+                                        if remaining.is_empty() {
+                                            return true;
+                                        }
+                                        let unchanged =
+                                            tip_before.is_some() && tip_before == chain_tip(&chain);
+                                        if !unchanged {
+                                            log::warn!(
+                                                "[{}] Chain tip changed or could not be read while checking swap {swap_id} for settling spends; retrying on the next block",
+                                                maker.config.network_port
+                                            );
+                                        }
+                                        unchanged
+                                    })
                                 });
                             // A spend that is not the sender's refund is an earlier
                             // sweep of ours. Record it with the cleanup, as the
@@ -2233,6 +2262,10 @@ fn recover_from_swap(
             // Each remaining coin's confirmed contract spend, or `None` while one
             // is unspent or cannot be read. The contract pays only our hashlock or
             // the sender's timelock, so any confirmed spend settles it.
+            // Spends are read one coin at a time, so the tip must be the same
+            // before and after all reads: a reorg in between can orphan an
+            // earlier spend. Otherwise keep the coins and retry.
+            let tip_before = chain_tip(chain);
             let settling_spends: Option<Vec<_>> = remaining
                 .iter()
                 .map(|incoming| {
@@ -2255,6 +2288,20 @@ fn recover_from_swap(
                         .flatten()
                 })
                 .collect();
+            let settling_spends = settling_spends.filter(|_| {
+                // Nothing was read for an empty list.
+                if remaining.is_empty() {
+                    return true;
+                }
+                let unchanged = tip_before.is_some() && tip_before == chain_tip(chain);
+                if !unchanged {
+                    log::warn!(
+                        "[{}] Chain tip changed or could not be read while checking swap {swap_id} for settling spends; retrying recovery",
+                        maker.config.network_port
+                    );
+                }
+                unchanged
+            });
             // A spend that is not the sender's refund is an earlier sweep of ours.
             // Record it in the wallet's reports with the cleanup, so a crash cannot
             // leave the coins gone without the report. Already recorded sweeps
