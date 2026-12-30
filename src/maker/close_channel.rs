@@ -263,12 +263,17 @@ pub fn spawn_close_into_swap(
     let worker_maker = maker.clone();
     let worker_address = address.clone();
     let swap_amount = request.swap_amount;
+    // A drain asks what work is left by counting the swaps the maker serves,
+    // and this one is served for nobody: without saying so, a `maker-cli
+    // stop` arriving after the close would see an idle server and stop it
+    // with the proceeds halfway through a swap.
+    //
+    // Taken before the thread exists, and before this call answers the
+    // operator: a drain landing between the reply and the worker's first
+    // instruction would otherwise count no work and stop a server that had
+    // just promised to do some.
+    let drain_work = maker.begin_owned_drain_work();
     std::thread::spawn(move || {
-        // A drain asks what work is left by counting the swaps the maker
-        // serves, and this one is served for nobody: without saying so, a
-        // `maker-cli stop` arriving after the close would see an idle server
-        // and stop it with the proceeds halfway through a swap.
-        let drain_work = worker_maker.begin_owned_drain_work();
         let outcome = close_into_swap(
             &worker_maker,
             &request,

@@ -170,7 +170,9 @@ are not the same:
 - **No spend of the HTLC seen.** The maker may still take it, or this wallet's
   watcher may not have been able to say. Only the locktime passing with the
   HTLC still unspent means the payment never happened. `ln-swaps` keeps the
-  record until then, and `ln-recover` refunds it.
+  record until then, and `ln-recover` refunds it — or, if it finds the HTLC
+  was taken after all, prints the preimage then, which is the receipt this
+  run did not get to see.
 - **The HTLC is already taken, but the spend carried no preimage this wallet
   could read.** The payee is the one to ask whether the payment arrived. The
   record is kept until that spend confirms, because one still sitting in a
@@ -243,6 +245,15 @@ after the leg you are claiming.
 For `ln-swap-out`, `ln-swap-routed` and `ln-receive`, `--locktime` defaults to
 **144 blocks** (about a day). For `ln-swap-in` and `ln-pay` it is derived from
 the invoice's CLTV when you omit it.
+
+`ln-pay`'s default is larger than the invoice's final CLTV delta alone, because
+the maker caps the whole payment's route at what is left of the locktime: a
+payee that is not the maker's own channel peer needs a forwarding allowance on
+top, and a route that does not fit fails *after* your HTLC is funded, leaving
+nothing to do but wait out the refund. For a typical 42-block invoice the
+default is 222 blocks. A shorter `--locktime` is accepted — it is the right
+choice when you know the payee is the maker's peer — but it warns, because
+that is the trade being made.
 
 `ln-pay` takes `--invoice` rather than `--amount`, and `ln-receive` takes no
 invoice at all: the maker writes that one.

@@ -40,7 +40,10 @@ use crate::{
             htlc_funding_feerate, htlc_spend_feerate, pending_htlc_spend, spend_at_estimate,
             SwapHtlc, SPEND_FEE_RATE,
         },
-        swap_out::{swap_out_route_cltv_bound, CLAIM_CONF_BUDGET, MAX_SWAP_OUT_LOCKTIME},
+        swap_out::{
+            swap_out_route_cltv_bound, CLAIM_CONF_BUDGET, FUNDING_CONF_BUDGET,
+            MAX_SWAP_OUT_LOCKTIME, ROUTE_HOPS_CLTV_ALLOWANCE,
+        },
         Preimage,
     },
     protocol::{
@@ -81,6 +84,10 @@ const LN_STEP_TIMEOUT: Duration = Duration::from_secs(300);
 const CLTV_SAFETY_MARGIN: u16 = 12;
 
 /// Default headroom over the CLTV floor for the swap-in refund locktime.
+///
+/// A payment of someone else's invoice needs more than this; see
+/// [`routable_pay_locktime`].
+#[cfg(feature = "lightning")]
 const DEFAULT_LOCKTIME_HEADROOM: u16 = 48;
 
 /// Default swap-out refund locktime (maker's branch) in blocks.
@@ -507,6 +514,36 @@ fn total_with_fee(amount: Amount, fee: Amount) -> Result<Amount, TakerError> {
     amount
         .checked_add(fee)
         .ok_or_else(|| general(format!("{amount} plus a fee of {fee} overflows")))
+}
+
+/// The refund locktime a payment of someone else's invoice needs for the
+/// maker to be able to route it at all.
+///
+/// The maker bounds the whole payment's route at what is left of this
+/// locktime, less its own safety margin. A route costs the invoice's final
+/// delta *plus* the forwarding delta of every node between the maker and the
+/// payee, and paying a stranger means there is at least one such node -- so
+/// a locktime sized only for the final delta leaves a budget no route fits.
+/// The payment then fails after the on-chain HTLC is funded, which is the
+/// worst moment for it to fail: there is nothing to do but wait out the
+/// refund.
+///
+/// Sized from the same allowance a routed swap budgets for the hops between
+/// its makers, plus the confirmations the maker waits through before it pays
+/// (that wait comes out of the same window) and the margin it keeps.
+fn routable_pay_locktime(cltv_delta: u16) -> Result<u16, TakerError> {
+    let allowance = <u16 as std::convert::TryFrom<u32>>::try_from(
+        ROUTE_HOPS_CLTV_ALLOWANCE + FUNDING_CONF_BUDGET,
+    )
+    .ok()
+    .and_then(|hops| hops.checked_add(CLTV_SAFETY_MARGIN));
+    allowance
+        .and_then(|allowance| cltv_delta.checked_add(allowance))
+        .ok_or_else(|| {
+            general(format!(
+                "invoice cltv delta {cltv_delta} leaves no room for a locktime a route could fit"
+            ))
+        })
 }
 
 /// An invoice's final CLTV delta as a locktime-sized value. The wire
@@ -2484,15 +2521,32 @@ impl Taker {
                 // expired by then -- the refund branch only opens a
                 // locktime's worth of blocks after the funding. Cheap, next
                 // to funding an HTLC against a published preimage.
-                if pays_someone_elses_invoice(record) {
+                let receipt = if pays_someone_elses_invoice(record) {
                     if let Err(e) = self.remember_spent_payment_hash(swap_id) {
                         log::warn!(
                             "{swap_id}: could not record that this invoice's preimage may now be \
                              public: {e:?}. Paying it again would not be refused."
                         );
                     }
-                }
+                    // The receipt, if the spend can still be read: this is
+                    // the last moment anything knows where to look for it.
+                    self.payment_receipt_from_spend(&htlc, outpoint, swap_id)
+                } else {
+                    None
+                };
                 self.remove_pending_swap(swap_id)?;
+                if let Some(preimage) = &receipt {
+                    // In the clear: the maker published it in a witness to
+                    // take the HTLC, so it is on the chain already, and it
+                    // is the one thing the payee recognises as a receipt.
+                    return Ok((
+                        format!(
+                            "{swap_id}: the invoice was paid; proof of payment (preimage): {}",
+                            preimage.to_hex()
+                        ),
+                        state,
+                    ));
+                }
                 let line = match (state, step) {
                     (RecordState::ClaimConfirmed(txid), _) => {
                         format!("{swap_id}: recovered via our claim {txid}")
@@ -3375,6 +3429,27 @@ impl Taker {
         }
     }
 
+    /// Reads the preimage out of whatever spent `outpoint`, when the watcher
+    /// can name the spend: the receipt for a payment whose sweep this side
+    /// was not watching for.
+    ///
+    /// Asked once, on the way to forgetting the record. Recovery is the last
+    /// thing that knows which outpoint and which script belonged to this
+    /// payment, so a receipt not read here cannot be read afterwards.
+    fn payment_receipt_from_spend(
+        &self,
+        htlc: &SwapHtlc,
+        outpoint: OutPoint,
+        swap_id: &str,
+    ) -> Option<Preimage> {
+        let payment_hash = swap_id.parse::<sha256::Hash>().ok()?;
+        let answer = self.watch_service.watch_request(outpoint).ok()?;
+        match read_payment_proof(htlc, &payment_hash, answer) {
+            PaymentProof::Paid { preimage, .. } => Some(Preimage(preimage)),
+            PaymentProof::Swept { .. } | PaymentProof::Unspent => None,
+        }
+    }
+
     /// Pays a Lightning invoice with on-chain coins, through a maker.
     ///
     /// The invoice is written by whoever is being paid, so the preimage
@@ -3460,20 +3535,26 @@ impl Taker {
         // coins back from under a payment still in flight. The maker checks
         // the same bound before it accepts.
         let cltv_delta = cltv_delta_blocks(demands.verified.min_final_cltv_expiry_delta)?;
-        let locktime = match params.locktime {
-            Some(locktime) => locktime,
-            None => cltv_delta
-                .checked_add(DEFAULT_LOCKTIME_HEADROOM)
-                .ok_or_else(|| {
-                    general(format!(
-                        "invoice cltv delta {cltv_delta} leaves no room for a default locktime"
-                    ))
-                })?,
-        };
+        let routable = routable_pay_locktime(cltv_delta)?;
+        let locktime = params.locktime.unwrap_or(routable);
         if locktime < cltv_delta.saturating_add(CLTV_SAFETY_MARGIN) {
             return Err(general(format!(
                 "locktime {locktime} too short for invoice cltv delta {cltv_delta}"
             )));
+        }
+        // Allowed, because a payee that is the maker's own channel peer needs
+        // no forwarding allowance at all and a shorter refund window is
+        // better for the payer. Said out loud, because the alternative is a
+        // payment that funds and then cannot be routed.
+        if locktime < routable {
+            log::warn!(
+                "ln-pay {swap_id}: locktime {locktime} leaves the maker a route budget of \
+                 about {} blocks over the invoice's {cltv_delta}-block final delta. Anything \
+                 but a direct channel to the payee needs more, and a payment that cannot be \
+                 routed fails after the HTLC is funded. {routable} is what covers a forwarded \
+                 route.",
+                locktime.saturating_sub(cltv_delta.saturating_add(CLTV_SAFETY_MARGIN))
+            );
         }
 
         conn.send(LightningTakerMessage::SwapInRequest(LnSwapInRequest {
@@ -5016,6 +5097,37 @@ mod tests {
             outpoint: funding().0,
             value: funding().1,
         })
+    }
+
+    /// The default locktime a payment asks for has to leave the maker a
+    /// route budget, not just cover the invoice's own final delta: the
+    /// maker caps the whole route at what is left of the locktime less its
+    /// margin, and a payee that is not its channel peer needs a forwarding
+    /// allowance on top. Too small and the payment funds, then cannot be
+    /// routed.
+    #[test]
+    fn the_default_pay_locktime_leaves_room_for_a_forwarded_route() {
+        let delta = 42;
+        let locktime = routable_pay_locktime(delta).unwrap();
+        // What the maker will allow the route, once it has waited out the
+        // confirmations and kept its margin back.
+        let budget = u32::from(locktime)
+            - u32::from(CLTV_SAFETY_MARGIN)
+            - crate::lightning::swap_out::FUNDING_CONF_BUDGET;
+        assert!(
+            budget >= u32::from(delta) + crate::lightning::swap_out::ROUTE_HOPS_CLTV_ALLOWANCE,
+            "a {}-block invoice got a {}-block locktime, leaving {} for a route that needs \
+             the delta plus the hop allowance",
+            delta,
+            locktime,
+            budget
+        );
+        // The old default sized on the final delta alone did not.
+        assert!(
+            locktime > delta + 48,
+            "a route allowance must be more than the swap-in headroom"
+        );
+        assert!(routable_pay_locktime(u16::MAX).is_err(), "no silent wrap");
     }
 
     /// A payment's record is told from a swap-in's by the preimage, and

@@ -867,6 +867,11 @@ impl Taker {
         let mut watches = wallet.incoming_contract_outpoints(None);
         watches.extend(wallet.outgoing_contract_outpoints(None));
         watches.extend(wallet.watchonly_contract_outpoints());
+        // Lightning HTLCs too: a restarted taker that cannot say what spent
+        // one cannot read a payment's receipt off the chain, nor tell a
+        // maker's sweep from its own refund.
+        #[cfg(feature = "lightning-core")]
+        watches.extend(wallet.ln_contract_outpoints());
         if let Err(e) = watch_service.rebuild_watches(watches) {
             log::error!("could not rebuild watches on startup: {e}; recovery remains active");
         }

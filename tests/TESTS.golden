@@ -412,6 +412,7 @@ openswap taker::lightning_swap::tests::routed_auto_pick_checks_the_first_hop_aga
 openswap taker::lightning_swap::tests::routed_auto_pick_leaves_the_only_swap_in_maker_for_the_first_hop
 openswap taker::lightning_swap::tests::routed_auto_pick_skips_the_caller_chosen_maker
 openswap taker::lightning_swap::tests::routed_auto_pick_uses_two_distinct_dual_direction_makers
+openswap taker::lightning_swap::tests::the_default_pay_locktime_leaves_room_for_a_forwarded_route
 openswap taker::lightning_swap::tests::the_receipt_is_the_preimage_the_makers_sweep_publishes
 openswap taker::lightning_swap::tests::waiting_for_a_payer_ends_at_the_funding_or_the_invoices_expiry
 openswap taker::offers::tests::a_ban_is_never_pruned_or_polled

@@ -1088,6 +1088,27 @@ impl Wallet {
 
     /// Returns persisted incoming contract outpoints, optionally restricted to
     /// the supplied swaps.
+    /// The Lightning HTLC outpoints this wallet still has records for, with
+    /// their scriptPubKeys, for the watcher to re-arm after a restart.
+    ///
+    /// The watcher starts empty, and these HTLCs are the only on-chain thing
+    /// a Lightning record points at: without them a restarted taker cannot
+    /// say what spent one, which is how a payment's receipt is read and how
+    /// recovery tells a maker's sweep from its own refund.
+    #[cfg(feature = "lightning-core")]
+    pub(crate) fn ln_contract_outpoints(&self) -> Vec<(OutPoint, ScriptBuf)> {
+        self.store
+            .ln_pending_swaps
+            .values()
+            .filter_map(|record| {
+                let outpoint = record.outpoint?;
+                let script =
+                    crate::utill::redeemscript_to_scriptpubkey(&record.redeemscript).ok()?;
+                Some((outpoint, script))
+            })
+            .collect()
+    }
+
     pub(crate) fn incoming_contract_outpoints(
         &self,
         swap_scope: Option<&HashSet<String>>,
