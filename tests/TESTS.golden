@@ -191,6 +191,7 @@ openswap maker::server::tests::maker_serves_plaintext_and_bip324_takers_on_one_p
 openswap maker::server::tests::pending_connections_are_bounded
 openswap maker::server::tests::pending_deadline_stops_slow_reads
 openswap maker::server::tests::preimage_check_stops_on_an_unknown_answer
+openswap maker::server::tests::tip_guard_accepts_only_the_same_tip_read_before_and_after
 openswap maker::server::tests::token_bucket_limits_connection_burst
 openswap maker::taproot_verification::tests::rejects_amount_that_does_not_match_contract_output
 openswap maker::taproot_verification::tests::rejects_duplicate_contract_outpoints
@@ -964,6 +965,8 @@ openswap::integration lightning::maker_restart::lightning_maker_restart_recovers
 openswap::integration lightning::maker_restart::lightning_maker_restart_refunds_unclaimed_swap_out
 openswap::integration lightning::maker_restart::lightning_maker_stale_snapshot_keeps_newer_swap_out_state
 openswap::integration lightning::maker_restart::lightning_maker_warns_before_claim_deadline_after_restart_without_funding_height
+openswap::integration lightning::maker_restart::lightning_maker_with_failed_setup_and_no_backend_stops_keeping_its_swap
+openswap::integration lightning::maker_restart::lightning_maker_with_failed_setup_stops_after_its_swap_closes
 openswap::integration lightning::maker_restart::lightning_maker_withholds_authorization_once_its_refund_is_near
 openswap::integration lightning::maker_restart::lightning_maker_withholds_authorization_unless_the_hold_outlasts_the_refund
 openswap::integration lightning::maker_restart::restarted_watchdog_follows_payment_of_swap_in_missing_funding_height
@@ -1127,6 +1130,7 @@ openswap::integration rejection::partial_broadcast::released_funding_that_confir
 openswap::integration rejection::partial_broadcast::released_funding_that_confirms_is_refunded_taproot
 openswap::integration rejection::partial_broadcast::seen_failed_send_is_refunded_never_released
 openswap::integration rejection::partial_broadcast::seen_failed_send_is_refunded_never_released_taproot
+openswap::integration rejection::partial_broadcast::setup_failed_maker_stops_after_settling_unsent_funding
 openswap::integration rejection::partial_broadcast::taker_recovers_partial_broadcast_with_spare_maker
 openswap::integration rejection::partial_broadcast::taker_recovers_partial_broadcast_with_spare_maker_electrum
 openswap::integration rejection::replay::maker_refuses_a_concurrent_funding_step
@@ -1150,10 +1154,18 @@ openswap::integration restart::legacy_reboot::maker_reboot_preserves_funded_swap
 openswap::integration restart::reboot::legacy_electrum_crash_after_contract_exchange
 openswap::integration restart::reboot::legacy_electrum_maker_settles_an_incoming_its_own_sweep_spent
 openswap::integration restart::reboot::legacy_electrum_restart_rebuilds_watches
+openswap::integration restart::reboot::legacy_electrum_setup_failed_maker_stops_after_its_earlier_cooperative_sweep
+openswap::integration restart::reboot::maker_restart_with_failing_bond_setup_still_recovers
+openswap::integration restart::reboot::maker_restart_with_failing_liquidity_check_still_recovers
 openswap::integration restart::reboot::maker_restart_with_unpriceable_fees_still_recovers
 openswap::integration restart::reboot::orphan_reservation_is_released_on_restart
 openswap::integration restart::reboot::reservations_survive_a_maker_restart
 openswap::integration restart::reboot::reservations_survive_a_maker_restart_electrum
+openswap::integration restart::reboot::setup_failed_maker_stopped_by_operator_ends_cleanly
+openswap::integration restart::reboot::setup_failed_maker_stops_after_its_earlier_sweep_of_its_incoming
+openswap::integration restart::reboot::setup_failed_maker_stops_after_its_timelock_recovery
+openswap::integration restart::reboot::setup_failed_maker_stops_after_sender_refunded_its_incoming
+openswap::integration restart::reboot::setup_failed_maker_waits_for_an_incoming_contract_in_the_mempool
 openswap::integration restart::reboot::taproot_crash_after_contract_exchange
 openswap::integration restart::reboot::taproot_maker_finishes_when_its_incoming_was_refunded
 openswap::integration restart::reboot::taproot_maker_reboot_preserves_funded_swapcoins

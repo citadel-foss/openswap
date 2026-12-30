@@ -3,7 +3,7 @@
 
 mod drain_on_stop;
 mod legacy_reboot;
-mod reboot;
+pub(crate) mod reboot;
 mod successful_swap;
 mod taker_restart;
 mod watchtower_liveness;
