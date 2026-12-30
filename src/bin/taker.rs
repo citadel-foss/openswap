@@ -817,8 +817,14 @@ fn run() -> Result<(), TakerError> {
             #[cfg(not(feature = "integration-test"))]
             let manually_selected_outpoints = {
                 let wallet = lock_debug!(taker.get_wallet().read()).unwrap();
+                let selected =
+                    openswap::utill::interactive_select(wallet.list_all_utxo_spend_info(), amount)?;
+                let Some(selected) = selected else {
+                    println!("Payment cancelled.");
+                    return Ok(());
+                };
                 Some(
-                    openswap::utill::interactive_select(wallet.list_all_utxo_spend_info(), amount)?
+                    selected
                         .iter()
                         .map(|(utxo, _)| bitcoin::OutPoint::new(utxo.txid, utxo.vout))
                         .collect::<Vec<_>>(),
@@ -924,14 +930,19 @@ fn run() -> Result<(), TakerError> {
             let manually_selected_outpoints = if !auto_select {
                 let target_amount = Amount::from_sat(*amount);
                 let wallet = lock_debug!(taker.get_wallet().read()).unwrap();
+                let selected = openswap::utill::interactive_select(
+                    wallet.list_all_utxo_spend_info(),
+                    target_amount,
+                )?;
+                let Some(selected) = selected else {
+                    println!("Swap cancelled.");
+                    return Ok(());
+                };
                 Some(
-                    openswap::utill::interactive_select(
-                        wallet.list_all_utxo_spend_info(),
-                        target_amount,
-                    )?
-                    .iter()
-                    .map(|(utxo, _)| bitcoin::OutPoint::new(utxo.txid, utxo.vout))
-                    .collect::<Vec<_>>(),
+                    selected
+                        .iter()
+                        .map(|(utxo, _)| bitcoin::OutPoint::new(utxo.txid, utxo.vout))
+                        .collect::<Vec<_>>(),
                 )
             } else {
                 None

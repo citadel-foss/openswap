@@ -12,7 +12,8 @@ use bitcoind::bitcoincore_rpc::jsonrpc::base64;
 use crossterm::{
     cursor::MoveTo,
     event::{
-        read, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, MouseButton, MouseEventKind,
+        read, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+        MouseButton, MouseEventKind,
     },
     execute, queue,
     style::Print,
@@ -1475,10 +1476,13 @@ where
 }
 
 /// Interactive Selection by User for Utxos
+///
+/// Returns `None` if the user cancelled. An empty list means the user confirmed
+/// without picking a coin, which leaves the choice to `Wallet::coin_select`.
 pub fn interactive_select(
     mut choices: Vec<(ListUnspentResultEntry, UTXOSpendInfo)>,
     required_amount: Amount,
-) -> Result<Vec<(ListUnspentResultEntry, UTXOSpendInfo)>, WalletError> {
+) -> Result<Option<Vec<(ListUnspentResultEntry, UTXOSpendInfo)>>, WalletError> {
     if choices.is_empty() {
         return Err(WalletError::General("No UTXOs available".to_string()));
     }
@@ -1530,7 +1534,7 @@ pub fn interactive_select(
         queue!(
             stdout,
             MoveTo(0, 0),
-            Print("\x1b[1m👆 CLICK on any UTXO to select/deselect, ↑↓ to scroll, Press ESC/Enter to exit\x1b[0m"),
+            Print("\x1b[1m👆 CLICK a UTXO to select/deselect, ↑↓ to scroll, Enter confirms, ESC cancels\x1b[0m"),
             MoveTo(0, 1),
             Print("\x1b[1;31m⚠️  WARNING: Pick either Regular Coin OR Swap Coin, or else transaction will fail!\x1b[0m")
         )?;
@@ -1630,7 +1634,7 @@ pub fn interactive_select(
     render_header(&mut stdout)?;
     render_utxo_grid(&mut stdout, &choices, &selected, scroll_offset)?;
 
-    loop {
+    let exit = loop {
         match read()? {
             Event::Mouse(mouse_event)
                 if mouse_event.kind == MouseEventKind::Down(MouseButton::Left) =>
@@ -1669,15 +1673,22 @@ pub fn interactive_select(
                     scroll_offset = (scroll_offset + visible_rows).min(max_scroll);
                     render_utxo_grid(&mut stdout, &choices, &selected, scroll_offset)?;
                 }
-                KeyCode::Esc | KeyCode::Enter => break,
-                _ => {}
+                _ => {
+                    if let Some(exit) = picker_exit(&key_event) {
+                        break exit;
+                    }
+                }
             },
             _ => {}
         }
-    }
+    };
 
     execute!(stdout, DisableMouseCapture, Clear(ClearType::All))?;
     disable_raw_mode()?;
+
+    if exit == PickerExit::Cancelled {
+        return Ok(None);
+    }
 
     let selected_utxo = choices
         .into_iter()
@@ -1694,7 +1705,27 @@ pub fn interactive_select(
     let total_selected: Amount = selected_utxo.iter().map(|(u, _)| u.amount).sum();
     println!("Total selected amount: {} BTC", total_selected.to_btc());
 
-    Ok(selected_utxo)
+    Ok(Some(selected_utxo))
+}
+
+/// How the user left the picker of [`interactive_select`].
+#[derive(Debug, PartialEq, Eq)]
+enum PickerExit {
+    Confirmed,
+    Cancelled,
+}
+
+/// How `key` closes the picker, or `None` if it does not. In raw mode Ctrl-C
+/// arrives here as a key press and raises no SIGINT.
+fn picker_exit(key: &KeyEvent) -> Option<PickerExit> {
+    match key.code {
+        KeyCode::Enter => Some(PickerExit::Confirmed),
+        KeyCode::Esc => Some(PickerExit::Cancelled),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(PickerExit::Cancelled)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2647,6 +2678,24 @@ mod tests {
             );
             assert!(!partial.exists());
         }
+    }
+
+    #[test]
+    fn picker_esc_and_ctrl_c_cancel_but_enter_confirms() {
+        let exit = |code, modifiers| picker_exit(&KeyEvent::new(code, modifiers));
+        assert_eq!(
+            exit(KeyCode::Esc, KeyModifiers::NONE),
+            Some(PickerExit::Cancelled)
+        );
+        assert_eq!(
+            exit(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Some(PickerExit::Cancelled)
+        );
+        assert_eq!(
+            exit(KeyCode::Enter, KeyModifiers::NONE),
+            Some(PickerExit::Confirmed)
+        );
+        assert_eq!(exit(KeyCode::Char('c'), KeyModifiers::NONE), None);
     }
 
     #[test]
