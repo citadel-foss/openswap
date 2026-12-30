@@ -1526,10 +1526,9 @@ fn setup_failed_maker_stops_after_sender_refunded_its_incoming(
 ///       each keeps its handed-over incoming and its outgoing
 /// then  Maker2 restarts alone and refunds its outgoing by timelock, so it
 ///       keeps only its handed-over incoming; its wallet is copied here
-/// then  the taker restarts and claims by hashlock; Maker1, still stopped,
-///       never sweeps, so the preimage reaches Maker2 only from the chain
-/// then  Maker2 restarts on its saved wallet and sweeps that incoming by the
-///       preimage, then stops
+/// then  the taker stays stopped, and Maker1, still stopped, never sweeps
+/// then  Maker2 restarts on its saved wallet and sweeps that incoming
+///       cooperatively with the key it got at the handover, then stops
 /// then  Maker2 restarts on the copy with a failing bond setup: incoming-only
 ///       recovery, and its incoming is already spent by its earlier sweep
 /// then  Maker2 restarts on its settled wallet
@@ -1593,8 +1592,6 @@ fn run_setup_failed_maker_stops_after_its_earlier_sweep_of_its_incoming(
         .data_dir
         .join("wallets")
         .join(&victim_config.wallet_name);
-    let mut taker_config = world.takers()[0].inner().config().clone();
-    taker_config.password = Some("integration-test".to_string());
     world.drop_takers();
     world.shutdown_makers();
     world.drop_makers();
@@ -1630,22 +1627,8 @@ fn run_setup_failed_maker_stops_after_its_earlier_sweep_of_its_incoming(
     fs::copy(&wallet_path, &snapshot).unwrap();
     world.drop_makers();
 
-    // The taker's claim puts the preimage on chain. Maker1 stays stopped, so
-    // Maker2's incoming is not refunded and Maker2 can still sweep it.
-    world.adopt_taker(Taker::init(taker_config).expect("taker restart should succeed"));
-    wait_until!(
-        Duration::from_secs(300),
-        every Duration::from_secs(2),
-        "the restarted taker to claim its incoming by hashlock",
-        world.takers()[0]
-            .inner()
-            .get_wallet()
-            .read()
-            .unwrap()
-            .get_incoming_swapcoins_count()
-            == 0
-    );
-    world.drop_takers();
+    // The taker and Maker1 stay stopped, so nothing refunds Maker2's incoming
+    // and Maker2 can still sweep it cooperatively with its handed-over key.
 
     let recovery_txids = |maker: &MakerServer| {
         let mut txids: Vec<String> = maker

@@ -44,9 +44,27 @@ use super::{
 /// The chain tip as (height, block hash), or `None` if it cannot be read.
 /// Recovery reads it before and after checking settling spends, so spends seen
 /// on different tips, as after a reorg, never settle a swap.
+///
+/// Height and hash come from one `getblockchaininfo` answer. Reading them
+/// separately could pair the old height with the hash of a same-height reorg,
+/// or the reverse, and hide the reorg.
 fn chain_tip(chain: &AnyBlockchain) -> Option<(u64, bitcoin::BlockHash)> {
-    let height = chain.get_block_count().ok()?;
-    Some((height, chain.get_block_hash(height).ok()?))
+    let info = chain.get_blockchain_info().ok()?;
+    Some((info.blocks, info.best_block_hash))
+}
+
+/// Whether the tip read before checking settling spends and the tip read after
+/// name the same block. A failed read on either side counts as changed, so the
+/// spends are not trusted and recovery retries.
+fn tip_unchanged(
+    before: Option<(u64, bitcoin::BlockHash)>,
+    after: impl FnOnce() -> Option<(u64, bitcoin::BlockHash)>,
+) -> bool {
+    match before {
+        // A failed first read already means retry; skip the second request.
+        None => false,
+        Some(before) => after() == Some(before),
+    }
 }
 
 /// A live swap normally owns a route-heartbeat connection and one protocol
@@ -1691,8 +1709,7 @@ fn recover_from_swap(
                                         if remaining.is_empty() {
                                             return true;
                                         }
-                                        let unchanged =
-                                            tip_before.is_some() && tip_before == chain_tip(&chain);
+                                        let unchanged = tip_unchanged(tip_before, || chain_tip(&chain));
                                         if !unchanged {
                                             log::warn!(
                                                 "[{}] Chain tip changed or could not be read while checking swap {swap_id} for settling spends; retrying on the next block",
@@ -2293,7 +2310,7 @@ fn recover_from_swap(
                 if remaining.is_empty() {
                     return true;
                 }
-                let unchanged = tip_before.is_some() && tip_before == chain_tip(chain);
+                let unchanged = tip_unchanged(tip_before, || chain_tip(chain));
                 if !unchanged {
                     log::warn!(
                         "[{}] Chain tip changed or could not be read while checking swap {swap_id} for settling spends; retrying recovery",
@@ -3071,5 +3088,25 @@ mod tests {
             reader.join().unwrap(),
             Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
         ));
+    }
+
+    #[test]
+    fn tip_guard_accepts_only_the_same_tip_read_before_and_after() {
+        use bitcoin::BlockHash;
+        let a = (100, BlockHash::from_byte_array([1; 32]));
+        let same_height_other_block = (100, BlockHash::from_byte_array([2; 32]));
+        let higher = (101, BlockHash::from_byte_array([3; 32]));
+
+        assert!(tip_unchanged(Some(a), || Some(a)));
+        assert!(!tip_unchanged(Some(a), || Some(higher)));
+        assert!(!tip_unchanged(Some(higher), || Some(a)));
+        assert!(!tip_unchanged(Some(a), || Some(same_height_other_block)));
+        assert!(!tip_unchanged(Some(a), || None));
+        assert!(!tip_unchanged(None, || panic!(
+            "no second read after a failed first read"
+        )));
+        assert!(!tip_unchanged(None, || panic!(
+            "no second read after a failed first read"
+        )));
     }
 }
