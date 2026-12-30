@@ -1830,10 +1830,14 @@ impl Taker {
 
         log::info!("HTLC funding broadcast: {outpoint}, waiting for {min_confirmations} conf");
         let waited = self.wait_for_confirmations(&[outpoint.txid], min_confirmations);
-        // The lock covers a backend that has yet to notice the spend. After the
-        // wait its listing can be trusted, and if the funding was evicted, the
-        // next sync gives the coins back.
-        self.write_wallet()?.unlock_utxos(&inputs);
+        // The lock covers a backend that has yet to notice the spend. Drop what
+        // such a backend listed again during the wait, then leave the coins to
+        // the next sync, which lists them if the backend counts them unspent.
+        {
+            let mut wallet = self.write_wallet()?;
+            wallet.release_swap_locks(swap_id, Some(&inputs));
+            wallet.unlock_utxos(&inputs);
+        }
         waited?;
         Ok((outpoint, actual_value))
     }
@@ -3594,10 +3598,118 @@ mod tests {
         // A sync from a server that has not seen the spend lists the coin again.
         add_seed_coin(&mut wallet, coin, Amount::from_sat(200_000));
         assert!(plan(&wallet).is_err(), "a re-listed spent coin was planned");
+    }
 
-        // Listed once the wait is over, it is back because the funding is gone.
-        wallet.unlock_utxos(&[coin]);
-        assert!(plan(&wallet).is_ok(), "an evicted funding kept its coin");
+    /// Funds an HTLC from a wallet holding one coin, on a backend that mines
+    /// what it is sent and lists that coin again while the funding is waited
+    /// for. The coin must not be there to plan at any point of the wait. With
+    /// `reachable` unset, the wait has no backend and fails. Returns the taker,
+    /// the coin, and whether the funding went through.
+    #[cfg(feature = "lightning")]
+    fn fund_from_one_coin(dir: &std::path::Path, reachable: bool) -> (Taker, OutPoint, bool) {
+        use crate::wallet::{
+            add_seed_coin,
+            blockchain::{mock_electrum, BackendConnector, Electrum, ElectrumConfig},
+            test_wallet, BackendConfig,
+        };
+        use serde_json::{json, Value};
+        use std::sync::{Mutex, RwLock};
+
+        let coin = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        let value = Amount::from_sat(200_000);
+        let relisting = Arc::new(Mutex::new(None::<Arc<RwLock<Wallet>>>));
+        let during_wait = Arc::new(Mutex::new(None));
+        let (waiting, seen) = (relisting.clone(), during_wait.clone());
+        let sent = Mutex::new(None::<(String, Txid)>);
+        let server = mock_electrum(move |method, params| {
+            let mut sent = sent.lock().unwrap();
+            match (method, sent.as_ref()) {
+                ("blockchain.transaction.broadcast", _) => {
+                    let raw = params[0].as_str().unwrap().to_string();
+                    let tx: bitcoin::Transaction =
+                        bitcoin::consensus::encode::deserialize_hex(&raw).unwrap();
+                    let txid = tx.compute_txid();
+                    *sent = Some((raw, txid));
+                    Ok(json!(txid))
+                }
+                ("blockchain.transaction.get", Some((raw, _))) => Ok(json!(raw)),
+                ("blockchain.scripthash.get_history", Some((_, txid))) => {
+                    // Only the wait asks for this, and it holds no wallet lock.
+                    if let Some(wallet) = waiting.lock().unwrap().take() {
+                        let mut wallet = wallet.write().unwrap();
+                        let listed = wallet.list_all_utxo().len();
+                        add_seed_coin(&mut wallet, coin, value);
+                        *seen.lock().unwrap() = Some((listed, wallet.plannable_balance()));
+                    }
+                    Ok(json!([{ "tx_hash": txid, "height": 1 }]))
+                }
+                _ => Ok(Value::Null),
+            }
+        });
+        let config = ElectrumConfig {
+            url: server.url.clone(),
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        let mut wallet = test_wallet(&dir.join("w"));
+        wallet.blockchain = AnyBlockchain::Electrum(Electrum::new(&config).unwrap());
+        add_seed_coin(&mut wallet, coin, value);
+        let mut taker = Taker::for_test(wallet, dir);
+        let wait_config = if reachable {
+            *relisting.lock().unwrap() = Some(taker.get_wallet().clone());
+            config
+        } else {
+            let gone = mock_electrum(|_, _| Ok(Value::Null));
+            gone.set_down(true);
+            ElectrumConfig {
+                url: gone.url.clone(),
+                ..config
+            }
+        };
+        taker.backend =
+            BackendConnector::new(BackendConfig::Electrum(wait_config), Default::default());
+
+        let htlc = SwapHtlc::new(
+            &generate_keypair().0,
+            &generate_keypair().0,
+            &sha256::Hash::hash(&[1; 32]),
+            30,
+        );
+        let funded = taker
+            .fund_htlc_output(&htlc, Amount::from_sat(50_000), 1, "s")
+            .is_ok();
+        // Gone at first, and locked once listed again.
+        let expected = reachable.then_some((0, Amount::ZERO));
+        assert_eq!(*during_wait.lock().unwrap(), expected);
+        (taker, coin, funded)
+    }
+
+    /// A slow backend can list a spent coin again during the wait. It must not
+    /// be there to plan once the lock is gone.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn a_coin_relisted_during_the_funding_wait_is_dropped() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (taker, _, funded) = fund_from_one_coin(dir.path(), true);
+        assert!(funded);
+        let wallet = taker.read_wallet().unwrap();
+        assert!(wallet.list_all_utxo().is_empty());
+        assert!(wallet.list_lock_unspent().is_empty());
+    }
+
+    /// A funding whose wait failed may have been evicted. A sync that lists
+    /// its coin again must be enough to spend it.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn a_failed_funding_wait_unlocks_its_coins() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (taker, coin, funded) = fund_from_one_coin(dir.path(), false);
+        assert!(!funded);
+        let mut wallet = taker.write_wallet().unwrap();
+        assert!(wallet.list_all_utxo().is_empty());
+        crate::wallet::add_seed_coin(&mut wallet, coin, Amount::from_sat(200_000));
+        assert_eq!(wallet.plannable_balance(), Amount::from_sat(200_000));
     }
 
     /// An offer reply sent one byte at a time, each inside the read timeout,

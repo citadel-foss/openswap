@@ -1101,6 +1101,40 @@ impl Taker {
         .start()
     }
 
+    /// A taker over `wallet` with no background services, whose watcher
+    /// reports every outpoint as unwatched.
+    #[cfg(all(test, feature = "lightning"))]
+    pub(crate) fn for_test(wallet: Wallet, data_dir: &std::path::Path) -> Self {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let config = TakerInitConfig {
+            connection_type: ConnectionType::Clearnet,
+            ..Default::default()
+        };
+        let offerbook = OfferBookHandle::load_or_create(data_dir).expect("empty offerbook");
+        Taker {
+            backend: BackendConnector::new(config.backend.clone(), shutdown.clone()),
+            config,
+            require_features: Vec::new(),
+            network: wallet.store.network,
+            wallet: Arc::new(RwLock::new(wallet)),
+            shutdown,
+            offer_sync_handle: OfferSyncHandle::idle(offerbook.clone()),
+            offerbook,
+            watch_service: crate::watch_tower::service::answering(
+                crate::watch_tower::watcher::WatcherEvent::NoOutpoint,
+            ),
+            ongoing_swap: None,
+            live_swap: Arc::new(Mutex::new(None)),
+            recovery_loop: None,
+            breach_detector: None,
+            lightning: None,
+            #[cfg(feature = "integration-test")]
+            behavior: TakerBehavior::Normal,
+            #[cfg(feature = "integration-test")]
+            ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
     /// Get reference to the wallet.
     pub fn get_wallet(&self) -> &Arc<RwLock<Wallet>> {
         &self.wallet
