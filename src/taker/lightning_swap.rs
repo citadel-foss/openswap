@@ -49,10 +49,14 @@ use crate::{
         Hash160,
     },
     utill::{generate_keypair, MIN_RELAY_FEE_RATE},
-    wallet::{AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap},
+    wallet::{AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap, Wallet},
 };
 
-use super::{api::Taker, error::TakerError, offers::OfferAndAddress};
+use super::{
+    api::{spent_inputs, Taker},
+    error::TakerError,
+    offers::OfferAndAddress,
+};
 
 // Only the direct swaps, which run over the taker's own Lightning node, need
 // these; a `lightning-core` build (routed swaps only) has no node.
@@ -947,6 +951,22 @@ impl LnMakerConn {
     }
 }
 
+/// Broadcasts an HTLC's funding transaction and takes its inputs out of the
+/// wallet's spendable coins. The coin cache only learns of the spend at the
+/// next sync, and until then another swap must not plan them. A failed send
+/// keeps them, as nothing may have been spent.
+fn broadcast_funding(
+    wallet: &mut Wallet,
+    swap_id: &str,
+    tx: &bitcoin::Transaction,
+) -> Result<(), TakerError> {
+    wallet.send_tx(tx)?;
+    let inputs = spent_inputs(tx);
+    wallet.lock_utxos(&inputs);
+    wallet.release_swap_locks(swap_id, Some(&inputs));
+    Ok(())
+}
+
 impl Taker {
     #[cfg(feature = "lightning")]
     /// Injects a Lightning backend (tests only).
@@ -1803,7 +1823,7 @@ impl Taker {
                 record.value = Some(actual_value);
             }
             wallet.save_to_disk()?;
-            wallet.send_tx(&tx)?;
+            broadcast_funding(&mut wallet, swap_id, &tx)?;
             (outpoint, actual_value)
         };
         let _ = self.watch_service.register_watch_request(outpoint, spk);
@@ -3489,6 +3509,86 @@ mod tests {
             .unwrap();
         let err = conn.check_no_early_reject(window).unwrap_err();
         assert!(format!("{err:?}").contains("maker rejected swap: funding refused"));
+    }
+
+    /// Coins spent on an HTLC are gone from the wallet as soon as the backend
+    /// takes the transaction, with no sync in between. A refused one keeps them.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn funding_inputs_leave_the_wallet_once_broadcast() {
+        use crate::{
+            protocol::ProtocolVersion,
+            wallet::{
+                add_seed_coin,
+                blockchain::{mock_electrum, Electrum, ElectrumConfig},
+                test_wallet,
+            },
+        };
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let accept = Arc::new(AtomicBool::new(false));
+        let accepting = accept.clone();
+        let server = mock_electrum(move |method, params| match method {
+            "blockchain.transaction.broadcast" if accepting.load(Ordering::SeqCst) => {
+                let tx: bitcoin::Transaction =
+                    bitcoin::consensus::encode::deserialize_hex(params[0].as_str().unwrap())
+                        .unwrap();
+                Ok(json!(tx.compute_txid()))
+            }
+            "blockchain.transaction.broadcast" => {
+                Err(json!({ "code": -26, "message": "min relay fee not met" }))
+            }
+            "blockchain.transaction.get" => Err(json!({ "code": 2, "message": "unknown" })),
+            _ => Ok(Value::Null),
+        });
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("w"));
+        wallet.blockchain = AnyBlockchain::Electrum(
+            Electrum::new(&ElectrumConfig {
+                url: server.url.clone(),
+                max_retries: 0,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let coin = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        add_seed_coin(&mut wallet, coin, Amount::from_sat(200_000));
+
+        let plan = |wallet: &Wallet| {
+            wallet.plan_funding(
+                Amount::from_sat(50_000),
+                1,
+                MIN_RELAY_FEE_RATE,
+                u32::MAX,
+                None,
+                None,
+                None,
+                ProtocolVersion::Legacy,
+            )
+        };
+        let funding = plan(&wallet).unwrap();
+        let destination = wallet
+            .get_next_external_address(AddressType::P2WPKH)
+            .unwrap();
+        let tx = wallet
+            .execute_funding_plan(&funding, &[destination], MIN_RELAY_FEE_RATE)
+            .unwrap()
+            .funding_txes
+            .remove(0);
+        assert_eq!(spent_inputs(&tx), [coin]);
+
+        broadcast_funding(&mut wallet, "s", &tx).unwrap_err();
+        assert!(plan(&wallet).is_ok(), "a refused funding spent its coins");
+
+        accept.store(true, Ordering::SeqCst);
+        broadcast_funding(&mut wallet, "s", &tx).unwrap();
+        assert!(wallet.list_all_utxo().is_empty());
+        assert!(plan(&wallet).is_err(), "a spent coin was planned again");
+
+        // A sync from a server that has not seen the spend lists the coin again.
+        add_seed_coin(&mut wallet, coin, Amount::from_sat(200_000));
+        assert!(plan(&wallet).is_err(), "a re-listed spent coin was planned");
     }
 
     /// An offer reply sent one byte at a time, each inside the read timeout,
