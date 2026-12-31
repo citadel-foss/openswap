@@ -1153,14 +1153,25 @@ fn run() -> Result<(), TakerError> {
             // Handled above before taker init
             unreachable!()
         }
-        Commands::VerifyDeniability { swap_id } => match taker.verify_deniability(swap_id) {
-            Ok(true) => println!("Proof valid: swap participated in a completed openswap"),
-            Ok(false) => println!("Proof invalid or not found for this swap ID"),
-            Err(e) => println!("Error: {e}"),
-        },
+        Commands::VerifyDeniability { swap_id } => {
+            require_valid_proof(taker.verify_deniability(swap_id)?)?;
+            println!("Proof valid: swap participated in a completed openswap");
+        }
     }
 
     Ok(())
+}
+
+/// Turns an invalid deniability proof into an error, so `verify-deniability`
+/// exits non-zero and scripts cannot take it for a valid one.
+fn require_valid_proof(valid: bool) -> Result<(), TakerError> {
+    if valid {
+        Ok(())
+    } else {
+        Err(TakerError::General(
+            "Proof invalid for this swap ID".to_string(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1211,6 +1222,12 @@ mod tests {
             assert!(!needs(&[cmd]), "{} must not need Tor", cmd);
         }
         assert!(!needs(&["blocklist-remove", "bcrt1qxyz"]));
+    }
+
+    #[test]
+    fn an_invalid_deniability_proof_is_an_error() {
+        assert!(require_valid_proof(true).is_ok());
+        assert!(require_valid_proof(false).is_err());
     }
 
     #[test]

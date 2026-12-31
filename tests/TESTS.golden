@@ -890,6 +890,7 @@ openswap::bin/makerd tests::plain_makerd_has_no_subcommand
 openswap::bin/makerd tests::restore_and_backup_read_their_options
 openswap::bin/makerd tests::restore_needs_exactly_one_source
 openswap::bin/makerd tests::seed_commands_take_the_wallet_flag_the_docs_print
+openswap::bin/taker tests::an_invalid_deniability_proof_is_an_error
 openswap::bin/taker tests::bond_hint_rejects_malformed_values
 openswap::bin/taker tests::only_market_commands_need_tor
 openswap::bin/taker tests::password_file_excludes_the_argv_password
@@ -902,6 +903,7 @@ openswap::integration cli::taker::backup_prompts_and_restores_an_existing_wallet
 openswap::integration cli::taker::backup_refuses_a_missing_wallet
 openswap::integration cli::taker::show_seed_refuses_pipes_and_argv_passwords
 openswap::integration cli::taker::taker_cli_shows_maker_states
+openswap::integration cli::taker::verify_deniability_fails_without_a_proof
 openswap::integration cli::taker::wallet_commands
 openswap::integration fidelity::creation::bond_creation_and_redemption
 openswap::integration fidelity::renewal::bond_auto_renewal

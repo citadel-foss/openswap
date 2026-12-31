@@ -650,7 +650,7 @@ $ taker verify-deniability --swap-id <swap_id>
 Proof valid: swap participated in a completed openswap
 ```
 
-If the proof is missing or doesn't check out, the command prints `Proof invalid or not found for this swap ID`.
+If the proof is missing, is invalid or can't be checked, the command prints an error on stderr and exits with status 1.
 
 ## Data, Config and Wallets
 

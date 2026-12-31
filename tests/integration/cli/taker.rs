@@ -230,6 +230,22 @@ fn backup_refuses_a_missing_wallet(node: &mut Node) {
     assert!(stderr.contains("test_wallet"), "{}", stderr);
 }
 
+/// Scripts read the exit status, so a proof that was not verified must fail.
+#[world_test(backend = BitcoindBackend)]
+fn verify_deniability_fails_without_a_proof(node: &mut Node) {
+    let taker_cli = TakerCli::new(node);
+
+    let output = taker_cli.run(&["verify-deniability", "--swap-id", "missing"]);
+
+    assert!(!output.status.success(), "{:?}", output);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("no deniability proof found for swap missing"),
+        "{}",
+        stderr
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[world_test(backend = BitcoindBackend)]
 fn backup_prompts_and_restores_an_existing_wallet(node: &mut Node) {
