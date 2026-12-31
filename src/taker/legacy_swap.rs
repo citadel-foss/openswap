@@ -143,6 +143,9 @@ impl Taker {
         let mut _heartbeat = self.start_route_heartbeat(&swap_id);
 
         let mut prev_senders_info: Option<Vec<SenderContractTxInfo>> = None;
+        // The funding maker's multisig key for each entry of `prev_senders_info`.
+        // Set together with it, so a retried hop keeps the keys of the batch it spends.
+        let mut prev_funding_pubkeys: Vec<PublicKey> = Vec::new();
         // Taker's own keys for the last hop (set during last iteration)
         let mut taker_multisig_privkeys: Option<Vec<SecretKey>> = None;
         let mut taker_hashlock_privkeys: Option<Vec<SecretKey>> = None;
@@ -625,6 +628,7 @@ impl Taker {
                     prev_senders_info
                         .as_ref()
                         .ok_or(ProtocolError::General("missing previous hop sender info"))?,
+                    &prev_funding_pubkeys,
                 )?
             };
 
@@ -650,7 +654,21 @@ impl Taker {
                 senders_sigs,
             )?;
 
-            // Store this maker's outgoing info for next hop
+            // Store this maker's outgoing info for next hop. Each multisig was checked
+            // to hold the receiver key we asked for, so the other one is this maker's.
+            prev_funding_pubkeys = senders_contract_txs_info
+                .iter()
+                .zip(&next_multisig_pubkeys)
+                .map(|(info, receiver_pubkey)| {
+                    let (pubkey1, pubkey2) =
+                        read_pubkeys_from_multisig_redeemscript(&info.multisig_redeemscript)?;
+                    Ok(if pubkey1 == *receiver_pubkey {
+                        pubkey2
+                    } else {
+                        pubkey1
+                    })
+                })
+                .collect::<Result<Vec<_>, ProtocolError>>()?;
             prev_senders_info = Some(senders_contract_txs_info.clone());
 
             // A maker's outgoing pays the next maker, except the last one's, which
@@ -865,12 +883,19 @@ impl Taker {
                 .iter()
                 .map(|info| info.contract_tx.clone())
                 .collect();
+            let last_maker_pubkeys = self
+                .swap_state()?
+                .incoming_swapcoins
+                .iter()
+                .map(IncomingSwapCoin::other_pubkey)
+                .collect::<Result<Vec<_>, _>>()?;
 
             let receiver_sigs = self.exchange_req_receiver_sigs(
                 &last_maker_address,
                 &swap_id,
                 &incoming_contract_txs,
                 last_senders_info,
+                &last_maker_pubkeys,
             )?;
 
             // Store the maker's signatures on the incoming swapcoins
@@ -1389,13 +1414,15 @@ impl Taker {
         }
     }
 
-    /// Request receiver signatures from previous maker.
+    /// Request receiver signatures from previous maker. `expected_signers` holds
+    /// that maker's multisig key for each contract.
     fn exchange_req_receiver_sigs(
         &self,
         maker_address: &str,
         swap_id: &str,
         receivers_txs: &[Transaction],
         prev_senders_info: &[SenderContractTxInfo],
+        expected_signers: &[PublicKey],
     ) -> Result<Vec<bitcoin::ecdsa::Signature>, TakerError> {
         let mut stream = self.net_connect(maker_address)?;
         // Build ContractTxInfoForRecvr for each receiver contract
@@ -1422,7 +1449,12 @@ impl Taker {
             MakerToTakerMessage::RespContractSigsForRecvr(resp) => {
                 log::info!("Received {} receiver signatures", resp.sigs.len());
                 // Verify each receiver signature
-                self.verify_receiver_sigs(&resp.sigs, receivers_txs, prev_senders_info)?;
+                Self::verify_receiver_sigs(
+                    &resp.sigs,
+                    receivers_txs,
+                    prev_senders_info,
+                    expected_signers,
+                )?;
                 Ok(resp.sigs)
             }
             other => Err(TakerError::General(format!(

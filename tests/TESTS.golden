@@ -120,6 +120,7 @@ openswap maker::api::tests::maker_config_reads_the_docker_compose_config
 openswap maker::api::tests::maker_config_refuses_values_it_cannot_read
 openswap maker::api::tests::maker_config_rejects_fidelity_amount_below_the_discovery_floor
 openswap maker::api::tests::maker_init_refuses_bad_fee_pcts
+openswap maker::api::tests::proof_of_funding_rejects_bad_scripts_before_the_wait
 openswap maker::api::tests::replay_grace_covers_the_takers_retry_path
 openswap maker::api::tests::replay_grace_does_not_outlast_the_drain_deadline
 openswap maker::api::tests::serving_a_replay_restarts_the_grace_window
@@ -138,9 +139,11 @@ openswap maker::handlers::tests::legacy_refund_deadline_counts_from_funding_conf
 openswap maker::handlers::tests::legacy_without_funding_confirmation_has_no_deadline
 openswap maker::handlers::tests::mismatched_swap_id_is_rejected
 openswap maker::handlers::tests::offset_below_reaction_time_is_rejected
+openswap maker::handlers::tests::proof_of_funding_rejects_uncompressed_next_hop_keys
 openswap maker::handlers::tests::swap_id_must_be_16_hex_characters
 openswap maker::handlers::tests::taproot_admission_bounds_the_timelock_by_the_priced_offset
 openswap maker::handlers::tests::taproot_refund_deadline_is_exact_at_the_boundary
+openswap maker::legacy_verification::tests::hash_of_an_empty_preimage_is_rejected
 openswap maker::legacy_verification::tests::locktime_that_overflows_the_refund_step_is_rejected
 openswap maker::legacy_verification::tests::normal_locktime_is_accepted
 openswap maker::lightning_handlers::tests::a_bid_on_an_unread_family_is_recorded_before_it_is_sent
@@ -258,6 +261,7 @@ openswap protocol::contract::test::contract_tx_rejects_funding_below_the_fee
 openswap protocol::contract::test::hashvalue_reader_rejects_the_swapout_script
 openswap protocol::contract::test::ln_swapout_auth_scripts_are_told_apart_from_preimage_only_ones
 openswap protocol::contract::test::ln_swapout_redeemscript_requires_preimage_and_maker_auth
+openswap protocol::contract::test::only_the_canonical_multisig_redeemscript_is_accepted
 openswap protocol::contract::test::sender_contract_rejects_dust_outputs
 openswap protocol::contract::test::short_multisig_redeemscript_is_rejected
 openswap protocol::contract::test::test_apply_two_signatures_to_2of2_multisig_spend
@@ -358,6 +362,7 @@ openswap taker::config::tests::test_missing_fields
 openswap taker::config::tests::test_missing_file
 openswap taker::config::tests::test_valid_config
 openswap taker::config::tests::unreadable_values_are_refused
+openswap taker::legacy_verification::tests::receiver_sigs_must_come_from_the_funding_maker
 openswap taker::lightning_swap::tests::a_claim_step_over_the_fee_cap_is_clamped_to_it
 openswap taker::lightning_swap::tests::a_claim_that_fails_to_save_is_not_kept_in_memory
 openswap taker::lightning_swap::tests::a_confirmed_spend_is_ours_only_if_one_of_our_claims_is_mined
@@ -566,6 +571,7 @@ openswap wallet::api::tests::mempool_deferral_tests::unsent_funding_waits_out_th
 openswap wallet::api::tests::prevout_contract_tests::cached_contract_is_idempotent_immutable_and_persistent
 openswap wallet::api::tests::prevout_contract_tests::cached_contract_matches_only_the_approved_script
 openswap wallet::api::tests::prevout_contract_tests::proof_of_funding_rejects_missing_cached_contract
+openswap wallet::api::tests::prevout_contract_tests::swap_address_needs_a_compressed_counterparty_key
 openswap wallet::api::tests::recovery_address_tests::first_recovery_creates_an_address
 openswap wallet::api::tests::recovery_address_tests::retry_reuses_the_stored_recovery_address
 openswap wallet::api::tests::restore_history_probe_tests::backup_carries_the_phrase_to_the_restored_wallet
@@ -878,6 +884,7 @@ openswap wallet::storage::tests::wallet_saves_v2_with_format_marker_and_refuses_
 openswap wallet::swapcoin::requires_tests::sized_hashlock_swapcoins_require_its_name
 openswap wallet::swapcoin::timelock_spend_tests::legacy_hashlock_claim_is_not_ours
 openswap wallet::swapcoin::timelock_spend_tests::legacy_timelock_recovery_is_ours
+openswap wallet::swapcoin::timelock_spend_tests::stored_peer_signature_is_spent_as_sighash_all
 openswap wallet::swapcoin::timelock_spend_tests::taproot_hashlock_claim_is_not_ours
 openswap wallet::swapcoin::timelock_spend_tests::taproot_key_path_spend_is_not_ours
 openswap wallet::swapcoin::timelock_spend_tests::taproot_timelock_recovery_is_ours

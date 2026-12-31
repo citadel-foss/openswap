@@ -1732,7 +1732,9 @@ fn handle_taproot_dispatch<M: Maker>(
 mod tests {
     use super::*;
     use crate::{
-        maker::api::tests::compat_test_maker,
+        maker::{api::tests::compat_test_maker, legacy_handlers::handle_legacy_message},
+        protocol::legacy_messages::{NextHopInfo, ProofOfFunding},
+        utill::generate_keypair,
         wallet::{
             add_seed_coin, blockchain::mock_electrum, AnyBlockchain, Electrum, ElectrumConfig,
         },
@@ -1792,6 +1794,51 @@ mod tests {
             assert!(maker.get_connection_state("compat-pins").unwrap().is_none());
             maker.watch_service.shutdown();
         }
+    }
+
+    /// An uncompressed next-hop key is refused before the proof is claimed or
+    /// waited on; with both keys compressed the same proof gets to the claim.
+    #[test]
+    fn proof_of_funding_rejects_uncompressed_next_hop_keys() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let (compressed, nonce) = generate_keypair();
+        let uncompressed = PublicKey::new_uncompressed(compressed.inner);
+        let refused = "ProofOfFunding next-hop pubkey is uncompressed";
+
+        for (next_multisig_pubkey, next_hashlock_pubkey, expected) in [
+            (uncompressed, compressed, refused),
+            (compressed, uncompressed, refused),
+            (compressed, compressed, "No stored state for this swap"),
+        ] {
+            let mut state = ConnectionState {
+                phase: SwapPhase::AwaitingContractData,
+                swap_feerate: 1.0,
+                funding_plan: vec![SplitPlan {
+                    utxos: Vec::new(),
+                    value: Amount::ZERO,
+                }],
+                ..Default::default()
+            };
+            let proof = LegacyTakerMessage::ProofOfFunding(ProofOfFunding {
+                id: "swap".to_string(),
+                confirmed_funding_txes: Vec::new(),
+                next_openswap_info: vec![NextHopInfo {
+                    next_multisig_pubkey,
+                    next_hashlock_pubkey,
+                    next_multisig_nonce: nonce,
+                    next_hashlock_nonce: nonce,
+                }],
+                refund_locktime: 0,
+            });
+            let error = handle_legacy_message(&maker, &mut state, proof).unwrap_err();
+            assert!(
+                matches!(error, MakerError::General(message) if message == expected),
+                "{:?}",
+                error
+            );
+        }
+        maker.watch_service.shutdown();
     }
 
     /// The taker pays for `refund_locktime_offset` blocks, at most 1008, so the

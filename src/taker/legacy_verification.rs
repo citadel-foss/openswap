@@ -228,7 +228,7 @@ impl Taker {
                 &multisig_redeemscript,
                 swapcoin.funding_amount,
                 &other_pubkey,
-                &sig.signature,
+                sig,
             )
             .map_err(|e| {
                 self.note_proven_violation_at(maker_address);
@@ -277,7 +277,7 @@ impl Taker {
                 &info.multisig_redeemscript,
                 info.funding_amount,
                 &pubkey1,
-                &sig.signature,
+                sig,
             )
             .is_ok()
                 || verify_contract_tx_sig(
@@ -285,7 +285,7 @@ impl Taker {
                     &info.multisig_redeemscript,
                     info.funding_amount,
                     &pubkey2,
-                    &sig.signature,
+                    sig,
                 )
                 .is_ok();
 
@@ -307,54 +307,49 @@ impl Taker {
 
     /// Verify receiver contract signatures from a previous maker.
     ///
-    /// The receiver contract tx is signed by the previous maker using one of the
-    /// pubkeys from the multisig redeemscript.
+    /// Each signature must come from the matching key in `expected_signers`: the
+    /// multisig key of the maker that funded the contract. The other key is the
+    /// receiver's own, so its signature would leave the contract unspendable.
     pub(crate) fn verify_receiver_sigs(
-        &self,
         sigs: &[bitcoin::ecdsa::Signature],
         receivers_txs: &[Transaction],
         prev_senders_info: &[SenderContractTxInfo],
+        expected_signers: &[PublicKey],
     ) -> Result<(), TakerError> {
-        if sigs.len() != receivers_txs.len() || sigs.len() != prev_senders_info.len() {
+        // `zip` stops at the shortest side and would leave the rest unchecked.
+        if sigs.len() != receivers_txs.len()
+            || sigs.len() != prev_senders_info.len()
+            || sigs.len() != expected_signers.len()
+        {
             return Err(TakerError::General(format!(
-                "Wrong number of receiver signatures: expected {}, got {}",
+                "Wrong number of receiver signatures: got {} for {} contracts, {} fundings, {} signers",
+                sigs.len(),
                 receivers_txs.len(),
-                sigs.len()
+                prev_senders_info.len(),
+                expected_signers.len()
             )));
         }
 
-        for (i, ((sig, tx), info)) in sigs
+        for (i, (((sig, tx), info), signer)) in sigs
             .iter()
-            .zip(receivers_txs.iter())
-            .zip(prev_senders_info.iter())
+            .zip(receivers_txs)
+            .zip(prev_senders_info)
+            .zip(expected_signers)
             .enumerate()
         {
-            let (pubkey1, pubkey2) =
-                read_pubkeys_from_multisig_redeemscript(&info.multisig_redeemscript)?;
-
-            let valid = verify_contract_tx_sig(
+            verify_contract_tx_sig(
                 tx,
                 &info.multisig_redeemscript,
                 info.funding_amount,
-                &pubkey1,
-                &sig.signature,
+                signer,
+                sig,
             )
-            .is_ok()
-                || verify_contract_tx_sig(
-                    tx,
-                    &info.multisig_redeemscript,
-                    info.funding_amount,
-                    &pubkey2,
-                    &sig.signature,
-                )
-                .is_ok();
-
-            if !valid {
-                return Err(TakerError::General(format!(
-                    "Invalid receiver contract signature {} from maker",
-                    i
-                )));
-            }
+            .map_err(|e| {
+                TakerError::General(format!(
+                    "Invalid receiver contract signature {} from maker: {:?}",
+                    i, e
+                ))
+            })?;
         }
 
         log::info!("Verified {} receiver contract signatures", sigs.len());
@@ -649,5 +644,93 @@ impl Taker {
             receivers_contract_txs.len()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::contract::{
+        create_contract_redeemscript, create_multisig_redeemscript, create_senders_contract_tx,
+        sign_contract_tx,
+    };
+    use bitcoin::{
+        secp256k1::{Secp256k1, SecretKey},
+        OutPoint,
+    };
+
+    #[test]
+    fn receiver_sigs_must_come_from_the_funding_maker() {
+        let key = |byte: u8| SecretKey::from_slice(&[byte; 32]).unwrap();
+        let pubkey = |byte| PublicKey::new(key(byte).public_key(&Secp256k1::new()));
+        let funding_amount = Amount::from_sat(50_000);
+
+        // Two splits, each a (funding maker, receiver) key pair.
+        let infos = [(1, 2), (3, 4)].map(|(maker, receiver)| {
+            let contract_redeemscript = create_contract_redeemscript(
+                &pubkey(receiver),
+                &pubkey(maker),
+                &Hash160::hash(&[7; 32]),
+                &20,
+            );
+            let contract_tx = create_senders_contract_tx(
+                OutPoint::null(),
+                funding_amount,
+                &contract_redeemscript,
+                1.0,
+            )
+            .unwrap();
+            SenderContractTxInfo {
+                funding_tx: contract_tx.clone(),
+                contract_tx,
+                timelock_pubkey: pubkey(maker),
+                multisig_redeemscript: create_multisig_redeemscript(
+                    &pubkey(maker),
+                    &pubkey(receiver),
+                ),
+                contract_redeemscript,
+                funding_amount,
+                multisig_nonce: key(5),
+                hashlock_nonce: key(6),
+            }
+        });
+        let txs = infos.clone().map(|info| info.contract_tx);
+        let sign = |split: usize, byte| {
+            sign_contract_tx(
+                &infos[split].contract_tx,
+                &infos[split].multisig_redeemscript,
+                funding_amount,
+                &key(byte),
+            )
+            .unwrap()
+        };
+        let makers = [pubkey(1), pubkey(3)];
+        let maker_sigs = [sign(0, 1), sign(1, 3)];
+
+        Taker::verify_receiver_sigs(&maker_sigs, &txs, &infos, &makers).unwrap();
+
+        // The receiver's own key is in the multisig too, but must not count.
+        let error = Taker::verify_receiver_sigs(&[sign(0, 1), sign(1, 4)], &txs, &infos, &makers)
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("Invalid receiver contract signature 1"),
+            "{:?}",
+            error
+        );
+
+        // A short list on any side must not leave a contract unchecked.
+        for result in [
+            Taker::verify_receiver_sigs(&maker_sigs[..1], &txs, &infos, &makers),
+            Taker::verify_receiver_sigs(&maker_sigs, &txs[..1], &infos, &makers),
+            Taker::verify_receiver_sigs(&maker_sigs, &txs, &infos[..1], &makers),
+            Taker::verify_receiver_sigs(&maker_sigs, &txs, &infos, &makers[..1]),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                format!("{error:?}").contains("Wrong number of receiver signatures"),
+                "{:?}",
+                error
+            );
+        }
     }
 }

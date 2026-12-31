@@ -143,7 +143,7 @@ pub(crate) fn verify_contract_sigs(
             &multisig_redeemscript,
             incoming.funding_amount,
             &other_pubkey,
-            &sig.signature,
+            sig,
         )
         .map_err(|e| {
             MakerError::General(
@@ -172,7 +172,7 @@ pub(crate) fn verify_contract_sigs(
             &multisig_redeemscript,
             outgoing.funding_amount,
             &other_pubkey,
-            &sig.signature,
+            sig,
         )
         .map_err(|e| {
             MakerError::General(
@@ -261,11 +261,17 @@ mod tests {
     /// One sender contract that passes every check, for the locktime the maker
     /// derives from `locktime` on the wire.
     fn sender_contract(locktime: u16) -> (Vec<ContractTxInfoForSender>, PublicKey, Hash160) {
+        sender_contract_with_hash(locktime, Hash160::hash(&[5u8; 32]))
+    }
+
+    fn sender_contract_with_hash(
+        locktime: u16,
+        hashvalue: Hash160,
+    ) -> (Vec<ContractTxInfoForSender>, PublicKey, Hash160) {
         let tweakable_pubkey = pubkey(1);
         let multisig_nonce = SecretKey::from_slice(&[2u8; 32]).unwrap();
         let hashlock_nonce = SecretKey::from_slice(&[3u8; 32]).unwrap();
         let timelock_pubkey = pubkey(4);
-        let hashvalue = Hash160::hash(&[5u8; 32]);
 
         let maker_multisig_pubkey =
             calculate_pubkey_from_nonce(&tweakable_pubkey, &multisig_nonce).unwrap();
@@ -338,5 +344,27 @@ mod tests {
 
         verify_req_contract_sigs_for_sender(&txs_info, &tweakable_pubkey, &hashvalue, locktime, 0)
             .unwrap();
+    }
+
+    #[test]
+    fn hash_of_an_empty_preimage_is_rejected() {
+        let locktime = 100;
+        let empty_hash = Hash160::hash(&[]);
+        let (txs_info, tweakable_pubkey, _) = sender_contract_with_hash(locktime, empty_hash);
+
+        let error = verify_req_contract_sigs_for_sender(
+            &txs_info,
+            &tweakable_pubkey,
+            &empty_hash,
+            locktime,
+            0,
+        )
+        .unwrap_err();
+
+        assert!(
+            format!("{error:?}").contains("hash of an empty preimage"),
+            "{:?}",
+            error
+        );
     }
 }

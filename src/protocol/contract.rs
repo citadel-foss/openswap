@@ -146,7 +146,9 @@ pub(crate) fn find_funding_output_index(
         ))
 }
 
-/// Check if the given redeem script is a multisig script.
+/// Check that a peer's redeem script is the canonical 2-of-2 multisig: two
+/// distinct, valid keys in sorted order. Later steps rebuild the script from the
+/// keys alone, so any other form would leave us signing for the wrong script.
 pub(crate) fn check_reedemscript_is_multisig(redeemscript: &Script) -> Result<(), ProtocolError> {
     //pattern match to check redeemscript is really a 2of2 multisig
     let mut ms_rs_bytes = redeemscript.to_bytes();
@@ -160,12 +162,23 @@ pub(crate) fn check_reedemscript_is_multisig(redeemscript: &Script) -> Result<()
     ms_rs_bytes.splice(2..35, PUB_PLACEHOLDER.iter().cloned());
     ms_rs_bytes.splice(36..69, PUB_PLACEHOLDER.iter().cloned());
     if ms_rs_bytes != template_ms_rs {
-        Err(ProtocolError::General(
+        return Err(ProtocolError::General(
             "Redeemscript not matching multisig template",
-        ))
-    } else {
-        Ok(())
+        ));
     }
+
+    let (pubkey1, pubkey2) = read_pubkeys_from_multisig_redeemscript(redeemscript)?;
+    if pubkey1 == pubkey2 {
+        return Err(ProtocolError::General(
+            "Multisig redeemscript repeats one pubkey",
+        ));
+    }
+    if redeemscript != create_multisig_redeemscript(&pubkey1, &pubkey2).as_script() {
+        return Err(ProtocolError::General(
+            "Multisig redeemscript pubkeys are not in canonical order",
+        ));
+    }
+    Ok(())
 }
 
 /// Check if the given multisig redeem script contains the provided public key.
@@ -609,7 +622,9 @@ pub(crate) fn create_receivers_contract_tx(
     create_senders_contract_tx(input, input_value, contract_redeemscript, fee_rate)
 }
 
-/// Check if a contract output is valid.
+/// Check if a contract output is valid. The hash of an empty preimage is refused:
+/// the refund passes an empty item to pick the timelock branch, which would then
+/// match the hashlock instead and leave the refund unspendable.
 pub(crate) fn is_contract_out_valid(
     contract_output: &TxOut,
     hashlock_pubkey: &PublicKey,
@@ -620,6 +635,11 @@ pub(crate) fn is_contract_out_valid(
 ) -> Result<(), ProtocolError> {
     if minimum_locktime > locktime {
         return Err(ProtocolError::General("Locktime too short"));
+    }
+    if *hashvalue == Hash160::hash(&[]) {
+        return Err(ProtocolError::General(
+            "Contract hashvalue is the hash of an empty preimage",
+        ));
     }
 
     let redeemscript_from_request =
@@ -683,14 +703,21 @@ pub(crate) fn sign_contract_tx(
     })
 }
 
-/// Verify a signature on a contract transaction.
+/// Verify a signature on a contract transaction. Only `SIGHASH_ALL` is accepted:
+/// the flag goes into the witness, so with any other one a signature that passes
+/// here would still fail on chain.
 pub(crate) fn verify_contract_tx_sig(
     contract_tx: &Transaction,
     multisig_redeemscript: &Script,
     funding_amount: Amount,
     pubkey: &PublicKey,
-    sig: &bitcoin::secp256k1::ecdsa::Signature,
+    sig: &Signature,
 ) -> Result<(), ProtocolError> {
+    if sig.sighash_type != EcdsaSighashType::All {
+        return Err(ProtocolError::General(
+            "Contract signature is not SIGHASH_ALL",
+        ));
+    }
     let input_index = 0;
     let sighash = Message::from_digest_slice(
         &SighashCache::new(contract_tx).p2wsh_signature_hash(
@@ -701,7 +728,7 @@ pub(crate) fn verify_contract_tx_sig(
         )?[..],
     )?;
     let secp = Secp256k1::new();
-    Ok(secp.verify_ecdsa(&sighash, sig, &pubkey.inner)?)
+    Ok(secp.verify_ecdsa(&sighash, &sig.signature, &pubkey.inner)?)
 }
 
 /// Sum amounts a peer claims, rejecting any above the 21M cap first. The txs they
@@ -1235,9 +1262,39 @@ mod test {
             &funding_outpoint_script,
             funding_tx.output[0].value,
             &pub1,
-            &sig1.signature
+            &sig1
         )
         .is_ok());
+
+        // The same signature under any other sighash flag is refused.
+        for sighash_type in [
+            EcdsaSighashType::None,
+            EcdsaSighashType::Single,
+            EcdsaSighashType::AllPlusAnyoneCanPay,
+            EcdsaSighashType::NonePlusAnyoneCanPay,
+            EcdsaSighashType::SinglePlusAnyoneCanPay,
+        ] {
+            let error = verify_contract_tx_sig(
+                &contract_tx,
+                &funding_outpoint_script,
+                funding_tx.output[0].value,
+                &pub1,
+                &Signature {
+                    signature: sig1.signature,
+                    sighash_type,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ProtocolError::General("Contract signature is not SIGHASH_ALL")
+                ),
+                "{}: {:?}",
+                sighash_type,
+                error
+            );
+        }
 
         // priv2 signs the contract and verify
         let sig2 = sign_contract_tx(
@@ -1253,7 +1310,7 @@ mod test {
             &funding_outpoint_script,
             funding_tx.output[0].value,
             &pub2,
-            &sig2.signature
+            &sig2
         )
         .is_ok());
     }
@@ -1403,6 +1460,46 @@ mod test {
             error_message_invalid_template,
             "Redeemscript not matching multisig template"
         );
+    }
+
+    #[test]
+    fn only_the_canonical_multisig_redeemscript_is_accepted() {
+        let canonical = Vec::from_hex(
+            "5221032e58afe51f9ed8ad3cc7897f634d881fdbe49a81564629ded8156bebd2ffd1af21039b6347398505f5ec93826dc61c19f47c66c0283ee9be980e29ce325a0f4679ef52ae"
+        )
+        .unwrap();
+        let (key1, key2) = (&canonical[2..35], &canonical[36..69]);
+        let script = |first: &[u8], second: &[u8]| {
+            ScriptBuf::from([&[0x52, 0x21], first, &[0x21], second, &[0x52, 0xae]].concat())
+        };
+        let check = |script: ScriptBuf| check_reedemscript_is_multisig(&script);
+
+        check(script(key1, key2)).unwrap();
+        assert!(matches!(
+            check(script(key2, key1)),
+            Err(ProtocolError::General(
+                "Multisig redeemscript pubkeys are not in canonical order"
+            ))
+        ));
+        assert!(matches!(
+            check(script(key1, key1)),
+            Err(ProtocolError::General(
+                "Multisig redeemscript repeats one pubkey"
+            ))
+        ));
+        // Right shape, but one push is not a point on the curve.
+        for (first, second) in [(&[0xff; 33][..], key2), (key1, &[0xff; 33][..])] {
+            assert!(check(script(first, second)).is_err());
+        }
+        // 1-of-2 instead of 2-of-2.
+        let mut malformed = canonical.clone();
+        malformed[0] = 0x51;
+        assert!(matches!(
+            check(malformed.into()),
+            Err(ProtocolError::General(
+                "Redeemscript not matching multisig template"
+            ))
+        ));
     }
 
     #[test]
