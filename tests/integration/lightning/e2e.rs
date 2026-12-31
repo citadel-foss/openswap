@@ -82,6 +82,24 @@ fn lightning_submarine_swaps_e2e(world: &mut World, taker_ln: Arc<MockLightningB
         "fee must include the maker's base fee"
     );
 
+    // Nothing has synced the wallet since it funded the HTLC, yet the coins it
+    // spent are gone: another swap must not pick them.
+    let funding = bitcoind
+        .client
+        .get_raw_transaction(&swap_in.funding_outpoint.txid, None)
+        .unwrap();
+    let listed = taker.get_wallet().read().unwrap().list_all_utxo();
+    for input in &funding.input {
+        let spent = input.previous_output;
+        assert!(
+            !listed
+                .iter()
+                .any(|coin| coin.txid == spent.txid && coin.vout == spent.vout),
+            "the wallet still lists {}, which funded the HTLC",
+            spent
+        );
+    }
+
     // The maker learned the preimage and swept the HTLC: its claim spends
     // the funding outpoint. Give the sweep a moment to reach the chain.
     wait_until!(
