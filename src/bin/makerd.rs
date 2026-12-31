@@ -143,7 +143,7 @@ enum Commands {
 }
 
 fn main() -> Result<(), MakerError> {
-    match run() {
+    match run(Cli::parse()) {
         // Ctrl-C at a passphrase prompt: exit as SIGINT would.
         Err(MakerError::IO(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
             std::process::exit(130)
@@ -153,9 +153,7 @@ fn main() -> Result<(), MakerError> {
     }
 }
 
-fn run() -> Result<(), MakerError> {
-    let args = Cli::parse();
-
+fn run(args: Cli) -> Result<(), MakerError> {
     setup_maker_logger(log::LevelFilter::Info, args.data_directory.clone());
 
     let data_dir = match args.data_directory {
@@ -247,6 +245,27 @@ fn run() -> Result<(), MakerError> {
         None => {}
     }
 
+    let wallet_path = config.data_dir.join("wallets").join(&config.wallet_name);
+    Wallet::init_interactive(
+        &wallet_path,
+        &config.backend,
+        wallet_password.as_deref().cloned(),
+    )?;
+    if init_only {
+        return Ok(());
+    }
+
+    // Wait for any `makerd` already on this wallet before looking for ports:
+    // it holds the configured ones, and saving others would redirect it on its
+    // next start. `MakerServer` takes the lock again for good.
+    drop(seed_cli::WalletInUse::for_daemon(&wallet_path)?);
+
+    // The ports may have been edited during that wait; saving the ones read
+    // before it would undo the edit.
+    let latest = MakerServerConfig::new(Some(&config_path))?;
+    config.network_port = latest.network_port;
+    config.rpc_port = latest.rpc_port;
+
     // First run: discover available port and save to config
     const DEFAULT_NETWORK_PORT: u16 = 6102;
     if config.network_port == DEFAULT_NETWORK_PORT {
@@ -260,15 +279,6 @@ fn run() -> Result<(), MakerError> {
     config.rpc_port = rpc_port;
     set_config_key(&config_path, "rpc_port", &rpc_port.to_string())?;
 
-    let wallet_path = config.data_dir.join("wallets").join(&config.wallet_name);
-    Wallet::init_interactive(
-        &wallet_path,
-        &config.backend,
-        wallet_password.as_deref().cloned(),
-    )?;
-    if init_only {
-        return Ok(());
-    }
     config.password = wallet_password.as_mut().map(|p| std::mem::take(&mut **p));
 
     // SIGTERM (`docker stop`; PID 1 ignores it by default) and SIGINT stop
@@ -298,6 +308,7 @@ fn run() -> Result<(), MakerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, net::TcpListener, thread, time::Duration};
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(["makerd"].iter().chain(args))
@@ -367,5 +378,89 @@ mod tests {
             cli.command,
             Some(Commands::Backup { output: Some(_) })
         ));
+    }
+
+    /// A second `makerd` on a running maker's wallet, or `init-wallet`, must
+    /// not save other ports just because the running maker holds its own.
+    #[test]
+    fn ports_are_not_saved_while_another_makerd_holds_the_wallet() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let wallets = dir.path().join("wallets");
+        fs::create_dir(&wallets).unwrap();
+        // Never read: without a passphrase only its existence is checked.
+        fs::write(wallets.join("maker"), "").unwrap();
+
+        // The running maker: its RPC port and its wallet lock.
+        // An OS-assigned port could be too high for `bind_port_retry` to find
+        // a replacement, so take one with a free port a step above it.
+        let (rpc, rpc_port) = (20_000..30_000)
+            .step_by(2)
+            .find_map(|port| {
+                let rpc = TcpListener::bind(("127.0.0.1", port)).ok()?;
+                TcpListener::bind(("127.0.0.1", port + 2)).ok()?;
+                Some((rpc, port))
+            })
+            .expect("no free port pair");
+        let lock = fs::File::create(wallets.join("maker.lock")).unwrap();
+        lock.lock().unwrap();
+        // Zero confirmations are refused right after the port search, so no
+        // backend is needed. The default bond timelock is outside the range
+        // `integration-test` builds accept.
+        let timelock = if cfg!(feature = "integration-test") {
+            950
+        } else {
+            15_000
+        };
+        let config = format!(
+            "network_port = 7000\nrpc_port = {rpc_port}\nrequired_confirms = 0\n\
+             fidelity_timelock = {timelock}\n"
+        );
+        fs::write(&config_path, &config).unwrap();
+        let saved = || fs::read_to_string(&config_path).unwrap();
+
+        let data_dir = dir.path().to_str().unwrap();
+        run(parse(&["-d", data_dir, "init-wallet"]).unwrap()).unwrap();
+        assert_eq!(saved(), config, "init-wallet");
+
+        let args = parse(&["-d", data_dir]).unwrap();
+        let second = thread::spawn(move || run(args));
+        thread::sleep(Duration::from_millis(500));
+        assert!(!second.is_finished(), "the second makerd must wait");
+        assert_eq!(saved(), config, "while the first makerd runs");
+
+        // The first maker stops, so the second takes over its port.
+        drop(rpc);
+        drop(lock);
+        let err = second.join().unwrap().unwrap_err();
+        let err = format!("{err:?}");
+        assert!(err.contains("required_confirms"), "{}", err);
+        assert_eq!(saved(), config, "after the first makerd stopped");
+
+        // A port held by some other program is still replaced and saved.
+        let other = TcpListener::bind(("127.0.0.1", rpc_port)).unwrap();
+        run(parse(&["-d", data_dir]).unwrap()).unwrap_err();
+        assert_ne!(saved(), config, "a taken port must be replaced");
+        drop(other);
+
+        // Ports edited during the wait are used, not overwritten. The wait
+        // starts on 6102, the only network port that is searched and saved.
+        let before = config.replace("network_port = 7000", "network_port = 6102");
+        fs::write(&config_path, &before).unwrap();
+        let lock = fs::File::create(wallets.join("maker.lock")).unwrap();
+        lock.lock().unwrap();
+        let args = parse(&["-d", data_dir]).unwrap();
+        let waiting = thread::spawn(move || run(args));
+        thread::sleep(Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "makerd must wait for the wallet");
+        let edited = config.replace(
+            &format!("rpc_port = {rpc_port}"),
+            &format!("rpc_port = {}", rpc_port + 2),
+        );
+        fs::write(&config_path, &edited).unwrap();
+        drop(lock);
+        let err = format!("{:?}", waiting.join().unwrap().unwrap_err());
+        assert!(err.contains("required_confirms"), "{}", err);
+        assert_eq!(saved(), edited, "ports edited during the wait");
     }
 }
