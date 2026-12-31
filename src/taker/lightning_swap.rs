@@ -34,7 +34,10 @@ use crate::{
     bip324_stream::PeerStream,
     lightning::{
         invoice::verify_invoice,
-        swap::{SwapHtlc, SPEND_FEE_RATE},
+        swap::{
+            htlc_funding_feerate, htlc_spend_feerate, pending_htlc_spend, spend_at_estimate,
+            SwapHtlc,
+        },
         swap_out::{swap_out_route_cltv_bound, CLAIM_CONF_BUDGET},
         Preimage,
     },
@@ -48,8 +51,10 @@ use crate::{
         },
         Hash160,
     },
-    utill::{generate_keypair, MIN_RELAY_FEE_RATE},
-    wallet::{AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap},
+    utill::{fee_at_rate_sats, funding_tx_vsize, generate_keypair},
+    wallet::{
+        funding::SplitPlan, AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap,
+    },
 };
 
 use super::{api::Taker, error::TakerError, offers::OfferAndAddress};
@@ -814,6 +819,9 @@ enum SpendStep {
     /// A spend was handed to the backend: the swap-in refund, or the
     /// swap-out claim (first broadcast, rebroadcast or replacement).
     Sent(Result<Txid, TakerError>),
+    /// A swap-in whose HTLC already has a spend the backend knows of, so no
+    /// refund was sent.
+    SpendPending,
 }
 
 /// Reads the maker's reply to `GetOffer`.
@@ -1316,6 +1324,7 @@ impl Taker {
             SpendStep::AwaitingAuthorization => {
                 Err(general("no authorization secret on record to claim with"))
             }
+            SpendStep::SpendPending => Err(general("a spend of the HTLC is already pending")),
             SpendStep::Withheld(reason) => Err(general(format!(
                 "refusing to claim: {reason}. The record and the maker's secret are kept: \
                  recovery claims if the preimage stops mattering, otherwise the maker \
@@ -1399,21 +1408,22 @@ impl Taker {
             .write_wallet()?
             .get_next_external_address(AddressType::P2WPKH)?
             .script_pubkey();
-        let tx = build_swap_out_claim(
-            htlc,
-            record,
-            &preimage,
-            funding,
-            destination,
-            SPEND_FEE_RATE,
-        )?;
+        // Priced at the backend's estimate, so the claim can confirm before
+        // the maker's refund opens, and never above the rate a replacement
+        // stops at. A rate whose fee would pass half the HTLC, which a
+        // replacement may not, is lowered to the highest rate within half,
+        // and the record names the rate the claim pays.
+        let market = htlc_spend_feerate(chain).min(MAX_CLAIM_FEE_RATE);
+        let (tx, fee_rate) = spend_at_estimate(market, funding.1, funding.1 / 2, |rate| {
+            build_swap_out_claim(htlc, record, &preimage, funding, destination.clone(), rate)
+        })?;
         // On record before it reaches the network: from the broadcast on,
         // `P` may be public, and only a confirmed claim makes that safe.
         self.store_claim(
             swap_id,
             LnClaimBroadcast {
                 tx: tx.clone(),
-                fee_rate: SPEND_FEE_RATE,
+                fee_rate,
                 broadcast_height: tip,
                 replaced: Vec::new(),
                 attempted: None,
@@ -1548,15 +1558,52 @@ impl Taker {
         };
         let htlc = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime);
         let step = if record.is_swap_in {
-            // Our money, refund branch (CSV-gated).
-            let destination = self
-                .write_wallet()?
-                .get_next_external_address(AddressType::P2WPKH)?
-                .script_pubkey();
-            let spend = htlc
-                .create_timelock_spend(outpoint, value, &record.privkey, destination)
-                .map_err(|e| general(format!("recovery spend build: {e}")))?;
-            SpendStep::Sent(self.submit_ln_spend(chain, &spend))
+            // The refund is priced at the backend's estimate, so a spend the
+            // backend already knows of is left alone: priced at a newer rate,
+            // a rebuild could replace our own earlier refund, or the maker's
+            // sweep, and evict whatever spends its output. A failed lookup
+            // skips the record until the next run.
+            let script = htlc
+                .script_pubkey()
+                .map_err(|e| general(format!("htlc spk: {e}")))?;
+            let pending = pending_htlc_spend(chain, &outpoint, &script);
+            #[cfg(all(feature = "integration-test", feature = "lightning"))]
+            let pending =
+                if crate::maker::lightning_handlers::FAIL_PENDING_SPEND_LOOKUP.is_on_for(swap_id) {
+                    Err(crate::wallet::WalletError::General(
+                        "Test: pending spend lookup failed".to_string(),
+                    ))
+                } else {
+                    pending
+                };
+            match pending {
+                Ok(Some(_)) => SpendStep::SpendPending,
+                Ok(None) => {
+                    // Our money, refund branch (CSV-gated).
+                    let destination = self
+                        .write_wallet()?
+                        .get_next_external_address(AddressType::P2WPKH)?
+                        .script_pubkey();
+                    let (spend, _) =
+                        spend_at_estimate(htlc_spend_feerate(chain), value, value / 2, |rate| {
+                            htlc.create_timelock_spend_at(
+                                outpoint,
+                                value,
+                                &record.privkey,
+                                destination.clone(),
+                                rate,
+                            )
+                        })
+                        .map_err(|e| general(format!("recovery spend build: {e}")))?;
+                    SpendStep::Sent(self.submit_ln_spend(chain, &spend))
+                }
+                Err(e) => {
+                    return Ok((
+                        format!("{swap_id}: spend status unknown: {e:?}"),
+                        RecordState::Pending,
+                    ))
+                }
+            }
         } else {
             self.swap_out_spend_step(chain, swap_id, record, (outpoint, value), &htlc)?
         };
@@ -1565,7 +1612,8 @@ impl Taker {
                 log::info!("{swap_id}: recovery spend broadcast in {txid}")
             }
             SpendStep::Sent(Err(e)) => log::debug!("{swap_id}: recovery spend not accepted: {e:?}"),
-            SpendStep::AwaitingAuthorization | SpendStep::Withheld(_) => {}
+            SpendStep::AwaitingAuthorization | SpendStep::Withheld(_) | SpendStep::SpendPending => {
+            }
         }
 
         // A record is the only copy of the key that reaches this HTLC, so it
@@ -1670,6 +1718,9 @@ impl Taker {
                     SpendStep::Sent(Ok(txid)) => {
                         format!("{swap_id}: recovery {txid} broadcast, awaiting confirmation")
                     }
+                    SpendStep::SpendPending => {
+                        format!("{swap_id}: spend pending, awaiting confirmation")
+                    }
                     SpendStep::Sent(Err(e)) if format!("{e:?}").contains("non-BIP68-final") => {
                         format!(
                             "{swap_id}: refund not yet mature (locktime {}); retry later",
@@ -1742,12 +1793,49 @@ impl Taker {
         }
     }
 
-    /// Funds `address` with `value` from the wallet and returns the
+    /// The plan that funds a swap-in HTLC holding `value`, and the feerate it
+    /// is priced at: the backend's estimate, as the maker prices its swap-out
+    /// funding, since at the relay floor a busy chain leaves the funding
+    /// unconfirmed and the swap is abandoned. Refused, before the swap is
+    /// recorded or any coin moves, when the funding's fee at that rate would
+    /// pass half the HTLC.
+    fn plan_htlc_funding(&self, value: Amount) -> Result<(Vec<SplitPlan>, f64), TakerError> {
+        let feerate = htlc_funding_feerate(&self.ln_chain()?);
+        // One split, one destination: an HTLC output is a single exact
+        // payment, with no hop to reimburse and nothing to randomize.
+        // A Lightning HTLC is a script-path P2WSH contract, priced like
+        // the Legacy protocol's rather than Taproot's.
+        let plan = self.read_wallet()?.plan_funding(
+            value,
+            1,
+            feerate,
+            u32::MAX,
+            None,
+            None,
+            None,
+            crate::protocol::ProtocolVersion::Legacy,
+        )?;
+        let vsize = plan
+            .iter()
+            .map(|split| funding_tx_vsize(split.utxos.len()))
+            .sum();
+        let fee = fee_at_rate_sats(vsize, feerate)
+            .ok_or_else(|| general(format!("funding fee at {feerate} sat/vB overflows")))?;
+        if fee > value.to_sat() / 2 {
+            return Err(general(format!(
+                "refusing the swap-in: funding the {value} HTLC at the {feerate} sat/vB \
+                 estimate costs {fee} sat, more than half of it"
+            )));
+        }
+        Ok((plan, feerate))
+    }
+
+    /// Funds `htlc` by `plan`, at `feerate`, from the wallet and returns the
     /// confirmed outpoint.
     fn fund_htlc_output(
         &self,
         htlc: &SwapHtlc,
-        value: Amount,
+        (plan, feerate): (Vec<SplitPlan>, f64),
         min_confirmations: u32,
         swap_id: &str,
     ) -> Result<(OutPoint, Amount), TakerError> {
@@ -1764,21 +1852,7 @@ impl Taker {
         // the only copy of our branch key.
         let (outpoint, actual_value) = {
             let mut wallet = self.write_wallet()?;
-            // One split, one destination: an HTLC output is a single exact
-            // payment, with no hop to reimburse and nothing to randomize.
-            // A Lightning HTLC is a script-path P2WSH contract, priced like
-            // the Legacy protocol's rather than Taproot's.
-            let plan = wallet.plan_funding(
-                value,
-                1,
-                MIN_RELAY_FEE_RATE,
-                u32::MAX,
-                None,
-                None,
-                None,
-                crate::protocol::ProtocolVersion::Legacy,
-            )?;
-            let result = wallet.execute_funding_plan(&plan, &[address], MIN_RELAY_FEE_RATE)?;
+            let result = wallet.execute_funding_plan(&plan, &[address], feerate)?;
             let tx = result
                 .funding_txes
                 .into_iter()
@@ -1896,6 +1970,8 @@ impl Taker {
             locktime,
         );
 
+        let funding = self.plan_htlc_funding(total_with_fee(params.amount, accept.fee)?)?;
+
         // Recovery record first, then commit funds.
         self.save_pending_swap(
             &swap_id,
@@ -1911,9 +1987,8 @@ impl Taker {
                 claim: None,
             },
         )?;
-        let funding_value = total_with_fee(params.amount, accept.fee)?;
         let (outpoint, actual_value) =
-            self.fund_htlc_output(&htlc, funding_value, params.min_confirmations, &swap_id)?;
+            self.fund_htlc_output(&htlc, funding, params.min_confirmations, &swap_id)?;
 
         #[cfg(feature = "integration-test")]
         let announced_value = if self.behavior == super::api::TakerBehavior::ForgeSwapInFundedValue
@@ -2325,6 +2400,9 @@ impl Taker {
             out_locktime,
         );
 
+        let sent = total_with_fee(middle_amount, accept1.fee)?;
+        let funding = self.plan_htlc_funding(sent)?;
+
         // Recovery records before any value moves. Hop 2 has no outpoint yet;
         // it is filled in once maker 2 funds.
         self.save_pending_swap(
@@ -2356,9 +2434,8 @@ impl Taker {
             },
         )?;
 
-        let sent = total_with_fee(middle_amount, accept1.fee)?;
         let (outpoint1, value1) =
-            self.fund_htlc_output(&htlc1, sent, params.min_confirmations, &in_key)?;
+            self.fund_htlc_output(&htlc1, funding, params.min_confirmations, &in_key)?;
         conn1.send(LightningTakerMessage::SwapInFunded(LnHtlcFunded {
             swap_id: swap_id.clone(),
             outpoint: outpoint1,
@@ -2587,7 +2664,10 @@ impl Taker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bip324_stream::{loopback_pair, Bip324Stream, MESSAGE_ASSEMBLY_TIMEOUT};
+    use crate::{
+        bip324_stream::{loopback_pair, Bip324Stream, MESSAGE_ASSEMBLY_TIMEOUT},
+        lightning::swap::SPEND_FEE_RATE,
+    };
 
     fn ln_maker(id: &str, swap_in: bool, swap_out: bool, max: u64) -> OfferAndAddress {
         use crate::taker::offers::{

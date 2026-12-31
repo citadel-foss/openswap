@@ -886,6 +886,7 @@ mod tests {
                 invoice: "pending".into(),
                 preimage: None,
                 refund_txid: None,
+                sweep_feerate: None,
                 accepted_height: None,
                 payout_script: None,
                 funding_outpoint: None,

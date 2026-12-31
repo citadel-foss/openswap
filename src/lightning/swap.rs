@@ -30,6 +30,8 @@
 //! with the reverse swap ([`super::swap_out`], Lightning -> on-chain BTC).
 
 use std::sync::Arc;
+#[cfg(feature = "lightning")]
+use std::sync::RwLock;
 
 use bitcoin::{
     absolute::LockTime,
@@ -44,13 +46,16 @@ use bitcoin::{
     Witness,
 };
 
+#[cfg(feature = "lightning")]
+use crate::wallet::Wallet;
 use crate::{
     protocol::{
         contract::{create_contract_redeemscript, create_ln_swapout_redeemscript},
         error::ProtocolError,
         Hash160,
     },
-    utill::{fee_at_rate_sats, generate_keypair, redeemscript_to_scriptpubkey},
+    utill::{fee_at_rate_sats, generate_keypair, redeemscript_to_scriptpubkey, MIN_RELAY_FEE_RATE},
+    wallet::{AnyBlockchain, Blockchain, FeePriority, WalletError},
 };
 
 use super::{
@@ -89,12 +94,170 @@ fn priced_vsize(unsigned: &Transaction, witness: &[usize]) -> u64 {
     SPEND_TX_VSIZE.max(weight.div_ceil(4) as u64)
 }
 
-/// Feerate (sat/vB) HTLC spends are built at unless the caller names one.
-/// The swap-out maker's refund and the taker's swap-out claim are priced
-/// otherwise when they linger, and replaced at a higher rate (see
-/// [`SwapHtlc::create_timelock_spend_at`] and
-/// [`SwapHtlc::create_authorized_hashlock_spend_at`]).
+/// Feerate (sat/vB) HTLC spends are built at unless the caller names one,
+/// and the floor of a spend priced at the backend's estimate, which falls
+/// back to it (see [`htlc_spend_feerate`] and `spend_at_estimate`). The
+/// swap-out maker's refund and the taker's swap-out claim are replaced at a
+/// higher rate when they linger (see [`SwapHtlc::create_timelock_spend_at`]
+/// and [`SwapHtlc::create_authorized_hashlock_spend_at`]).
 pub const SPEND_FEE_RATE: f64 = 2.0;
+
+/// Feerate (sat/vB) to spend an HTLC at: the backend's estimate for about an
+/// hour, never below [`SPEND_FEE_RATE`]. Both branches are time-bound, so a
+/// spend priced under the market can still be unconfirmed when the other
+/// side's branch opens.
+pub fn htlc_spend_feerate<B: Blockchain + ?Sized>(chain: &B) -> f64 {
+    #[cfg(feature = "integration-test")]
+    if let Some(rate) = test_market_feerate() {
+        return spend_feerate_from(Ok(rate));
+    }
+    spend_feerate_from(chain.estimate_feerate(FeePriority::High))
+}
+
+/// The spend of an HTLC holding `value` that `build` makes at `feerate`, with
+/// the rate it pays. Past `max_fee`, the spend is built at the highest rate
+/// whose fee stays within it, and at [`SPEND_FEE_RATE`] when that leaves no
+/// relayable output or `feerate` already does. An estimate is a backend's
+/// word, so a rate the HTLC cannot pay is lowered instead of failing the
+/// spend on every rebuild while the other branch's timelock runs.
+pub(crate) fn spend_at_estimate<E>(
+    feerate: f64,
+    value: Amount,
+    max_fee: Amount,
+    build: impl Fn(f64) -> Result<Transaction, E>,
+) -> Result<(Transaction, f64), E> {
+    let fee = |tx: &Transaction| value.checked_sub(tx.output.iter().map(|out| out.value).sum());
+    let fits = |tx: &Transaction| {
+        tx.output
+            .iter()
+            .all(|out| out.value >= out.script_pubkey.minimal_non_dust())
+            && fee(tx).is_some_and(|fee| fee <= max_fee)
+    };
+    if let Ok(tx) = build(feerate) {
+        if fits(&tx) {
+            return Ok((tx, feerate));
+        }
+    }
+    let fixed = build(SPEND_FEE_RATE)?;
+    // Fees scale with the rate at a fixed size, so the fixed rate's fee
+    // gives the highest rate within `max_fee`, rounded down to 0.1 sat/vB.
+    if let Some(fixed_fee) = fee(&fixed) {
+        let tenths =
+            (SPEND_FEE_RATE * max_fee.to_sat() as f64 / fixed_fee.to_sat() as f64 * 10.0).floor();
+        // A float product can round the fee one sat over, so one step lower
+        // is tried too.
+        for rate in [tenths, tenths - 1.0].map(|tenths| tenths / 10.0) {
+            if rate > SPEND_FEE_RATE && rate < feerate {
+                if let Ok(tx) = build(rate) {
+                    if fits(&tx) {
+                        return Ok((tx, rate));
+                    }
+                }
+            }
+        }
+    }
+    Ok((fixed, SPEND_FEE_RATE))
+}
+
+/// The transaction spending `outpoint`, which a new spend of it would
+/// replace. Asked only once the outpoint has no confirmed spend: Core answers
+/// from the mempool alone, with no block scan.
+pub(crate) fn pending_htlc_spend(
+    chain: &AnyBlockchain,
+    outpoint: &OutPoint,
+    script: &bitcoin::Script,
+) -> Result<Option<Transaction>, WalletError> {
+    match chain {
+        AnyBlockchain::CoreRPC(core) => core.mempool_spending_transaction(outpoint),
+        AnyBlockchain::Electrum(_) => chain.spending_transaction(outpoint, script, None),
+    }
+}
+
+/// What a pending spend pays: with everything spending from it, and on its
+/// own, each when it was read.
+#[cfg(feature = "lightning")]
+pub type SpendFees = (Option<Amount>, Option<Amount>);
+
+/// The [`SpendFees`] of mempool transaction `txid`, `None` when it is not in
+/// the mempool.
+#[cfg(feature = "lightning")]
+pub(crate) fn pending_spend_fees(
+    wallet: &RwLock<Wallet>,
+    txid: &bitcoin::Txid,
+) -> Result<Option<SpendFees>, WalletError> {
+    let (config, shutdown) = {
+        let wallet = crate::lock_debug!(wallet.read())
+            .map_err(|_| WalletError::General("Failed to lock wallet".to_string()))?;
+        match &wallet.blockchain {
+            AnyBlockchain::CoreRPC(core) => {
+                let family = core.mempool_package_fee(txid)?;
+                return Ok(family.map(|family| (Some(family), None)));
+            }
+            AnyBlockchain::Electrum(electrum) => electrum.side_connection_config(),
+        }
+    };
+    // The family takes several round trips to read. They go over a
+    // connection of their own, after the wallet lock is released, and the
+    // caller waits at most 20 seconds for the whole answer.
+    let fees = crate::wallet::Electrum::package_fee_on_side_connection(
+        config,
+        shutdown,
+        *txid,
+        std::time::Duration::from_secs(20),
+    )?;
+    Ok(fees.map(|(family, own)| (family, Some(own))))
+}
+
+/// Feerate (sat/vB) to fund an HTLC at: the backend's estimate for about an
+/// hour, never below the relay floor, as the maker prices its own HTLC
+/// funding. Funding left at the floor on a busy chain can still be
+/// unconfirmed when the counterparty gives up on the swap.
+pub fn htlc_funding_feerate<B: Blockchain + ?Sized>(chain: &B) -> f64 {
+    #[cfg(feature = "integration-test")]
+    if let Some(rate) = test_market_feerate() {
+        return funding_feerate_from(Ok(rate));
+    }
+    funding_feerate_from(chain.estimate_feerate(FeePriority::High))
+}
+
+fn funding_feerate_from(estimate: Result<f64, WalletError>) -> f64 {
+    match estimate {
+        Ok(rate) if rate.is_finite() => rate.max(MIN_RELAY_FEE_RATE),
+        other => {
+            log::warn!(
+                "lightning: no high-priority feerate estimate ({other:?}); \
+                 funding the HTLC at the relay floor"
+            );
+            MIN_RELAY_FEE_RATE
+        }
+    }
+}
+
+/// The market rate a test names, since regtest has no fee estimates.
+#[cfg(feature = "integration-test")]
+fn test_market_feerate() -> Option<f64> {
+    std::env::var(SPEND_FEERATE_ENV)
+        .ok()
+        .and_then(|rate| rate.parse::<f64>().ok())
+}
+
+/// Names the market feerate [`htlc_spend_feerate`] and
+/// [`htlc_funding_feerate`] see in test builds.
+#[cfg(feature = "integration-test")]
+pub const SPEND_FEERATE_ENV: &str = "OPENSWAP_HTLC_SPEND_FEERATE";
+
+fn spend_feerate_from(estimate: Result<f64, WalletError>) -> f64 {
+    match estimate {
+        Ok(rate) if rate.is_finite() => rate.max(SPEND_FEE_RATE),
+        other => {
+            log::warn!(
+                "lightning: no high-priority feerate estimate ({other:?}); \
+                 spending the HTLC at {SPEND_FEE_RATE} sat/vB"
+            );
+            SPEND_FEE_RATE
+        }
+    }
+}
 
 /// Blocks kept between the latest a Lightning payment may resolve and the
 /// moment the counterparty's refund matures. The payer only learns the
@@ -1178,6 +1341,141 @@ mod tests {
             first.output[0].script_pubkey
         );
         assert!(bumped.output[0].value < first.output[0].value);
+    }
+
+    /// A rate that would leave no relayable output falls back to the fixed
+    /// rate rather than failing every rebuild of the spend.
+    #[test]
+    fn estimate_spend_falls_back_to_the_fixed_rate_when_the_rate_leaves_dust() {
+        let (htlc, preimage, ..) = test_htlc();
+        let (_, privkey) = generate_keypair();
+        let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
+        let input = Amount::from_sat(1_000);
+        let build = |rate| {
+            htlc.create_hashlock_spend_at(
+                OutPoint::default(),
+                input,
+                &privkey,
+                &preimage,
+                p2wpkh.clone(),
+                rate,
+            )
+        };
+        for (feerate, fee) in [(2.5, 375), (6.0, 300), (1e9, 300), (f64::NAN, 300)] {
+            let (claim, _) = spend_at_estimate(feerate, input, input, build).unwrap();
+            assert_eq!(
+                claim.output[0].value,
+                input - Amount::from_sat(fee),
+                "{}",
+                feerate
+            );
+        }
+    }
+
+    /// A rate whose fee would pass the cap, half the HTLC as the estimate's
+    /// callers pass it, is lowered to the highest rate within the cap, not
+    /// dropped to the fixed one: at 134 sat/vB a 40,000 sat HTLC would pay
+    /// 20,100 sat, and at 664 sat/vB a 100,000 sat one 99,600 sat.
+    #[test]
+    fn estimate_spend_past_half_the_htlc_pays_the_highest_rate_within_it() {
+        let (htlc, preimage, ..) = test_htlc();
+        let (_, privkey) = generate_keypair();
+        let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
+        let spend = |input, feerate, max_fee| {
+            let (claim, rate) = spend_at_estimate(feerate, input, max_fee, |rate| {
+                htlc.create_hashlock_spend_at(
+                    OutPoint::default(),
+                    input,
+                    &privkey,
+                    &preimage,
+                    p2wpkh.clone(),
+                    rate,
+                )
+            })
+            .unwrap();
+            ((input - claim.output[0].value).to_sat(), rate)
+        };
+        let small = Amount::from_sat(40_000);
+        assert_eq!(spend(small, 133.0, small / 2), (19_950, 133.0));
+        assert_eq!(spend(small, 134.0, small / 2), (19_995, 133.3));
+        assert_eq!(spend(small, 300.0, small / 2), (19_995, 133.3));
+        let input = Amount::from_sat(100_000);
+        for (feerate, paid) in [
+            (333.0, (49_950, 333.0)),
+            (334.0, (49_995, 333.3)),
+            (664.0, (49_995, 333.3)),
+        ] {
+            assert_eq!(spend(input, feerate, input / 2), paid, "{}", feerate);
+        }
+        assert_eq!(spend(input, 664.0, input), (99_600, 664.0));
+    }
+
+    /// A 165 vB spend capped at 363 sat gets 2.2 sat/vB, whose float fee
+    /// rounds up to 364, so it pays 2.1 rather than the fixed rate.
+    #[test]
+    fn estimate_spend_one_sat_over_the_cap_pays_one_step_lower() {
+        let input = Amount::from_sat(10_000);
+        let build = |rate: f64| {
+            let fee = fee_at_rate_sats(165, rate).unwrap();
+            Ok::<_, ()>(Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![],
+                output: vec![TxOut {
+                    value: input - Amount::from_sat(fee),
+                    script_pubkey: ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat()),
+                }],
+            })
+        };
+        let (tx, rate) = spend_at_estimate(50.0, input, Amount::from_sat(363), build).unwrap();
+        assert_eq!((input - tx.output[0].value).to_sat(), 347);
+        assert_eq!(rate, 2.1);
+    }
+
+    /// The estimate asked for is the high-priority one, about an hour.
+    #[test]
+    fn spend_feerate_asks_for_the_high_priority_estimate() {
+        use serde_json::json;
+        let (url, calls) =
+            crate::watch_tower::watcher::tests::mock_core_rpc(|method, params| {
+                match (method, params[0].as_u64()) {
+                    ("estimatesmartfee", Some(6)) => {
+                        Ok(json!({ "feerate": 0.000273, "blocks": 6 }))
+                    }
+                    _ => Err(json!({ "code": -1, "message": "not the high-priority estimate" })),
+                }
+            });
+        let core = crate::wallet::CoreRPC::new(&crate::wallet::CoreRpcConfig {
+            url,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(htlc_spend_feerate(&core), 27.3);
+        assert_eq!(*calls.lock().unwrap(), ["estimatesmartfee"]);
+    }
+
+    #[test]
+    fn spend_feerate_follows_the_estimate_but_not_below_the_fixed_rate() {
+        assert_eq!(spend_feerate_from(Ok(27.3)), 27.3);
+        assert_eq!(spend_feerate_from(Ok(1.0)), SPEND_FEE_RATE);
+        assert_eq!(spend_feerate_from(Ok(f64::NAN)), SPEND_FEE_RATE);
+        assert_eq!(spend_feerate_from(Ok(f64::INFINITY)), SPEND_FEE_RATE);
+        assert_eq!(
+            spend_feerate_from(Err(WalletError::General("no estimate".to_string()))),
+            SPEND_FEE_RATE
+        );
+    }
+
+    #[test]
+    fn funding_feerate_follows_the_estimate_but_not_below_the_relay_floor() {
+        assert_eq!(funding_feerate_from(Ok(27.3)), 27.3);
+        assert_eq!(funding_feerate_from(Ok(1.5)), 1.5);
+        assert_eq!(funding_feerate_from(Ok(0.5)), MIN_RELAY_FEE_RATE);
+        assert_eq!(funding_feerate_from(Ok(f64::NAN)), MIN_RELAY_FEE_RATE);
+        assert_eq!(
+            funding_feerate_from(Err(WalletError::General("no estimate".to_string()))),
+            MIN_RELAY_FEE_RATE
+        );
     }
 
     #[test]
