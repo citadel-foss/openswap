@@ -1503,6 +1503,10 @@ mod test {
     use crate::wallet::{api::test_support::test_wallet, BondHint, RestoreOptions};
     use bitcoin::{bip32::Xpriv, secp256k1::SecretKey, transaction::Version, NetworkKind, TxOut};
     use bitcoind::tempfile::tempdir;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
 
     /// A proof that passes every other check, built the way a maker builds one:
     /// the bond key is derived from the tweak point at [2, bond_index].
@@ -2047,6 +2051,183 @@ mod test {
             serde_json::from_str(&wallet.display_fidelity_bonds().unwrap()).unwrap();
         assert_eq!(listing[0]["status"], "Unconfirmed");
         assert!(listing[0].get("bond_value").is_none());
+    }
+
+    /// The calls Core's confirmed-spend lookup makes for a mined bond.
+    const SPEND_LOOKUP: [&str; 3] = ["getrawtransaction", "getblockheader", "gettxout"];
+
+    /// A Core-backed wallet with one bond its UTXO cache does not list, and the
+    /// methods Core was asked. The funding is mined at height 1 when `mined`.
+    /// `answer` overrides a reply; otherwise the bond's output reads as spent.
+    fn wallet_with_unlisted_bond(
+        path: &std::path::Path,
+        mined: bool,
+        answer: impl Fn(&str, &serde_json::Value) -> Option<Result<serde_json::Value, serde_json::Value>>
+            + Send
+            + Sync
+            + 'static,
+    ) -> (Wallet, Arc<Mutex<Vec<String>>>) {
+        use crate::watch_tower::watcher::tests::{mock_core_rpc, Node};
+        let mut wallet = test_wallet(path);
+        let secret = SecretKey::from_slice(&[6; 32]).unwrap();
+        let mut bond = FidelityBond {
+            outpoint: OutPoint::null(),
+            amount: Amount::from_sat(50_000),
+            lock_time: LockTime::from_height(1_000).unwrap(),
+            pubkey: PublicKey::new(secret.public_key(&Secp256k1::new())),
+            conf_height: Some(1),
+            is_spent: false,
+            bond_index: 0,
+            tx: None,
+            extra: BTreeMap::new(),
+        };
+        let funding = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([8; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: bond.amount,
+                script_pubkey: bond.script_pub_key(),
+            }],
+        };
+        bond.outpoint = OutPoint::new(funding.compute_txid(), 0);
+        wallet.store.fidelity_bond.push(bond);
+
+        let mut node = Node::default();
+        node.mine(vec![]);
+        if mined {
+            node.mine(vec![funding]);
+        }
+        let address = Address::p2wsh(&ScriptBuf::new(), bitcoin::Network::Regtest).to_string();
+        let (url, calls) = mock_core_rpc(move |method, params| {
+            if let Some(reply) = answer(method, params) {
+                return reply;
+            }
+            match method {
+                "deriveaddresses" => Ok(serde_json::json!([address])),
+                _ => node.answer(method, params),
+            }
+        });
+        wallet.blockchain = crate::wallet::AnyBlockchain::CoreRPC(
+            crate::wallet::CoreRPC::new(&crate::wallet::CoreRpcConfig {
+                url,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        (wallet, calls)
+    }
+
+    /// Core's `gettxout` reply for the bond's output while it is unspent.
+    fn unspent_output() -> serde_json::Value {
+        serde_json::json!({
+            "bestblock": "00".repeat(32),
+            "confirmations": 1,
+            "value": 0.0005,
+            "scriptPubKey": { "asm": "", "hex": "", "type": "nonstandard" },
+            "coinbase": false,
+        })
+    }
+
+    /// Redeems the bond, which must succeed. Returns whether its record is
+    /// spent and the next internal address index, 0 if none was handed out.
+    fn redeem_bond(wallet: &mut Wallet) -> (bool, u32) {
+        wallet
+            .redeem_fidelity(0, crate::utill::MIN_RELAY_FEE_RATE, AddressType::P2TR)
+            .unwrap();
+        (
+            wallet.store.fidelity_bond[0].is_spent,
+            wallet.store.internal_index,
+        )
+    }
+
+    /// A bond mined at height 1 whose output Core still lists stays unspent
+    /// through 3 redeems. Each only looks the spend up: no address is derived
+    /// and nothing is sent.
+    #[test]
+    fn core_never_records_an_unlisted_unspent_bond_as_spent() {
+        let dir = tempdir().unwrap();
+        let (mut wallet, calls) =
+            wallet_with_unlisted_bond(&dir.path().join("wallet"), true, |method, _| {
+                (method == "gettxout").then(|| Ok(unspent_output()))
+            });
+
+        for _ in 0..3 {
+            assert_eq!(redeem_bond(&mut wallet), (false, 0));
+        }
+        assert_eq!(*calls.lock().unwrap(), SPEND_LOOKUP.repeat(3));
+    }
+
+    /// A bond mined at height 1 whose output Core no longer lists is recorded
+    /// as spent. A second redeem asks Core nothing, and neither uses up an
+    /// internal address.
+    #[test]
+    fn core_records_an_unlisted_bond_with_a_mined_spend_as_spent() {
+        let dir = tempdir().unwrap();
+        let (mut wallet, calls) =
+            wallet_with_unlisted_bond(&dir.path().join("wallet"), true, |_, _| None);
+
+        assert_eq!(redeem_bond(&mut wallet), (true, 0));
+        assert_eq!(redeem_bond(&mut wallet), (true, 0));
+        assert_eq!(*calls.lock().unwrap(), SPEND_LOOKUP);
+    }
+
+    /// While the bond's redeem is only in the mempool, Core's confirmed view
+    /// still lists the output and the bond stays unspent. It is recorded as
+    /// spent once the redeem is mined.
+    #[test]
+    fn core_waits_for_the_redeem_of_an_unlisted_bond_to_be_mined() {
+        let dir = tempdir().unwrap();
+        let redeem_mined = Arc::new(AtomicBool::new(false));
+        let (mut wallet, _) = wallet_with_unlisted_bond(&dir.path().join("wallet"), true, {
+            let redeem_mined = redeem_mined.clone();
+            move |method, params| {
+                (method == "gettxout"
+                    && params[2] == serde_json::json!(false)
+                    && !redeem_mined.load(Ordering::SeqCst))
+                .then(|| Ok(unspent_output()))
+            }
+        });
+
+        assert_eq!(redeem_bond(&mut wallet), (false, 0));
+        redeem_mined.store(true, Ordering::SeqCst);
+        assert_eq!(redeem_bond(&mut wallet), (true, 0));
+    }
+
+    /// Core answers `getrawtransaction` with error -32603, so the redeem
+    /// returns Ok with the bond unspent. Once Core answers that the output is
+    /// spent, the bond is recorded as spent.
+    #[test]
+    fn core_leaves_an_unlisted_bond_unspent_when_the_lookup_fails() {
+        let dir = tempdir().unwrap();
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut wallet, _) = wallet_with_unlisted_bond(&dir.path().join("wallet"), true, {
+            let failing = failing.clone();
+            move |method, _| {
+                (method == "getrawtransaction" && failing.load(Ordering::SeqCst)).then(|| {
+                    Err(serde_json::json!({ "code": -32603, "message": "backend unavailable" }))
+                })
+            }
+        });
+
+        assert_eq!(redeem_bond(&mut wallet), (false, 0));
+        failing.store(false, Ordering::SeqCst);
+        assert_eq!(redeem_bond(&mut wallet), (true, 0));
+    }
+
+    /// Core does not know the bond's funding (`getrawtransaction` error -5) and
+    /// lists no output for it. That is no proof of a spend, and the bond stays
+    /// unspent.
+    #[test]
+    fn core_leaves_an_unlisted_bond_with_unknown_funding_unspent() {
+        let dir = tempdir().unwrap();
+        let (mut wallet, _) =
+            wallet_with_unlisted_bond(&dir.path().join("wallet"), false, |_, _| None);
+
+        assert_eq!(redeem_bond(&mut wallet), (false, 0));
     }
 }
 
