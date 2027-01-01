@@ -11,7 +11,7 @@ use bitcoin::{bip32::ChainCode, Amount, OutPoint, PublicKey, Transaction, Txid};
 
 use bitcoind::bitcoincore_rpc::{jsonrpc::error::Error as JsonRpcError, Error as BitcoinRpcError};
 
-use super::error::MakerError;
+use super::{error::MakerError, legacy_handlers::find_funding_output_index};
 use crate::{
     protocol::{
         common_messages::{
@@ -461,6 +461,15 @@ impl Drop for FundingGuard<'_> {
     }
 }
 
+/// Start time of the admission that holds `swap_id` now, for the v0.2.3 methods
+/// that do not say which admission they mean.
+fn stored_start_time<M: Maker + ?Sized>(maker: &M, swap_id: &str) -> Result<Instant, MakerError> {
+    maker
+        .get_connection_state(swap_id)?
+        .map(|state| state.swap_start_time)
+        .ok_or(MakerError::General("No stored state for this swap"))
+}
+
 /// Trait for maker operations.
 pub trait Maker: Send + Sync {
     /// Get the network port for logging.
@@ -512,16 +521,31 @@ pub trait Maker: Send + Sync {
     /// Execute the funding plan frozen at admission, one transaction per
     /// split. `amount` must match the plan's pre-netting total exactly; a
     /// missing or mismatched plan is a protocol error. A planned coin another
-    /// swap took is replaced by a re-plan of the same shape.
+    /// swap took is replaced by a re-plan of the same shape. Fails if
+    /// `swap_start_time` is not the stored admission's.
     /// The `Vec<u32>` is `payment_output_positions`: each split's payment
     /// output index in its funding tx.
+    fn create_admitted_funding_transactions(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
+        amount: Amount,
+        addresses: &[bitcoin::Address],
+        feerate: f64,
+    ) -> Result<(Vec<Transaction>, Vec<u32>), MakerError>;
+
+    /// [`Self::create_admitted_funding_transactions`] for whichever admission
+    /// holds `swap_id` now. Kept for callers from v0.2.3.
     fn create_funding_transactions(
         &self,
         swap_id: &str,
         amount: Amount,
         addresses: &[bitcoin::Address],
         feerate: f64,
-    ) -> Result<(Vec<Transaction>, Vec<u32>), MakerError>;
+    ) -> Result<(Vec<Transaction>, Vec<u32>), MakerError> {
+        let start = stored_start_time(self, swap_id)?;
+        self.create_admitted_funding_transactions(swap_id, start, amount, addresses, feerate)
+    }
 
     /// Mark `swap_id`'s funding step as running for as long as the guard lives.
     /// Refuses while another handler holds it for the same swap.
@@ -551,14 +575,54 @@ pub trait Maker: Send + Sync {
     /// this contract txid. Replayed contract data must not fund a second swap.
     fn contract_txid_seen(&self, txid: &Txid, except_swap_id: &str) -> Result<bool, MakerError>;
 
-    /// Atomically claim incoming contract txids for this swap under the
-    /// ongoing-swaps lock: a txid another live swap holds or claimed is a
-    /// replay. Claiming before the confirmation wait is what makes a
-    /// concurrent duplicate fail at claim time, not after both swaps funded.
+    /// Atomically claim this swap's incoming contract txids, before the
+    /// confirmation wait: a concurrent duplicate must fail before both fund.
+    /// Fails if `swap_start_time` is not the stored admission's.
+    fn claim_admitted_contract_txids(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
+        txids: &[Txid],
+    ) -> Result<(), MakerError>;
+
+    /// [`Self::claim_admitted_contract_txids`] for whichever admission holds
+    /// `swap_id` now. Kept for callers from v0.2.3.
     fn claim_incoming_contract_txids(
         &self,
         swap_id: &str,
         txids: &[Txid],
+    ) -> Result<(), MakerError> {
+        let start = stored_start_time(self, swap_id)?;
+        self.claim_admitted_contract_txids(swap_id, start, txids)
+    }
+
+    /// Atomically claim a Legacy swap's funding outpoints; a retry must repeat the
+    /// same list. Fails if one repeats, if another live or saved swap holds it, or
+    /// if `swap_start_time` is not the stored admission's.
+    fn claim_incoming_funding_outpoints(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
+        outpoints: &[OutPoint],
+    ) -> Result<(), MakerError>;
+
+    /// Watch a Legacy proof's `incoming` contracts and the funding behind them, and
+    /// remember the watches so a failed proof or an idle drain can remove them.
+    /// Fails if `swap_start_time` is not the stored admission's.
+    fn register_proof_watches(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
+        incoming: &[IncomingSwapCoin],
+    ) -> Result<(), MakerError>;
+
+    /// Drop what a Legacy proof that stored no batch left behind: its claims, its
+    /// funding height and the watches it registered. Keeps them if an earlier
+    /// proof stored one, or if `swap_start_time` is another admission's.
+    fn release_unverified_claims(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
     ) -> Result<(), MakerError>;
 
     /// Save incoming swapcoin to wallet.
@@ -567,9 +631,13 @@ pub trait Maker: Send + Sync {
     /// Save outgoing swapcoin to wallet.
     fn save_outgoing_swapcoin(&self, swapcoin: &OutgoingSwapCoin) -> Result<(), MakerError>;
 
-    /// Save a funding batch's swapcoins in one write, before its sends.
+    /// Save a swap's coins in one write: the funding batch before its sends, and
+    /// the incoming coins again at a Legacy handover. Fails, saving nothing, if the
+    /// swap was drained or no longer holds its claims.
     fn save_funding_batch(
         &self,
+        swap_id: &str,
+        expected_start_time: Instant,
         incoming: &[IncomingSwapCoin],
         outgoing: &[OutgoingSwapCoin],
     ) -> Result<(), MakerError>;
@@ -613,12 +681,24 @@ pub trait Maker: Send + Sync {
 
     /// Store connection state for persistence across connections.
     /// `admission` is set only when storing from a fresh SwapDetails message.
+    /// Returns the stored start time and plan, read under the same lock.
+    fn store_admission_state(
+        &self,
+        swap_id: &str,
+        state: &ConnectionState,
+        admission: bool,
+    ) -> Result<(Instant, Vec<SplitPlan>), MakerError>;
+
+    /// [`Self::store_admission_state`] for callers that need nothing back.
     fn store_connection_state(
         &self,
         swap_id: &str,
         state: &ConnectionState,
         admission: bool,
-    ) -> Result<(), MakerError>;
+    ) -> Result<(), MakerError> {
+        self.store_admission_state(swap_id, state, admission)
+            .map(drop)
+    }
 
     /// Retrieve stored connection state.
     fn get_connection_state(&self, swap_id: &str) -> Result<Option<ConnectionState>, MakerError>;
@@ -654,13 +734,27 @@ pub trait Maker: Send + Sync {
     /// Wait until every peer tx in `txids` is confirmed to `required_confirms` depth.
     /// One deadline covers the whole batch, so a long transaction list cannot multiply
     /// the wait. Shutdown breaks it, and each poll refreshes the swap's stored
-    /// activity, so the idle drain cannot kill a live wait.
+    /// activity, so the idle drain cannot kill a live wait. It also ends once
+    /// `swap_start_time` is no longer the stored admission's.
+    fn wait_for_admitted_txs(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
+        txids: &[bitcoin::Txid],
+        required_confirms: u32,
+    ) -> Result<(), MakerError>;
+
+    /// [`Self::wait_for_admitted_txs`] for whichever admission holds `swap_id`
+    /// now. Kept for callers from v0.2.3.
     fn wait_for_txs_on_chain(
         &self,
         swap_id: &str,
         txids: &[bitcoin::Txid],
         required_confirms: u32,
-    ) -> Result<(), MakerError>;
+    ) -> Result<(), MakerError> {
+        let start = stored_start_time(self, swap_id)?;
+        self.wait_for_admitted_txs(swap_id, start, txids, required_confirms)
+    }
 
     /// Verify and sign sender's contract transactions.
     fn verify_and_sign_sender_contract_txs(
@@ -670,15 +764,67 @@ pub trait Maker: Send + Sync {
         locktime: u16,
     ) -> Result<Vec<bitcoin::ecdsa::Signature>, MakerError>;
 
-    /// Verify proof of funding and return the hashvalue.
-    fn verify_proof_of_funding(
+    /// Check the parts of a Legacy funding proof that need no chain access:
+    /// locktimes, our keys and the contracts we signed. Returns the hashvalue.
+    /// Does not prove funding; `confirm_proof_of_funding` does.
+    fn verify_proof_of_funding_terms(
         &self,
         message: &crate::protocol::legacy_messages::ProofOfFunding,
     ) -> Result<crate::protocol::Hash160, MakerError>;
 
+    /// Wait for a verified proof's funding to confirm, check it is unspent, and
+    /// record its height if the backend has one. Fails if `swap_start_time` is not
+    /// the stored admission's.
+    fn confirm_proof_of_funding(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
+        funding_outpoints: &[OutPoint],
+    ) -> Result<(), MakerError>;
+
+    /// Verify proof of funding and return the hashvalue, for whichever admission
+    /// holds the proof's swap id now. Kept for callers from v0.2.3.
+    fn verify_proof_of_funding(
+        &self,
+        message: &crate::protocol::legacy_messages::ProofOfFunding,
+    ) -> Result<crate::protocol::Hash160, MakerError> {
+        let start = stored_start_time(self, &message.id)?;
+        let hashvalue = self.verify_proof_of_funding_terms(message)?;
+        let mut outpoints = Vec::with_capacity(message.confirmed_funding_txes.len());
+        for info in &message.confirmed_funding_txes {
+            let outpoint = OutPoint {
+                txid: info.funding_tx.compute_txid(),
+                vout: find_funding_output_index(info)?,
+            };
+            // A repeated outpoint would count the same incoming value twice.
+            if outpoints.contains(&outpoint) {
+                return Err(MakerError::General("Duplicate funding outpoint"));
+            }
+            outpoints.push(outpoint);
+        }
+        self.confirm_proof_of_funding(&message.id, start, &outpoints)?;
+        Ok(hashvalue)
+    }
+
     /// Initialize outgoing swap by executing the funding plan frozen at
     /// admission. `send_amount` must match the plan's pre-netting total
-    /// exactly; a missing or mismatched plan is a protocol error.
+    /// exactly; a missing or mismatched plan is a protocol error. Fails if
+    /// `swap_start_time` is not the stored admission's.
+    #[allow(clippy::too_many_arguments)]
+    fn initialize_admitted_swap(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
+        send_amount: Amount,
+        next_multisig_pubkeys: &[PublicKey],
+        next_hashlock_pubkeys: &[PublicKey],
+        hashvalue: crate::protocol::Hash160,
+        locktime: u16,
+        swap_feerate: f64,
+    ) -> Result<(Vec<Transaction>, Vec<OutgoingSwapCoin>, Amount), MakerError>;
+
+    /// [`Self::initialize_admitted_swap`] for whichever admission holds `swap_id`
+    /// now. Kept for callers from v0.2.3.
     #[allow(clippy::too_many_arguments)]
     fn initialize_swap(
         &self,
@@ -689,7 +835,19 @@ pub trait Maker: Send + Sync {
         hashvalue: crate::protocol::Hash160,
         locktime: u16,
         swap_feerate: f64,
-    ) -> Result<(Vec<Transaction>, Vec<OutgoingSwapCoin>, Amount), MakerError>;
+    ) -> Result<(Vec<Transaction>, Vec<OutgoingSwapCoin>, Amount), MakerError> {
+        let start = stored_start_time(self, swap_id)?;
+        self.initialize_admitted_swap(
+            swap_id,
+            start,
+            send_amount,
+            next_multisig_pubkeys,
+            next_hashlock_pubkeys,
+            hashvalue,
+            locktime,
+            swap_feerate,
+        )
+    }
 
     /// Find outgoing swapcoin by its multisig redeemscript.
     fn find_outgoing_swapcoin(
@@ -982,7 +1140,7 @@ pub trait Maker: Send + Sync {
     /// Waits for a Lightning HTLC funding transaction to reach
     /// `required_confirms`.
     ///
-    /// Separate from [`wait_for_txs_on_chain`](Self::wait_for_txs_on_chain),
+    /// Separate from [`wait_for_admitted_txs`](Self::wait_for_admitted_txs),
     /// whose keep-alive hook aborts the wait for any swap missing from
     /// `ongoing_swaps` — which every Lightning swap is, being tracked in its
     /// own map.
@@ -1538,7 +1696,8 @@ fn handle_swap_details<M: Maker>(
     // connection, or it waits out a timeout before trying the next maker.
     // Every admission failure is a terminal rejection and gets the same
     // reset; nothing was stored, so restore_state_if_needed stays a no-op.
-    if let Err(e) = maker.store_connection_state(&details.id, state, true) {
+    let admitted = maker.store_admission_state(&details.id, state, true);
+    if let Err(e) = &admitted {
         log::warn!(
             "[{}] Rejecting SwapDetails for {}: admission failed: {:?}",
             Maker::network_port(maker.as_ref()),
@@ -1564,28 +1723,25 @@ fn handle_swap_details<M: Maker>(
         )));
     }
 
+    // A resend for a live swap keeps that admission's identity. Reading it back
+    // by id instead could adopt a newer admission that reused the id.
+    (state.swap_start_time, state.funding_plan) = admitted?;
+
     let (_, tweakable_point, _) = maker.get_tweakable_keypair()?;
 
     // The Ack reports the shape of the plan frozen at admission, so the taker
     // derives the next hop's amount and count from what we will fund.
-    let stored = maker
-        .get_connection_state(&details.id)?
-        .ok_or(MakerError::General("Admission left no stored swap state"))?;
-    let funding_splits: Vec<u32> = stored
+    let funding_splits: Vec<u32> = state
         .funding_plan
         .iter()
         .map(|split| split.utxos.len() as u32)
         .collect();
-    state.funding_plan = stored.funding_plan;
     #[cfg(feature = "integration-test")]
     let funding_splits = if maker.behavior() == MakerBehavior::OverreportFundingInputs {
         funding_splits.iter().map(|count| count + 1).collect()
     } else {
         funding_splits
     };
-    // A resend for a live swap keeps that admission's identity, or this
-    // connection's later stores would read as a stale admission.
-    state.swap_start_time = stored.swap_start_time;
 
     log::info!(
         "[{}] Accepting swap (id: {}) with {} funding split(s)",

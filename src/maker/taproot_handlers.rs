@@ -205,11 +205,16 @@ fn process_taproot_contract<M: Maker>(
     let _funding = maker.begin_funding(&data.id)?;
     #[cfg(feature = "integration-test")]
     super::handlers::pause_in_funding_step(maker.as_ref(), &data.id);
-    maker.claim_incoming_contract_txids(&data.id, &incoming_txids)?;
+    maker.claim_admitted_contract_txids(&data.id, state.swap_start_time, &incoming_txids)?;
     // A mempool-only contract may be replaced via RBF after we fund the next hop,
     // so require confirmations before proceeding. One wait for the whole batch:
     // they were broadcast together, so a per-tx deadline would just multiply it.
-    maker.wait_for_txs_on_chain(&data.id, &incoming_txids, required_confirms)?;
+    maker.wait_for_admitted_txs(
+        &data.id,
+        state.swap_start_time,
+        &incoming_txids,
+        required_confirms,
+    )?;
     for j in 0..n {
         let incoming_contract_tx = data.contract_txs[j].clone();
         let contract_txid = incoming_contract_tx.compute_txid();
@@ -382,8 +387,9 @@ fn process_taproot_contract<M: Maker>(
         .iter()
         .map(|params| params.5.clone())
         .collect();
-    let (contract_txs, output_positions) = maker.create_funding_transactions(
+    let (contract_txs, output_positions) = maker.create_admitted_funding_transactions(
         &data.id,
+        state.swap_start_time,
         forwardable,
         &contract_addresses,
         state.swap_feerate,
@@ -519,7 +525,12 @@ fn process_taproot_contract<M: Maker>(
     // committed only once its own send is accepted. Recovery never sends an
     // uncommitted coin: it keeps it, and frees its inputs after a grace unless
     // the backend has seen it.
-    maker.save_funding_batch(&incoming_swapcoins, &outgoing_swapcoins)?;
+    maker.save_funding_batch(
+        &data.id,
+        state.swap_start_time,
+        &incoming_swapcoins,
+        &outgoing_swapcoins,
+    )?;
 
     for (index, outgoing) in outgoing_swapcoins.iter().enumerate() {
         // A crash during this send must not free its inputs at once.
