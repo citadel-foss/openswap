@@ -78,6 +78,10 @@ struct LocalState {
     channels: Vec<ChannelInfo>,
 }
 
+/// Who really performs a mock node's on-chain send: the address and amount
+/// it was asked for, and the txid of the transaction it made.
+pub type OnchainSender = Box<dyn Fn(&Address, Amount) -> Result<Txid, String> + Send>;
+
 /// A deterministic, in-memory Lightning backend for unit and integration
 /// tests.
 ///
@@ -117,6 +121,27 @@ pub struct MockLightningBackend {
     /// Fail every [`LightningBackend::has_payment_record`] call, as an
     /// unreachable or broken backend would.
     fail_payment_record_lookups: AtomicBool,
+    /// Who really performs [`LightningBackend::send_onchain`], when a test
+    /// needs the coins to arrive rather than only the balance to move.
+    ///
+    /// The mock keeps no chain of its own, so its own send is bookkeeping: a
+    /// balance goes down and an invented txid comes back. A test that has a
+    /// regtest node behind it installs the send here with
+    /// [`MockLightningBackend::set_onchain_sender`], and the mock reports the
+    /// txid that sender returns.
+    onchain_sender: Mutex<Option<OnchainSender>>,
+    /// How many [`LightningBackend`] calls this node has answered, of any
+    /// kind. A job that must pay for each call it makes — the RPC reply
+    /// budget `ln-fund-channel` is given, say — is held to a count with this.
+    calls: AtomicUsize,
+    /// How many more [`LightningBackend::balances`] reads fail before the
+    /// node answers again, as a sidecar that is briefly down would.
+    fail_balance_reads: AtomicUsize,
+    /// What a cooperative close and an on-chain send cost this node, in that
+    /// order. Zero by default, which models a node whose chain work is free
+    /// and keeps every test that does not care about fees exact;
+    /// [`MockLightningBackend::set_chain_fees`] makes them cost something.
+    chain_fees: Mutex<(Amount, Amount)>,
 }
 
 impl Default for MockLightningBackend {
@@ -140,7 +165,28 @@ impl MockLightningBackend {
             claim_deadline: Mutex::new(Some(1_000_000)),
             payment_record_lookups: AtomicUsize::new(0),
             fail_payment_record_lookups: AtomicBool::new(false),
+            onchain_sender: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+            fail_balance_reads: AtomicUsize::new(0),
+            chain_fees: Mutex::new((Amount::ZERO, Amount::ZERO)),
         }
+    }
+
+    /// Makes the next `count` balance reads fail before the node answers
+    /// again. A waiter that treats one failed read as final gives up here,
+    /// where one that keeps asking until its deadline does not.
+    pub fn fail_next_balance_reads(&self, count: usize) {
+        self.fail_balance_reads.store(count, Ordering::SeqCst);
+    }
+
+    /// Makes this node's chain work cost something: `close` comes off what a
+    /// cooperative close credits, and `send` is charged on top of every
+    /// on-chain send, as a real node's wallet pays it.
+    ///
+    /// Both are zero until this is called, so a test that sets them is the
+    /// only one that sees them.
+    pub fn set_chain_fees(&self, close: Amount, send: Amount) {
+        *self.chain_fees.lock().unwrap() = (close, send);
     }
 
     /// How many payment-record lookups this node has answered or failed.
@@ -158,6 +204,27 @@ impl MockLightningBackend {
     /// backend that does not report one at all.
     pub fn set_claim_deadline(&self, deadline: Option<u32>) {
         *self.claim_deadline.lock().unwrap() = deadline;
+    }
+
+    /// How many backend calls this node has answered, of any kind.
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Counts one call. Every trait method below starts with this, so a job's
+    /// cost is whatever it actually asked for and not what it meant to ask.
+    fn count(&self) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Hands [`LightningBackend::send_onchain`] to `send`, which makes the
+    /// payment for real and answers with its txid.
+    ///
+    /// For a test that waits for the coins themselves: the mock has no chain,
+    /// so without this its send only moves a number and invents a txid, and
+    /// nothing a wallet watches ever arrives.
+    pub fn set_onchain_sender(&self, send: OnchainSender) {
+        *self.onchain_sender.lock().unwrap() = Some(send);
     }
 
     /// The `max_total_cltv_expiry_delta` of the last `pay_invoice` call on
@@ -179,6 +246,7 @@ impl MockLightningBackend {
         payment_hash: sha256::Hash,
         amount_msat: Option<u64>,
         description: String,
+        expiry_secs: u32,
         min_final_cltv_expiry_delta: Option<u16>,
     ) -> String {
         use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
@@ -194,6 +262,10 @@ impl MockLightningBackend {
                     .duration_since(std::time::UNIX_EPOCH)
                     .expect("system clock after unix epoch"),
             )
+            // Honoured rather than left to the BOLT11 default, so a test
+            // can mint an invoice that is already past its expiry and see
+            // what the swap code does with one.
+            .expiry_time(std::time::Duration::from_secs(u64::from(expiry_secs)))
             // As LDK encodes it: the requested delta plus 3, or its 42 floor.
             .min_final_cltv_expiry_delta(
                 min_final_cltv_expiry_delta.map_or(42, |delta| u64::from(delta) + 3),
@@ -325,6 +397,7 @@ impl MockLightningBackend {
 
 impl LightningBackend for MockLightningBackend {
     fn node_info(&self) -> Result<NodeInfo, LightningError> {
+        self.count();
         Ok(NodeInfo {
             node_id: self.node_id,
             block_height: 0,
@@ -333,6 +406,21 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn balances(&self) -> Result<Balances, LightningError> {
+        self.count();
+        // Counted down without ever wrapping past zero, so a second reader
+        // cannot turn the last failure into an endless one.
+        let mut left = self.fail_balance_reads.load(Ordering::SeqCst);
+        while left > 0 {
+            match self.fail_balance_reads.compare_exchange(
+                left,
+                left - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Err(LightningError::General("balance read failed".to_string())),
+                Err(seen) => left = seen,
+            }
+        }
         let local = self.local.lock()?;
         let total_lightning_msat: u64 = local
             .channels
@@ -349,6 +437,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn new_onchain_address(&self) -> Result<Address, LightningError> {
+        self.count();
         let id = self.next_id();
         let secp = Secp256k1::new();
         let mut sk_bytes = [0u8; 32];
@@ -362,21 +451,42 @@ impl LightningBackend for MockLightningBackend {
 
     fn send_onchain(
         &self,
-        _address: &Address,
+        address: &Address,
         amount: Option<Amount>,
         _fee_rate_sat_vb: Option<u64>,
     ) -> Result<Txid, LightningError> {
+        self.count();
+        let fee = self.chain_fees.lock()?.1;
         let mut local = self.local.lock()?;
-        match amount {
+        let sent = match amount {
+            // The fee is paid on top, out of the same wallet: a balance equal
+            // to the amount is not enough to send it.
             Some(amount) => {
-                if amount > local.onchain_balance {
+                let spent = amount
+                    .checked_add(fee)
+                    .ok_or(LightningError::InsufficientFunds)?;
+                if spent > local.onchain_balance {
                     return Err(LightningError::InsufficientFunds);
                 }
-                local.onchain_balance -= amount;
+                local.onchain_balance -= spent;
+                amount
             }
-            None => local.onchain_balance = Amount::ZERO,
-        }
+            // Everything, less what it costs to send it.
+            None => {
+                let held = std::mem::replace(&mut local.onchain_balance, Amount::ZERO);
+                held.checked_sub(fee)
+                    .ok_or(LightningError::InsufficientFunds)?
+            }
+        };
         drop(local);
+        // An installed sender owns the transaction, and its txid is the one a
+        // caller can wait for on-chain. Taken after the balance moves, so a
+        // sender that fails leaves the mock's books saying the funds left:
+        // that is the real thing's failure too, where a broadcast can fail
+        // after the wallet has spent its coins.
+        if let Some(send) = self.onchain_sender.lock()?.as_ref() {
+            return send(address, sent).map_err(LightningError::General);
+        }
         let id = self.next_id();
         let mut txid_bytes = [0u8; 32];
         txid_bytes[..8].copy_from_slice(&id.to_be_bytes());
@@ -384,6 +494,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn open_channel(&self, req: OpenChannelRequest) -> Result<ChannelId, LightningError> {
+        self.count();
         let capacity_msat = req
             .channel_amount
             .to_sat()
@@ -423,6 +534,8 @@ impl LightningBackend for MockLightningBackend {
         counterparty: &PublicKey,
         _force: bool,
     ) -> Result<(), LightningError> {
+        self.count();
+        let close_fee = self.chain_fees.lock()?.0;
         let mut local = self.local.lock()?;
         let channel = local
             .channels
@@ -436,7 +549,11 @@ impl LightningBackend for MockLightningBackend {
         }
         channel.state = ChannelState::Closed;
         channel.is_usable = false;
-        let refund = Amount::from_sat(channel.outbound_capacity_msat / 1000);
+        // The close pays its own fee out of the channel balance, so the node
+        // is credited less than the channel held.
+        let refund = Amount::from_sat(channel.outbound_capacity_msat / 1000)
+            .checked_sub(close_fee)
+            .unwrap_or(Amount::ZERO);
         let event = LnEvent::ChannelStateChanged {
             channel_id: channel.user_channel_id.clone(),
             counterparty: Some(channel.counterparty),
@@ -449,10 +566,12 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn list_channels(&self) -> Result<Vec<ChannelInfo>, LightningError> {
+        self.count();
         Ok(self.local.lock()?.channels.clone())
     }
 
     fn create_invoice(&self, params: InvoiceParams) -> Result<Bolt11Invoice, LightningError> {
+        self.count();
         let id = self.next_id();
         let mut preimage_bytes = [0u8; 32];
         preimage_bytes[..8].copy_from_slice(&id.to_be_bytes());
@@ -462,6 +581,7 @@ impl LightningBackend for MockLightningBackend {
             payment_hash,
             params.amount_msat,
             params.description,
+            params.expiry_secs,
             params.min_final_cltv_expiry_delta,
         );
         self.ledger.lock()?.invoices.insert(
@@ -489,6 +609,7 @@ impl LightningBackend for MockLightningBackend {
         amount_msat: Option<u64>,
         max_total_cltv_expiry_delta: Option<u32>,
     ) -> Result<PaymentId, LightningError> {
+        self.count();
         // No routing to constrain in-memory; recorded so tests can assert
         // that swap code bounds its routes.
         *self.last_pay_cltv_bound.lock()? = max_total_cltv_expiry_delta;
@@ -502,6 +623,19 @@ impl LightningBackend for MockLightningBackend {
         if entry.status != InvoiceStatus::Open {
             return Err(LightningError::InvalidInvoice(format!(
                 "invoice not payable: {invoice}"
+            )));
+        }
+        // A real node refuses an expired invoice; accepting one here would
+        // let caller code that never checks the expiry pass against the mock
+        // and fail against a sidecar. The same reasoning as the
+        // fixed-amount check below.
+        if invoice
+            .parse::<lightning_invoice::Bolt11Invoice>()
+            .map(|parsed| parsed.would_expire(crate::lightning::invoice::unix_now()))
+            .unwrap_or(false)
+        {
+            return Err(LightningError::InvalidInvoice(format!(
+                "invoice has expired: {invoice}"
             )));
         }
         let amount_msat = match (entry.amount_msat, amount_msat) {
@@ -565,11 +699,13 @@ impl LightningBackend for MockLightningBackend {
         payment_hash: sha256::Hash,
         params: InvoiceParams,
     ) -> Result<Bolt11Invoice, LightningError> {
+        self.count();
         *self.last_hold_cltv_delta.lock()? = params.min_final_cltv_expiry_delta;
         let invoice = self.build_bolt11(
             payment_hash,
             params.amount_msat,
             params.description,
+            params.expiry_secs,
             params.min_final_cltv_expiry_delta,
         );
         let mut ledger = self.ledger.lock()?;
@@ -598,6 +734,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn claim_held_payment(&self, preimage: &Preimage) -> Result<(), LightningError> {
+        self.count();
         let mut ledger = self.ledger.lock()?;
         let payment_hash = preimage.payment_hash();
         let (amount_msat, owner, payer) = match ledger.invoices.get_mut(&payment_hash) {
@@ -636,6 +773,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn fail_held_payment(&self, payment_hash: sha256::Hash) -> Result<(), LightningError> {
+        self.count();
         let mut ledger = self.ledger.lock()?;
         let payer = match ledger.invoices.get_mut(&payment_hash) {
             Some(invoice) if invoice.is_hold => match invoice.status {
@@ -663,6 +801,7 @@ impl LightningBackend for MockLightningBackend {
         &self,
         payment_hash: sha256::Hash,
     ) -> Result<PaymentOutcome, LightningError> {
+        self.count();
         let ledger = self.ledger.lock()?;
         // Only an invoice this node paid is its payment. An HTLC that reached
         // one of its own invoices from elsewhere is not.
@@ -687,6 +826,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn has_payment_record(&self, payment_hash: sha256::Hash) -> Result<bool, LightningError> {
+        self.count();
         self.payment_record_lookups.fetch_add(1, Ordering::SeqCst);
         if self.fail_payment_record_lookups.load(Ordering::SeqCst) {
             return Err(LightningError::Api {
@@ -707,6 +847,7 @@ impl LightningBackend for MockLightningBackend {
     }
 
     fn poll_event(&self) -> Result<Option<LnEvent>, LightningError> {
+        self.count();
         Ok(self.ledger.lock()?.queues[self.node_index].pop_front())
     }
 }

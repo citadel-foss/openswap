@@ -16,12 +16,24 @@ how to turn it on, and how to use it as a taker or a maker.
 | `ln-swap-in` | on-chain BTC | Lightning balance | **Yes** |
 | `ln-swap-out` | Lightning balance | on-chain BTC | **Yes** |
 | `ln-swap-routed` | on-chain BTC | on-chain BTC | **No** |
+| `ln-pay` | on-chain BTC | a paid Lightning invoice | **No** |
+| `ln-receive` | a Lightning invoice someone pays | on-chain BTC | **No** |
 
-`ln-swap-routed` is worth calling out: it sends your coins through two makers
-with Lightning as the middle hop, so you get a swap with a Lightning-shaped
-privacy profile without running a Lightning node at all. The first maker takes
-your on-chain funds and forwards over Lightning to the second maker, which pays
-you back on-chain.
+Three of these need no Lightning node of your own.
+
+`ln-swap-routed` sends your coins through two makers with Lightning as the
+middle hop, so you get a swap with a Lightning-shaped privacy profile without
+running a Lightning node at all. The first maker takes your on-chain funds and
+forwards over Lightning to the second maker, which pays you back on-chain.
+
+`ln-pay` and `ln-receive` put someone else on the Lightning side. With
+`ln-pay` you hand the maker an invoice written by whoever you are paying: it
+pays them, and the preimage it must publish on-chain to take your coins is
+your receipt. With `ln-receive` the maker writes an invoice on a hash you
+chose, you pass that invoice to whoever is paying you, and their payment
+reaches you as coins. Either way the atomicity is the same as a swap's: the
+maker can only have the coins by paying, and can only be paid by releasing
+the coins.
 
 ## Building with Lightning enabled
 
@@ -30,7 +42,7 @@ Lightning comes in two cargo features:
 | Feature | What it adds | Who needs it |
 |---|---|---|
 | `lightning` | Everything below, plus the `ldk-server` node client | Makers, and takers doing `ln-swap-in` / `ln-swap-out` |
-| `lightning-core` | `ln-swap-routed`, `ln-swaps`, `ln-recover`; no node client, no async runtime | Takers who only want routed swaps |
+| `lightning-core` | `ln-swap-routed`, `ln-pay`, `ln-receive`, `ln-swaps`, `ln-recover`; no node client, no async runtime | Takers who never run a Lightning node |
 
 ```bash
 # maker, or a taker with its own Lightning node
@@ -52,7 +64,8 @@ in flight, since it could not settle or refund them.
 Openswap does not embed a Lightning node. It talks over gRPC to an
 [`ldk-server`](https://github.com/lightningdevkit/ldk-server) sidecar that you
 run and fund yourself. You need this for `ln-swap-in` and `ln-swap-out`, and as
-a maker offering Lightning; you do **not** need it for `ln-swap-routed`.
+a maker offering Lightning; you do **not** need it for `ln-swap-routed`,
+`ln-pay` or `ln-receive`.
 
 `ldk-server` generates two credentials on first start, both inside its data
 directory:
@@ -103,7 +116,7 @@ $ ./taker ln-swap-in --amount 100000
 ```
 
 ```
-swap-in complete: 100000 sats to Lightning via <maker> (fee 750 sats, HTLC <outpoint>)
+swap-in complete: 100000 sats to Lightning via <maker> (fee 503 sats, HTLC <outpoint>)
 ```
 
 You fund an on-chain HTLC; the maker pays you the same amount over Lightning.
@@ -115,7 +128,7 @@ $ ./taker ln-swap-out --amount 100000
 ```
 
 ```
-swap-out complete: 100000 sats to on-chain via <maker> (fee 750 sats, claim <txid>)
+swap-out complete: 100000 sats to on-chain via <maker> (fee 503 sats, claim <txid>)
 ```
 
 You pay the maker's hold invoice; the maker funds an on-chain HTLC that you
@@ -128,11 +141,91 @@ $ ./taker ln-swap-routed --amount 100000
 ```
 
 ```
-routed swap complete: sent 105000 sats via <maker1>, received 100000 sats via <maker2> (fees 750 + 750 sats, claim <txid>)
+routed swap complete: sent 101006 sats via <maker1>, received 100000 sats via <maker2> (fees 503 + 503 sats, claim <txid>)
 ```
 
 `--amount` is what you want to **receive**. Both makers' fees are funded on top
 of it, so the amount leaving your wallet is larger.
+
+### Pay a Lightning invoice with on-chain coins
+
+```bash
+$ ./taker ln-pay --invoice lnbcrt400u1p...
+```
+
+```
+invoice paid: 40000 sats via <maker> (fee 501 sats, HTLC <outpoint>). Proof of payment (preimage): <64 hex chars>
+```
+
+The amount comes from the invoice; the maker's fee is funded on top of it out
+of the same wallet. There is no `--amount`.
+
+The preimage printed at the end is the invoice's proof of payment, the same
+thing a Lightning wallet would show you. It arrives on-chain: the maker has to
+publish it to take the HTLC you funded.
+
+If the command ends without one it says which case it is in, because the two
+are not the same:
+
+- **No spend of the HTLC seen.** The maker may still take it, or this wallet's
+  watcher may not have been able to say. Only the locktime passing with the
+  HTLC still unspent means the payment never happened. `ln-swaps` keeps the
+  record until then, and `ln-recover` refunds it — or, if it finds the HTLC
+  was taken after all, prints the preimage then, which is the receipt this
+  run did not get to see.
+- **The HTLC is already taken, but the spend carried no preimage this wallet
+  could read.** The payee is the one to ask whether the payment arrived. The
+  record is kept until that spend confirms, because one still sitting in a
+  mempool can be evicted — only then is there nothing left to refund.
+
+An invoice too close to its expiry is refused before any coins move: the
+funding has to confirm before the maker will pay, and an invoice that expires
+in the meantime leaves you with nothing to do but wait out a refund. The window
+required is **ten minutes per required confirmation plus ten minutes** to pay —
+20 minutes at the default `--min-confirmations 1` — so a short-lived invoice
+from a payee's checkout page may be refused. Ask for one with a longer expiry.
+
+An invoice for another chain is refused the same way, before anything is
+committed: it would pass every other check a swap makes and fail only when the
+maker's node was finally asked to pay it.
+
+Paying the same invoice twice is refused once this wallet knows the first HTLC
+was spent — either because `ln-pay` watched it happen, or because `ln-recover`
+later found it spent and recorded the hash on its way to dropping the record.
+An interrupted run is therefore still covered, as long as recovery runs before
+the retry; a wallet restored from a backup or a seed is not, since the memory
+lives in the wallet file. Treat an invoice you have already paid as spent in
+any case: its preimage is on the chain, and a second HTLC on the same hash can
+be swept by a maker that pays nothing. Taking it published the preimage on-chain, and a second HTLC
+on the same hash could be swept by a maker that never paid anything — the
+preimage it needs is already public. BOLT11 invoices are single-use; ask the
+payee for a new one.
+
+### Receive on-chain coins from a Lightning payer
+
+```bash
+$ ./taker ln-receive --amount 100000
+```
+
+```
+Ask your payer for 100503 sats (100000 on-chain plus 503 the maker charges), by paying this invoice within 54 minutes:
+lnbcrt1005030n1p...
+Waiting for the payment. Leave this running.
+```
+
+```
+payment received on-chain: 100000 sats via <maker> (fee 503 sats, claim <txid>)
+```
+
+`--amount` is what you want to **receive**; the payer is asked for that plus
+the maker's fee. The command blocks from the moment it has an invoice until
+someone pays it, the invoice expires, or `--wait-minutes` runs out (60 by
+default), so leave it running. The window printed for the payer is whichever of
+those comes first, less a few minutes: the maker gives up on an unpaid swap on
+a clock that started before this one, so the wait stops short of it rather
+than spending its last prompts on a maker that has already forgotten the swap.
+That is why an hour-long invoice is offered to the payer as 54 minutes. Nothing is committed on either side until the payment
+arrives, so an invoice nobody pays costs you nothing.
 
 ### Common options
 
@@ -142,15 +235,28 @@ of it, so the amount leaving your wallet is larger.
 | `--maker-address <ADDR>` | Pick a specific maker. Omit to choose from the offerbook. |
 | `--locktime <BLOCKS>` | Refund timelock on the on-chain HTLC. |
 | `--min-confirmations <N>` | Confirmations required on the HTLC funding output. Default `1`. |
+| `--wait-minutes <N>` | `ln-receive` only: how long to wait for the payer, 2 to 60. Default `60`. |
 
 `ln-swap-routed` uses `--first-maker` and `--second-maker` instead of
 `--maker-address`, and its `--locktime` sets the second hop's refund window —
 the first hop automatically gets more, so the leg you funded stays locked until
 after the leg you are claiming.
 
-For `ln-swap-out` and `ln-swap-routed`, `--locktime` defaults to **144 blocks**
-(about a day). For `ln-swap-in` it is derived from the invoice's CLTV when you
-omit it.
+For `ln-swap-out`, `ln-swap-routed` and `ln-receive`, `--locktime` defaults to
+**144 blocks** (about a day). For `ln-swap-in` and `ln-pay` it is derived from
+the invoice's CLTV when you omit it.
+
+`ln-pay`'s default is larger than the invoice's final CLTV delta alone, because
+the maker caps the whole payment's route at what is left of the locktime: a
+payee that is not the maker's own channel peer needs a forwarding allowance on
+top, and a route that does not fit fails *after* your HTLC is funded, leaving
+nothing to do but wait out the refund. For a typical 42-block invoice the
+default is 222 blocks. A shorter `--locktime` is accepted — it is the right
+choice when you know the payee is the maker's peer — but it warns, because
+that is the trade being made.
+
+`ln-pay` takes `--invoice` rather than `--amount`, and `ln-receive` takes no
+invoice at all: the maker writes that one.
 
 Makers are only offered a Lightning swap if their offer advertises suitable
 terms, so you can run these commands against a mixed offerbook safely. If
@@ -176,7 +282,11 @@ ldk_tls_cert_path = /home/you/.ldk-server/tls.crt
 As on the taker side, a misconfigured or unreachable sidecar disables Lightning
 and logs the reason instead of failing startup. Your on-chain swap business
 keeps running either way — that is deliberate, so a Lightning outage never takes
-your maker offline.
+your maker offline. The one exception is a wallet with Lightning swaps still in
+flight: their HTLCs need the node to be settled or refunded, so the maker
+refuses to start, naming what is missing (an unset `ldk_server_url` or
+`ldk_api_key_path`, an unreadable key, an unreachable sidecar), until the
+backend is back.
 
 ### What gets advertised
 
@@ -278,7 +388,9 @@ Lightning swap state lives in your wallet file. A build without Lightning refuse
   missing. The refund signals BIP125 replaceability. For each block it misses,
   the maker replaces it at a higher feerate (at least the replacement
   increment, and the backend's urgent estimate where it has one), escalating
-  towards its cap, half the HTLC value and never a dust output, by the end
+  towards its cap, half the HTLC value, never a dust output and never
+  above the 10,000 sat/vB a node relays by default (bitcoind's
+  `maxfeerate`, which an Electrum server's bitcoind applies too), by the end
   of those 12 blocks. A replacement must pay at least one increment more
   than the refund it replaces, so when the next step would pass the cap the
   current refund is kept: the fee can stop up to one replacement increment
@@ -298,6 +410,36 @@ Lightning swap state lives in your wallet file. A build without Lightning refuse
   the capability (PR #1137) but `ldk-server` does not expose it yet, so a
   maker offering swap-out runs a patched sidecar. Swap-in and the taker side
   are unaffected: a taker only pays the invoice.
+- `ln-receive` inherits that same requirement from the maker's side: the
+  invoice it hands to a payer is a hold invoice, so a maker can only serve it
+  with the patched sidecar. `ln-pay` does not — the maker pays an ordinary
+  invoice there, and settles immediately.
+- If `ln-receive` exits before the maker funds — a dropped connection, a
+  Ctrl-C — the next command that opens the wallet for swapping drops its
+  record, because a swap-out record with nothing on-chain behind it is one
+  recovery is right to forget. (`ln-swaps` is not one of those commands: it
+  reads the file and leaves the record alone, so it still lists it.) The
+  invoice stays payable at the maker until it expires, and nothing funds it
+  once this side has stopped prompting, so a payer who pays after that point
+  has their payment held and then failed back. Nobody loses principal, but
+  the payer's money is tied up meanwhile: if the command stops, tell them not
+  to pay.
+- `ln-receive` waits for a payer for as long as the maker's invoice stays
+  payable, and at most an hour. It holds one of that maker's few concurrent
+  Lightning swap slots while it waits, so it is not a standing payment
+  address: run it when you expect to be paid.
+- `ln-pay`'s swap is keyed by the invoice's payment hash, which everyone the
+  invoice was shared with already knows — unlike every other flow, whose id
+  comes from a secret the taker generates. A maker will not take two swaps on
+  one id, so anyone holding the invoice can ask that maker for it first and
+  leave the honest payment refused until the maker's watchdog expires the
+  squat (25 to 36 blocks). The refusal names the maker's reason, so the
+  remedy is to retry with `--maker-address` elsewhere; nothing is at risk
+  either way.
+- `ln-pay` reports the preimage as the payment's receipt, and the receipt can
+  be missing even when the payment happened — it is read from the maker's
+  sweep, so a sweep the taker's watcher cannot produce leaves the payment
+  proven only to the payee. The command says which case it is in.
 - Requires an external `ldk-server` sidecar; there is no embedded node.
 - The `ldk-server` dependency is pinned to a specific upstream commit, so build
   it from the matching revision.

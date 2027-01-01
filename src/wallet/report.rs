@@ -361,6 +361,17 @@ impl TakerReport {
         wallet.save_to_disk()
     }
 
+    /// Stores only this report's proof, for a client whose wallet-wide
+    /// figures are not its own to record but whose swap still happened: the
+    /// proof is per-swap, and `verify-deniability` has nothing without it.
+    pub fn save_proof_to_wallet(&self, wallet: &mut Wallet) -> Result<(), WalletError> {
+        let Some(proof) = &self.deniability_proof else {
+            return Ok(());
+        };
+        wallet.push_report(DENIABILITY_PROOFS, proof)?;
+        wallet.save_to_disk()
+    }
+
     /// Print a human-readable summary to stdout.
     pub fn print(&self) {
         println!("\n\x1b[1;36m================================================================================");
@@ -1685,6 +1696,37 @@ mod tests {
         assert_eq!(history.swaps.len(), 4);
         assert_eq!(history.totals.unreadable_reports, 1);
         assert_eq!(history.totals.succeeded, 2);
+    }
+
+    /// A client that shares its host's wallet keeps its swap out of the
+    /// history — the figures in it are the wallet's, not the swap's — but
+    /// the proof is per-swap and nothing else would record it, so
+    /// `verify-deniability` must still have one to check.
+    #[test]
+    fn a_proof_only_save_keeps_the_proof_and_no_report() {
+        let dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&dir.path().join("wallet.cbor"));
+        let mut report = sample_taker_report();
+        report.swap_id = "hosted".into();
+        report.deniability_proof =
+            Some(compat_reports().taker[0].deniability_proof.clone().unwrap());
+
+        report.save_proof_to_wallet(&mut wallet).unwrap();
+
+        assert!(
+            wallet.swap_reports().taker.is_empty(),
+            "the wallet-wide report must stay out of the history"
+        );
+        assert_eq!(
+            wallet.swap_reports().deniability_proofs.len(),
+            1,
+            "the swap's proof must be kept"
+        );
+        assert_eq!(
+            wallet.swap_reports().deniability_proofs[0].swap_id,
+            report.deniability_proof.as_ref().unwrap().swap_id,
+            "the kept proof must be the one the report carried"
+        );
     }
 
     #[test]

@@ -1088,6 +1088,27 @@ impl Wallet {
 
     /// Returns persisted incoming contract outpoints, optionally restricted to
     /// the supplied swaps.
+    /// The Lightning HTLC outpoints this wallet still has records for, with
+    /// their scriptPubKeys, for the watcher to re-arm after a restart.
+    ///
+    /// The watcher starts empty, and these HTLCs are the only on-chain thing
+    /// a Lightning record points at: without them a restarted taker cannot
+    /// say what spent one, which is how a payment's receipt is read and how
+    /// recovery tells a maker's sweep from its own refund.
+    #[cfg(feature = "lightning-core")]
+    pub(crate) fn ln_contract_outpoints(&self) -> Vec<(OutPoint, ScriptBuf)> {
+        self.store
+            .ln_pending_swaps
+            .values()
+            .filter_map(|record| {
+                let outpoint = record.outpoint?;
+                let script =
+                    crate::utill::redeemscript_to_scriptpubkey(&record.redeemscript).ok()?;
+                Some((outpoint, script))
+            })
+            .collect()
+    }
+
     pub(crate) fn incoming_contract_outpoints(
         &self,
         swap_scope: Option<&HashSet<String>>,
@@ -1280,6 +1301,29 @@ impl Wallet {
         ids.extend(self.store.ln_pending_swaps.keys().cloned());
         ids.extend(self.store.ln_maker_swaps.keys().cloned());
         ids
+    }
+
+    /// The transaction that settles one of this swap's incoming coins to
+    /// `script`, if the wallet still holds that coin.
+    ///
+    /// A PaySwap settles its last incoming swapcoin straight to the receiver's
+    /// script, and this wallet builds and signs that spend itself, so its
+    /// txid is here and not only on the wire. Gone once the coin is pruned,
+    /// which is why a caller that needs it reads it while the swap is fresh.
+    // Asked by the maker's channel funding, which is that feature's build.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn settlement_txid_paying(&self, swap_id: &str, script: &Script) -> Option<Txid> {
+        self.store
+            .incoming_swapcoins
+            .values()
+            .filter(|coin| coin.swap_id.as_deref() == Some(swap_id))
+            .find_map(|coin| {
+                let tx = coin.spending_tx.as_ref()?;
+                tx.output
+                    .iter()
+                    .any(|out| out.script_pubkey == *script)
+                    .then(|| tx.compute_txid())
+            })
     }
 
     /// Returns contract_txid keys of incoming swapcoins matching a swap_id.

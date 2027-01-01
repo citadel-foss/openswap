@@ -4,6 +4,7 @@ use clap::Parser;
 use openswap::{
     blocklist::BlocklistEntry,
     maker::{AuthenticatedRpcRequest, MakerError, RpcMsgReq, RpcMsgResp},
+    protocol::common_messages::ProtocolVersion,
     utill::{get_maker_dir, is_unusable_fee_rate, read_message, send_message, MIN_RELAY_FEE_RATE},
 };
 
@@ -142,6 +143,81 @@ enum Commands {
         /// Announce the channel to the network.
         #[arg(long)]
         announce: bool,
+    },
+    /// Swap the maker's own coins to the Lightning node, then open a channel
+    /// with what the swap delivers.
+    ///
+    /// A maker's coins are known to whoever it swapped them with, so opening
+    /// a channel straight from them ties the channel to that swap. This
+    /// swaps first and has the swap pay the node directly, so the output the
+    /// channel is funded from is the swap's own.
+    ///
+    /// The command answers as soon as the swap is on its way; the channel
+    /// opens minutes later, once the payment confirms at the node. Watch the
+    /// maker's log, or `ln-node`, for the balance arriving.
+    LnFundChannel {
+        /// The peer's node id.
+        node_id: String,
+        /// The peer's network address as `host:port`.
+        peer_address: String,
+        /// Channel capacity in satoshis.
+        #[arg(long, short = 'a')]
+        capacity: u64,
+        /// Satoshis to swap on top of the capacity, for the funding
+        /// transaction and the node's anchor reserve. What is left over stays
+        /// in the node's on-chain wallet.
+        #[arg(long, default_value_t = 10_000)]
+        headroom: u64,
+        /// A maker to swap through, repeated once per hop, in route order.
+        /// The maker discovers none of its own.
+        #[arg(long = "maker", required = true)]
+        makers: Vec<String>,
+        /// Millisatoshis to push to the peer at open time.
+        #[arg(long, short = 'p')]
+        push_msat: Option<u64>,
+        /// Announce the channel to the network.
+        #[arg(long)]
+        announce: bool,
+        /// Swap over the Legacy protocol rather than Taproot.
+        #[arg(long)]
+        legacy: bool,
+        /// Reach the makers over Tor.
+        #[arg(long)]
+        tor: bool,
+    },
+    /// Close a Lightning channel and swap what it returns.
+    ///
+    /// A channel's close output is a coin its peer can recognise, so
+    /// spending it ties whatever it pays for back to the channel. This closes
+    /// the channel cooperatively, has the node send the proceeds to the
+    /// maker's own wallet, and swaps them there.
+    ///
+    /// The command answers as soon as the close is requested; the swap starts
+    /// once the close and the transfer confirm, which is tens of minutes.
+    /// Watch the maker's log for the swap.
+    LnCloseIntoSwap {
+        /// Stable channel identifier, as `ln-channels` reports it.
+        channel_id: String,
+        /// The channel's counterparty node id.
+        node_id: String,
+        /// Satoshis the swap carries.
+        #[arg(long, short = 'a')]
+        swap_amount: u64,
+        /// Satoshis moved along with the swap amount, to pay for the swap's
+        /// own funding transaction. Together they are below what the channel
+        /// holds: the close pays a fee out of it too.
+        #[arg(long, default_value_t = 10_000)]
+        headroom: u64,
+        /// A maker to swap through, repeated once per hop, in route order.
+        /// The maker discovers none of its own.
+        #[arg(long = "maker", required = true)]
+        makers: Vec<String>,
+        /// Swap over the Legacy protocol rather than Taproot.
+        #[arg(long)]
+        legacy: bool,
+        /// Reach the makers over Tor.
+        #[arg(long)]
+        tor: bool,
     },
     /// Close one of the Lightning node's channels.
     LnCloseChannel {
@@ -320,6 +396,64 @@ fn main() -> Result<(), MakerError> {
                 },
             )?;
         }
+        Commands::LnFundChannel {
+            node_id,
+            peer_address,
+            capacity,
+            headroom,
+            makers,
+            push_msat,
+            announce,
+            legacy,
+            tor,
+        } => {
+            send_rpc_req(
+                stream,
+                &rpc_cookie,
+                RpcMsgReq::LnFundChannel {
+                    node_id,
+                    peer_address,
+                    capacity,
+                    headroom,
+                    makers,
+                    push_msat,
+                    announce,
+                    protocol: if legacy {
+                        ProtocolVersion::Legacy
+                    } else {
+                        ProtocolVersion::Taproot
+                    },
+                    tor,
+                },
+            )?;
+        }
+        Commands::LnCloseIntoSwap {
+            channel_id,
+            node_id,
+            swap_amount,
+            headroom,
+            makers,
+            legacy,
+            tor,
+        } => {
+            send_rpc_req(
+                stream,
+                &rpc_cookie,
+                RpcMsgReq::LnCloseIntoSwap {
+                    channel_id,
+                    node_id,
+                    swap_amount,
+                    headroom,
+                    makers,
+                    protocol: if legacy {
+                        ProtocolVersion::Legacy
+                    } else {
+                        ProtocolVersion::Taproot
+                    },
+                    tor,
+                },
+            )?;
+        }
         Commands::LnCloseChannel {
             user_channel_id,
             counterparty,
@@ -365,10 +499,51 @@ const RPC_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 /// and broadcast, with its result never reaching the operator.
 const LN_RECOVER_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// A backend call's own timeout, as `lightning::config::DEFAULT_TIMEOUT_SECS`
+/// sets it. Spelled out rather than imported: this binary is built without
+/// the Lightning backend module, while `ln-fund-channel` and its request
+/// variant exist in every build. The assertion below keeps the two in step
+/// wherever the module is there to compare against.
+const LDK_CALL_TIMEOUT_SECS: u64 = 30;
+
+#[cfg(feature = "lightning")]
+const _: () = assert!(LDK_CALL_TIMEOUT_SECS == openswap::lightning::DEFAULT_TIMEOUT_SECS);
+
+/// How long the commands that start a swap of the maker's own may take to
+/// answer: `ln-fund-channel` and `ln-close-into-swap`.
+///
+/// Each makes two Lightning backend calls before makerd replies, and each
+/// call is allowed a backend timeout of its own. Funding asks for an address
+/// and then for the node's balance — the swap has to know where to pay, and
+/// what the node holds decides when the channel can be opened. Closing asks
+/// for the channel list and then for the balance, for the same two reasons in
+/// the other direction. The budget covers both calls, plus the ordinary reply
+/// allowance.
+///
+/// Giving up sooner would report a failure for a request the daemon went on
+/// to accept, and an operator retrying it would start a second swap: nothing
+/// guards against a duplicate request, and for funding that means a second
+/// channel.
+const LN_SWAP_COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(
+    PREFLIGHT_BACKEND_CALLS * LDK_CALL_TIMEOUT_SECS + RPC_REPLY_TIMEOUT.as_secs(),
+);
+
+/// How many backend calls each of those commands makes before replying.
+/// Spelled out for the same reason as the timeout above, and checked against
+/// the maker's own figure wherever that module is compiled in.
+const PREFLIGHT_BACKEND_CALLS: u64 = 2;
+
+#[cfg(feature = "lightning")]
+const _: () =
+    assert!(PREFLIGHT_BACKEND_CALLS == openswap::maker::fund_channel::PREFLIGHT_BACKEND_CALLS);
+
 /// How long `request` may take to answer.
 fn reply_timeout(request: &RpcMsgReq) -> Duration {
     match request {
         RpcMsgReq::LnRecover => LN_RECOVER_REPLY_TIMEOUT,
+        RpcMsgReq::LnFundChannel { .. } | RpcMsgReq::LnCloseIntoSwap { .. } => {
+            LN_SWAP_COMMAND_REPLY_TIMEOUT
+        }
         _ => RPC_REPLY_TIMEOUT,
     }
 }

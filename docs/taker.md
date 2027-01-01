@@ -127,7 +127,7 @@ Options:
           Print version
 ```
 
-If you build the taker with `--features lightning`, it also has the `ln-swap-in`, `ln-swap-out`, and `ln-swap-routed` commands. See [the Lightning doc](./lightning.md).
+If you build the taker with `--features lightning`, it also has the `ln-swap-in`, `ln-swap-out`, `ln-swap-routed`, `ln-pay` and `ln-receive` commands. The last three need no Lightning node of your own and are available with `--features lightning-core` too. See [the Lightning doc](./lightning.md).
 
 ### Key Points About Command Arguments
 
@@ -156,7 +156,7 @@ If you build the taker with `--features lightning`, it also has the `ln-swap-in`
 
 > **Note:** The tutorial's bare `taker <SUBCOMMAND>` examples assume `--password-file` or `-p` for commands that require it. `backup` and `list-swaps` prompt if you omit both flags. `restore` asks for the new wallet's passphrase. `show-seed` and `attach-seed` ask for the current one at a hidden prompt.
 
-> **Note:** Only the market commands need the Tor control port: `fetch-offers`, `list-offers`, `poll-maker`, `remove-maker`, `open-swap` and the `ln-swap-*` commands. Wallet commands such as `get-new-address`, `get-balances`, `send-to-address`, `recover` and `backup` need only the blockchain backend. With `--electrum-tor`, that backend uses the Tor SOCKS proxy, so Tor must run for these commands too.
+> **Note:** Only the market commands need the Tor control port: `fetch-offers`, `list-offers`, `poll-maker`, `remove-maker`, `open-swap` and the Lightning swap commands (`ln-swap-*`, `ln-pay`, `ln-receive`). Wallet commands such as `get-new-address`, `get-balances`, `send-to-address`, `recover` and `backup` need only the blockchain backend. With `--electrum-tor`, that backend uses the Tor SOCKS proxy, so Tor must run for these commands too.
 
 ## For this tutorial, we'll assume a custom configuration with port 38332. Output examples will reflect this setup.
 

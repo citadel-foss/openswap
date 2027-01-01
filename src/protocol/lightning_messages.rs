@@ -251,6 +251,17 @@ pub struct LnReject {
 pub const SWAP_OUT_AUTH_RETRY_REASON: &str =
     "the chain moved while the funding was being checked; ask again";
 
+/// The exact [`LnReject::reason`] a maker gives when an [`LnSwapOutPaid`]
+/// prompt finds no payment held for the swap yet.
+///
+/// Nothing is wrong with the swap: the payer has simply not paid, which is
+/// the ordinary state of affairs for a taker waiting on a third party to
+/// settle the invoice it was handed. Every other refusal of that message
+/// says something the waiting cannot recover from -- the maker has
+/// forgotten the swap, failed the payment back, or judged its hold window
+/// too narrow -- so only this one is worth prompting past.
+pub const SWAP_OUT_UNPAID_REASON: &str = "held payment not observed";
+
 /// Lightning family messages sent from Taker to Maker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LightningTakerMessage {
