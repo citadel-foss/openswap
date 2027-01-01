@@ -533,6 +533,7 @@ impl Wallet {
             store_enc_material: restored_enc_material,
             locked_utxos: std::collections::HashSet::new(),
             sweep_needs_sync: false,
+            retired_outputs: std::collections::HashSet::new(),
             electrum_coinbase: Default::default(),
             _in_use: Some(in_use),
         })
@@ -1058,6 +1059,7 @@ mod tests {
                 invoice: String::new(),
                 preimage: None,
                 refund_txid: None,
+                sweep_feerate: None,
                 accepted_height: None,
                 payout_script: None,
                 funding_outpoint: None,

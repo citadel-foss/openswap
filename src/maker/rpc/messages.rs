@@ -88,7 +88,10 @@ pub struct LnSwapSummary {
     pub locktime: u16,
     /// The HTLC funding output, once known.
     pub funding_outpoint: Option<String>,
-    /// Height the refund window is counted from, once known.
+    /// For swap-ins, the block that confirmed the funding and started the
+    /// taker's CSV refund window. For swap-outs, the tip at funding broadcast
+    /// or the confirmation height if recovered later. Swap-out refund timing
+    /// uses the funding output's live confirmations.
     pub funding_height: Option<u32>,
     /// Txid of the maker's refund, once it has built one.
     pub refund_txid: Option<String>,

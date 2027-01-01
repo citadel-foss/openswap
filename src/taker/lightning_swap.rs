@@ -34,7 +34,10 @@ use crate::{
     bip324_stream::PeerStream,
     lightning::{
         invoice::verify_invoice,
-        swap::{SwapHtlc, SPEND_FEE_RATE},
+        swap::{
+            htlc_funding_feerate, htlc_spend_feerate, pending_htlc_spend, spend_at_estimate,
+            SwapHtlc,
+        },
         swap_out::{swap_out_route_cltv_bound, CLAIM_CONF_BUDGET},
         Preimage,
     },
@@ -48,8 +51,10 @@ use crate::{
         },
         Hash160,
     },
-    utill::{generate_keypair, MIN_RELAY_FEE_RATE},
-    wallet::{AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap},
+    utill::{fee_at_rate_sats, funding_tx_vsize, generate_keypair},
+    wallet::{
+        funding::SplitPlan, AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap,
+    },
 };
 
 use super::{api::Taker, error::TakerError, offers::OfferAndAddress};
@@ -814,6 +819,9 @@ enum SpendStep {
     /// A spend was handed to the backend: the swap-in refund, or the
     /// swap-out claim (first broadcast, rebroadcast or replacement).
     Sent(Result<Txid, TakerError>),
+    /// A swap-in whose HTLC already has a spend the backend knows of, so no
+    /// refund was sent.
+    SpendPending,
 }
 
 /// Reads the maker's reply to `GetOffer`.
@@ -1316,6 +1324,7 @@ impl Taker {
             SpendStep::AwaitingAuthorization => {
                 Err(general("no authorization secret on record to claim with"))
             }
+            SpendStep::SpendPending => Err(general("a spend of the HTLC is already pending")),
             SpendStep::Withheld(reason) => Err(general(format!(
                 "refusing to claim: {reason}. The record and the maker's secret are kept: \
                  recovery claims if the preimage stops mattering, otherwise the maker \
@@ -1399,21 +1408,22 @@ impl Taker {
             .write_wallet()?
             .get_next_external_address(AddressType::P2WPKH)?
             .script_pubkey();
-        let tx = build_swap_out_claim(
-            htlc,
-            record,
-            &preimage,
-            funding,
-            destination,
-            SPEND_FEE_RATE,
-        )?;
+        // Priced at the backend's estimate, so the claim can confirm before
+        // the maker's refund opens, and never above the rate a replacement
+        // stops at. A rate whose fee would pass half the HTLC, which a
+        // replacement may not, is lowered to the highest rate within half,
+        // and the record names the rate the claim pays.
+        let market = htlc_spend_feerate(chain).min(MAX_CLAIM_FEE_RATE);
+        let (tx, fee_rate) = spend_at_estimate(market, funding.1, funding.1 / 2, |rate| {
+            build_swap_out_claim(htlc, record, &preimage, funding, destination.clone(), rate)
+        })?;
         // On record before it reaches the network: from the broadcast on,
         // `P` may be public, and only a confirmed claim makes that safe.
         self.store_claim(
             swap_id,
             LnClaimBroadcast {
                 tx: tx.clone(),
-                fee_rate: SPEND_FEE_RATE,
+                fee_rate,
                 broadcast_height: tip,
                 replaced: Vec::new(),
                 attempted: None,
@@ -1548,15 +1558,52 @@ impl Taker {
         };
         let htlc = SwapHtlc::from_redeemscript(record.redeemscript.clone(), record.locktime);
         let step = if record.is_swap_in {
-            // Our money, refund branch (CSV-gated).
-            let destination = self
-                .write_wallet()?
-                .get_next_external_address(AddressType::P2WPKH)?
-                .script_pubkey();
-            let spend = htlc
-                .create_timelock_spend(outpoint, value, &record.privkey, destination)
-                .map_err(|e| general(format!("recovery spend build: {e}")))?;
-            SpendStep::Sent(self.submit_ln_spend(chain, &spend))
+            // The refund is priced at the backend's estimate, so a spend the
+            // backend already knows of is left alone: priced at a newer rate,
+            // a rebuild could replace our own earlier refund, or the maker's
+            // sweep, and evict whatever spends its output. A failed lookup
+            // skips the record until the next run.
+            let script = htlc
+                .script_pubkey()
+                .map_err(|e| general(format!("htlc spk: {e}")))?;
+            let pending = pending_htlc_spend(chain, &outpoint, &script);
+            #[cfg(all(feature = "integration-test", feature = "lightning"))]
+            let pending =
+                if crate::maker::lightning_handlers::FAIL_PENDING_SPEND_LOOKUP.is_on_for(swap_id) {
+                    Err(crate::wallet::WalletError::General(
+                        "Test: pending spend lookup failed".to_string(),
+                    ))
+                } else {
+                    pending
+                };
+            match pending {
+                Ok(Some(_)) => SpendStep::SpendPending,
+                Ok(None) => {
+                    // Our money, refund branch (CSV-gated).
+                    let destination = self
+                        .write_wallet()?
+                        .get_next_external_address(AddressType::P2WPKH)?
+                        .script_pubkey();
+                    let (spend, _) =
+                        spend_at_estimate(htlc_spend_feerate(chain), value, value / 2, |rate| {
+                            htlc.create_timelock_spend_at(
+                                outpoint,
+                                value,
+                                &record.privkey,
+                                destination.clone(),
+                                rate,
+                            )
+                        })
+                        .map_err(|e| general(format!("recovery spend build: {e}")))?;
+                    SpendStep::Sent(self.submit_ln_spend(chain, &spend))
+                }
+                Err(e) => {
+                    return Ok((
+                        format!("{swap_id}: spend status unknown: {e:?}"),
+                        RecordState::Pending,
+                    ))
+                }
+            }
         } else {
             self.swap_out_spend_step(chain, swap_id, record, (outpoint, value), &htlc)?
         };
@@ -1565,7 +1612,8 @@ impl Taker {
                 log::info!("{swap_id}: recovery spend broadcast in {txid}")
             }
             SpendStep::Sent(Err(e)) => log::debug!("{swap_id}: recovery spend not accepted: {e:?}"),
-            SpendStep::AwaitingAuthorization | SpendStep::Withheld(_) => {}
+            SpendStep::AwaitingAuthorization | SpendStep::Withheld(_) | SpendStep::SpendPending => {
+            }
         }
 
         // A record is the only copy of the key that reaches this HTLC, so it
@@ -1670,6 +1718,9 @@ impl Taker {
                     SpendStep::Sent(Ok(txid)) => {
                         format!("{swap_id}: recovery {txid} broadcast, awaiting confirmation")
                     }
+                    SpendStep::SpendPending => {
+                        format!("{swap_id}: spend pending, awaiting confirmation")
+                    }
                     SpendStep::Sent(Err(e)) if format!("{e:?}").contains("non-BIP68-final") => {
                         format!(
                             "{swap_id}: refund not yet mature (locktime {}); retry later",
@@ -1742,12 +1793,49 @@ impl Taker {
         }
     }
 
-    /// Funds `address` with `value` from the wallet and returns the
+    /// The plan that funds a swap-in HTLC holding `value`, and the feerate it
+    /// is priced at: the backend's estimate, as the maker prices its swap-out
+    /// funding, since at the relay floor a busy chain leaves the funding
+    /// unconfirmed and the swap is abandoned. Refused, before the swap is
+    /// recorded or any coin moves, when the funding's fee at that rate would
+    /// pass half the HTLC.
+    fn plan_htlc_funding(&self, value: Amount) -> Result<(Vec<SplitPlan>, f64), TakerError> {
+        let feerate = htlc_funding_feerate(&self.ln_chain()?);
+        // One split, one destination: an HTLC output is a single exact
+        // payment, with no hop to reimburse and nothing to randomize.
+        // A Lightning HTLC is a script-path P2WSH contract, priced like
+        // the Legacy protocol's rather than Taproot's.
+        let plan = self.read_wallet()?.plan_funding(
+            value,
+            1,
+            feerate,
+            u32::MAX,
+            None,
+            None,
+            None,
+            crate::protocol::ProtocolVersion::Legacy,
+        )?;
+        let vsize = plan
+            .iter()
+            .map(|split| funding_tx_vsize(split.utxos.len()))
+            .sum();
+        let fee = fee_at_rate_sats(vsize, feerate)
+            .ok_or_else(|| general(format!("funding fee at {feerate} sat/vB overflows")))?;
+        if fee > value.to_sat() / 2 {
+            return Err(general(format!(
+                "refusing the swap-in: funding the {value} HTLC at the {feerate} sat/vB \
+                 estimate costs {fee} sat, more than half of it"
+            )));
+        }
+        Ok((plan, feerate))
+    }
+
+    /// Funds `htlc` by `plan`, at `feerate`, from the wallet and returns the
     /// confirmed outpoint.
     fn fund_htlc_output(
         &self,
         htlc: &SwapHtlc,
-        value: Amount,
+        (plan, feerate): (Vec<SplitPlan>, f64),
         min_confirmations: u32,
         swap_id: &str,
     ) -> Result<(OutPoint, Amount), TakerError> {
@@ -1764,21 +1852,7 @@ impl Taker {
         // the only copy of our branch key.
         let (outpoint, actual_value) = {
             let mut wallet = self.write_wallet()?;
-            // One split, one destination: an HTLC output is a single exact
-            // payment, with no hop to reimburse and nothing to randomize.
-            // A Lightning HTLC is a script-path P2WSH contract, priced like
-            // the Legacy protocol's rather than Taproot's.
-            let plan = wallet.plan_funding(
-                value,
-                1,
-                MIN_RELAY_FEE_RATE,
-                u32::MAX,
-                None,
-                None,
-                None,
-                crate::protocol::ProtocolVersion::Legacy,
-            )?;
-            let result = wallet.execute_funding_plan(&plan, &[address], MIN_RELAY_FEE_RATE)?;
+            let result = wallet.execute_funding_plan(&plan, &[address], feerate)?;
             let tx = result
                 .funding_txes
                 .into_iter()
@@ -1896,6 +1970,8 @@ impl Taker {
             locktime,
         );
 
+        let funding = self.plan_htlc_funding(total_with_fee(params.amount, accept.fee)?)?;
+
         // Recovery record first, then commit funds.
         self.save_pending_swap(
             &swap_id,
@@ -1911,9 +1987,8 @@ impl Taker {
                 claim: None,
             },
         )?;
-        let funding_value = total_with_fee(params.amount, accept.fee)?;
         let (outpoint, actual_value) =
-            self.fund_htlc_output(&htlc, funding_value, params.min_confirmations, &swap_id)?;
+            self.fund_htlc_output(&htlc, funding, params.min_confirmations, &swap_id)?;
 
         #[cfg(feature = "integration-test")]
         let announced_value = if self.behavior == super::api::TakerBehavior::ForgeSwapInFundedValue
@@ -2152,7 +2227,7 @@ impl Taker {
         // The record stays until the claim confirms; see `LnPendingSwap::claim`.
         let waited = self.await_swap_out_claim(&swap_id)?;
         self.run_ln_recovery("after a swap-out claim");
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_wallet_once()?;
         let claim_txid = match waited {
             ClaimWait::Confirmed(txid) => txid,
             ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
@@ -2325,6 +2400,9 @@ impl Taker {
             out_locktime,
         );
 
+        let sent = total_with_fee(middle_amount, accept1.fee)?;
+        let funding = self.plan_htlc_funding(sent)?;
+
         // Recovery records before any value moves. Hop 2 has no outpoint yet;
         // it is filled in once maker 2 funds.
         self.save_pending_swap(
@@ -2356,9 +2434,8 @@ impl Taker {
             },
         )?;
 
-        let sent = total_with_fee(middle_amount, accept1.fee)?;
         let (outpoint1, value1) =
-            self.fund_htlc_output(&htlc1, sent, params.min_confirmations, &in_key)?;
+            self.fund_htlc_output(&htlc1, funding, params.min_confirmations, &in_key)?;
         conn1.send(LightningTakerMessage::SwapInFunded(LnHtlcFunded {
             swap_id: swap_id.clone(),
             outpoint: outpoint1,
@@ -2460,7 +2537,7 @@ impl Taker {
             self.remove_pending_swap(&in_key)?;
         }
         self.run_ln_recovery("after a swap-out claim");
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_wallet_once()?;
         let claim_txid = match waited {
             ClaimWait::Confirmed(txid) => txid,
             ClaimWait::Pending(latest) => latest.unwrap_or(claim_txid),
@@ -2571,7 +2648,7 @@ impl Taker {
         let (outcomes, failed) = recover_each(&records, |swap_id, record| {
             Ok(self.recover_ln_record(&chain, swap_id, record)?.0)
         });
-        let _ = self.write_wallet()?.sync_and_save(&Default::default());
+        self.sync_wallet_once()?;
         if failed > 0 {
             return Err(general(format!(
                 "Lightning recovery failed for {failed} of {} record(s); every record was \
@@ -2587,7 +2664,10 @@ impl Taker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bip324_stream::{loopback_pair, Bip324Stream, MESSAGE_ASSEMBLY_TIMEOUT};
+    use crate::{
+        bip324_stream::{loopback_pair, Bip324Stream, MESSAGE_ASSEMBLY_TIMEOUT},
+        lightning::swap::SPEND_FEE_RATE,
+    };
 
     fn ln_maker(id: &str, swap_in: bool, swap_out: bool, max: u64) -> OfferAndAddress {
         use crate::taker::offers::{
@@ -3518,5 +3598,415 @@ mod tests {
             "took {:?}",
             took
         );
+    }
+
+    /// The wallet sync that ends a swap or a recovery pass is best-effort.
+    /// Each test takes the wallet's server down before it: the call must
+    /// still return, with the wallet unlocked, instead of retrying under the
+    /// write lock until the server is back.
+    #[cfg(feature = "lightning")]
+    mod final_sync {
+        use super::*;
+        use crate::{
+            bip324_stream::PlaintextStream,
+            lightning::{swap_out::hold_cltv_delta, MockLightningBackend},
+            protocol::{
+                common_messages::Hello,
+                lightning_messages::{
+                    LnSwapInAccept, LnSwapOutAccept, LnSwapOutAuthorized, LnSwapOutComplete,
+                },
+            },
+            wallet::{
+                blockchain::{mock_electrum, scripthash, BackendConnector, MockElectrum},
+                BackendConfig, Electrum, ElectrumConfig,
+            },
+        };
+        use bitcoin::{
+            absolute::LockTime, consensus::encode::serialize_hex, transaction::Version,
+            Transaction, TxIn, TxOut,
+        };
+        use serde_json::{json, Value};
+        use std::{
+            net::TcpListener,
+            path::Path,
+            sync::{mpsc, Mutex},
+            thread,
+        };
+
+        const AMOUNT: Amount = Amount::from_sat(50_000);
+        const LOCKTIME: u16 = 30;
+        const AUTH_SECRET: [u8; 32] = [6; 32];
+        /// Where every mined transaction sits, and the first tip at which
+        /// that is deep enough for a claim to be authorized.
+        const MINED: u64 = 100;
+        const TIP: u64 = MINED + crate::lightning::swap_out::AUTH_FUNDING_DEPTH as u64 - 1;
+
+        /// The transactions the mock servers know, each with its height (0 in
+        /// the mempool), and the height a broadcast one is put at.
+        #[derive(Default)]
+        struct Chain {
+            txs: Vec<(Transaction, u64)>,
+            broadcast_height: u64,
+        }
+
+        impl Chain {
+            fn spender(&self, outpoint: &OutPoint) -> Option<Transaction> {
+                let spends = |tx: &Transaction| {
+                    tx.input
+                        .iter()
+                        .any(|input| input.previous_output == *outpoint)
+                };
+                self.txs
+                    .iter()
+                    .map(|(tx, _)| tx)
+                    .find(|tx| spends(tx))
+                    .cloned()
+            }
+
+            fn touches(&self, tx: &Transaction, hash: &str) -> bool {
+                let pays = |output: &TxOut| scripthash(&output.script_pubkey) == hash;
+                tx.output.iter().any(pays)
+                    || tx.input.iter().any(|input| {
+                        let spent = input.previous_output;
+                        self.txs.iter().any(|(known, _)| {
+                            known.compute_txid() == spent.txid
+                                && known.output.get(spent.vout as usize).is_some_and(pays)
+                        })
+                    })
+            }
+
+            fn answer(&mut self, method: &str, params: &Value) -> Result<Value, Value> {
+                let key = params[0].as_str().unwrap_or_default();
+                match method {
+                    "blockchain.scripthash.get_history" => Ok(self
+                        .txs
+                        .iter()
+                        .filter(|(tx, _)| self.touches(tx, key))
+                        .map(|(tx, height)| json!({ "tx_hash": tx.compute_txid(), "height": height }))
+                        .collect()),
+                    "blockchain.transaction.get" => self
+                        .txs
+                        .iter()
+                        .find(|(tx, _)| tx.compute_txid().to_string() == key)
+                        .map(|(tx, _)| json!(serialize_hex(tx)))
+                        .ok_or_else(|| {
+                            json!({ "code": 2, "message": "No such mempool or blockchain transaction" })
+                        }),
+                    "blockchain.transaction.broadcast" => {
+                        let tx: Transaction =
+                            bitcoin::consensus::encode::deserialize_hex(key).unwrap();
+                        if self.spender(&tx.input[0].previous_output).is_some() {
+                            return Err(json!({ "code": -26, "message": "txn-mempool-conflict" }));
+                        }
+                        let txid = tx.compute_txid();
+                        self.txs.push((tx, self.broadcast_height));
+                        Ok(json!(txid))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+        }
+
+        fn serve(chain: &Arc<Mutex<Chain>>) -> (Arc<MockElectrum>, ElectrumConfig) {
+            let chain = chain.clone();
+            let server =
+                mock_electrum(move |method, params| chain.lock().unwrap().answer(method, params));
+            set_tip(&server, TIP);
+            let config = ElectrumConfig {
+                url: server.url.clone(),
+                max_retries: 0,
+                ..Default::default()
+            };
+            (Arc::new(server), config)
+        }
+
+        fn set_tip(server: &MockElectrum, tip: u64) {
+            let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
+            server.set_tip(tip, &genesis.header);
+        }
+
+        /// A taker, the server its wallet syncs from, and the one its chain
+        /// checks use, which stays up. Both serve `chain`.
+        fn taker_on(
+            dir: &Path,
+            chain: &Arc<Mutex<Chain>>,
+        ) -> (Taker, Arc<MockElectrum>, Arc<MockElectrum>) {
+            let (wallet_server, wallet_config) = serve(chain);
+            let (chain_server, chain_config) = serve(chain);
+            let mut wallet = crate::wallet::test_wallet(&dir.join("w"));
+            wallet.blockchain = AnyBlockchain::Electrum(Electrum::new(&wallet_config).unwrap());
+            let mut taker = Taker::for_test(wallet, dir);
+            taker.backend =
+                BackendConnector::new(BackendConfig::Electrum(chain_config), Default::default());
+            (taker, wallet_server, chain_server)
+        }
+
+        /// Runs `step` and returns its result, failing the test if it has not
+        /// returned in a minute or has left the wallet locked. The taker comes
+        /// back too, since dropping it takes the wallet lock.
+        fn returns<T: Send + 'static>(
+            mut taker: Taker,
+            step: impl FnOnce(&mut Taker) -> Result<T, TakerError> + Send + 'static,
+        ) -> (T, Taker) {
+            let wallet = taker.wallet.clone();
+            let (done, returned) = mpsc::channel();
+            thread::spawn(move || {
+                let result = step(&mut taker);
+                let _ = done.send((result, taker));
+            });
+            let (result, taker) = returned
+                .recv_timeout(Duration::from_secs(60))
+                .expect("still retrying the wallet sync");
+            assert!(wallet.try_write().is_ok(), "the wallet is still locked");
+            (result.unwrap(), taker)
+        }
+
+        fn on_disk(dir: &Path, swap_id: &str) -> Option<LnPendingSwap> {
+            let password = Some("test-password".to_string());
+            let (store, _) =
+                crate::wallet::WalletStore::read_from_disk(&dir.join("w"), password).unwrap();
+            store.ln_pending_swaps.get(swap_id).cloned()
+        }
+
+        /// A maker serving `flow` in plaintext, as a release before BIP324
+        /// does, that answers each Lightning message with `answer`.
+        fn maker(
+            flow: &'static str,
+            answer: impl Fn(LightningTakerMessage) -> Option<LightningMakerMessage>
+                + Send
+                + Sync
+                + 'static,
+        ) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let answer = Arc::new(answer);
+            thread::spawn(move || {
+                // The taker opens its next connection before it drops the last.
+                for socket in listener.incoming() {
+                    let (socket, answer) = (socket.unwrap(), answer.clone());
+                    thread::spawn(move || {
+                        let mut peer = PlaintextStream::new(socket).unwrap();
+                        while let Ok(frame) = peer.read_frame(None) {
+                            let reply = match serde_cbor::from_slice(&frame).unwrap() {
+                                TakerToMakerMessage::Hello(_) => {
+                                    Some(MakerToTakerMessage::Hello(Hello {
+                                        features: vec![flow.to_string()],
+                                        ..Default::default()
+                                    }))
+                                }
+                                TakerToMakerMessage::GetOffer(_) => {
+                                    let offer = ln_maker("maker", true, true, 1_000_000).offer;
+                                    Some(MakerToTakerMessage::Offer(Box::new(offer)))
+                                }
+                                TakerToMakerMessage::Lightning(msg) => answer(*msg)
+                                    .map(|msg| MakerToTakerMessage::Lightning(Box::new(msg))),
+                                other => panic!("unexpected message {:?}", other),
+                            };
+                            if let Some(reply) = reply {
+                                peer.send_frame(&serde_cbor::to_vec(&reply).unwrap())
+                                    .unwrap();
+                            }
+                        }
+                    });
+                }
+            });
+            address
+        }
+
+        /// Serves a swap-out: funds the HTLC at [`MINED`] once told the
+        /// invoice is paid, releases [`AUTH_SECRET`], and settles on `ln` with
+        /// the preimage the claim reveals. `on_claim` runs when the taker
+        /// announces its claim, which it has broadcast by then.
+        fn swap_out_maker(
+            chain: &Arc<Mutex<Chain>>,
+            ln: Arc<MockLightningBackend>,
+            on_claim: impl Fn() + Send + Sync + 'static,
+        ) -> String {
+            let chain = chain.clone();
+            let swap = Mutex::new(None::<(SwapHtlc, Transaction)>);
+            maker("ln-swap-out", move |msg| {
+                let mut swap = swap.lock().unwrap();
+                Some(match msg {
+                    LightningTakerMessage::SwapOutRequest(request) => {
+                        let invoice = ln
+                            .create_hold_invoice(
+                                request.payment_hash,
+                                InvoiceParams {
+                                    amount_msat: Some(request.amount.to_sat() * 1000),
+                                    min_final_cltv_expiry_delta: Some(hold_cltv_delta(
+                                        request.locktime,
+                                    )),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                        let (maker_timelock_pubkey, _) = generate_keypair();
+                        let auth_hashvalue = Hash160::hash(&AUTH_SECRET);
+                        let htlc = SwapHtlc::new_swap_out(
+                            &request.taker_hashlock_pubkey,
+                            &maker_timelock_pubkey,
+                            &request.payment_hash,
+                            &auth_hashvalue,
+                            request.locktime,
+                        );
+                        let funding = Transaction {
+                            version: Version::TWO,
+                            lock_time: LockTime::ZERO,
+                            input: vec![TxIn::default()],
+                            output: vec![TxOut {
+                                value: request.amount,
+                                script_pubkey: htlc.script_pubkey().unwrap(),
+                            }],
+                        };
+                        *swap = Some((htlc, funding));
+                        LightningMakerMessage::SwapOutAccept(LnSwapOutAccept {
+                            swap_id: request.swap_id,
+                            invoice: invoice.invoice,
+                            fee: Amount::ZERO,
+                            maker_timelock_pubkey,
+                            auth_hashvalue: Some(auth_hashvalue),
+                            locktime: request.locktime,
+                            min_confirmations: request.min_confirmations,
+                        })
+                    }
+                    LightningTakerMessage::SwapOutPaid(paid) => {
+                        let (_, funding) = swap.as_ref().unwrap();
+                        chain.lock().unwrap().txs.push((funding.clone(), MINED));
+                        LightningMakerMessage::SwapOutFunded(LnHtlcFunded {
+                            swap_id: paid.swap_id,
+                            outpoint: OutPoint::new(funding.compute_txid(), 0),
+                            value: funding.output[0].value,
+                        })
+                    }
+                    LightningTakerMessage::SwapOutAuthRequest(request) => {
+                        LightningMakerMessage::SwapOutAuthorized(LnSwapOutAuthorized {
+                            swap_id: request.swap_id,
+                            auth_secret: AUTH_SECRET,
+                        })
+                    }
+                    LightningTakerMessage::SwapOutClaimed(claimed) => {
+                        let (htlc, funding) = swap.as_ref().unwrap();
+                        let funded = OutPoint::new(funding.compute_txid(), 0);
+                        let claim = chain.lock().unwrap().spender(&funded).unwrap();
+                        assert_eq!(claim.compute_txid(), claimed.claim_txid);
+                        on_claim();
+                        // Nothing is held here when another node was to pay.
+                        let _ = ln.claim_held_payment(&htlc.extract_preimage(&claim).unwrap());
+                        LightningMakerMessage::SwapOutComplete(LnSwapOutComplete {
+                            swap_id: claimed.swap_id,
+                        })
+                    }
+                    other => panic!("unexpected message {}", other),
+                })
+            })
+        }
+
+        #[test]
+        fn recovery_returns_while_the_wallet_backend_is_down() {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let (taker, wallet_server, _chain_server) = taker_on(dir.path(), &Default::default());
+            // Nothing on chain to resolve, so the pass goes straight to the sync.
+            let record = LnPendingSwap {
+                outpoint: None,
+                ..sample_swap_out()
+            };
+            taker.save_pending_swap("s", record).unwrap();
+            wallet_server.set_down(true);
+
+            let (outcomes, _taker) = returns(taker, |taker| taker.recover_lightning_swaps());
+            assert_eq!(outcomes, ["s: no on-chain commitment; forgotten"]);
+        }
+
+        /// The claim stays in the mempool, so its record must stay on disk.
+        #[test]
+        fn swap_out_returns_while_the_wallet_backend_is_down() {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let chain = Arc::new(Mutex::new(Chain::default()));
+            let (mut taker, wallet_server, chain_server) = taker_on(dir.path(), &chain);
+            let (maker_ln, taker_ln) = MockLightningBackend::new_pair();
+            taker.lightning = Some(taker_ln);
+            let maker = swap_out_maker(&chain, maker_ln, move || {
+                wallet_server.set_down(true);
+                // Blocks pass without the claim until the taker stops waiting.
+                let chain_server = chain_server.clone();
+                thread::spawn(move || {
+                    for tip in TIP + 1..TIP + 500 {
+                        thread::sleep(Duration::from_millis(200));
+                        set_tip(&chain_server, tip);
+                    }
+                });
+            });
+
+            let (report, _taker) = returns(taker, move |taker| {
+                taker.lightning_swap_out(LnSwapParams {
+                    amount: AMOUNT,
+                    maker_address: Some(maker),
+                    locktime: Some(LOCKTIME),
+                    min_confirmations: 1,
+                })
+            });
+            let claim = chain
+                .lock()
+                .unwrap()
+                .spender(&report.funding_outpoint)
+                .unwrap();
+            assert_eq!(report.claim_txid, Some(claim.compute_txid()));
+            let kept = on_disk(dir.path(), &report.swap_id).expect("the record is kept");
+            assert_eq!(kept.outpoint, Some(report.funding_outpoint));
+            assert_eq!(kept.claim.expect("the claim is kept").tx, claim);
+        }
+
+        /// The claim is mined, which resolves both hops' records.
+        #[test]
+        fn routed_swap_returns_while_the_wallet_backend_is_down() {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let chain = Arc::new(Mutex::new(Chain {
+                broadcast_height: MINED,
+                ..Default::default()
+            }));
+            let (taker, wallet_server, _chain_server) = taker_on(dir.path(), &chain);
+            crate::wallet::add_seed_coin(
+                &mut taker.write_wallet().unwrap(),
+                OutPoint::new(Txid::from_byte_array([9; 32]), 0),
+                Amount::from_sat(200_000),
+            );
+            let first = maker("ln-swap-in", |msg| match msg {
+                LightningTakerMessage::SwapInRequest(request) => {
+                    Some(LightningMakerMessage::SwapInAccept(LnSwapInAccept {
+                        swap_id: request.swap_id,
+                        maker_hashlock_pubkey: generate_keypair().0,
+                        fee: Amount::ZERO,
+                        locktime: request.locktime,
+                        min_confirmations: request.min_confirmations,
+                    }))
+                }
+                // Quiet from here on, as it is until it learns the preimage.
+                _ => None,
+            });
+            let second = swap_out_maker(&chain, Arc::new(MockLightningBackend::new()), move || {
+                wallet_server.set_down(true)
+            });
+
+            let (report, _taker) = returns(taker, move |taker| {
+                taker.lightning_swap_routed(LnRoutedSwapParams {
+                    amount: AMOUNT,
+                    first_maker: Some(first),
+                    second_maker: Some(second),
+                    locktime: Some(LOCKTIME),
+                    min_confirmations: 1,
+                })
+            });
+            assert_eq!(report.received, AMOUNT);
+            assert!(chain
+                .lock()
+                .unwrap()
+                .txs
+                .iter()
+                .any(|(tx, height)| tx.compute_txid() == report.claim_txid && *height == MINED));
+            for hop in ["in", "out"] {
+                let key = format!("{}-{hop}", report.swap_id);
+                assert!(on_disk(dir.path(), &key).is_none(), "{} was kept", hop);
+            }
+        }
     }
 }

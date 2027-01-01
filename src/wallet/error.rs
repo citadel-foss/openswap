@@ -166,6 +166,11 @@ pub enum WalletError {
 }
 
 impl WalletError {
+    /// Whether the chain tip has passed the fidelity bond's lock height.
+    pub fn is_expired_bond(&self) -> bool {
+        matches!(self, Self::Fidelity(FidelityError::BondLocktimeExpired))
+    }
+
     /// Wraps a failed passphrase prompt as `General`, except a prompt
     /// cancelled with Ctrl-C, which keeps its error so the CLI can exit 130.
     pub(crate) fn prompt_failed(

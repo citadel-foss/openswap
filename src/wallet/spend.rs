@@ -376,8 +376,11 @@ impl Wallet {
     }
 
     /// Redeem a Fidelity Bond.
-    /// This function creates a spending transaction from the fidelity bond, signs and broadcasts it.
-    /// Returns the txid of the spending tx, and mark the bond as spent.
+    /// This function creates a spending transaction from the fidelity bond, signs and broadcasts it,
+    /// and marks the bond as spent.
+    ///
+    /// A bond missing from the wallet's UTXO list is not redeemed. It is marked as spent only if
+    /// the backend shows a confirmed spend, and otherwise left for a later call.
     pub fn redeem_fidelity(
         &mut self,
         idx: u32,
@@ -396,9 +399,6 @@ impl Wallet {
             input_value: bond.amount,
         };
 
-        let change_addr = &self.get_next_internal_addresses(1, destination_address_type)?[0];
-        let destination = Destination::Sweep(change_addr.clone());
-
         // Find utxo corresponding to expired fidelity bond.
         let utxo = self
             .list_fidelity_spend_info()
@@ -409,17 +409,35 @@ impl Wallet {
         let utxo = match utxo {
             Some(utxo) => utxo,
             None => {
-                // If no UTXO is found for the expired fidelity bond, it means the bond was already spent,
-                // but its `redeemed` flag was never updated. This is a known issue where the redemption
-                // transaction was broadcasted, but the flag remained unset.
-                // As a temporary fix, we mark the bond as redeemed and exit gracefully.
-                log::info!("Fidelity bond already spent.");
-
-                self.fidelity_bond_mut(idx)?.is_spent = true;
+                // The cached UTXO list can be stale, so only a confirmed spend marks the
+                // bond. A lookup error is only logged, because returning it would stop
+                // `redeem_expired_fidelity_bonds` before the other expired bonds.
+                let outpoint = bond.outpoint;
+                match self
+                    .blockchain
+                    .is_confirmed_spend(&outpoint, &bond.script_pub_key())
+                {
+                    Ok(true) => {
+                        log::info!("Fidelity bond already spent.");
+                        self.fidelity_bond_mut(idx)?.is_spent = true;
+                    }
+                    Ok(false) => log::warn!(
+                        "Fidelity bond {} is not in the UTXO list and has no confirmed spend",
+                        outpoint
+                    ),
+                    Err(e) => log::warn!(
+                        "Could not check whether fidelity bond {} is spent: {:?}",
+                        outpoint,
+                        e
+                    ),
+                }
 
                 return Ok(());
             }
         };
+
+        let change_addr = &self.get_next_internal_addresses(1, destination_address_type)?[0];
+        let destination = Destination::Sweep(change_addr.clone());
 
         let tx = self.spend_coins(&[(utxo, expired_fidelity_spend_info)], destination, feerate)?;
         let txid = self.send_tx(&tx)?;
@@ -594,9 +612,8 @@ impl Wallet {
                 op_return_data,
                 change,
             } => {
-                let mut total_output_value = Amount::ZERO;
+                let total_output_value = output_total(outputs.iter().map(|(_, amount)| *amount))?;
                 for (address, amount) in outputs {
-                    total_output_value += amount;
                     let txout = TxOut {
                         script_pubkey: address.script_pubkey(),
                         value: amount,
@@ -651,13 +668,17 @@ impl Wallet {
                         } else {
                             return Err(WalletError::InsufficientFund {
                                 available: total_input_value.to_sat(),
-                                required: (total_output_value + fee_wchange).to_sat(),
+                                required: total_output_value
+                                    .to_sat()
+                                    .saturating_add(fee_wchange.to_sat()),
                             });
                         }
                     } else {
                         return Err(WalletError::InsufficientFund {
                             available: total_input_value.to_sat(),
-                            required: (total_output_value + fee_wchange).to_sat(),
+                            required: total_output_value
+                                .to_sat()
+                                .saturating_add(fee_wchange.to_sat()),
                         });
                     };
 
@@ -679,12 +700,8 @@ impl Wallet {
                 spend,
                 change_address_type,
             } => {
-                let mut total_output_value = Amount::ZERO;
+                let total_output_value = output_total(outputs.iter().map(|(_, amount)| *amount))?;
                 for (address, amount) in outputs {
-                    total_output_value =
-                        total_output_value.checked_add(amount).ok_or_else(|| {
-                            WalletError::General("output amount overflow".to_string())
-                        })?;
                     tx.output.push(TxOut {
                         script_pubkey: address.script_pubkey(),
                         value: amount,
@@ -817,9 +834,23 @@ fn check_exact_spend_fee(fee: Amount, tx_size: u64, feerate: f64) -> Result<(), 
     Ok(())
 }
 
+/// The sum of a spend's output amounts, refused when it overflows.
+fn output_total(amounts: impl IntoIterator<Item = Amount>) -> Result<Amount, WalletError> {
+    amounts.into_iter().try_fold(Amount::ZERO, |total, amount| {
+        total
+            .checked_add(amount)
+            .ok_or_else(|| WalletError::General("output amount overflow".to_string()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        wallet::{test_wallet, AnyBlockchain, BackendConfig, CoreRpcConfig},
+        watch_tower::watcher::tests::mock_core_rpc,
+    };
+    use bitcoin::{hashes::Hash, Network, Txid};
 
     const fn sats(n: u64) -> Amount {
         Amount::from_sat(n)
@@ -1062,6 +1093,97 @@ mod tests {
             "{:?}",
             small
         );
+    }
+
+    /// A wallet under `dir` whose backend answers the block height, all a
+    /// spend asks it before the outputs are summed.
+    fn wallet_with_a_tip(dir: &std::path::Path) -> Wallet {
+        let (url, _) = mock_core_rpc(|method, _| match method {
+            "getblockcount" => Ok(serde_json::json!(105)),
+            _ => Err(serde_json::json!({"code": -1, "message": "unexpected call"})),
+        });
+        let mut wallet = test_wallet(&dir.join("wallet"));
+        wallet.blockchain = AnyBlockchain::from_config(&BackendConfig::CoreRpc(CoreRpcConfig {
+            url,
+            ..Default::default()
+        }))
+        .unwrap();
+        wallet
+    }
+
+    /// Two outputs of `u64::MAX / 2 + 1` sats sum to `u64::MAX + 1`: both a
+    /// Multi spend and an exact spend refuse it instead of panicking.
+    #[test]
+    fn a_spend_whose_outputs_overflow_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wallet = wallet_with_a_tip(dir.path());
+        let address = Address::p2wsh(&ScriptBuf::new(), Network::Regtest);
+        let outputs = vec![(address.clone(), sats(u64::MAX / 2 + 1)); 2];
+
+        let multi = SpendTarget::Multi {
+            outputs: outputs.clone(),
+            op_return_data: None,
+            change: Change::To(address),
+        };
+        let result = wallet.spend_coins_to(&[], multi, 1.0);
+        assert!(matches!(result, Err(WalletError::General(e)) if e == "output amount overflow"));
+
+        let exact = SpendTarget::ExactSpend {
+            outputs,
+            spend: Amount::ZERO,
+            change_address_type: AddressType::P2WPKH,
+        };
+        let result = wallet.spend_coins_to(&[], exact, 1.0);
+        assert!(matches!(result, Err(WalletError::General(e)) if e == "output amount overflow"));
+    }
+
+    /// One output of `u64::MAX - 10` sats fits, but adding the change-path fee
+    /// (over 10 sats at 1 sat/vB) does not: the error reports `u64::MAX` as
+    /// required, with no inputs and with inputs 5 sats above the output.
+    #[test]
+    fn a_shortfall_whose_fee_overflows_reports_a_saturated_amount() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wallet = wallet_with_a_tip(dir.path());
+        let address = Address::p2wsh(&ScriptBuf::new(), Network::Regtest);
+        let input = sats(u64::MAX - 5);
+        let coin = (
+            ListUnspentResultEntry {
+                txid: Txid::all_zeros(),
+                vout: 0,
+                address: None,
+                label: None,
+                redeem_script: None,
+                witness_script: None,
+                script_pub_key: ScriptBuf::new(),
+                amount: input,
+                confirmations: 1,
+                spendable: true,
+                solvable: true,
+                descriptor: None,
+                safe: true,
+            },
+            UTXOSpendInfo::SeedCoin {
+                path: "m/0/0".into(),
+                input_value: input,
+                address_type: AddressType::P2WPKH,
+            },
+        );
+
+        // No inputs: the output alone exceeds them. With the coin: the inputs
+        // cover the output but not the fee. Each has its own error site.
+        for (coins, held) in [(vec![], 0), (vec![coin], u64::MAX - 5)] {
+            let target = SpendTarget::Multi {
+                outputs: vec![(address.clone(), sats(u64::MAX - 10))],
+                op_return_data: None,
+                change: Change::To(address.clone()),
+            };
+            let result = wallet.spend_coins_to(&coins, target, 1.0);
+            assert!(matches!(
+                result,
+                Err(WalletError::InsufficientFund { available, required })
+                    if available == held && required == u64::MAX
+            ));
+        }
     }
 
     #[test]

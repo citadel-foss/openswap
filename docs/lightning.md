@@ -231,6 +231,15 @@ node running — or re-run `recover` later — until it reports the swap as
 resolved. A maker restarting mid-swap recovers the same way: its records are
 restored into the live swap map on startup so it can still sweep or refund.
 
+Swap-in sweeps, a taker's HTLC funding, first swap-out claims and swap-in
+recovery refunds are priced at the node's fee estimate. A spend whose fee at
+the estimate would pass half the HTLC value goes out at the highest rate
+that stays within half, or at the fixed 2 sat/vB when that would leave a
+dust output, and a first claim asks at most 500 sat/vB. A taker refuses a
+swap-in whose funding fee at the estimate would pass half the HTLC value,
+before it records the swap or moves any coin. A maker's sweep outbidding a
+taker's refund that races it is not held to half.
+
 ## Upgrading and downgrading
 
 Lightning swap state lives in your wallet file. A build without Lightning refuses a wallet that holds Lightning swaps and names the missing feature. Build with `--features lightning-core` (or `lightning`) to open it. The upgrade steps for the wallet itself are in the [maker doc](makerd.md#upgrading-and-downgrading) and the [taker doc](taker.md#upgrading-and-downgrading).
@@ -263,8 +272,10 @@ Lightning swap state lives in your wallet file. A build without Lightning refuse
   are refused so the hold still fits a default route budget. That delta
   assumes the maker's refund confirms within 12 blocks of its branch opening
   (`CLAIM_CONF_BUDGET`) and then reaches 6 confirmations before the held
-  payment must settle. The maker enforces this by fee-bumping its refund: the
-  refund signals BIP125 replaceability, and each block it misses unconfirmed
+  payment must settle. The watchdog starts the refund when the live, unspent
+  HTLC output has at least `locktime` confirmations, which makes the refund
+  eligible for the next block even if the stored funding height is stale or
+  missing. The refund signals BIP125 replaceability. For each block it misses,
   the maker replaces it at a higher feerate (at least the replacement
   increment, and the backend's urgent estimate where it has one), escalating
   towards its cap, half the HTLC value and never a dust output, by the end
