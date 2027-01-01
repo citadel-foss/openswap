@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     convert::TryFrom,
     fmt,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,10 +23,14 @@ use std::{
 use std::net::TcpStream;
 
 use bitcoin::{Network, OutPoint};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{
+    de::{MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize, Serializer,
+};
+use serde_json::value::{to_raw_value, RawValue};
 
 use crate::{
-    atomic_file::{read_json, write_json_atomically},
+    atomic_file::{write_atomically, write_json_atomically, FileLock},
     lock_debug,
     protocol::{
         common_messages::{
@@ -36,7 +41,9 @@ use crate::{
         contract::calculate_swap_fee,
         error::ProtocolError,
         features::BIP324,
+        lightning_messages::LightningOffer,
     },
+    utill::now_secs,
     wallet::{
         blockchain::network_for_chain_name, verify_fidelity_checks, AnyBlockchain, Blockchain,
         FidelityBond, FidelityError, WalletError,
@@ -170,8 +177,9 @@ pub struct MakerOfferCandidate {
     #[serde(deserialize_with = "deserialize_state")]
     pub state: MakerState,
 
-    /// The old sticky violation flag. Read once at load so an existing
-    /// violation migrates into a ban, and never written back.
+    /// The old sticky violation flag. Read at load so an existing violation
+    /// migrates into a ban. That repair clears the stored flag in place, and
+    /// ordinary saves omit it.
     #[serde(default, rename = "proven_violation", skip_serializing)]
     legacy_proven_violation: bool,
 
@@ -403,6 +411,138 @@ fn deserialize_state<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Maker
         last_attempt_ts: None,
         attempts,
     }))
+}
+
+/// What loading a stored book had to change.
+struct OfferBookRepair {
+    /// The stored JSON with the same changes made.
+    json: String,
+    /// Records dropped for an invalid address.
+    removed: usize,
+    /// Lightning offers dropped for a `null` fee.
+    unreadable: usize,
+    /// Whether a legacy record was migrated or given a first-seen time.
+    migrated: bool,
+}
+
+/// One stored struct, in either form serde reads: an object, or an array of its
+/// fields in declaration order. Values stay raw text, because parsing them would
+/// refuse a number like `1e400` and round a large integer.
+enum RawRecord {
+    Object(Vec<(String, Box<RawValue>)>),
+    Array(Vec<Box<RawValue>>),
+}
+
+impl RawRecord {
+    /// The field called `name`, which is at `index` in the array form.
+    fn get_mut(&mut self, name: &str, index: usize) -> Option<&mut Box<RawValue>> {
+        match self {
+            Self::Object(fields) => fields
+                .iter_mut()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value),
+            Self::Array(items) => items.get_mut(index),
+        }
+    }
+
+    fn set(&mut self, name: &str, index: usize, value: &impl Serialize) -> serde_json::Result<()> {
+        let value = to_raw_value(value)?;
+        if let Some(field) = self.get_mut(name, index) {
+            *field = value;
+        } else if let Self::Object(fields) = self {
+            fields.push((name.to_string(), value));
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for RawRecord {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Object(fields) => serializer.collect_map(fields.iter().map(|(k, v)| (k, v))),
+            Self::Array(items) => serializer.collect_seq(items),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RawRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(RawRecordVisitor)
+    }
+}
+
+struct RawRecordVisitor;
+
+impl<'de> Visitor<'de> for RawRecordVisitor {
+    type Value = RawRecord;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON object or array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<RawRecord, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(RawRecord::Array(items))
+    }
+
+    // Repeated keys are all kept, so the typed decode still gets to refuse them.
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RawRecord, A::Error> {
+        let mut fields = Vec::new();
+        while let Some(field) = map.next_entry()? {
+            fields.push(field);
+        }
+        Ok(RawRecord::Object(fields))
+    }
+}
+
+/// Older versions stored a NaN or infinite Lightning fee as `null`, which locks
+/// the taker out of its whole book. Drops only terms damaged in no other way,
+/// since the next poll fetches them again, and returns the new JSON with how
+/// many were dropped.
+fn drop_null_lightning_fees(snapshot: &str) -> serde_json::Result<(String, usize)> {
+    let mut dropped = 0;
+    let mut root: RawRecord = serde_json::from_str(snapshot)?;
+    if let Some(makers) = root.get_mut("makers", 0) {
+        let mut rows: Vec<Box<RawValue>> = serde_json::from_str(makers.get())?;
+        for row in &mut rows {
+            let Ok(mut maker) = serde_json::from_str::<RawRecord>(row.get()) else {
+                continue;
+            };
+            let Some(raw_offer) = maker.get_mut("offer", 3) else {
+                continue;
+            };
+            // A maker with no offer holds `null` here, which is not a record.
+            let Ok(mut offer) = serde_json::from_str::<RawRecord>(raw_offer.get()) else {
+                continue;
+            };
+            let Some(mut terms) = offer
+                .get_mut("lightning", 11)
+                .and_then(|terms| serde_json::from_str::<RawRecord>(terms.get()).ok())
+            else {
+                continue;
+            };
+            let Some(fee) = terms.get_mut("amount_relative_fee_pct", 3) else {
+                continue;
+            };
+            if fee.get() != "null" {
+                continue;
+            }
+            // Dropping the terms would hide any other damage in them, so they
+            // must decode once the fee is a number.
+            *fee = to_raw_value(&0.0)?;
+            if serde_json::from_str::<LightningOffer>(&serde_json::to_string(&terms)?).is_ok() {
+                offer.set("lightning", 11, &())?;
+                *raw_offer = to_raw_value(&offer)?;
+                *row = to_raw_value(&maker)?;
+                dropped += 1;
+            }
+        }
+        *makers = to_raw_value(&rows)?;
+    }
+    Ok((serde_json::to_string(&root)?, dropped))
 }
 
 /// Protocol which maker follows
@@ -656,11 +796,16 @@ impl OfferBookHandle {
     pub fn load_or_create(data_dir: &Path) -> Result<Self, TakerError> {
         let path = data_dir.join("offerbook.json");
 
-        let mut offerbook = if path.exists() {
+        let offerbook = if path.exists() {
             match OfferBook::read_from_disk(&path) {
                 Ok(book) => {
                     log::info!("Successfully loaded offerbook at {path:?}");
                     book
+                }
+                // The JSON is not at fault, so do not suggest removing the file.
+                Err(TakerError::IO(e)) if e.kind() != ErrorKind::InvalidData => {
+                    log::error!("Could not read or update the offerbook at {path:?}: {e:?}");
+                    return Err(e.into());
                 }
                 // Starting empty would forgive every recorded ban, so stop and
                 // leave the file for the user.
@@ -677,18 +822,6 @@ impl OfferBookHandle {
             empty_book.write_to_disk(&path)?;
             empty_book
         };
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs();
-        let backfilled = offerbook.backfill_first_seen_timestamps(now);
-        let migrated = offerbook.migrate_legacy_states(now);
-        if backfilled || migrated {
-            // Persist the migration immediately so repeated unclean shutdowns
-            // cannot keep resetting the two-day age of legacy candidates.
-            offerbook.write_to_disk(&path)?;
-        }
 
         Ok(Self {
             inner: Arc::new(RwLock::new(offerbook)),
@@ -1544,7 +1677,8 @@ struct SuppressedMaker {
     /// skips banned makers, so only a migrated record holds a ban here.
     #[serde(default)]
     state: Option<MakerState>,
-    /// The old sticky violation flag, read once at load and never written back.
+    /// The old sticky violation flag, migrated into a ban at load. That repair
+    /// clears the stored flag in place, and ordinary saves omit it.
     #[serde(default, rename = "proven_violation", skip_serializing)]
     legacy_proven_violation: bool,
     retry_after_ts: u64,
@@ -1903,7 +2037,8 @@ impl OfferBook {
     }
 
     /// Converts records written before makers had a ban state. The old flag
-    /// kept no time of its own, so the ban is stamped at migration.
+    /// kept no time of its own, so the ban is stamped at migration. A ban
+    /// already on record keeps its reason and time.
     fn migrate_legacy_states(&mut self, now_ts: u64) -> bool {
         let ban = BanRecord {
             reason: BanReason::LegacyProvenViolation,
@@ -1914,14 +2049,18 @@ impl OfferBook {
         for maker in &mut self.makers {
             if maker.legacy_proven_violation {
                 maker.legacy_proven_violation = false;
-                maker.state = MakerState::Banned(ban.clone());
+                if !matches!(maker.state, MakerState::Banned(_)) {
+                    maker.state = MakerState::Banned(ban.clone());
+                }
                 changed = true;
             }
         }
         for suppressed in self.suppressed_makers.values_mut() {
             if suppressed.legacy_proven_violation {
                 suppressed.legacy_proven_violation = false;
-                suppressed.state = Some(MakerState::Banned(ban.clone()));
+                if !matches!(suppressed.state, Some(MakerState::Banned(_))) {
+                    suppressed.state = Some(MakerState::Banned(ban.clone()));
+                }
                 changed = true;
             }
         }
@@ -2122,26 +2261,127 @@ impl OfferBook {
     }
 
     /// Writes through a temporary file and a rename. A failed write leaves the
-    /// previous offerbook, and every ban it holds, intact on disk.
+    /// previous offerbook, and every ban it holds, intact on disk. The lock
+    /// keeps this from landing in the middle of another taker's repair.
     fn write_to_disk(&self, path: &Path) -> Result<(), TakerError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let _lock = FileLock::acquire(&path.with_extension("lock"))?;
         Ok(write_json_atomically(path, self)?)
     }
 
-    /// Reads from a path, dropping invalid addresses and rewriting the cleaned
-    /// book. A missing file yields an empty offerbook.
+    /// Reads from a path, dropping invalid addresses and unreadable Lightning
+    /// terms and migrating legacy records, then tries to save the repair. A
+    /// failed save is only logged, unless legacy records were migrated and no
+    /// Lightning terms were dropped; then it is returned as an error. A missing
+    /// file yields an empty offerbook.
     fn read_from_disk(path: &Path) -> Result<Self, TakerError> {
-        let mut book: Self = read_json(path)?;
-        let removed = book.retain_valid_addresses();
-        if removed > 0 {
-            log::warn!("Removed {removed} invalid offerbook record(s) from {path:?}");
-            if let Err(error) = book.write_to_disk(path) {
-                log::error!("Could not rewrite cleaned offerbook at {path:?}: {error:?}");
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        // Locked before the only read, so a repair cannot write over a ban
+        // another taker saves in between. Only the write needs the lock to work.
+        let lock = FileLock::acquire(&path.with_extension("lock"));
+        let (book, repair) = Self::decode(&std::fs::read_to_string(path)?)?;
+        let Some(repair) = repair else {
+            return Ok(book);
+        };
+
+        log::warn!(
+            "Repairing the offerbook at {path:?}: dropped {} invalid record(s) \
+             and {} unreadable Lightning offer(s)",
+            repair.removed,
+            repair.unreadable
+        );
+        if let Err(error) = lock.and_then(|_lock| write_atomically(path, repair.json.as_bytes())) {
+            // An unsaved migration would restart a candidate's two-day age on
+            // every launch. A null fee must not lock the taker out, so that
+            // repair carries on in memory.
+            if repair.migrated && repair.unreadable == 0 {
+                return Err(error.into());
             }
+            log::error!("Could not rewrite repaired offerbook at {path:?}: {error:?}");
         }
         Ok(book)
+    }
+
+    /// Decodes a stored book and repairs it. When that changed anything, also
+    /// returns the stored JSON with the same repairs, for writing back: the
+    /// typed book has lost every field this build does not know.
+    fn decode(snapshot: &str) -> Result<(Self, Option<OfferBookRepair>), TakerError> {
+        let mut json = snapshot.to_string();
+        let mut unreadable = 0;
+        let loaded: Self = match serde_json::from_str(snapshot) {
+            Ok(book) => book,
+            Err(error) => {
+                (json, unreadable) = drop_null_lightning_fees(snapshot)?;
+                if unreadable == 0 {
+                    return Err(error.into());
+                }
+                serde_json::from_str(&json)?
+            }
+        };
+        let mut book = loaded.clone();
+        let removed = book.retain_valid_addresses();
+        let now = now_secs();
+        let backfilled = book.backfill_first_seen_timestamps(now);
+        let migrated = book.migrate_legacy_states(now) || backfilled;
+        if removed + unreadable == 0 && !migrated {
+            return Ok((book, None));
+        }
+
+        // Make the same cleanup and migrations in the stored JSON. Its rows line
+        // up with `loaded`, so the typed address decides which ones stay.
+        let mut root: RawRecord = serde_json::from_str(&json)?;
+        if let Some(makers) = root.get_mut("makers", 0) {
+            let rows: Vec<Box<RawValue>> = serde_json::from_str(makers.get())?;
+            let mut kept: Vec<_> = rows
+                .into_iter()
+                .zip(&loaded.makers)
+                .filter(|(_, old)| is_valid_maker_address(&old.address.0))
+                .collect();
+            for ((row, old), new) in kept.iter_mut().zip(&book.makers) {
+                let mut record: RawRecord = serde_json::from_str(row.get())?;
+                if old.legacy_proven_violation {
+                    // A flag left set would migrate and rewrite again on the next load.
+                    record.set("proven_violation", 5, &false)?;
+                }
+                if old.state != new.state {
+                    record.set("state", 4, &new.state)?;
+                }
+                if old.first_seen_ts != new.first_seen_ts {
+                    record.set("first_seen_ts", 9, &new.first_seen_ts)?;
+                }
+                *row = to_raw_value(&record)?;
+            }
+            let rows: Vec<_> = kept.into_iter().map(|(row, _)| row).collect();
+            *makers = to_raw_value(&rows)?;
+        }
+        if let Some(suppressed) = root.get_mut("suppressed_makers", 1) {
+            let mut records: RawRecord = serde_json::from_str(suppressed.get())?;
+            if let RawRecord::Object(records) = &mut records {
+                records.retain(|(address, _)| is_valid_maker_address(address));
+                for (address, raw) in records {
+                    let address = MakerAddress(address.clone());
+                    let old = &loaded.suppressed_makers[&address];
+                    let new = &book.suppressed_makers[&address];
+                    if old.legacy_proven_violation {
+                        let mut record: RawRecord = serde_json::from_str(raw.get())?;
+                        record.set("proven_violation", 3, &false)?;
+                        if old.state != new.state {
+                            record.set("state", 2, &new.state)?;
+                        }
+                        *raw = to_raw_value(&record)?;
+                    }
+                }
+            }
+            *suppressed = to_raw_value(&records)?;
+        }
+        let repair = OfferBookRepair {
+            json: serde_json::to_string(&root)?,
+            removed,
+            unreadable,
+            migrated,
+        };
+        Ok((book, Some(repair)))
     }
 }
 
@@ -2404,6 +2644,7 @@ impl fmt::Display for BanReason {
 pub(crate) mod tests {
     use super::*;
     use crate::{
+        atomic_file::wait_for_lock_contention,
         wallet::{CoreRPC, CoreRpcConfig},
         watch_tower::utils::FidelityAnnouncement,
     };
@@ -2414,6 +2655,7 @@ pub(crate) mod tests {
         Amount, OutPoint, Txid,
     };
     use bitcoind::tempfile::tempdir;
+    use serde_json::Value;
     #[cfg(not(feature = "integration-test"))]
     use sha3::{Digest, Sha3_256};
 
@@ -3107,6 +3349,390 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
     }
 
+    fn lightning_terms(amount_relative_fee_pct: f64) -> LightningOffer {
+        LightningOffer {
+            swap_in: true,
+            swap_out: true,
+            base_fee: 100,
+            amount_relative_fee_pct,
+            min_size: 10_000,
+            max_swap_in: 1_000_000,
+            max_swap_out: 1_000_000,
+        }
+    }
+
+    /// Writes a book whose first maker and one banned maker hold a NaN
+    /// Lightning fee, and returns what loading it must give back.
+    fn write_book_with_null_lightning_fees(path: &Path) -> Value {
+        let mut book = compat_sample_offerbook();
+        let banned = book.makers.len() - 1;
+        assert!(matches!(book.makers[banned].state, MakerState::Banned(_)));
+        book.bip324_makers.insert(book.makers[0].address.clone());
+        for (index, pct) in [(0, f64::NAN), (1, 0.5), (banned, f64::NAN)] {
+            book.makers[index].offer.as_mut().unwrap().lightning = Some(lightning_terms(pct));
+        }
+        book.write_to_disk(path).unwrap();
+        for index in [0, banned] {
+            book.makers[index].offer.as_mut().unwrap().lightning = None;
+        }
+        serde_json::to_value(&book).unwrap()
+    }
+
+    #[test]
+    fn offerbook_load_drops_only_null_fee_lightning_terms() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let expected = write_book_with_null_lightning_fees(&path);
+        let stored = std::fs::read(&path).unwrap();
+        assert!(serde_json::from_slice::<OfferBook>(&stored).is_err());
+
+        // Bans, suppressions, identity keys, BIP324 pins and the healthy
+        // Lightning terms all survive.
+        let book = OfferBook::read_from_disk(&path).unwrap();
+        assert_eq!(serde_json::to_value(&book).unwrap(), expected);
+
+        // The rewrite is readable as is, so a second load changes nothing.
+        let rewritten = std::fs::read(&path).unwrap();
+        serde_json::from_slice::<OfferBook>(&rewritten).unwrap();
+        let book = OfferBook::read_from_disk(&path).unwrap();
+        assert_eq!(serde_json::to_value(&book).unwrap(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), rewritten);
+    }
+
+    #[test]
+    fn offerbook_repair_does_not_mask_other_corruption() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let healthy = write_book_with_null_lightning_fees(&path);
+        let stored = std::fs::read_to_string(&path).unwrap();
+        let damaged: Value = serde_json::from_str(&stored).unwrap();
+        let ln_fee = "/makers/1/offer/lightning/amount_relative_fee_pct";
+
+        // The last maker is banned, and `protocol` follows its `state`. A second
+        // `state` there must not lift the ban.
+        let mut repeated = stored.clone();
+        repeated.insert_str(
+            stored.rfind(r#""protocol""#).unwrap(),
+            r#""state": "Good", "#,
+        );
+
+        // Nor may a null fee hide a second fee in the same terms.
+        let null_fee = r#""amount_relative_fee_pct":null"#;
+        let compact = damaged.to_string();
+        assert!(compact.contains(null_fee));
+        let two_fees = compact.replacen(
+            null_fee,
+            &format!(r#"{null_fee},"amount_relative_fee_pct":0.5"#),
+            1,
+        );
+
+        let mut cases = vec![stored[..stored.len() - 1].to_string(), repeated, two_fees];
+        for (base, pointer, bad) in [
+            // A repairable null must not carry other damage through.
+            (&damaged, "/makers/2/state", "Future".into()),
+            (&damaged, "/makers/2/offer/base_fee", Value::Null),
+            (&damaged, "/makers/0/offer/lightning/base_fee", Value::Null),
+            // Nothing here is a null Lightning fee, so nothing is repaired.
+            (&healthy, "/makers/1/offer/lightning/base_fee", Value::Null),
+            (&healthy, "/makers/1/offer/base_fee", Value::Null),
+            (&healthy, ln_fee, "0.5".into()),
+        ] {
+            let mut value = base.clone();
+            *value.pointer_mut(pointer).unwrap() = bad;
+            cases.push(value.to_string());
+        }
+        for corrupt in cases {
+            std::fs::write(&path, &corrupt).unwrap();
+            assert!(OfferBook::read_from_disk(&path).is_err(), "{}", corrupt);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+        }
+    }
+
+    #[test]
+    fn failed_offerbook_repair_write_still_returns_the_repaired_book() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        write_book_with_null_lightning_fees(&path);
+
+        // Give one healthy maker the old violation flag and no first-seen time,
+        // so the repaired book also needs migrating.
+        let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        stored["makers"][1]["proven_violation"] = true.into();
+        stored["makers"][1]["first_seen_ts"] = Value::Null;
+        let stored = stored.to_string();
+        std::fs::write(&path, &stored).unwrap();
+        let assert_migrated = |maker: &MakerOfferCandidate| {
+            assert!(matches!(
+                &maker.state,
+                MakerState::Banned(ban) if ban.reason == BanReason::LegacyProvenViolation
+            ));
+            assert!(maker.first_seen_ts.is_some());
+        };
+
+        // Startup survives a failed lock or write and leaves the file alone.
+        // The book's own save made the lock file, so clear it first.
+        std::fs::remove_file(path.with_extension("lock")).unwrap();
+        for blocker in ["lock", "partial"].iter() {
+            let blocker = path.with_extension(blocker);
+            std::fs::create_dir(&blocker).unwrap();
+            let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+            let makers = handle.all_makers().unwrap();
+            assert!(makers[0].offer.as_ref().unwrap().lightning.is_none());
+            assert_migrated(&makers[1]);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+            std::fs::remove_dir(&blocker).unwrap();
+        }
+
+        // The repair's own write already holds the ban, so stopping right after
+        // it loses nothing.
+        OfferBook::read_from_disk(&path).unwrap();
+        let written: OfferBook = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_migrated(&written.makers[1]);
+    }
+
+    /// Without a null fee, an unsaved migration must stop startup: each restart
+    /// would otherwise reset the age of a candidate with no timestamps.
+    #[test]
+    fn failed_legacy_migration_write_stops_startup() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let mut book = OfferBook {
+            makers: vec![candidate(addr("6102"))],
+            ..Default::default()
+        };
+        book.makers[0].first_seen_ts = None;
+        book.write_to_disk(&path).unwrap();
+        let blocker = path.with_extension("partial");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(matches!(
+            OfferBookHandle::load_or_create(dir.path()),
+            Err(TakerError::IO(_))
+        ));
+
+        std::fs::remove_dir(&blocker).unwrap();
+        OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let written: OfferBook = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(written.makers[0].first_seen_ts.is_some());
+    }
+
+    /// Serde also reads a struct from an array of its fields. A repair must keep
+    /// such records, their bans, and their place among the other makers.
+    #[test]
+    fn offerbook_repair_keeps_array_form_records() {
+        fn to_array(record: &mut Value, fields: &[&str]) {
+            let items: Vec<Value> = fields.iter().map(|field| record[*field].take()).collect();
+            *record = items.into();
+        }
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        write_book_with_null_lightning_fees(&path);
+        let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let hidden = addr("6103").to_string();
+
+        // The last maker is banned and holds a null fee. Maker 1 and the
+        // suppressed one still carry the old flag.
+        let makers = stored["makers"].as_array_mut().unwrap();
+        let last = makers.len() - 1;
+        let mut invalid = makers[3].clone();
+        invalid["address"] = "<script>".into();
+        makers[1]["proven_violation"] = true.into();
+        makers[1]["first_seen_ts"] = Value::Null;
+        makers[last]["proven_violation"] = false.into();
+        for index in [1, last].iter() {
+            to_array(
+                &mut makers[*index],
+                &[
+                    "address",
+                    "fidelity_outpoint",
+                    "fidelity_expiry_height",
+                    "offer",
+                    "state",
+                    "proven_violation",
+                    "protocol",
+                    "features",
+                    "last_offer_update_ts",
+                    "first_seen_ts",
+                    "backend_retry_pending",
+                    "next_offer_check_ts",
+                ],
+            );
+        }
+        makers.insert(0, invalid);
+        let suppressed = &mut stored["suppressed_makers"][&hidden];
+        suppressed["proven_violation"] = true.into();
+        to_array(
+            suppressed,
+            &[
+                "fidelity_outpoint",
+                "fidelity_expiry_height",
+                "state",
+                "proven_violation",
+                "retry_after_ts",
+            ],
+        );
+        std::fs::write(&path, stored.to_string()).unwrap();
+
+        let loaded = OfferBook::read_from_disk(&path).unwrap();
+        let written: OfferBook = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let legacy_ban = loaded.makers[1].state.clone();
+        assert!(matches!(
+            &legacy_ban,
+            MakerState::Banned(ban) if ban.reason == BanReason::LegacyProvenViolation
+        ));
+        let mut expected = compat_sample_offerbook();
+        expected.makers[1].state = legacy_ban.clone();
+        // Inferred from the last offer update.
+        expected.makers[1].first_seen_ts = Some(40);
+        expected.makers[1].offer.as_mut().unwrap().lightning = Some(lightning_terms(0.5));
+        let suppressed = expected.suppressed_makers.get_mut(&addr("6103")).unwrap();
+        suppressed.state = Some(legacy_ban);
+        for book in [loaded, written] {
+            assert_eq!(book.makers, expected.makers);
+            assert_eq!(book.suppressed_makers, expected.suppressed_makers);
+        }
+    }
+
+    /// Unknown numbers may not fit any type this build has. They must neither
+    /// stop a clean book from loading nor change when it is repaired.
+    #[test]
+    fn offerbook_load_keeps_unknown_numbers_exact() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let numbers = r#""huge":1e400,"id":123456789012345678901234567890"#;
+        // Added to the book itself and to every maker.
+        let with_numbers = |book: &OfferBook| {
+            let json = serde_json::to_string(book).unwrap();
+            json.replace(r#"{"address""#, &format!(r#"{{{numbers},"address""#))
+                .replacen('{', &format!("{{{numbers},"), 1)
+        };
+
+        let mut book = compat_sample_offerbook();
+        let clean = with_numbers(&book);
+        std::fs::write(&path, &clean).unwrap();
+        OfferBook::read_from_disk(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), clean);
+
+        // Once with only a migration to make, once with a null fee as well.
+        book.makers[1].first_seen_ts = None;
+        for pct in [None, Some(f64::NAN)] {
+            book.makers[0].offer.as_mut().unwrap().lightning = pct.map(lightning_terms);
+            std::fs::write(&path, with_numbers(&book)).unwrap();
+            let loaded = OfferBook::read_from_disk(&path).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(written.matches(numbers).count(), book.makers.len() + 1);
+            let written: OfferBook = serde_json::from_str(&written).unwrap();
+            assert_eq!(written.makers, loaded.makers);
+            assert_eq!(written.makers[1].first_seen_ts, Some(40));
+        }
+    }
+
+    /// A newer build's fields, at every level, must survive each kind of repair.
+    #[test]
+    fn offerbook_repair_keeps_fields_this_build_does_not_know() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        write_book_with_null_lightning_fees(&path);
+        let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let hidden = addr("6103").to_string();
+        stored["future"] = "book".into();
+        stored["makers"][0]["future"] = "maker".into();
+        stored["makers"][1]["offer"]["lightning"]["future"] = "terms".into();
+        stored["suppressed_makers"][&hidden]["future"] = "suppressed".into();
+        // Maker 9 already holds a typed ban, both visible and suppressed.
+        let banned_hidden = addr("6111").to_string();
+        stored["makers"][9]["state"]["Banned"]["future"] = "ban".into();
+        stored["suppressed_makers"][&banned_hidden]["state"]["Banned"]["future"] = "ban".into();
+        let mut expected = stored.clone();
+
+        // One record for each repair: null fee (already there), legacy flag,
+        // missing first-seen time and invalid address.
+        stored["makers"][1]["proven_violation"] = true.into();
+        stored["makers"][2]["first_seen_ts"] = Value::Null;
+        stored["suppressed_makers"][&hidden]["proven_violation"] = true.into();
+        stored["makers"][9]["proven_violation"] = true.into();
+        stored["suppressed_makers"][&banned_hidden]["proven_violation"] = true.into();
+        let mut invalid = stored["makers"][3].clone();
+        invalid["address"] = "<script>".into();
+        stored["makers"].as_array_mut().unwrap().insert(0, invalid);
+        stored["suppressed_makers"]["<script>"] = stored["suppressed_makers"][&hidden].clone();
+        std::fs::write(&path, stored.to_string()).unwrap();
+
+        let book = OfferBook::read_from_disk(&path).unwrap();
+        let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let banned = serde_json::to_value(&book.makers[1].state).unwrap();
+        assert_eq!(banned["Banned"]["reason"], "LegacyProvenViolation");
+        let last = expected["makers"].as_array().unwrap().len() - 1;
+        for index in [0, last] {
+            expected["makers"][index]["offer"]["lightning"] = Value::Null;
+        }
+        expected["makers"][1]["state"] = banned.clone();
+        expected["suppressed_makers"][&hidden]["state"] = banned;
+        // The flag is cleared in place, so the next load does not rewrite again.
+        expected["makers"][1]["proven_violation"] = false.into();
+        expected["suppressed_makers"][&hidden]["proven_violation"] = false.into();
+        // An existing ban keeps its reason, time and unknown fields.
+        expected["makers"][9]["proven_violation"] = false.into();
+        expected["suppressed_makers"][&banned_hidden]["proven_violation"] = false.into();
+        let kept = MakerState::Banned(BanRecord {
+            reason: BanReason::ProvenViolation,
+            recorded_at_ts: 30,
+        });
+        assert_eq!(book.makers[9].state, kept);
+        assert_eq!(book.suppressed_makers[&addr("6111")].state, Some(kept));
+        // Inferred from the last offer update.
+        expected["makers"][2]["first_seen_ts"] = 40.into();
+        assert_eq!(written, expected);
+    }
+
+    /// Another taker sharing the directory saves a ban while this one waits to
+    /// repair. The repair must start from that save, not an earlier read.
+    #[test]
+    fn offerbook_repair_keeps_a_ban_saved_while_it_waits() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        write_book_with_null_lightning_fees(&path);
+        let mut other: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let ban = MakerState::Banned(BanRecord {
+            reason: BanReason::ProvenViolation,
+            recorded_at_ts: 30,
+        });
+        other["makers"][1]["state"] = serde_json::to_value(&ban).unwrap();
+        other["bip324_makers"] = serde_json::json!([addr("6104")]);
+
+        let lock = FileLock::acquire(&path.with_extension("lock")).unwrap();
+        let repair = {
+            let path = path.clone();
+            std::thread::spawn(move || OfferBook::read_from_disk(&path).unwrap())
+        };
+        wait_for_lock_contention(&path.with_extension("lock"));
+        write_json_atomically(&path, &other).unwrap();
+        drop(lock);
+
+        let loaded = repair.join().unwrap();
+        let written: OfferBook = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for book in [loaded, written] {
+            assert_eq!(book.makers[1].state, ban);
+            assert_eq!(book.bip324_makers, BTreeSet::from([addr("6104")]));
+        }
+    }
+
+    /// An ordinary save must wait for a repair another taker is making.
+    #[test]
+    fn offerbook_save_waits_for_the_shared_lock() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let lock = FileLock::acquire(&path.with_extension("lock")).unwrap();
+        let save = {
+            let path = path.clone();
+            std::thread::spawn(move || OfferBook::default().write_to_disk(&path).unwrap())
+        };
+        wait_for_lock_contention(&path.with_extension("lock"));
+        assert!(!path.exists(), "the save did not wait");
+        drop(lock);
+        save.join().unwrap();
+        assert!(path.exists());
+    }
+
     #[test]
     fn offerbook_load_removes_invalid_persisted_addresses() {
         let dir = tempdir().unwrap();
@@ -3632,6 +4258,38 @@ pub(crate) mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn every_offer_fee_percentage_must_be_finite_and_in_range() {
+        for (pct, valid) in [
+            (0.0, true),
+            (0.5, true),
+            (99.99, true),
+            (100.0, false),
+            (-0.01, false),
+            (f64::NAN, false),
+            (f64::INFINITY, false),
+            (f64::NEG_INFINITY, false),
+        ] {
+            let offer = dummy_offer("maker");
+            for offer in [
+                Offer {
+                    amount_relative_fee_pct: pct,
+                    ..offer.clone()
+                },
+                Offer {
+                    time_relative_fee_pct: pct,
+                    ..offer.clone()
+                },
+                Offer {
+                    lightning: Some(lightning_terms(pct)),
+                    ..offer
+                },
+            ] {
+                assert_eq!(offer.validate_shape().is_ok(), valid, "{offer:?}");
+            }
+        }
     }
 
     #[test]

@@ -110,6 +110,10 @@ impl Offer {
     pub(crate) fn validate_shape(&self) -> Result<(), String> {
         check_fee_pcts(self.amount_relative_fee_pct, self.time_relative_fee_pct)
             .map_err(|e| format!("offer has {e}"))?;
+        if let Some(lightning) = &self.lightning {
+            check_fee_pct("amount_relative_fee_pct", lightning.amount_relative_fee_pct)
+                .map_err(|e| format!("lightning offer has {e}"))?;
+        }
 
         if self.min_size > self.max_size {
             return Err(format!(
@@ -122,19 +126,21 @@ impl Offer {
     }
 }
 
-/// Fee percentages must be finite and in `0..100`. Takers refuse offers
-/// outside this, so makers refuse to start with them.
+/// Checks both on-chain swap fee percentages. Takers refuse offers that fail
+/// this, so makers refuse to start with them.
 pub(crate) fn check_fee_pcts(
     amount_relative_fee_pct: f64,
     time_relative_fee_pct: f64,
 ) -> Result<(), String> {
-    for (name, pct) in [
-        ("amount_relative_fee_pct", amount_relative_fee_pct),
-        ("time_relative_fee_pct", time_relative_fee_pct),
-    ] {
-        if !pct.is_finite() || !(0.0..100.0).contains(&pct) {
-            return Err(format!("invalid {name}: {pct}"));
-        }
+    check_fee_pct("amount_relative_fee_pct", amount_relative_fee_pct)?;
+    check_fee_pct("time_relative_fee_pct", time_relative_fee_pct)
+}
+
+/// A fee percentage must be finite and in `0..100`. JSON has no NaN or
+/// infinity, so storing one would also make the offerbook unreadable.
+pub(crate) fn check_fee_pct(name: &str, pct: f64) -> Result<(), String> {
+    if !pct.is_finite() || !(0.0..100.0).contains(&pct) {
+        return Err(format!("invalid {name}: {pct}"));
     }
     Ok(())
 }

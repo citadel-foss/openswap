@@ -1888,7 +1888,9 @@ impl Taker {
                 .filter(|maker| {
                     let min_ok = first_hop_amount.to_sat() >= maker.offer.min_size;
                     let max_ok = first_hop_amount.to_sat() <= maker.offer.max_size;
-                    min_ok && max_ok
+                    // A PaySwap cannot replace a maker that pricing refuses, so
+                    // skip a cached offer that is out of range.
+                    min_ok && max_ok && maker.offer.validate_shape().is_ok()
                 })
                 .collect();
 
@@ -4657,6 +4659,58 @@ pub enum TakerBehavior {
 
 #[cfg(test)]
 mod tests {
+    /// A cached offer that pricing refuses must not be picked for a PaySwap,
+    /// however cheap it is: a healthy maker takes the route instead.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn payswap_skips_a_cached_out_of_range_lightning_fee() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let wallet = test_wallet(&dir.path().join("w"));
+        let mut taker = Taker::for_test(wallet, dir.path());
+
+        let mut book = compat_sample_offerbook();
+        let bad = book.makers[0].address.clone();
+        let healthy = book.makers[1].address.clone();
+        for (address, base_fee, pct) in [(&bad, 0, 100.0), (&healthy, 1_000, 0.5)] {
+            let mut offer = dummy_offer(&address.to_string());
+            offer.base_fee = base_fee;
+            offer.max_size = 1_000_000;
+            offer.lightning = Some(LightningOffer {
+                swap_in: true,
+                swap_out: true,
+                base_fee: 0,
+                amount_relative_fee_pct: pct,
+                min_size: 1,
+                max_swap_in: 1_000_000,
+                max_swap_out: 1_000_000,
+            });
+            book.mark_success(address, offer, MakerProtocol::Unified, Vec::new(), 1);
+        }
+        *taker.offerbook.inner.write().unwrap() = book;
+
+        let receiver = Address::p2wsh(&ScriptBuf::new(), Network::Regtest);
+        let mut params = SwapParams::new(ProtocolVersion::Taproot, Amount::from_sat(100_000), 1);
+        params.payment_address = Some(receiver.as_unchecked().clone());
+        taker.ongoing_swap = Some(OngoingSwapState {
+            params,
+            ..Default::default()
+        });
+
+        taker.discover_makers().unwrap();
+        let swap = taker.swap_state().unwrap();
+        assert_eq!(swap.makers.len(), 1);
+        assert_eq!(swap.makers[0].address, healthy);
+        assert!(swap.spare_makers.is_empty());
+
+        // Pricing accepts the route; only the empty wallet stops it.
+        let error = taker.payment_prepare_route(receiver).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("Insufficient balance"),
+            "{:?}",
+            error
+        );
+    }
+
     #[test]
     fn clearnet_connect_enforces_the_supplied_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5269,6 +5323,14 @@ mod tests {
 
     use super::*;
     use crate::protocol::features::{unmet_for_flow, KNOWN};
+    #[cfg(feature = "lightning")]
+    use crate::{
+        protocol::lightning_messages::LightningOffer,
+        taker::offers::tests::{compat_sample_offerbook, dummy_offer},
+        wallet::test_wallet,
+    };
+    #[cfg(feature = "lightning")]
+    use bitcoin::{Address, Network, ScriptBuf};
     use serde_cbor::{value::to_value, Value};
 
     fn test_dial() -> PeerDial {

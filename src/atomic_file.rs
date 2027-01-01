@@ -1,11 +1,41 @@
 //! Shared file-locking and atomic JSON-writing helpers.
 
-use serde::{de::DeserializeOwned, Serialize};
+use serde::Serialize;
 use std::{
     fs::{File, OpenOptions, TryLockError},
     io::{self, Write},
     path::Path,
 };
+#[cfg(test)]
+use std::{
+    path::PathBuf,
+    sync::Mutex,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+/// Every lock path a caller found held, so a test can wait for a thread to
+/// reach the lock instead of sleeping and hoping it did.
+#[cfg(test)]
+static CONTENDED_LOCKS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Blocks until some caller has found `lock_path` held.
+#[cfg(test)]
+pub(crate) fn wait_for_lock_contention(lock_path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let contended = CONTENDED_LOCKS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == lock_path);
+        if contended {
+            return;
+        }
+        assert!(Instant::now() < deadline, "nothing waited for the lock");
+        sleep(Duration::from_millis(5));
+    }
+}
 
 /// An exclusive lock on a file, held while this value is alive.
 ///
@@ -37,6 +67,8 @@ impl FileLock {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 log::info!("Waiting for lock on {}", lock_path.display());
+                #[cfg(test)]
+                CONTENDED_LOCKS.lock().unwrap().push(lock_path.into());
                 file.lock()?;
             }
             Err(TryLockError::Error(error)) => return Err(error),
@@ -44,15 +76,6 @@ impl FileLock {
 
         Ok(Self { _file: file })
     }
-}
-
-pub(crate) fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
-    if !path.exists() {
-        return Ok(T::default());
-    }
-
-    let content = std::fs::read_to_string(path)?;
-    serde_json::from_str(&content).map_err(io::Error::other)
 }
 
 pub(crate) fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
@@ -118,7 +141,6 @@ mod tests {
         io::Read,
         process::{Child, Command, Stdio},
         thread,
-        time::{Duration, Instant},
     };
 
     struct LockProcess(Child);

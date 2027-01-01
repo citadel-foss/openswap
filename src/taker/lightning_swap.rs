@@ -42,7 +42,9 @@ use crate::{
         Preimage,
     },
     protocol::{
-        common_messages::{GetOffer, MakerToTakerMessage, Offer, TakerToMakerMessage},
+        common_messages::{
+            check_fee_pct, GetOffer, MakerToTakerMessage, Offer, TakerToMakerMessage,
+        },
         features::{choose_pins, unmet_for_swap},
         lightning_messages::{
             LightningMakerMessage, LightningOffer, LightningTakerMessage, LnHtlcFunded,
@@ -303,11 +305,15 @@ fn msat(amount: Amount) -> Result<u64, TakerError> {
 }
 
 /// Whether `maker` advertises Lightning terms that serve `amount` in this
-/// direction.
+/// direction, at a fee the handshake accepts. An offer cached before that check
+/// existed would otherwise be picked, and refused, on every swap.
 fn serves_lightning(maker: &OfferAndAddress, swap_in: bool, amount: Amount) -> bool {
     maker.offer.lightning.is_some_and(|ln| {
         let (served, max_size) = ln.direction_limits(swap_in);
-        served && amount.to_sat() >= ln.min_size && amount.to_sat() <= max_size
+        served
+            && amount.to_sat() >= ln.min_size
+            && amount.to_sat() <= max_size
+            && check_fee_pct("amount_relative_fee_pct", ln.amount_relative_fee_pct).is_ok()
     })
 }
 
@@ -1042,6 +1048,10 @@ impl Taker {
         let ln_offer = offer
             .lightning
             .ok_or_else(|| general("maker does not offer Lightning swaps"))?;
+        // Live terms skip the offerbook's checks, and a NaN here would lift the
+        // advertised fee cap. The on-chain terms do not price this swap.
+        check_fee_pct("amount_relative_fee_pct", ln_offer.amount_relative_fee_pct)
+            .map_err(|e| general(format!("maker's Lightning offer has {e}")))?;
         let (served, max_size) = ln_offer.direction_limits(swap_in);
         if !served {
             return Err(general("maker does not offer this swap direction"));
@@ -2734,6 +2744,39 @@ mod tests {
         assert_eq!(pick_routed_second_maker(&makers, amount, None), None);
     }
 
+    /// A cached out-of-range fee must not hide a healthy maker listed later.
+    #[test]
+    fn auto_pick_skips_cached_out_of_range_lightning_fees() {
+        let amount = Amount::from_sat(50_000);
+        for pct in [-0.01, 100.0] {
+            let mut makers = [
+                ln_maker("6102", true, true, 100_000),
+                ln_maker("16102", true, true, 100_000),
+                ln_maker("26102", true, true, 100_000),
+            ];
+            let bad = makers[0].offer.lightning.as_mut().unwrap();
+            bad.amount_relative_fee_pct = pct;
+            let healthy = makers[1].address.to_string();
+            let other = makers[2].address.to_string();
+            for swap_in in [true, false] {
+                assert_eq!(
+                    pick_lightning_maker(&makers, swap_in, amount, None),
+                    Some(healthy.clone())
+                );
+            }
+            assert_eq!(
+                pick_routed_second_maker(&makers, amount, None),
+                Some(healthy.clone())
+            );
+            assert_eq!(
+                pick_lightning_maker(&makers, true, amount, Some(&healthy)),
+                Some(other)
+            );
+            // The bad maker cannot stand in as the other hop either.
+            assert_eq!(pick_routed_second_maker(&makers[..2], amount, None), None);
+        }
+    }
+
     /// A caller-chosen maker for one hop is skipped when picking the other.
     #[test]
     fn routed_auto_pick_skips_the_caller_chosen_maker() {
@@ -3769,9 +3812,11 @@ mod tests {
         }
 
         /// A maker serving `flow` in plaintext, as a release before BIP324
-        /// does, that answers each Lightning message with `answer`.
+        /// does, that answers each Lightning message with `answer`. Its
+        /// Lightning offer charges `fee_pct`.
         fn maker(
             flow: &'static str,
+            fee_pct: f64,
             answer: impl Fn(LightningTakerMessage) -> Option<LightningMakerMessage>
                 + Send
                 + Sync
@@ -3795,7 +3840,9 @@ mod tests {
                                     }))
                                 }
                                 TakerToMakerMessage::GetOffer(_) => {
-                                    let offer = ln_maker("maker", true, true, 1_000_000).offer;
+                                    let mut offer = ln_maker("maker", true, true, 1_000_000).offer;
+                                    offer.lightning.as_mut().unwrap().amount_relative_fee_pct =
+                                        fee_pct;
                                     Some(MakerToTakerMessage::Offer(Box::new(offer)))
                                 }
                                 TakerToMakerMessage::Lightning(msg) => answer(*msg)
@@ -3824,7 +3871,7 @@ mod tests {
         ) -> String {
             let chain = chain.clone();
             let swap = Mutex::new(None::<(SwapHtlc, Transaction)>);
-            maker("ln-swap-out", move |msg| {
+            maker("ln-swap-out", 0.0, move |msg| {
                 let mut swap = swap.lock().unwrap();
                 Some(match msg {
                     LightningTakerMessage::SwapOutRequest(request) => {
@@ -3917,6 +3964,32 @@ mod tests {
             assert_eq!(outcomes, ["s: no on-chain commitment; forgotten"]);
         }
 
+        /// Every direct swap and both routed hops open with this handshake.
+        #[test]
+        fn handshake_refuses_a_live_lightning_fee_outside_the_range() {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let (taker, _wallet_server, _chain_server) = taker_on(dir.path(), &Default::default());
+            for (flow, swap_in) in [("ln-swap-in", true), ("ln-swap-out", false)] {
+                for (pct, valid) in [
+                    (0.5, true),
+                    (f64::NAN, false),
+                    (f64::INFINITY, false),
+                    (-0.01, false),
+                    (100.0, false),
+                ] {
+                    let address = maker(flow, pct, |_| None);
+                    match taker.connect_ln_maker(&address, swap_in, AMOUNT) {
+                        Ok(_) => assert!(valid, "{} accepted {}", flow, pct),
+                        Err(e) => {
+                            let e = format!("{e:?}");
+                            assert!(!valid, "{} refused {}: {}", flow, pct, e);
+                            assert!(e.contains("invalid amount_relative_fee_pct"), "{}", e);
+                        }
+                    }
+                }
+            }
+        }
+
         /// The claim stays in the mempool, so its record must stay on disk.
         #[test]
         fn swap_out_returns_while_the_wallet_backend_is_down() {
@@ -3970,7 +4043,7 @@ mod tests {
                 OutPoint::new(Txid::from_byte_array([9; 32]), 0),
                 Amount::from_sat(200_000),
             );
-            let first = maker("ln-swap-in", |msg| match msg {
+            let first = maker("ln-swap-in", 0.0, |msg| match msg {
                 LightningTakerMessage::SwapInRequest(request) => {
                     Some(LightningMakerMessage::SwapInAccept(LnSwapInAccept {
                         swap_id: request.swap_id,
