@@ -185,6 +185,11 @@ pub(crate) const CONFIRMATION_HEIGHT_TOLERANCE: u32 = 6;
 #[cfg(feature = "integration-test")]
 pub(crate) const CONFIRMATION_HEIGHT_TOLERANCE: u32 = 150;
 
+/// Most confirmations an on-chain swap may require of a funding batch, whether
+/// the taker or a maker asks. Each hop's wait uses up blocks of the staggered
+/// refund timelocks, so the cap keeps enough of them for recovery.
+pub const MAX_ONCHAIN_REQUIRED_CONFIRMS: u32 = 3;
+
 /// Taker configuration.
 #[derive(Clone)]
 pub struct TakerInitConfig {
@@ -301,8 +306,9 @@ pub struct SwapParams {
     /// Swap feerate in sats/vB for every transaction in this swap. Defaults
     /// to the 1 sat/vB relay floor; lower values are rejected at prepare time.
     pub feerate: u64,
-    /// Required confirmations for funding transactions. At least 1:
-    /// `prepare_swap` rejects 0.
+    /// Least confirmations for funding transactions; a maker that asks for more
+    /// gets its own depth on the funding it receives. `prepare_swap` rejects
+    /// values outside `1..=MAX_ONCHAIN_REQUIRED_CONFIRMS`.
     pub required_confirms: u32,
     /// User-selected UTXOs (optional).
     pub manually_selected_outpoints: Option<Vec<OutPoint>>,
@@ -512,6 +518,19 @@ pub(crate) struct OngoingSwapState {
     /// PaySwap state; `None` for regular swaps. When set, `params.send_amount`
     /// holds the solved gross route amount.
     pub(crate) payment: Option<PaymentQuote>,
+}
+
+impl OngoingSwapState {
+    /// Depth a funding batch needs before the maker at `recipient_idx` is handed
+    /// it: the taker's setting, or that maker's if deeper. One past the last maker
+    /// is the taker itself. Call it after any spare substitution.
+    pub(crate) fn funding_confirms(&self, recipient_idx: usize) -> u32 {
+        let own = self.params.required_confirms;
+        self.makers
+            .get(recipient_idx)
+            .and_then(|maker| maker.offer.as_ref())
+            .map_or(own, |offer| own.max(offer.required_confirms))
+    }
 }
 
 /// The taker's own hop-0 funding plan.
@@ -1115,7 +1134,7 @@ impl Taker {
 
     /// A taker over `wallet` with no background services, whose watcher
     /// reports every outpoint as unwatched.
-    #[cfg(all(test, feature = "lightning"))]
+    #[cfg(test)]
     pub(crate) fn for_test(wallet: Wallet, data_dir: &std::path::Path) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let config = TakerInitConfig {
@@ -1139,10 +1158,11 @@ impl Taker {
             live_swap: Arc::new(Mutex::new(None)),
             recovery_loop: None,
             breach_detector: None,
+            #[cfg(feature = "lightning")]
             lightning: None,
             #[cfg(feature = "integration-test")]
             behavior: TakerBehavior::Normal,
-            #[cfg(feature = "integration-test")]
+            #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
             ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -1241,6 +1261,12 @@ impl Taker {
             return Err(TakerError::General(
                 "Required confirmations must be at least 1".to_string(),
             ));
+        }
+        if params.required_confirms > MAX_ONCHAIN_REQUIRED_CONFIRMS {
+            return Err(TakerError::General(format!(
+                "Required confirmations {} exceed the maximum of {}",
+                params.required_confirms, MAX_ONCHAIN_REQUIRED_CONFIRMS
+            )));
         }
 
         params.validate_tx_counts()?;
@@ -1888,7 +1914,9 @@ impl Taker {
                 .filter(|maker| {
                     let min_ok = first_hop_amount.to_sat() >= maker.offer.min_size;
                     let max_ok = first_hop_amount.to_sat() <= maker.offer.max_size;
-                    min_ok && max_ok
+                    let confirms_ok =
+                        maker.offer.required_confirms <= MAX_ONCHAIN_REQUIRED_CONFIRMS;
+                    min_ok && max_ok && confirms_ok
                 })
                 .collect();
 
@@ -2456,19 +2484,31 @@ impl Taker {
 
     /// Send `details` to `maker_address` on a fresh connection and return the
     /// maker's raw response, accept or reject.
+    #[cfg(feature = "integration-test")]
     pub(crate) fn resend_swap_details(
         &self,
         maker_address: &str,
         details: &SwapDetails,
     ) -> Result<MakerToTakerMessage, TakerError> {
+        Ok(self.refetch_offer_and_resend(maker_address, details)?.1)
+    }
+
+    /// Ask `maker_address` for its offer and send `details` again on a fresh
+    /// connection, returning the raw answer to each.
+    fn refetch_offer_and_resend(
+        &self,
+        maker_address: &str,
+        details: &SwapDetails,
+    ) -> Result<(MakerToTakerMessage, MakerToTakerMessage), TakerError> {
         // A replay can target a swap that already aborted and cleared the live
         // state, so the maker must list what the replayed details use.
         let (mut stream, _) = self.net_connect_with(maker_address, &details.features)?;
         self.authenticate_route_maker(&stream, maker_address)?;
         stream.send_message(&TakerToMakerMessage::GetOffer(GetOffer))?;
-        stream.read_frame(None)?;
+        let offer = serde_cbor::from_slice(&stream.read_frame(None)?)?;
         stream.send_message(&TakerToMakerMessage::SwapDetails(details.clone()))?;
-        Ok(serde_cbor::from_slice(&stream.read_frame(None)?)?)
+        let answer = serde_cbor::from_slice(&stream.read_frame(None)?)?;
+        Ok((offer, answer))
     }
 
     /// Rebuild the SwapDetails this swap negotiated with `maker_idx`, so they can
@@ -2510,20 +2550,29 @@ impl Taker {
 
     /// Resend every hop's SwapDetails and require the same accepted plan shape.
     /// A maker that dropped or re-planned the swap fails it here, before funding.
-    fn revalidate_admissions(&self) -> Result<(), TakerError> {
+    /// The depth it asks for now replaces the negotiated one, under the same cap.
+    fn revalidate_admissions(&mut self) -> Result<(), TakerError> {
         for maker_idx in 0..self.swap_state()?.makers.len() {
             let details = self.current_swap_details(maker_idx)?;
             let maker = &self.swap_state()?.makers[maker_idx];
-            match self.resend_swap_details(&maker.address.to_string(), &details)? {
-                MakerToTakerMessage::AckSwapDetails(ack)
+            let answers = self.refetch_offer_and_resend(&maker.address.to_string(), &details)?;
+            let confirms = match answers {
+                (MakerToTakerMessage::Offer(fresh), MakerToTakerMessage::AckSwapDetails(ack))
                     if ack.tweakable_point.is_some()
                         && ack.tweakable_point == maker.tweakable_point
-                        && ack.funding_splits == maker.funding_splits => {}
+                        && ack.funding_splits == maker.funding_splits =>
+                {
+                    fresh.required_confirms
+                }
                 _ => {
                     return Err(TakerError::General(format!(
                         "Maker {maker_idx} no longer holds this swap's plan; prepare a new swap"
                     )))
                 }
+            };
+            Self::check_confirmation_cap(maker_idx, confirms)?;
+            if let Some(offer) = self.swap_state_mut()?.makers[maker_idx].offer.as_mut() {
+                offer.required_confirms = confirms;
             }
         }
         Ok(())
@@ -2581,7 +2630,19 @@ impl Taker {
         Ok(())
     }
 
-    /// Validate a maker's offer for fee sanity and size limits.
+    /// Refuse a maker that asks for more confirmations than the cap allows.
+    fn check_confirmation_cap(maker_idx: usize, confirms: u32) -> Result<(), TakerError> {
+        if confirms > MAX_ONCHAIN_REQUIRED_CONFIRMS {
+            return Err(TakerError::General(format!(
+                "Maker {} requires {} confirmations, above the maximum of {}",
+                maker_idx, confirms, MAX_ONCHAIN_REQUIRED_CONFIRMS
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate a maker's offer for an on-chain swap: fee sanity, size limits
+    /// and the confirmation cap.
     pub(super) fn validate_offer(
         offer: &Offer,
         maker_idx: usize,
@@ -2590,6 +2651,10 @@ impl Taker {
         offer
             .validate_shape()
             .map_err(|e| TakerError::General(format!("Maker {maker_idx} {e}")))?;
+
+        // Preferred makers skip the auto-selection filter, and any maker can
+        // raise its depth after discovery, so the fresh offer is checked too.
+        Self::check_confirmation_cap(maker_idx, offer.required_confirms)?;
 
         // Base fee must not exceed the send amount (that would consume everything)
         if offer.base_fee > send_amount.to_sat() {
@@ -5268,7 +5333,14 @@ mod tests {
     }
 
     use super::*;
-    use crate::protocol::features::{unmet_for_flow, KNOWN};
+    use crate::{
+        protocol::features::{unmet_for_flow, KNOWN},
+        taker::offers::{
+            tests::{addr, candidate, dummy_offer},
+            MakerState,
+        },
+        wallet::test_wallet,
+    };
     use serde_cbor::{value::to_value, Value};
 
     fn test_dial() -> PeerDial {
@@ -5644,5 +5716,106 @@ mod tests {
         assert_eq!(reloaded.socks_port, 19050);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An offer for 1,000 sat swaps that asks for `confirms` confirmations.
+    fn offer_requiring(confirms: u32) -> Offer {
+        let mut offer = dummy_offer("maker");
+        offer.max_size = 1_000;
+        offer.required_confirms = confirms;
+        offer
+    }
+
+    fn params_requiring(confirms: u32, maker_count: usize) -> SwapParams {
+        let amount = Amount::from_sat(1_000);
+        SwapParams::new(ProtocolVersion::Taproot, amount, maker_count)
+            .with_required_confirms(confirms)
+    }
+
+    #[test]
+    fn prepare_rejects_a_confirmation_depth_above_the_cap() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut taker = Taker::for_test(test_wallet(&dir.path().join("w")), dir.path());
+        // At the cap the swap gets as far as the empty wallet's balance check.
+        for (confirms, expected) in [(3, "Insufficient balance"), (4, "exceed the maximum of 3")] {
+            let error = taker.prepare_swap(params_requiring(confirms, 1));
+            let error = format!("{:?}", error.unwrap_err());
+            assert!(error.contains(expected), "{}: {}", confirms, error);
+        }
+    }
+
+    /// The maker above the cap is the cheaper one, so only the cap can keep it
+    /// out of the route and out of the spares.
+    #[test]
+    fn auto_selection_skips_makers_above_the_confirmation_cap() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut taker = Taker::for_test(test_wallet(&dir.path().join("w")), dir.path());
+        for (id, confirms, base_fee) in [("6102", 3, 10), ("6103", 4, 0)] {
+            let mut maker = candidate(addr(id));
+            maker.offer = Some(offer_requiring(confirms));
+            maker.offer.as_mut().unwrap().base_fee = base_fee;
+            maker.state = MakerState::Good;
+            maker.protocol = Some(MakerProtocol::Unified);
+            lock_debug!(taker.offerbook.inner.write())
+                .unwrap()
+                .makers
+                .push(maker);
+        }
+
+        let mut select = |maker_count| {
+            taker.ongoing_swap = Some(OngoingSwapState {
+                params: params_requiring(1, maker_count),
+                ..Default::default()
+            });
+            taker.discover_makers()?;
+            let swap = taker.ongoing_swap.take().unwrap();
+            let route: Vec<_> = swap.makers.into_iter().map(|m| m.address).collect();
+            Ok::<_, TakerError>((route, swap.spare_makers))
+        };
+        assert_eq!(select(1).unwrap(), (vec![addr("6102")], vec![]));
+        assert!(matches!(
+            select(2),
+            Err(TakerError::NotEnoughMakersInOfferBook)
+        ));
+    }
+
+    /// Negotiation runs this on every fresh offer: makers named by address skip
+    /// the auto-selection filter, and a cached offer can change before then.
+    #[test]
+    fn a_fresh_offer_above_the_confirmation_cap_is_rejected() {
+        let amount = Amount::from_sat(1_000);
+        Taker::validate_offer(&offer_requiring(3), 0, amount).unwrap();
+        let error = Taker::validate_offer(&offer_requiring(4), 0, amount).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("requires 4 confirmations"),
+            "{:?}",
+            error
+        );
+    }
+
+    #[test]
+    fn funding_waits_for_the_depth_of_the_maker_that_receives_it() {
+        let maker = |id, confirms| {
+            MakerConnection::new(
+                addr(id),
+                ProtocolVersion::Taproot,
+                Some(offer_requiring(confirms)),
+            )
+        };
+        let mut swap = OngoingSwapState {
+            params: params_requiring(2, 3),
+            makers: vec![maker("6102", 1), maker("6103", 3), maker("6104", 3)],
+            ..Default::default()
+        };
+        let depths = |swap: &OngoingSwapState| [0, 1, 2, 3].map(|i| swap.funding_confirms(i));
+        // The taker's 2 is the floor. The last batch pays the taker, so the last
+        // maker's 3 does not apply to it.
+        assert_eq!(depths(&swap), [2, 3, 3, 2]);
+
+        // A spare's own depth replaces that of the maker it stands in for.
+        swap.makers[1] = maker("6105", 1);
+        assert_eq!(depths(&swap), [2, 2, 3, 2]);
+        swap.makers[0] = maker("6106", 3);
+        assert_eq!(depths(&swap), [3, 2, 3, 2]);
     }
 }

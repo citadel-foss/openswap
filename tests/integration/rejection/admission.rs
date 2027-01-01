@@ -12,8 +12,8 @@ use openswap::{
     maker::MakerServer,
     protocol::common_messages::ProtocolVersion,
     taker::{
-        error::TakerError, MakerState, SwapParams, TakerBehavior, UnavailableReason,
-        UnavailableState,
+        api::MAX_ONCHAIN_REQUIRED_CONFIRMS, error::TakerError, MakerState, SwapParams,
+        TakerBehavior, UnavailableReason, UnavailableState,
     },
     utill::{MAX_TX_COUNT, MIN_RELAY_FEE_RATE},
     wallet::{min_contract_value_sats, AddressType, Destination},
@@ -24,7 +24,7 @@ use crate::test_framework::*;
 use super::wait_for_log_after;
 
 use log::info;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 #[world_test(
     backend = BitcoindBackend,
@@ -624,6 +624,10 @@ fn taker_rejects_out_of_bounds_params_at_prepare(world: &mut World) {
             "Required confirmations must be at least 1".to_string(),
         ),
         (
+            params().with_required_confirms(MAX_ONCHAIN_REQUIRED_CONFIRMS + 1),
+            format!("exceed the maximum of {MAX_ONCHAIN_REQUIRED_CONFIRMS}"),
+        ),
+        (
             params().with_feerate(0),
             format!(
                 "Swap feerate 0 sats/vB is below the {} sats/vB relay floor",
@@ -897,6 +901,98 @@ fn malformed_swap_id_is_refused_and_not_held(world: &mut World) {
             id.len()
         );
     }
+}
+
+/// A maker above the confirmation cap is refused on its fresh offer when it is
+/// named by address, both in the route and as the only spare.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [AckWithForeignPoint, Normal],
+    maker_confirms = [1, MAX_ONCHAIN_REQUIRED_CONFIRMS + 1],
+    takers = [Normal],
+    setup = [fund_taker_default(3), fund_makers_default(), spawn_ready_makers_and_mine()],
+)]
+fn named_makers_above_the_confirmation_cap_are_refused(world: &mut World) {
+    let addresses: Vec<String> = world.makers().iter().map(|m| m.address()).collect();
+    // Maker 0 fails at its Ack, so the second route falls back to the spare.
+    for route in [vec![addresses[1].clone()], addresses.clone()] {
+        let error = world
+            .taker_mut()
+            .prepare(
+                SwapParams::new(ProtocolVersion::Taproot, Amount::from_sat(500_000), 1)
+                    .with_tx_count(1)
+                    .with_required_confirms(1)
+                    .with_preferred_makers(route),
+            )
+            .expect_err("a maker above the cap must be refused");
+        assert!(
+            format!("{error:?}").contains("requires 4 confirmations"),
+            "unexpected error: {:?}",
+            error
+        );
+    }
+    let substitution = format!("Substituting maker 0 with spare at {}", addresses[1]);
+    assert_log!(world; { count(&substitution) == 1 });
+}
+
+/// A maker that raises its depth between prepare and start, and still admits
+/// the same plan, gets the new depth, or is refused if that is above the cap.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    setup = [fund_taker_default(3), fund_makers_default(), spawn_ready_makers_and_mine()],
+)]
+fn readmission_uses_the_makers_new_confirmation_depth(world: &mut World) {
+    let params = SwapParams::new(ProtocolVersion::Taproot, Amount::from_sat(500_000), 1)
+        .with_tx_count(2)
+        .with_required_confirms(1)
+        .with_preferred_makers(vec![world.makers()[0].address()]);
+    let prepare_then_raise_depth = |world: &mut World, confirms| {
+        let summary = world.taker_mut().prepare(params.clone()).unwrap();
+        world.shutdown_maker(0);
+        let mut config = world.makers()[0].inner().config.clone();
+        config.password = Some("integration-test".to_string());
+        config.required_confirms = confirms;
+        world.drop_makers();
+        world.adopt_makers([Arc::new(MakerServer::init(config).unwrap())]);
+        world.spawn_maker(0);
+        world.wait_for_first_makers_setup(1, 120);
+        summary.swap_id
+    };
+
+    let swap_id = prepare_then_raise_depth(world, MAX_ONCHAIN_REQUIRED_CONFIRMS);
+    let mark = log_mark(&*world) as usize;
+    world
+        .taker_mut()
+        .start(&swap_id)
+        .expect("a depth within the cap must be honoured");
+    // The first wait is the taker's own, before it hands the maker the batch.
+    let log = std::fs::read_to_string(world.taker_log_path()).unwrap();
+    let first_wait = log[mark..]
+        .lines()
+        .find(|line| line.contains("confirmation(s) on 2 transaction(s)"))
+        .unwrap();
+    assert!(
+        first_wait.contains("Waiting for 3 confirmation(s)"),
+        "{}",
+        first_wait
+    );
+
+    let swap_id = prepare_then_raise_depth(world, MAX_ONCHAIN_REQUIRED_CONFIRMS + 1);
+    world.taker().sync();
+    let before = world.balances();
+    let error = world
+        .taker_mut()
+        .start(&swap_id)
+        .expect_err("a depth above the cap must stop the swap");
+    assert!(
+        format!("{error:?}").contains("requires 4 confirmations"),
+        "unexpected error: {:?}",
+        error
+    );
+    // The taker funded nothing.
+    assert_balances!(world, since before; { taker: { contract: 0, loss: 0 } });
 }
 
 /// A maker that re-admits a drained swap with a different plan shape fails

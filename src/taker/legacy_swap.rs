@@ -347,7 +347,9 @@ impl Taker {
                     .iter()
                     .filter_map(|sc| sc.funding_tx.as_ref().map(|tx| tx.compute_txid()))
                     .collect();
-                let required_confirms = self.swap_state()?.params.required_confirms;
+                // Waited out before the proof is sent: once it is, the maker's own
+                // wait would run against our read timeout for its reply.
+                let required_confirms = self.swap_state()?.funding_confirms(maker_idx);
                 // Test hook: send the proof while the funding is mempool-only.
                 #[cfg(feature = "integration-test")]
                 let skip_wait =
@@ -696,7 +698,8 @@ impl Taker {
                 .map(|i| i.funding_tx.compute_txid())
                 .collect();
 
-            let required_confirms = self.swap_state()?.params.required_confirms;
+            // The next maker, possibly a spare by now, receives this batch.
+            let required_confirms = self.swap_state()?.funding_confirms(maker_idx + 1);
             // Absence the backend confirmed for every tx is the maker
             // withholding funding it committed to.
             let maker_confirm_height = self

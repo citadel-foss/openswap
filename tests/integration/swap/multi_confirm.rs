@@ -9,19 +9,21 @@
 
 use bitcoin::Amount;
 use bitcoind::bitcoincore_rpc::RpcApi;
-use openswap::{protocol::common_messages::ProtocolVersion, taker::SwapParams};
+use openswap::{
+    protocol::common_messages::ProtocolVersion,
+    taker::{api::MAX_ONCHAIN_REQUIRED_CONFIRMS, SwapParams},
+};
 
 use crate::test_framework::*;
 
 use log::info;
-use std::{thread, time::Duration};
+use std::{fs, thread, time::Duration};
 
-/// Confirmations to wait for on every funding tx.
+/// Confirmations to wait for on every funding tx: the most the taker accepts.
 ///
-/// At the normal five-blocks-per-three-seconds mining cadence, 15 confirmations
-/// usually require a polling delay. The paused-mining case below separately
-/// forces a wall-clock wait beyond the maker's pending-connection deadline.
-const REQUIRED_CONFIRMS: u32 = 15;
+/// The paused-mining case below separately forces a wall-clock wait beyond the
+/// maker's pending-connection deadline.
+const REQUIRED_CONFIRMS: u32 = MAX_ONCHAIN_REQUIRED_CONFIRMS;
 
 #[world_test(
     backend = BitcoindBackend,
@@ -157,4 +159,46 @@ fn run_multi_confirm_swap(
     });
 
     info!("Multi-confirmation swap test completed successfully!");
+}
+
+/// Each funding batch waits for the depth of the maker that receives it, and
+/// the last one, which pays the taker, for the taker's own.
+#[world_test(
+    backend = BitcoindBackend,
+    makers = 2,
+    maker_confirms = [2, 3],
+    takers = [Normal],
+    setup = [
+        fund_taker_default(3),
+        fund_makers_default(),
+        start_makers(120),
+        mine(1),
+    ],
+    swap(protocol = protocol, sats = 500_000, makers = 2, tx_count = 3, confirms = 1),
+    cases = [
+        legacy_waits_for_each_receiving_makers_depth(protocol = ProtocolVersion::Legacy),
+        taproot_waits_for_each_receiving_makers_depth(protocol = ProtocolVersion::Taproot),
+    ],
+)]
+fn run_maker_depth_swap(world: &mut World, params: SwapParams) {
+    let summary = world
+        .taker_mut()
+        .prepare(params)
+        .expect("Failed to prepare openswap");
+    let mark = log_mark(&*world) as usize;
+    world
+        .taker_mut()
+        .start(&summary.swap_id)
+        .expect("OpenSwap should complete with makers deeper than the taker");
+
+    // Each maker repeats the wait on the batch it is handed, in the same log,
+    // so the taker's 2, 3, 1 has the makers' own 2 and 3 in between.
+    let log = fs::read_to_string(world.taker_log_path()).unwrap();
+    let waits: Vec<_> = log[mark..]
+        .lines()
+        .filter(|line| line.contains("confirmation(s) on 3 transaction(s)"))
+        .filter_map(|line| line.split("Waiting for ").nth(1)?.split(' ').next())
+        .take(5)
+        .collect();
+    assert_eq!(waits, ["2", "2", "3", "3", "1"]);
 }

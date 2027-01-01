@@ -143,10 +143,12 @@ fn legacy_first_maker_acks_with_a_foreign_key(world: &mut World) {
 }
 
 /// The middle maker drops before sending the sender's sigs; the taker
-/// substitutes the spare, completes, and blames nobody for the drop.
+/// substitutes the spare, completes, and blames nobody for the drop. The spare
+/// asks for more confirmations than the maker it replaces, and gets them.
 #[world_test(
     backend = BitcoindBackend,
     maker_behaviors = [Normal, CloseAtReqContractSigsForSender, Normal],
+    maker_confirms = [1, 1, 3],
     takers = [Normal],
 )]
 fn legacy_middle_maker_drops_before_sender_sigs(world: &mut World) {
@@ -159,6 +161,28 @@ fn legacy_middle_maker_drops_before_sender_sigs(world: &mut World) {
             maker_spendable: [15000415, 14999757, 15000378],
         },
     );
+
+    // The exchange restarts with the spare, so maker 0 checks our batch again at
+    // its own 1. Its batch then needs the spare's 3, once in the taker before it
+    // sends the proof and once in the spare. The last batch needs our own 1.
+    let log = std::fs::read_to_string(world.taker_log_path()).unwrap();
+    let (_, after_substitution) = log.split_once("Substituting with spare at").unwrap();
+    let waits: Vec<_> = after_substitution
+        .lines()
+        .filter(|line| line.contains("confirmation(s) on 3 transaction(s)"))
+        .filter_map(|line| line.split("Waiting for ").nth(1)?.split(' ').next())
+        .take(4)
+        .collect();
+    assert_eq!(waits, ["1", "3", "3", "1"]);
+
+    // The taker's own wait for 3 must start and end before it sends the proof.
+    let handoff = [
+        "Waiting for 3 confirmation(s) on 3 transaction(s)",
+        "Maker 0 funding confirmed at height",
+        "Sending ProofOfFunding to maker 1",
+    ]
+    .map(|line| after_substitution.find(line).expect(line));
+    assert!(handoff.is_sorted(), "proof sent early: {:?}", handoff);
 
     // Maker 1 dropped the connection. We cannot tell its failure from our own
     // link failing, so nothing about it may be recorded as its fault. A
