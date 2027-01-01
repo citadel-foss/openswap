@@ -251,6 +251,7 @@ openswap nostr_tunnel::tests::a_refused_session_stays_refused
 openswap nostr_tunnel::tests::a_relay_gone_silent_is_reconnected_and_one_answering_pings_is_kept
 openswap nostr_tunnel::tests::a_relay_link_passes_on_only_events_its_subscription_asked_for
 openswap nostr_tunnel::tests::a_relay_link_reads_while_a_backlog_drains
+openswap nostr_tunnel::tests::a_relay_link_sends_between_a_steady_trickle_of_relay_messages
 openswap nostr_tunnel::tests::a_relay_that_stops_reading_is_reconnected
 openswap nostr_tunnel::tests::a_session_feed_ends_while_a_relay_keeps_sending
 openswap nostr_tunnel::tests::a_session_opens_only_as_bip324

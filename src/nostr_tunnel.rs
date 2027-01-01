@@ -89,7 +89,8 @@ const ENDED_MEMORY: usize = 1024;
 const RELAY_SEND_BATCH: usize = 32;
 /// Messages a link reads, when they are ready, before it sends again: more
 /// than a batch draws in relay replies, so those cannot pile up ahead of the
-/// acknowledgements behind them.
+/// acknowledgements behind them. The reads also stop after [`RELAY_POLL`], so
+/// a relay that keeps sending cannot hold queued frames back.
 const RELAY_READ_BATCH: usize = 4 * RELAY_SEND_BATCH;
 /// Frames queued for one relay while it is down; further ones are dropped.
 const RELAY_QUEUE: usize = 1024;
@@ -672,12 +673,16 @@ impl RelayLink {
                     return Ok(());
                 }
             }
+            let until = Instant::now() + RELAY_POLL;
             for _ in 0..RELAY_READ_BATCH {
                 match socket.read() {
                     Ok(message) => {
                         heard = Instant::now();
                         pinged = false;
                         self.take(message, counted)?;
+                        if heard >= until {
+                            break;
+                        }
                     }
                     Err(tungstenite::Error::Io(e))
                         if matches!(
@@ -1830,6 +1835,58 @@ mod tests {
             received.map(|event| event.id),
             Ok(sent.id),
             "the link left an event behind relay replies while its backlog drained"
+        );
+    }
+
+    #[test]
+    fn a_relay_link_sends_between_a_steady_trickle_of_relay_messages() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = format!("ws://{}", listener.local_addr().unwrap());
+        let (accepted_tx, accepted) = unbounded();
+        let (received_tx, received) = unbounded();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            if !matches!(socket.read(), Ok(Message::Text(_))) {
+                return;
+            }
+            socket
+                .get_mut()
+                .set_read_timeout(Some(Duration::from_millis(40)))
+                .unwrap();
+            accepted_tx.send(()).unwrap();
+            loop {
+                let notice = RelayMessage::notice("busy");
+                if socket.send(Message::Text(notice.as_json().into())).is_err() {
+                    return;
+                }
+                match socket.read() {
+                    Ok(Message::Text(text)) if text.as_str() == "queued" => {
+                        let _ = received_tx.send(Instant::now());
+                    }
+                    Ok(_) => {}
+                    Err(tungstenite::Error::Io(e))
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        let hub = RelayHub::start(
+            &[relay],
+            &NostrRoute::Direct,
+            Filter::new(),
+            Duration::from_secs(5),
+        );
+        accepted.recv_timeout(Duration::from_secs(10)).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let queued = Instant::now();
+        hub.links[0].try_send("queued".to_string()).unwrap();
+        let arrived = received.recv_timeout(Duration::from_secs(10)).unwrap();
+        let waited = arrived - queued;
+        assert!(
+            waited < Duration::from_secs(1),
+            "a queued frame waited {:?} behind a steady trickle of relay messages",
+            waited
         );
     }
 
