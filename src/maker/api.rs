@@ -3766,7 +3766,7 @@ impl MakerTrait for MakerServer {
         &self,
         message: &crate::protocol::legacy_messages::ProofOfFunding,
     ) -> Result<crate::protocol::Hash160, MakerError> {
-        use super::handlers::MIN_CONTRACT_REACTION_TIME;
+        use crate::maker::handlers::MIN_CONTRACT_REACTION_TIME;
         use crate::{
             protocol::contract::{
                 check_hashlock_has_pubkey, check_multisig_has_pubkey,
@@ -3787,7 +3787,26 @@ impl MakerTrait for MakerServer {
             return Err(MakerError::General("No funding txs provided by Taker"));
         }
 
-        let min_reaction_time = MIN_CONTRACT_REACTION_TIME;
+        // The previous hop's contract must refund exactly one step after ours,
+        // as the Taproot path requires. A looser floor would let a contract
+        // this maker approved for another swap, with a later locktime, stand in
+        // here: the deadlines computed from this swap's timelock would then be
+        // later than the contract's real refund.
+        let expected_locktime = message
+            .refund_locktime
+            .checked_add(REFUND_LOCKTIME_STEP)
+            .ok_or(MakerError::General("Refund locktime overflows"))?;
+        // Implied by the exact match; kept so the two can never drift apart.
+        const _: () = assert!(REFUND_LOCKTIME_STEP >= MIN_CONTRACT_REACTION_TIME);
+        let check_locktime =
+            |contract_redeemscript: &bitcoin::ScriptBuf| -> Result<(), MakerError> {
+                if read_contract_locktime(contract_redeemscript)? != expected_locktime {
+                    return Err(MakerError::General(
+                        "Previous hop locktime is not one refund step after this hop's",
+                    ));
+                }
+                Ok(())
+            };
         let mut hashvalue: Option<crate::protocol::Hash160> = None;
         // Each proof can be valid on its own, but repeating one outpoint makes the
         // maker count the same incoming value twice and fund excess outgoing value.
@@ -3798,12 +3817,7 @@ impl MakerTrait for MakerServer {
         // must cost the peer a rejection, not the whole confirmation window.
         let mut funding_txids = Vec::with_capacity(message.confirmed_funding_txes.len());
         for funding_info in &message.confirmed_funding_txes {
-            let locktime = read_contract_locktime(&funding_info.contract_redeemscript)?;
-            if locktime.saturating_sub(message.refund_locktime) < min_reaction_time {
-                return Err(MakerError::General(
-                    "Next hop locktime too close to current hop locktime",
-                ));
-            }
+            check_locktime(&funding_info.contract_redeemscript)?;
             let multisig_spk = redeemscript_to_scriptpubkey(&funding_info.multisig_redeemscript)?;
             let funding_output_index = funding_info
                 .funding_tx
@@ -3830,15 +3844,7 @@ impl MakerTrait for MakerServer {
         self.wait_for_txs_on_chain(&message.id, &funding_txids, self.config.required_confirms)?;
 
         for funding_info in &message.confirmed_funding_txes {
-            // Check that the new locktime is sufficiently short enough
-            let locktime = read_contract_locktime(&funding_info.contract_redeemscript)?;
-            // Use saturating_sub to avoid overflow
-            let locktime_diff = locktime.saturating_sub(message.refund_locktime);
-            if locktime_diff < min_reaction_time {
-                return Err(MakerError::General(
-                    "Next hop locktime too close to current hop locktime",
-                ));
-            }
+            check_locktime(&funding_info.contract_redeemscript)?;
 
             // Find the funding output index
             let multisig_spk = redeemscript_to_scriptpubkey(&funding_info.multisig_redeemscript)?;
@@ -5283,6 +5289,103 @@ pub(crate) mod tests {
             },
         );
         (maker, state)
+    }
+
+    /// A Legacy proof of funding for `refund_locktime` whose previous-hop
+    /// contract refunds at `contract_locktime`, listed `copies` times.
+    fn legacy_proof(
+        refund_locktime: u16,
+        contract_locktime: u16,
+        copies: usize,
+    ) -> crate::protocol::legacy_messages::ProofOfFunding {
+        use crate::{
+            protocol::{
+                contract::{create_contract_redeemscript, create_multisig_redeemscript},
+                legacy_messages::{FundingTxInfo, ProofOfFunding},
+                Hash160,
+            },
+            utill::redeemscript_to_scriptpubkey,
+        };
+        let secp = Secp256k1::new();
+        let key = |byte| {
+            PublicKey::new(
+                SecretKey::from_slice(&[byte; 32])
+                    .unwrap()
+                    .public_key(&secp),
+            )
+        };
+        let multisig_redeemscript = create_multisig_redeemscript(&key(1), &key(2));
+        let funding_tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![bitcoin::TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: redeemscript_to_scriptpubkey(&multisig_redeemscript).unwrap(),
+            }],
+        };
+        let info = FundingTxInfo {
+            funding_tx,
+            multisig_redeemscript,
+            multisig_nonce: SecretKey::from_slice(&[3; 32]).unwrap(),
+            contract_redeemscript: create_contract_redeemscript(
+                &key(4),
+                &key(5),
+                &Hash160::all_zeros(),
+                &contract_locktime,
+            ),
+            hashlock_nonce: SecretKey::from_slice(&[6; 32]).unwrap(),
+        };
+        ProofOfFunding {
+            id: "swap".to_string(),
+            confirmed_funding_txes: vec![info; copies],
+            next_openswap_info: vec![],
+            refund_locktime,
+        }
+    }
+
+    /// The previous hop's contract must refund exactly one step after this
+    /// hop. One that only clears the reaction-time floor is refused before
+    /// the maker waits on the chain: it may be a contract approved for
+    /// another swap with a longer timelock, and this swap's deadlines would
+    /// then be later than its real refund.
+    #[test]
+    fn legacy_proof_of_funding_requires_the_exact_previous_hop_locktime() {
+        use crate::maker::handlers::MIN_CONTRACT_REACTION_TIME;
+        use crate::taker::api::REFUND_LOCKTIME_STEP;
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let refund = 20;
+        let locktime_refused = |proof| {
+            matches!(
+                maker.verify_proof_of_funding(&proof),
+                Err(MakerError::General(e)) if e.contains("one refund step")
+            )
+        };
+
+        for contract in [
+            refund + MIN_CONTRACT_REACTION_TIME,
+            refund + REFUND_LOCKTIME_STEP - 1,
+            refund + REFUND_LOCKTIME_STEP + 1,
+        ] {
+            assert!(
+                locktime_refused(legacy_proof(refund, contract, 1)),
+                "a previous-hop locktime of {} must be refused for refund {}",
+                contract,
+                refund
+            );
+        }
+
+        // The exact step passes the locktime check and stops at the next
+        // cheap check, before any wait on the chain.
+        assert!(matches!(
+            maker.verify_proof_of_funding(&legacy_proof(refund, refund + REFUND_LOCKTIME_STEP, 2)),
+            Err(MakerError::General("Duplicate funding outpoint"))
+        ));
+        assert!(matches!(
+            maker.verify_proof_of_funding(&legacy_proof(u16::MAX, u16::MAX, 1)),
+            Err(MakerError::General("Refund locktime overflows"))
+        ));
     }
 
     /// Without a drain the serve loop's check does nothing. With one and no
