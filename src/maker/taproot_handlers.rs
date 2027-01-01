@@ -252,8 +252,8 @@ fn process_taproot_contract<M: Maker>(
     }
 
     // The fee is priced on the negotiated offset, so it is fixed at negotiation
-    // and matches the taker's mirror. The offset is not bound to the real lock
-    // duration; assess the CSV transition (binding it in the script) later.
+    // and matches the taker's mirror. Admission already refused a timelock
+    // past our tip + this offset + the six-block tip allowance.
     let swap_fee = maker.calculate_swap_fee(total_incoming, state.refund_locktime_offset as u32);
     // The fee stored at swap-details time was computed from the proposed
     // amount; overwrite with the fee on the actual incoming amount so

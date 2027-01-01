@@ -184,7 +184,8 @@ pub struct SwapDetails {
     pub timelock: u32,
     /// Relative locktime offset (Taproot only). The time fee is priced on this negotiated
     /// offset, not the funding height, so it is fixed at negotiation and identical on both
-    /// sides. Not bound to the real lock duration; assess the CSV transition as the real fix.
+    /// sides. To admit a swap, the maker requires `refund_locktime_offset <= 1008` and
+    /// `timelock <= maker tip + refund_locktime_offset + 6`.
     pub refund_locktime_offset: u16,
 }
 

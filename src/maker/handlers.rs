@@ -1731,7 +1731,18 @@ fn handle_taproot_dispatch<M: Maker>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maker::api::tests::compat_test_maker;
+    use crate::{
+        maker::api::tests::compat_test_maker,
+        wallet::{
+            add_seed_coin, blockchain::mock_electrum, AnyBlockchain, Electrum, ElectrumConfig,
+        },
+    };
+    use bitcoin::{constants::genesis_block, hashes::Hash, Network};
+    use serde_json::Value;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn compat_maker_rejects_invalid_pins_before_admission() {
@@ -1781,6 +1792,140 @@ mod tests {
             assert!(maker.get_connection_state("compat-pins").unwrap().is_none());
             maker.watch_service.shutdown();
         }
+    }
+
+    /// The taker pays for `refund_locktime_offset` blocks, at most 1008, so the
+    /// timelock may be at most our tip + offset + 6. The wallet can fund every
+    /// case, so only the timelock checks keep a refused swap from being stored.
+    #[test]
+    fn taproot_admission_bounds_the_timelock_by_the_priced_offset() {
+        const TIP: u32 = 100;
+        const TOO_FAR: &str = "Taproot timelock exceeds the priced refund offset";
+        const TOO_LONG: &str = "Taproot refund locktime offset above maximum";
+        const NOT_A_HEIGHT: &str = "Taproot timelock is not a block height";
+
+        let server = mock_electrum(|_, _| Ok(Value::Null));
+        server.set_tip(TIP.into(), &genesis_block(Network::Regtest).header);
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), vec![]);
+        {
+            let mut wallet = maker.wallet.write().unwrap();
+            wallet.blockchain = AnyBlockchain::Electrum(
+                Electrum::new(&ElectrumConfig {
+                    url: server.url.clone(),
+                    max_retries: 0, // a dropped height read fails at once
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            let coin = OutPoint::new(Txid::all_zeros(), 0);
+            add_seed_coin(&mut wallet, coin, Amount::from_sat(10_000_000));
+            wallet.store.offer_maxsize = 10_000_000;
+        }
+
+        let swap_details = |i: usize, offset, timelock| SwapDetails {
+            id: format!("{i:016x}"),
+            features: vec!["taproot".into(), "taproot-sized-hashlock".into()],
+            amount: Amount::from_sat(1_000_000),
+            tx_count: 1,
+            incoming_count: 1,
+            max_input_budget: 1,
+            feerate: 1,
+            timelock,
+            refund_locktime_offset: offset,
+        };
+        let is_accepted = |details: SwapDetails| {
+            let mut state = ConnectionState {
+                phase: SwapPhase::AwaitingSwapDetails,
+                ..Default::default()
+            };
+            let message = TakerToMakerMessage::SwapDetails(details);
+            match handle_message(&maker, &mut state, message).unwrap() {
+                Some(MakerToTakerMessage::AckSwapDetails(ack)) => ack.tweakable_point.is_some(),
+                reply => panic!("{:?}", reply),
+            }
+        };
+
+        for (i, &(offset, timelock, refusal)) in [
+            (150, TIP + 150 + 6, None),
+            (150, TIP + 150 + 7, Some(TOO_FAR)),
+            (1008, TIP + 1008, None),
+            (1009, TIP + 1009, Some(TOO_LONG)),
+            (150, 499_999_999, Some(TOO_FAR)),
+            (150, 500_000_000, Some(NOT_A_HEIGHT)),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let details = swap_details(i, offset, timelock);
+            match (maker.validate_swap_parameters(&details), refusal) {
+                (Ok(priced), None) => assert_eq!(priced, offset, "case {i}"),
+                (Err(MakerError::General(reason)), Some(refusal)) => {
+                    assert_eq!(reason, refusal, "case {i}")
+                }
+                (result, _) => panic!("case {}: {:?}", i, result),
+            }
+
+            let id = details.id.clone();
+            let accepted = refusal.is_none();
+            assert_eq!(is_accepted(details), accepted, "case {i}");
+            let stored = maker.get_connection_state(&id).unwrap();
+            assert_eq!(stored.is_some(), accepted, "case {i}");
+        }
+
+        // A one-block rollback puts case 0 past the bound. Its exact resend is
+        // still accepted; changed terms or a new swap id are not.
+        let rolled_back = u64::from(TIP - 1);
+        server.set_tip(rolled_back, &genesis_block(Network::Regtest).header);
+        let admitted = swap_details(0, 150, TIP + 150 + 6);
+        assert!(is_accepted(admitted.clone()));
+        assert!(!is_accepted(swap_details(0, 150, TIP + 150 + 7)));
+        assert!(!is_accepted(SwapDetails {
+            amount: Amount::from_sat(1_000_001),
+            ..admitted.clone()
+        }));
+        assert!(!is_accepted(swap_details(99, 150, TIP + 150 + 6)));
+
+        // The swap expires after validation exempts its resend: storage must
+        // refuse it as a new admission.
+        let resend = maker.get_connection_state(&admitted.id).unwrap().unwrap();
+        assert_eq!(maker.validate_swap_parameters(&admitted).unwrap(), 150);
+        maker.remove_connection_state(&admitted.id).unwrap();
+        assert!(matches!(
+            maker.store_connection_state(&admitted.id, &resend, true),
+            Err(MakerError::General(TOO_FAR))
+        ));
+        assert!(maker.get_connection_state(&admitted.id).unwrap().is_none());
+
+        // The swap goes live between the resend's first lookup and its height
+        // read, held up here in the server. The resend must still succeed,
+        // whether that read puts it past the bound or fails.
+        let live = ConnectionState {
+            phase: SwapPhase::Completed, // the only phase stored without a plan
+            ..resend.clone()
+        };
+        for dropped in [None, Some("blockchain.headers.subscribe")] {
+            server.drop_requests_for(dropped);
+            thread::scope(|scope| {
+                let hold_server = server.calls.lock().unwrap();
+                let retry =
+                    scope.spawn(|| maker.store_connection_state(&admitted.id, &resend, true));
+                // The first wallet read comes right after the first lookup.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while maker.wallet.try_write().is_ok() {
+                    assert!(!retry.is_finished(), "the retry ended early");
+                    assert!(Instant::now() < deadline, "the retry never read the wallet");
+                    thread::yield_now();
+                }
+                maker
+                    .store_connection_state(&admitted.id, &live, false)
+                    .unwrap();
+                drop(hold_server);
+                retry.join().unwrap().unwrap();
+            });
+            maker.remove_connection_state(&admitted.id).unwrap();
+        }
+        maker.watch_service.shutdown();
     }
 
     /// A maker that requires BIP324 refuses a plaintext taker at its Hello,
