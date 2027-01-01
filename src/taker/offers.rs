@@ -1197,7 +1197,12 @@ impl OfferSyncService {
         makers: Vec<MakerAddress>,
         network: Network,
     ) -> Result<Vec<JoinHandle<()>>, TakerError> {
-        self.spawn_offer_workers_with(makers, network, |builder, worker| builder.spawn(worker))
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        self.spawn_offer_workers_with(makers, network, workers, |builder, worker| {
+            builder.spawn(worker)
+        })
     }
 
     /// [`spawn_offer_workers`](Self::spawn_offer_workers) with the thread spawn
@@ -1211,12 +1216,10 @@ impl OfferSyncService {
         &self,
         makers: Vec<MakerAddress>,
         network: Network,
+        worker_count: usize,
         mut spawn: impl FnMut(Builder, OfferWorker) -> std::io::Result<JoinHandle<()>>,
     ) -> Result<Vec<JoinHandle<()>>, TakerError> {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(makers.len());
+        let workers = worker_count.min(makers.len());
 
         let queue = Arc::new(Mutex::new(makers.into_iter()));
         let offerbook = self.offerbook.clone();
@@ -4686,15 +4689,22 @@ pub(crate) mod tests {
             );
 
             let mut spawned = 0;
+            let mut injected_failure = false;
             let result =
-                service.spawn_offer_workers_with(makers, Network::Regtest, |builder, worker| {
+                service.spawn_offer_workers_with(makers, Network::Regtest, 2, |builder, worker| {
                     if spawned == started {
+                        injected_failure = true;
                         return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
                     }
                     spawned += 1;
                     builder.spawn(worker)
                 });
 
+            assert!(
+                injected_failure,
+                "expected a spawn failure after {} workers",
+                started
+            );
             assert!(!shutdown.load(Ordering::Relaxed));
             if started == 0 {
                 assert!(result.is_err());
