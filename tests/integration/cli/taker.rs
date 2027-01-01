@@ -7,8 +7,7 @@ use bitcoin::{
     Transaction, TxOut, Txid,
 };
 use bitcoind::bitcoincore_rpc::RpcApi;
-use openswap::wallet::Wallet;
-use openswap::protocol::common_messages::MakerToTakerMessage;
+use openswap::{protocol::common_messages::MakerToTakerMessage, wallet::Wallet};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::{
     fs::{open, Mode, OFlags},

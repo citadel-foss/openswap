@@ -1890,6 +1890,7 @@ impl Taker {
     #[cfg(feature = "lightning")]
     /// Swap-in: pay on-chain BTC, receive Lightning balance.
     pub fn lightning_swap_in(&mut self, params: LnSwapParams) -> Result<LnSwapReport, TakerError> {
+        self.write_wallet()?.sync_before_spend()?;
         let ln = self.ln_backend()?;
         let address =
             self.select_lightning_maker(params.maker_address.clone(), true, params.amount, None)?;
@@ -2261,6 +2262,7 @@ impl Taker {
         &mut self,
         params: LnRoutedSwapParams,
     ) -> Result<LnRoutedSwapReport, TakerError> {
+        self.write_wallet()?.sync_before_spend()?;
         let mut preimage_bytes = [0u8; 32];
         OsRng.fill_bytes(&mut preimage_bytes);
         let preimage = Preimage(preimage_bytes);
