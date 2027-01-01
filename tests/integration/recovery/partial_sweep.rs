@@ -52,6 +52,24 @@ fn run_partial_sweep_recovery(world: &mut World, params: SwapParams, expected_lo
         err
     );
 
+    let reports = world
+        .taker()
+        .inner()
+        .get_wallet()
+        .read()
+        .unwrap()
+        .swap_reports();
+    let report = &reports.taker[0];
+    assert_eq!(report.output_swap_utxos.len(), 2);
+    assert_eq!(report.output_swap_amounts.len(), 2);
+    let funding_fees: u64 = report.funding_txids[0]
+        .iter()
+        .map(|id| tx_fee_and_vsize(world.bitcoind(), &id.parse().unwrap()).0)
+        .sum();
+    assert_eq!(report.fee_paid, funding_fees);
+    assert_eq!(report.mining_fee, funding_fees);
+    assert_eq!(report.total_maker_fees, 0);
+
     world.taker().await_recovery(Duration::from_secs(180));
     let wallet = world.taker().inner().get_wallet().read().unwrap();
     assert_eq!(

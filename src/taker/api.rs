@@ -1553,7 +1553,7 @@ impl Taker {
                     Ok(()) => {}
                     Err(e) => {
                         log::error!("Legacy contract exchange failed: {:?}", e);
-                        self.emit_failure_report(&initial_utxos, swap_start_time, &e);
+                        self.emit_failure_report(&initial_utxos, swap_start_time, &e, None);
                         // Clean up only while the broadcast loop was never
                         // entered; past it the swap goes to recovery.
                         if !self.no_outgoing_funding_on_chain() {
@@ -1570,7 +1570,7 @@ impl Taker {
                 Ok(()) => {}
                 Err(e) => {
                     log::error!("Taproot exchange failed: {:?}", e);
-                    self.emit_failure_report(&initial_utxos, swap_start_time, &e);
+                    self.emit_failure_report(&initial_utxos, swap_start_time, &e, None);
                     // Same predicate as Legacy: clean up only while the
                     // broadcast loop was never entered; a swap_state failure
                     // reads as uncertain, so fail toward recovery.
@@ -1644,7 +1644,7 @@ impl Taker {
             Ok(()) => {}
             Err(e) => {
                 log::error!("Finalization failed after retries: {:?}", e);
-                self.emit_failure_report(&initial_utxos, swap_start_time, &e);
+                self.emit_failure_report(&initial_utxos, swap_start_time, &e, None);
                 return Err(e);
             }
         }
@@ -1737,7 +1737,7 @@ impl Taker {
                 swept.resolved.len(),
                 expected_incoming_swapcoins
             ));
-            self.emit_failure_report(initial_utxos, swap_start_time, &err);
+            self.emit_failure_report(initial_utxos, swap_start_time, &err, Some(swept));
             return Err(err);
         }
 
@@ -3837,11 +3837,10 @@ impl Taker {
             let lookup = thread::Builder::new()
                 .name("report-funding".into())
                 .spawn(move || {
-                    let _ = send.send(
-                        backend
-                            .connect()
-                            .and_then(|chain| chain.is_tx_unknown(&txid)),
-                    );
+                    let _ = send.send(backend.connect().and_then(|chain| match chain {
+                        AnyBlockchain::CoreRPC(core) => core.funding_unknown_for_report(&txid),
+                        AnyBlockchain::Electrum(_) => chain.is_tx_unknown(&txid),
+                    }));
                 })
                 .map_err(crate::wallet::WalletError::IO)
                 .and_then(|_| {
@@ -3871,6 +3870,8 @@ impl Taker {
 
         let network = wallet.store.network;
         let mut funding_inputs = HashSet::new();
+        let mut accepted_txids = Vec::new();
+        let mut funding_outputs = 0u64;
         let mut output_change_utxos = Vec::new();
         for tx in swap
             .outgoing_swapcoins
@@ -3919,6 +3920,12 @@ impl Taker {
                 continue;
             }
             funding_inputs.extend(tx.input.iter().map(|input| input.previous_output));
+            accepted_txids.push(tx.compute_txid().to_string());
+            funding_outputs += tx
+                .output
+                .iter()
+                .map(|output| output.value.to_sat())
+                .sum::<u64>();
 
             // Each split pays the contract first, then optional wallet change.
             // The change may already be spent by the time we save the report.
@@ -3977,24 +3984,19 @@ impl Taker {
             .map(|m| m.address.to_string())
             .collect();
 
-        // Funding txids from outgoing swapcoins
-        let funding_txids: Vec<Vec<String>> = if !swap.outgoing_swapcoins.is_empty() {
-            vec![swap
-                .outgoing_swapcoins
-                .iter()
-                .filter_map(|sc| {
-                    sc.funding_tx
-                        .as_ref()
-                        .map(|tx| tx.compute_txid().to_string())
-                })
-                .collect()]
-        } else {
+        let funding_txids = if accepted_txids.is_empty() {
             vec![]
+        } else {
+            vec![accepted_txids]
         };
 
         // Per-maker fee breakdown, each priced on that maker's declared amount.
         let mut maker_fee_info = Vec::new();
-        let completed_hops = swap.makers.len().min(maker_count);
+        let completed_hops = if status == SwapStatus::Success {
+            swap.makers.len().min(maker_count)
+        } else {
+            0
+        };
 
         log::info!(
             "Calculating fees for {} makers, maker count: {}",
@@ -4084,7 +4086,13 @@ impl Taker {
 
         let delivered_payment = payment.as_ref().map_or(0, |p| p.delivered_amount);
         let accounted_output_amount = total_output_amount.saturating_add(delivered_payment);
-        let total_fee = total_input_amount.saturating_sub(accounted_output_amount);
+        // A failed swap can still recover its contract principal. Report
+        // only the accepted funding fees until the full settlement is known.
+        let total_fee = if status == SwapStatus::Failed {
+            total_input_amount.saturating_sub(funding_outputs)
+        } else {
+            total_input_amount.saturating_sub(accounted_output_amount)
+        };
         let mining_fee = total_fee.saturating_sub(total_maker_fees);
         let fee_denominator = payment
             .as_ref()
@@ -4178,13 +4186,14 @@ impl Taker {
         initial_utxos: &[ListUnspentResultEntry],
         start_time: Instant,
         error: &TakerError,
+        swept: Option<&RecoveryOutcome>,
     ) {
         if let Err(e) = self.generate_swap_report(
             initial_utxos,
             start_time,
             SwapStatus::Failed,
             Some(format!("{:?}", error)),
-            None,
+            swept,
         ) {
             log::warn!("Failed to generate failure report: {:?}", e);
         }

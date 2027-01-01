@@ -202,10 +202,13 @@ fn run_lost_funding_reply_is_reported(world: &mut World, params: SwapParams) {
     assert_eq!(report.input_utxos.len(), 1);
     assert_eq!(report.outgoing_utxos.len(), 1);
     assert_eq!(report.output_change_utxos.len(), 1);
-    assert_eq!(
-        report.input_utxos[0] - report.output_change_amounts[0],
-        report.fee_paid
-    );
+    assert_eq!(report.funding_txids[0].len(), 1);
+    let txid = report.funding_txids[0][0].parse().unwrap();
+    let (fee, _) = tx_fee_and_vsize(world.bitcoind(), &txid);
+    assert_eq!(report.fee_paid, fee);
+    assert_eq!(report.mining_fee, fee);
+    assert_eq!(report.total_maker_fees, 0);
+    assert!(fee < report.input_utxos[0] - report.output_change_amounts[0]);
 }
 
 #[world_test(
