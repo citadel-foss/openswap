@@ -1871,18 +1871,25 @@ impl Taker {
                 ProtocolVersion::Taproot => MakerProtocol::Taproot,
             };
 
-            let available_makers: Vec<OfferAndAddress> = self
-                .offerbook
-                .active_makers(&maker_protocol)?
-                .into_iter()
-                .filter(|maker| {
-                    may_serve_flow(
-                        &maker.features,
-                        &self.require_features,
-                        protocol.feature_name(),
-                    )
-                })
-                .collect();
+            let flow = protocol.feature_name();
+            let mut available_makers = self.offerbook.active_makers(&maker_protocol)?;
+            let mut excluded = 0;
+            available_makers.retain(|maker| {
+                match may_serve_flow(&maker.features, &self.require_features, flow) {
+                    Ok(()) => true,
+                    Err(missing) => {
+                        excluded += 1;
+                        log::info!(
+                            "Skipping maker {} for {flow}, missing features {missing:?}",
+                            maker.address
+                        );
+                        false
+                    }
+                }
+            });
+            if excluded > 0 {
+                log::info!("Excluded {excluded} maker(s) with incompatible features for {flow}");
+            }
 
             if available_makers.is_empty() {
                 return Err(TakerError::NotEnoughMakersInOfferBook);
@@ -3340,15 +3347,25 @@ pub(crate) fn handshake_with_maker(
     Ok(features)
 }
 
-/// Whether a maker whose last Hello listed `features` can pass negotiation of a
-/// swap on `flow`, so a route spends no slot or spare on one that cannot.
-/// Negotiation still checks the live Hello. An empty list proves nothing: a book
-/// saved before makers' features were recorded has none. Transports are left to
-/// the session, which alone shows whether it is encrypted.
-fn may_serve_flow(features: &[String], required: &[String], flow: &str) -> bool {
-    features.is_empty()
-        || (features.iter().any(|name| name == flow)
-            && unmet_for_flow(required, &choose_pins(flow, features), flow).is_ok())
+/// Check the last cached Hello before allocating a route slot or spare.
+/// A maker that upgrades can remain excluded until its next offer refresh.
+/// Negotiation checks the live Hello, including transport requirements.
+/// Older books have no cached features, so an empty list leaves the maker eligible.
+fn may_serve_flow(features: &[String], required: &[String], flow: &str) -> Result<(), Vec<String>> {
+    if features.is_empty() {
+        return Ok(());
+    }
+    let mut missing = unmet_for_flow(required, &choose_pins(flow, features), flow)
+        .err()
+        .unwrap_or_default();
+    if !features.iter().any(|name| name == flow) {
+        missing.push(flow.to_string());
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
 }
 
 /// Fails unless `features` holds every name in `needed`.
@@ -5739,11 +5756,22 @@ mod tests {
     fn a_configured_requirement_narrows_maker_selection() {
         let names = |list: &[&str]| -> Vec<String> { list.iter().map(|n| n.to_string()).collect() };
         let maker = names(&["legacy", "taproot", "taproot-sized-hashlock"]);
-        assert!(may_serve_flow(&maker, &[], "legacy"));
-        assert!(may_serve_flow(&maker, &[], "taproot"));
+        assert!(may_serve_flow(&maker, &[], "legacy").is_ok());
+        assert!(may_serve_flow(&maker, &[], "taproot").is_ok());
         let unknown = names(&["some-future-rule"]);
-        assert!(!may_serve_flow(&maker, &unknown, "legacy"));
+        assert_eq!(
+            may_serve_flow(&maker, &unknown, "legacy").unwrap_err(),
+            unknown
+        );
         // The session meets a transport requirement, so it cannot rule one out.
-        assert!(may_serve_flow(&maker, &names(&[BIP324]), "legacy"));
+        assert!(may_serve_flow(&maker, &names(&[BIP324]), "legacy").is_ok());
+        assert_eq!(
+            may_serve_flow(&names(&["taproot"]), &[], "legacy").unwrap_err(),
+            ["legacy"]
+        );
+        assert_eq!(
+            may_serve_flow(&names(&["taproot"]), &[], "taproot").unwrap_err(),
+            ["taproot-sized-hashlock"]
+        );
     }
 }
