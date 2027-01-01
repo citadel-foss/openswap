@@ -139,6 +139,7 @@ openswap maker::handlers::tests::legacy_without_funding_confirmation_has_no_dead
 openswap maker::handlers::tests::mismatched_swap_id_is_rejected
 openswap maker::handlers::tests::offset_below_reaction_time_is_rejected
 openswap maker::handlers::tests::swap_id_must_be_16_hex_characters
+openswap maker::handlers::tests::taproot_admission_bounds_the_timelock_by_the_priced_offset
 openswap maker::handlers::tests::taproot_refund_deadline_is_exact_at_the_boundary
 openswap maker::legacy_verification::tests::locktime_that_overflows_the_refund_step_is_rejected
 openswap maker::legacy_verification::tests::normal_locktime_is_accepted

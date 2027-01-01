@@ -16,7 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bitcoin::{bip32::ChainCode, Amount, Network, OutPoint, PublicKey, Transaction, Txid};
+use bitcoin::{
+    absolute::LockTime, bip32::ChainCode, Amount, Network, OutPoint, PublicKey, Transaction, Txid,
+};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -110,6 +112,20 @@ fn replan_funding(
         log::warn!("Re-plan could not fit the declared funding shape: {e:?}");
         out_of_coins()
     })
+}
+
+/// Longest Taproot refund offset accepted, in blocks: about one week. Without
+/// a cap, a taker that pays for the time could lock our coins for over a year.
+const MAX_TAPROOT_REFUND_OFFSET: u16 = 1008;
+
+/// Blocks the taker's tip may be ahead of ours when it picks the timelock.
+/// The fee does not cover these blocks, so this also limits the unpaid lock time.
+const MAX_TAKER_TIP_LEAD: u32 = 6;
+
+/// The fee is priced on the offset, so a Taproot timelock further out would
+/// lock our coins for unpaid blocks.
+fn timelock_exceeds_priced_offset(timelock: u32, offset: u16, tip: u32) -> bool {
+    u64::from(timelock) > u64::from(tip) + u64::from(offset) + u64::from(MAX_TAKER_TIP_LEAD)
 }
 
 /// What a hop must keep after its own fee: the incoming sweeps plus one
@@ -1553,8 +1569,6 @@ impl MakerServer {
         deposit: &mut Option<bitcoin::Address>,
         change: &mut Option<bitcoin::Address>,
     ) -> Result<Option<FidelityProof>, MakerError> {
-        use bitcoin::absolute::LockTime;
-
         #[cfg(feature = "integration-test")]
         if self.behavior == super::handlers::MakerBehavior::FailFidelitySetup {
             return Err(MakerError::General("Test: fidelity bond setup failed"));
@@ -2891,6 +2905,14 @@ impl MakerTrait for MakerServer {
             }
             details.timelock
         } else {
+            // From 500,000,000 up, a locktime is a timestamp, not a height.
+            LockTime::from_height(details.timelock)
+                .map_err(|_| MakerError::General("Taproot timelock is not a block height"))?;
+            if details.refund_locktime_offset > MAX_TAPROOT_REFUND_OFFSET {
+                return Err(MakerError::General(
+                    "Taproot refund locktime offset above maximum",
+                ));
+            }
             let current_height = self.get_current_height()?;
             if details.timelock.saturating_add(REFUND_LOCKTIME_STEP as u32)
                 < current_height.saturating_add(MIN_CONTRACT_REACTION_TIME as u32)
@@ -2915,9 +2937,25 @@ impl MakerTrait for MakerServer {
                     "Taproot refund locktime offset is below minimum reaction time",
                 ));
             }
+            // A resend of admitted terms is exempt, or a reorg that lowers our tip
+            // would refuse a live swap. Storage checks again if that swap is gone.
+            if timelock_exceeds_priced_offset(
+                details.timelock,
+                details.refund_locktime_offset,
+                current_height,
+            ) && !lock_debug!(self.ongoing_swaps.lock())?
+                .get(&details.id)
+                .is_some_and(|swap| {
+                    swap.negotiated.timelock == details.timelock
+                        && swap.negotiated.refund_locktime_offset == details.refund_locktime_offset
+                })
+            {
+                return Err(MakerError::General(
+                    "Taproot timelock exceeds the priced refund offset",
+                ));
+            }
             // Price off the offset, not `timelock - current_height`: our own tip moves
             // while we negotiate, which would price the same swap differently each run.
-            // The offset is not bound to the real lock duration; assess the CSV transition later.
             details.refund_locktime_offset as u32
         };
 
@@ -3334,6 +3372,7 @@ impl MakerTrait for MakerServer {
         // the wallet read lock is shared. Cheap rejections come first: a fresh
         // swap id costs the sender nothing, so the cap is enforced before any
         // planning runs.
+        let mut timelock_refusal = None;
         let planned = if admission {
             let known = lock_debug!(self.ongoing_swaps.lock())?.contains_key(swap_id);
             if known {
@@ -3368,7 +3407,26 @@ impl MakerTrait for MakerServer {
                     );
                     return Err(MakerError::TooManySwaps);
                 }
-                Some(self.plan_admission(state)?)
+                // Validation exempts a resend of a live swap. If that swap expired
+                // since, this is a new admission and the bound applies.
+                if state.protocol == ProtocolVersion::Taproot {
+                    timelock_refusal = match self.get_current_height() {
+                        Ok(tip) => timelock_exceeds_priced_offset(
+                            state.timelock,
+                            state.refund_locktime_offset,
+                            tip,
+                        )
+                        .then_some(MakerError::General(
+                            "Taproot timelock exceeds the priced refund offset",
+                        )),
+                        Err(e) => Some(e),
+                    };
+                }
+                if timelock_refusal.is_some() {
+                    None
+                } else {
+                    Some(self.plan_admission(state)?)
+                }
             }
         } else {
             None
@@ -3397,6 +3455,11 @@ impl MakerTrait for MakerServer {
                 return Err(MakerError::SwapParamMismatch);
             }
             return Ok(());
+        }
+        // Refused only here, because the same swap may have been admitted by
+        // another connection since the first lookup; its resend must succeed.
+        if let Some(refusal) = timelock_refusal {
+            return Err(refusal);
         }
         // Planning was skipped for a live swap that a drain has since removed.
         // Nothing is funded yet, so refusing beats storing this handler's empty plan.
