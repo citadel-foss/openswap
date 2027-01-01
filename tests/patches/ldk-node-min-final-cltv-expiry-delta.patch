@@ -1,0 +1,111 @@
+Adds `receive_for_hash_with_min_final_cltv_expiry_delta`, which the patched
+ldk-server calls to set a hold invoice's claim window.
+
+From upstream ldk-node PR #1137 by joschisan, commit
+9040c4b37e06dd6a7488ae471e80650a3670b9aa, resolved onto
+056447c28221be02c3d39f8c6ae430a67ebbd850. Upstream's test changes are left out.
+See tests/build_ldk_server.sh.
+
+diff --git a/src/payment/bolt11.rs b/src/payment/bolt11.rs
+index 4503dfa..39e3fd9 100644
+--- a/src/payment/bolt11.rs
++++ b/src/payment/bolt11.rs
+@@ -102,6 +102,7 @@ impl Bolt11Payment {
+ 	pub(crate) fn receive_inner(
+ 		&self, amount_msat: Option<u64>, invoice_description: &LdkBolt11InvoiceDescription,
+ 		expiry_secs: u32, manual_claim_payment_hash: Option<PaymentHash>,
++		min_final_cltv_expiry_delta: Option<u16>,
+ 	) -> Result<LdkBolt11Invoice, Error> {
+ 		let invoice = {
+ 			let invoice_params = Bolt11InvoiceParameters {
+@@ -109,6 +110,7 @@ impl Bolt11Payment {
+ 				description: invoice_description.clone(),
+ 				invoice_expiry_delta_secs: Some(expiry_secs),
+ 				payment_hash: manual_claim_payment_hash,
++				min_final_cltv_expiry_delta,
+ 				..Default::default()
+ 			};
+ 
+@@ -593,7 +595,8 @@ impl Bolt11Payment {
+ 		&self, amount_msat: u64, description: &Bolt11InvoiceDescription, expiry_secs: u32,
+ 	) -> Result<Bolt11Invoice, Error> {
+ 		let description = maybe_try_convert_enum(description)?;
+-		let invoice = self.receive_inner(Some(amount_msat), &description, expiry_secs, None)?;
++		let invoice =
++			self.receive_inner(Some(amount_msat), &description, expiry_secs, None, None)?;
+ 		Ok(maybe_wrap(invoice))
+ 	}
+ 
+@@ -616,8 +619,39 @@ impl Bolt11Payment {
+ 		payment_hash: PaymentHash,
+ 	) -> Result<Bolt11Invoice, Error> {
+ 		let description = maybe_try_convert_enum(description)?;
+-		let invoice =
+-			self.receive_inner(Some(amount_msat), &description, expiry_secs, Some(payment_hash))?;
++		let invoice = self.receive_inner(
++			Some(amount_msat),
++			&description,
++			expiry_secs,
++			Some(payment_hash),
++			None,
++		)?;
++		Ok(maybe_wrap(invoice))
++	}
++
++	/// Same as [`receive_for_hash`], but requires the payment's final HTLC to leave at least
++	/// `min_final_cltv_expiry_delta` blocks until it expires, giving the user that much more time
++	/// to obtain the preimage.
++	///
++	/// The invoice requests three blocks more than the given value, to allow for blocks being
++	/// connected while the payment is in flight, and an HTLC arriving with fewer than
++	/// `min_final_cltv_expiry_delta` blocks left is failed back without a [`PaymentClaimable`]
++	/// event.
++	///
++	/// [`receive_for_hash`]: Self::receive_for_hash
++	/// [`PaymentClaimable`]: crate::Event::PaymentClaimable
++	pub fn receive_for_hash_with_min_final_cltv_expiry_delta(
++		&self, amount_msat: u64, description: &Bolt11InvoiceDescription, expiry_secs: u32,
++		payment_hash: PaymentHash, min_final_cltv_expiry_delta: u16,
++	) -> Result<Bolt11Invoice, Error> {
++		let description = maybe_try_convert_enum(description)?;
++		let invoice = self.receive_inner(
++			Some(amount_msat),
++			&description,
++			expiry_secs,
++			Some(payment_hash),
++			Some(min_final_cltv_expiry_delta),
++		)?;
+ 		Ok(maybe_wrap(invoice))
+ 	}
+ 
+@@ -629,7 +663,7 @@ impl Bolt11Payment {
+ 		&self, description: &Bolt11InvoiceDescription, expiry_secs: u32,
+ 	) -> Result<Bolt11Invoice, Error> {
+ 		let description = maybe_try_convert_enum(description)?;
+-		let invoice = self.receive_inner(None, &description, expiry_secs, None)?;
++		let invoice = self.receive_inner(None, &description, expiry_secs, None, None)?;
+ 		Ok(maybe_wrap(invoice))
+ 	}
+ 
+@@ -651,7 +685,8 @@ impl Bolt11Payment {
+ 		&self, description: &Bolt11InvoiceDescription, expiry_secs: u32, payment_hash: PaymentHash,
+ 	) -> Result<Bolt11Invoice, Error> {
+ 		let description = maybe_try_convert_enum(description)?;
+-		let invoice = self.receive_inner(None, &description, expiry_secs, Some(payment_hash))?;
++		let invoice =
++			self.receive_inner(None, &description, expiry_secs, Some(payment_hash), None)?;
+ 		Ok(maybe_wrap(invoice))
+ 	}
+ 
+diff --git a/src/payment/unified.rs b/src/payment/unified.rs
+index cb51174..5ed1579 100644
+--- a/src/payment/unified.rs
++++ b/src/payment/unified.rs
+@@ -150,6 +150,7 @@ impl UnifiedPayment {
+ 			&invoice_description,
+ 			expiry_sec,
+ 			None,
++			None,
+ 		) {
+ 			Ok(invoice) => Some(invoice),
+ 			Err(e) => {

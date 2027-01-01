@@ -23,8 +23,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bitcoin::Amount;
+use bitcoin::{hashes::sha256, Amount};
 use bitcoind::{bitcoincore_rpc::RpcApi, BitcoinD};
+use ldk_server_client::{
+    client::LdkServerClient,
+    ldk_server_grpc::{api::GetBalancesRequest, types::lightning_balance::BalanceType},
+};
 use openswap::lightning::{LdkServerBackend, LightningBackend, LightningConfig};
 
 use super::{super::ports::free_ports, bitcoind::generate_blocks};
@@ -110,6 +114,34 @@ impl LdkSidecar {
     /// Tracked here because `node_info` does not report it.
     pub(crate) fn ln_address(&self) -> &str {
         &self.ln_address
+    }
+
+    /// The height the payment held for `payment_hash` expires at, as the node
+    /// has it in its channel. `None` when it holds no such payment.
+    ///
+    /// Asked of the node directly: [`LightningBackend`] has no use for it.
+    pub(crate) fn held_payment_expiry(&self, payment_hash: sha256::Hash) -> Option<u32> {
+        let config = self.config();
+        let cert = fs::read(self.data_dir.join("tls.crt")).unwrap();
+        let client = LdkServerClient::new(config.base_url, config.api_key, &cert).unwrap();
+        let balances = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(client.get_balances(GetBalancesRequest {}))
+            .unwrap_or_else(|e| panic!("balances of sidecar {}: {e:?}", self.name));
+        let payment_hash = payment_hash.to_string();
+        balances
+            .lightning_balances
+            .into_iter()
+            .find_map(|balance| match balance.balance_type {
+                Some(BalanceType::MaybePreimageClaimableHtlc(htlc))
+                    if htlc.payment_hash == payment_hash =>
+                {
+                    Some(htlc.expiry_height)
+                }
+                _ => None,
+            })
     }
 
     fn api_key_path(&self) -> PathBuf {
