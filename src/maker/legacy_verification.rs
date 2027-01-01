@@ -3,7 +3,7 @@
 //! Verifies taker messages received during the Legacy swap flow, mirroring
 //! the taker's `legacy_verification.rs` but from the maker's perspective.
 
-use bitcoin::PublicKey;
+use bitcoin::{sighash::EcdsaSighashType, PublicKey};
 
 use crate::{
     protocol::{
@@ -115,6 +115,8 @@ pub(crate) fn verify_req_contract_sigs_for_sender(
 }
 
 /// Verify taker's contract signatures (RespContractSigsForRecvrAndSender).
+/// Bad signatures give static errors and log the detail: a taker can repeat
+/// them at will, and a leaked message would grow memory each time.
 pub(crate) fn verify_contract_sigs(
     receivers_sigs: &[bitcoin::ecdsa::Signature],
     senders_sigs: &[bitcoin::ecdsa::Signature],
@@ -122,6 +124,18 @@ pub(crate) fn verify_contract_sigs(
     outgoing_swapcoins: &[OutgoingSwapCoin],
     network_port: u16,
 ) -> Result<(), MakerError> {
+    // The checks below hash with SIGHASH_ALL whatever type the peer declared, but
+    // the declared type goes into the witness: any other makes it invalid.
+    if receivers_sigs
+        .iter()
+        .chain(senders_sigs)
+        .any(|sig| sig.sighash_type != EcdsaSighashType::All)
+    {
+        return Err(MakerError::General(
+            "Contract signature does not use SIGHASH_ALL",
+        ));
+    }
+
     for (i, (sig, incoming)) in receivers_sigs
         .iter()
         .zip(incoming_swapcoins.iter())
@@ -146,9 +160,8 @@ pub(crate) fn verify_contract_sigs(
             &sig.signature,
         )
         .map_err(|e| {
-            MakerError::General(
-                format!("Receiver signature {} verification failed: {:?}", i, e).leak(),
-            )
+            log::warn!("[{network_port}] Receiver signature {i} verification failed: {e:?}");
+            MakerError::General("Receiver signature verification failed")
         })?;
     }
 
@@ -175,9 +188,8 @@ pub(crate) fn verify_contract_sigs(
             &sig.signature,
         )
         .map_err(|e| {
-            MakerError::General(
-                format!("Sender signature {} verification failed: {:?}", i, e).leak(),
-            )
+            log::warn!("[{network_port}] Sender signature {i} verification failed: {e:?}");
+            MakerError::General("Sender signature verification failed")
         })?;
     }
 

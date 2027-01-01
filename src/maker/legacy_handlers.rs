@@ -65,6 +65,49 @@ pub fn handle_legacy_message<M: Maker>(
 
 // MULTI-HOP COORDINATION HANDLERS
 
+/// The stored swap, which outranks this connection's copy: another connection
+/// may have moved the swap on. Only `last_activity` stays this connection's own.
+/// Errs if the swap was drained or re-admitted.
+fn stored_state(
+    maker: &impl Maker,
+    state: &ConnectionState,
+    swap_id: &str,
+) -> Result<ConnectionState, MakerError> {
+    let mut stored = maker
+        .get_connection_state(swap_id)?
+        .filter(|stored| stored.swap_start_time == state.swap_start_time)
+        .ok_or(MakerError::General(
+            "Swap plan expired; the taker must send new SwapDetails",
+        ))?;
+    stored.last_activity = state.last_activity;
+    Ok(stored)
+}
+
+/// Whether any outgoing funding may be on the wire. Signed coins count: they
+/// are stored just before the first send, and a failed send may still relay.
+pub(super) fn funding_may_be_sent(broadcast: &[Txid], outgoing: &[OutgoingSwapCoin]) -> bool {
+    !broadcast.is_empty()
+        || outgoing
+            .iter()
+            .any(|coin| coin.committed || coin.others_contract_sig.is_some())
+}
+
+/// Marks the Legacy coins funded by `txid` as committed and returns copies.
+pub(super) fn commit_funded_by(
+    coins: &mut [OutgoingSwapCoin],
+    txid: &Txid,
+) -> Vec<OutgoingSwapCoin> {
+    let mut committed = Vec::new();
+    for coin in coins {
+        let input = coin.contract_tx.input.first();
+        if input.is_some_and(|input| input.previous_output.txid == *txid) {
+            coin.committed = true;
+            committed.push(coin.clone());
+        }
+    }
+    committed
+}
+
 /// Process request for contract signatures for sender.
 fn process_req_contract_sigs_for_sender<M: Maker>(
     maker: &Arc<M>,
@@ -73,12 +116,14 @@ fn process_req_contract_sigs_for_sender<M: Maker>(
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
     // Allow re-processing in AwaitingSignaturesOrPreimage: when the taker retries
     // after substituting a failed next-hop maker, it reconnects and re-sends this
-    // message. The re-signing is safe since no funding has been broadcast yet.
+    // message. An earlier failed send may still have relayed our funding: signing
+    // the previous hop's contract stays safe, but must not delay idle recovery.
+    state.check_swap_id(&req.id)?;
+    *state = stored_state(maker.as_ref(), state, &req.id)?;
     state.expect_phase(&[
         SwapPhase::AwaitingContractData,
         SwapPhase::AwaitingSignaturesOrPreimage,
     ])?;
-    state.check_swap_id(&req.id)?;
 
     #[cfg(feature = "integration-test")]
     {
@@ -150,8 +195,9 @@ fn process_req_contract_sigs_for_sender<M: Maker>(
         sigs.len()
     );
 
-    // Store connection state for persistence
-    maker.store_connection_state(&req.id, state, false)?;
+    // Signing changes nothing in the swap, so at most its idle timer moves.
+    // Errs if recovery took the swap meanwhile: the signatures stay unsent.
+    maker.touch_unfunded_connection_state(&req.id, state.swap_start_time)?;
 
     let response = crate::protocol::legacy_messages::RespContractSigsForSender { id: req.id, sigs };
 
@@ -169,7 +215,8 @@ fn process_proof_of_funding<M: Maker>(
     // Allow re-processing in AwaitingSignaturesOrPreimage: when the taker retries
     // after substituting a failed next-hop maker, it reconnects and re-sends
     // ProofOfFunding so the Maker creates new outgoing swapcoins with the spare's keys.
-    // This is safe since no funding has been broadcast yet at this stage.
+    // Only until the batch is signed: a failed send may already have relayed it,
+    // so the check under the funding guard below refuses a rebuild after that.
     state.expect_phase(&[
         SwapPhase::AwaitingContractData,
         SwapPhase::AwaitingSignaturesOrPreimage,
@@ -350,6 +397,13 @@ fn process_proof_of_funding<M: Maker>(
     let _funding = maker.begin_funding(&pof.id)?;
     #[cfg(feature = "integration-test")]
     super::handlers::pause_in_funding_step(maker.as_ref(), &pof.id);
+    // A new batch would replace the only live record of coins already sent.
+    let stored = stored_state(maker.as_ref(), state, &pof.id)?;
+    if funding_may_be_sent(&stored.funding_broadcast_txids, &stored.outgoing_swapcoins) {
+        return Err(MakerError::General(
+            "ProofOfFunding resent after the funding batch was signed",
+        ));
+    }
     maker.claim_incoming_contract_txids(&pof.id, &incoming_txids)?;
 
     let hashvalue = maker.verify_proof_of_funding(&pof)?;
@@ -580,13 +634,24 @@ fn process_proof_of_funding<M: Maker>(
     )))
 }
 
+/// Process the contract signatures for this hop, then broadcast its funding.
+///
+/// Everything is checked against the stored swap, not this connection's copy.
+/// Bad signatures change nothing: they may answer a batch since replaced, and
+/// carry no batch id to tell. An abandoned swap is left to the idle cleanup.
 fn process_resp_contract_sigs_for_recvr_and_sender<M: Maker>(
     maker: &Arc<M>,
     state: &mut ConnectionState,
     resp: crate::protocol::legacy_messages::RespContractSigsForRecvrAndSender,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
-    state.expect_phase(&[SwapPhase::AwaitingSignaturesOrPreimage])?;
     state.check_swap_id(&resp.id)?;
+    // Taken before the stored swap is read, so no other handler can fund or
+    // rebuild the batch between that read and the broadcast below.
+    let _funding = maker.begin_funding(&resp.id)?;
+    #[cfg(feature = "integration-test")]
+    super::handlers::pause_in_funding_step(maker.as_ref(), &resp.id);
+    *state = stored_state(maker.as_ref(), state, &resp.id)?;
+    state.expect_phase(&[SwapPhase::AwaitingSignaturesOrPreimage])?;
 
     #[cfg(feature = "integration-test")]
     {
@@ -618,36 +683,19 @@ fn process_resp_contract_sigs_for_recvr_and_sender<M: Maker>(
         return Err(MakerError::General("Invalid number of sender signatures"));
     }
 
-    // The broadcast below must not race a resent ProofOfFunding rebuilding the batch.
-    let _funding = maker.begin_funding(&resp.id)?;
-    #[cfg(feature = "integration-test")]
-    super::handlers::pause_in_funding_step(maker.as_ref(), &resp.id);
-
-    // The sync, persistence and broadcast loop below can outlive the idle
-    // timeout; refresh the stored activity so the idle checker does not drain
-    // a live swap mid-broadcast.
-    maker.store_connection_state(&resp.id, state, false)?;
-
     // Verify all contract signatures before storing them
-    if let Err(e) = super::legacy_verification::verify_contract_sigs(
+    super::legacy_verification::verify_contract_sigs(
         &resp.receivers_sigs,
         &resp.senders_sigs,
         &state.incoming_swapcoins,
         &state.outgoing_swapcoins,
         maker.network_port(),
-    ) {
-        // Bad sigs kill the swap: drop the persisted state and free the
-        // funding claim, or a failing taker holds our coins by reconnecting
-        // and repeating the request.
-        if let Err(cleanup) = maker.remove_connection_state(&resp.id) {
-            log::error!(
-                "[{}] failed to drop swap {} after bad signatures: {:?}",
-                maker.network_port(),
-                resp.id,
-                cleanup
-            );
-        }
-        return Err(e);
+    )?;
+    // Replayed signatures must not hold off recovery after a breach. The first
+    // ones are checked further down, once the signed coins are saved.
+    if funding_may_be_sent(&state.funding_broadcast_txids, &state.outgoing_swapcoins) {
+        refuse_if_breached(maker.as_ref(), &resp.id)?;
+        refuse_if_funding_spent(maker.as_ref(), state, &resp.id)?;
     }
     #[cfg(debug_assertions)]
     log::debug!(
@@ -714,24 +762,18 @@ fn process_resp_contract_sigs_for_recvr_and_sender<M: Maker>(
     // store BEFORE broadcasting funding txs. Without this, a crash after
     // broadcast leaves the wallet with no record of these swapcoins,
     // making timelock recovery impossible.
-    maker.save_funding_batch(&state.incoming_swapcoins, &state.outgoing_swapcoins)?;
+    {
+        // Held across both writes: if idle recovery took the swap first, this
+        // errs before the wallet is touched, and it cannot take it in between.
+        let _saving = maker.begin_funding_send(&resp.id, state.swap_start_time)?;
+        maker.save_funding_batch(&state.incoming_swapcoins, &state.outgoing_swapcoins)?;
+        // The live swap must hold the signed batch before any send can reach
+        // the network. This is also what counts valid signatures as activity.
+        maker.store_connection_state(&resp.id, state, false)?;
+    }
 
     refuse_if_breached(maker.as_ref(), &resp.id)?;
     refuse_if_funding_spent(maker.as_ref(), state, &resp.id)?;
-
-    // Each coin is committed only once its own send is accepted. Recovery
-    // never sends an uncommitted coin: it keeps it, and frees its inputs after
-    // a grace unless the backend has seen its funding.
-    let commit_funded_by = |coins: &mut [OutgoingSwapCoin], txid: Txid| {
-        for outgoing in coins.iter_mut() {
-            let input = outgoing.contract_tx.input.first();
-            if input.is_some_and(|input| input.previous_output.txid == txid) {
-                outgoing.committed = true;
-                maker.save_outgoing_swapcoin(outgoing)?;
-            }
-        }
-        Ok::<_, MakerError>(())
-    };
 
     log::info!(
         "[{}] SECURITY: Broadcasting {} funding txs after receiving signatures",
@@ -743,6 +785,9 @@ fn process_resp_contract_sigs_for_recvr_and_sender<M: Maker>(
         // The index only feeds the test hook below; touch it so production
         // builds have no unused binding.
         let _ = send_index;
+        // Recovery may take the swap between sends, but not during one: held
+        // until this send is recorded.
+        let _send = maker.begin_funding_send(&resp.id, state.swap_start_time)?;
         // A crash during this send must not free its inputs at once.
         maker.restart_funding_grace(&resp.id)?;
         #[cfg(feature = "integration-test")]
@@ -820,13 +865,16 @@ fn process_resp_contract_sigs_for_recvr_and_sender<M: Maker>(
             }
         }
 
-        // Record each send before the next one can fail, so a mid-batch
-        // failure never reads back as "never broadcast".
-        commit_funded_by(&mut state.outgoing_swapcoins, txid)?;
+        // Each coin is committed only once its own send is accepted. Recovery
+        // never sends an uncommitted coin: it keeps it, and frees its inputs
+        // after a grace unless the backend has seen its funding.
+        let committed = commit_funded_by(&mut state.outgoing_swapcoins, &txid);
         if !state.funding_broadcast_txids.contains(&txid) {
             state.funding_broadcast_txids.push(txid);
         }
-        maker.record_funding_broadcast(&resp.id, &txid)?;
+        // Record each send before the next one can fail, so a mid-batch
+        // failure never reads back as "never broadcast".
+        maker.record_legacy_funding_broadcast(&resp.id, &txid, &committed)?;
     }
 
     state.pending_funding_txes.clear();
