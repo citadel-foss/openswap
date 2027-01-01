@@ -661,7 +661,7 @@ The data directory contains the following files:
 1. `config.toml` - The configuration file for the taker.
 2. `debug.log` - The log file for the taker.
 3. `wallets` directory - Contains the wallet files for the taker.
-4. `offerbook.json` - The locally cached offerbook of known makers, updated by `fetch-offers` and `poll-maker`.
+4. `offerbook.json` - The locally cached offerbook of known makers, updated by `fetch-offers` and `poll-maker`. Every wallet in this directory shares it. A new taker reads shared bans on startup. A running taker picks up bans from other wallets on its next successful offerbook save. `offerbook.lock` beside it is an empty file that keeps two takers from writing at once; leave it in place.
 5. `swap_tracker.cbor` - Only present if you used v0.2.3. This release never writes it. The upgrade reads it once to check that nothing is open. Delete it after every wallet is upgraded.
 
 **Default Taker Configuration (`~/.openswap/taker/config.toml`):**

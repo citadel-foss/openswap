@@ -5,6 +5,7 @@ use std::{
     fs::{File, OpenOptions, TryLockError},
     io::{self, Write},
     path::Path,
+    time::{Duration, Instant},
 };
 
 /// An exclusive lock on a file, held while this value is alive.
@@ -23,6 +24,15 @@ impl FileLock {
     /// would let another process lock a fresh inode under the same path while
     /// this one still holds the old one.
     pub(crate) fn acquire(lock_path: &Path) -> io::Result<Self> {
+        Self::acquire_until(lock_path, None)
+    }
+
+    /// Wait at most `timeout` for a competing writer to release the lock.
+    pub(crate) fn acquire_with_timeout(lock_path: &Path, timeout: Duration) -> io::Result<Self> {
+        Self::acquire_until(lock_path, Some(Instant::now() + timeout))
+    }
+
+    fn acquire_until(lock_path: &Path, deadline: Option<Instant>) -> io::Result<Self> {
         if let Some(parent) = lock_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -33,13 +43,29 @@ impl FileLock {
             .truncate(false)
             .open(lock_path)?;
 
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                log::info!("Waiting for lock on {}", lock_path.display());
-                file.lock()?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => {
+                    let Some(deadline) = deadline else {
+                        log::info!("Waiting for lock on {}", lock_path.display());
+                        file.lock()?;
+                        break;
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "Timed out waiting for {}. Retry the save.",
+                                lock_path.display()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                Err(TryLockError::Error(error)) => return Err(error),
             }
-            Err(TryLockError::Error(error)) => return Err(error),
         }
 
         Ok(Self { _file: file })
