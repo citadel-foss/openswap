@@ -38,7 +38,7 @@ use crate::{
         invoice::{invoice_demands, unix_now, verify_invoice, window_for_confirmations},
         swap::{
             htlc_funding_feerate, htlc_spend_feerate, pending_htlc_spend, spend_at_estimate,
-            SwapHtlc, SPEND_FEE_RATE,
+            SwapHtlc,
         },
         swap_out::{
             swap_out_route_cltv_bound, CLAIM_CONF_BUDGET, FUNDING_CONF_BUDGET,
@@ -56,7 +56,7 @@ use crate::{
         },
         Hash160,
     },
-    utill::{fee_at_rate_sats, funding_tx_vsize, generate_keypair, MIN_RELAY_FEE_RATE},
+    utill::{fee_at_rate_sats, funding_tx_vsize, generate_keypair},
     wallet::{
         funding::SplitPlan, AddressType, AnyBlockchain, Blockchain, LnClaimBroadcast, LnPendingSwap,
     },
@@ -3611,6 +3611,11 @@ impl Taker {
             &payment_hash,
             locktime,
         );
+        // Priced and planned before the record, as the other funding flows
+        // are: a funding whose fee at the estimate would eat half the HTLC is
+        // refused here, while nothing has been committed and the user can
+        // still be told to wait for a cheaper chain.
+        let funding = self.plan_htlc_funding(total_with_fee(amount, accept.fee)?)?;
         // Recovery record first, then commit funds. The preimage is the
         // payee's, so this record holds none: its only branch is the refund,
         // which is all this side can ever spend.
@@ -3628,9 +3633,8 @@ impl Taker {
                 claim: None,
             },
         )?;
-        let funding_value = total_with_fee(amount, accept.fee)?;
         let (outpoint, value) =
-            self.fund_htlc_output(&htlc, funding_value, params.min_confirmations, &swap_id)?;
+            self.fund_htlc_output(&htlc, funding, params.min_confirmations, &swap_id)?;
         conn.send(LightningTakerMessage::SwapInFunded(LnHtlcFunded {
             swap_id: swap_id.clone(),
             outpoint,
