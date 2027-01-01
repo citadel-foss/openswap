@@ -1225,6 +1225,10 @@ impl Taker {
             recovery_loop: None,
             breach_detector: None,
             lightning: None,
+            // This taker owns its wallet and announces to nobody: the tests
+            // here call one method and read what it wrote.
+            shared_wallet: false,
+            announce_swap_id: None,
             #[cfg(feature = "integration-test")]
             behavior: TakerBehavior::Normal,
             #[cfg(feature = "integration-test")]
