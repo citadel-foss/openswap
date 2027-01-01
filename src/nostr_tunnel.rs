@@ -87,6 +87,10 @@ const ENDED_MEMORY: usize = 1024;
 /// Frames a link sends before it reads again, so a backlog cannot hold back
 /// the acknowledgements that would let its sessions stop retransmitting.
 const RELAY_SEND_BATCH: usize = 32;
+/// Messages a link reads, when they are ready, before it sends again: more
+/// than a batch draws in relay replies, so those cannot pile up ahead of the
+/// acknowledgements behind them.
+const RELAY_READ_BATCH: usize = 4 * RELAY_SEND_BATCH;
 /// Frames queued for one relay while it is down; further ones are dropped.
 const RELAY_QUEUE: usize = 1024;
 /// Events received but not yet taken by a session.
@@ -668,61 +672,69 @@ impl RelayLink {
                     return Ok(());
                 }
             }
-            let message = match socket.read() {
-                Ok(message) => message,
-                Err(tungstenite::Error::Io(e))
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) =>
-                {
-                    let silent = heard.elapsed();
-                    if silent >= RELAY_SILENCE {
-                        return Err(io::Error::new(
-                            ErrorKind::TimedOut,
-                            format!("relay silent for {}s", silent.as_secs()),
-                        )
-                        .into());
+            for _ in 0..RELAY_READ_BATCH {
+                match socket.read() {
+                    Ok(message) => {
+                        heard = Instant::now();
+                        pinged = false;
+                        self.take(message, counted)?;
                     }
-                    if !pinged && silent >= RELAY_PING_AFTER {
-                        socket.send(Message::Ping(Default::default()))?;
-                        pinged = true;
-                    }
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            heard = Instant::now();
-            pinged = false;
-            let text = match message {
-                Message::Text(text) => text,
-                Message::Close(_) => return Err(tungstenite::Error::ConnectionClosed),
-                _ => continue,
-            };
-            match RelayMessage::from_json(text.as_str()) {
-                Ok(RelayMessage::Event { event, .. }) => {
-                    let event = event.into_owned();
-                    if is_fresh(&event)
-                        && self.filter.match_event(&event, MatchEventOptions::new())
-                        && event.verify().is_ok()
+                    Err(tungstenite::Error::Io(e))
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) =>
                     {
-                        let _ = self.inbound.try_send(event);
+                        let silent = heard.elapsed();
+                        if silent >= RELAY_SILENCE {
+                            return Err(io::Error::new(
+                                ErrorKind::TimedOut,
+                                format!("relay silent for {}s", silent.as_secs()),
+                            )
+                            .into());
+                        }
+                        if !pinged && silent >= RELAY_PING_AFTER {
+                            socket.send(Message::Ping(Default::default()))?;
+                            pinged = true;
+                        }
+                        break;
                     }
+                    Err(e) => return Err(e),
                 }
-                Ok(RelayMessage::EndOfStoredEvents(_)) if !*counted => {
-                    *counted = true;
-                    self.subscribed.fetch_add(1, Ordering::SeqCst);
-                }
-                Ok(RelayMessage::Ok {
-                    status: false,
-                    message,
-                    ..
-                }) => log::debug!("Nostr relay {} refused an event: {message}", self.relay),
-                Ok(RelayMessage::Closed { message, .. }) => {
-                    return Err(io::Error::other(format!("subscription closed: {message}")).into())
-                }
-                _ => {}
             }
+        }
+        Ok(())
+    }
+
+    fn take(&self, message: Message, counted: &mut bool) -> tungstenite::Result<()> {
+        let text = match message {
+            Message::Text(text) => text,
+            Message::Close(_) => return Err(tungstenite::Error::ConnectionClosed),
+            _ => return Ok(()),
+        };
+        match RelayMessage::from_json(text.as_str()) {
+            Ok(RelayMessage::Event { event, .. }) => {
+                let event = event.into_owned();
+                if is_fresh(&event)
+                    && self.filter.match_event(&event, MatchEventOptions::new())
+                    && event.verify().is_ok()
+                {
+                    let _ = self.inbound.try_send(event);
+                }
+            }
+            Ok(RelayMessage::EndOfStoredEvents(_)) if !*counted => {
+                *counted = true;
+                self.subscribed.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(RelayMessage::Ok {
+                status: false,
+                message,
+                ..
+            }) => log::debug!("Nostr relay {} refused an event: {message}", self.relay),
+            Ok(RelayMessage::Closed { message, .. }) => {
+                return Err(io::Error::other(format!("subscription closed: {message}")).into())
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1789,6 +1801,10 @@ mod tests {
             accepted_tx.send(()).unwrap();
             let _ = queued.recv();
             while !matches!(socket.read(), Ok(Message::Text(text)) if text.len() > 1000) {}
+            for _ in 0..RELAY_QUEUE / 2 {
+                let reply = RelayMessage::ok(event.id, true, "");
+                socket.send(Message::Text(reply.as_json().into())).unwrap();
+            }
             let message = RelayMessage::event(subscription_id, event);
             socket
                 .send(Message::Text(message.as_json().into()))
@@ -1809,11 +1825,11 @@ mod tests {
             hub.links[0].try_send(frame.clone()).unwrap();
         }
         queued_tx.send(()).unwrap();
-        let received = hub.inbound.recv_timeout(Duration::from_secs(10));
+        let received = hub.inbound.recv_timeout(Duration::from_secs(20));
         assert_eq!(
             received.map(|event| event.id),
             Ok(sent.id),
-            "the link read nothing while its backlog drained"
+            "the link left an event behind relay replies while its backlog drained"
         );
     }
 
