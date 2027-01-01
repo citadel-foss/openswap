@@ -713,6 +713,9 @@ impl Drop for SyncGuard<'_> {
     }
 }
 
+/// What one offer-fetch thread runs.
+type OfferWorker = Box<dyn FnOnce() + Send>;
+
 /// Service run on taker to check if the offerbook makers are active or not.
 pub struct OfferSyncService {
     offerbook: OfferBookHandle,
@@ -1194,6 +1197,22 @@ impl OfferSyncService {
         makers: Vec<MakerAddress>,
         network: Network,
     ) -> Result<Vec<JoinHandle<()>>, TakerError> {
+        self.spawn_offer_workers_with(makers, network, |builder, worker| builder.spawn(worker))
+    }
+
+    /// [`spawn_offer_workers`](Self::spawn_offer_workers) with the thread spawn
+    /// passed in, so a test can make it fail.
+    ///
+    /// The workers share one queue, so those that started still poll every maker
+    /// when a later spawn fails. Only a pool with no worker at all is an error.
+    /// Neither case may set `self.shutdown`: the watcher and the backends stop
+    /// on that flag too, and a funded swap needs both.
+    fn spawn_offer_workers_with(
+        &self,
+        makers: Vec<MakerAddress>,
+        network: Network,
+        mut spawn: impl FnMut(Builder, OfferWorker) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<Vec<JoinHandle<()>>, TakerError> {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -1213,9 +1232,9 @@ impl OfferSyncService {
             let blockchain = blockchain.clone();
             let shutdown = shutdown.clone();
 
-            let handle = match Builder::new()
-                .name(format!("offer-fetch-worker-{i}"))
-                .spawn(move || {
+            let handle = match spawn(
+                Builder::new().name(format!("offer-fetch-worker-{i}")),
+                Box::new(move || {
                     // Electrum's client is fully synchronous: two workers calling
                     // it at once can wedge it and hang taker shutdown forever.
                     // Each worker gets its own connection.
@@ -1246,23 +1265,23 @@ impl OfferSyncService {
                             .as_secs();
 
                         let _ = Self::fetch_and_record_one(
-                            addr,
-                            socks_port,
-                            network,
-                            &backend,
-                            &offerbook,
-                            now,
-                            &shutdown,
+                            addr, socks_port, network, &backend, &offerbook, now, &shutdown,
                         );
                     }
-                }) {
+                }),
+            ) {
                 Ok(handle) => handle,
-                Err(e) => {
-                    self.shutdown.store(true, Ordering::Relaxed);
-                    Self::join_offer_workers(handles);
+                Err(e) if handles.is_empty() => {
                     return Err(TakerError::General(format!(
                         "failed to spawn offer-fetch-worker: {e}"
                     )));
+                }
+                Err(e) => {
+                    log::warn!(
+                        "failed to spawn offer-fetch-worker-{i}: {e}; {} of {workers} workers poll this cycle",
+                        handles.len()
+                    );
+                    break;
                 }
             };
 
@@ -1272,7 +1291,7 @@ impl OfferSyncService {
         Ok(handles)
     }
 
-    /// Joins every fetch worker so partial startup and normal polling share cleanup.
+    /// Joins every fetch worker.
     fn join_offer_workers(handles: Vec<JoinHandle<()>>) {
         for handle in handles {
             let thread = handle.thread().clone();
@@ -4635,6 +4654,62 @@ pub(crate) mod tests {
         assert!(handle.remove_maker(address).unwrap());
         worker.join().unwrap();
         assert!(offerbook.all_makers().unwrap().is_empty());
+    }
+
+    /// The shutdown flag is the whole taker's: setting it over one failed thread
+    /// would stop the watcher and the backends under a funded swap. The workers
+    /// that did start empty the shared queue, so no maker goes unpolled.
+    #[test]
+    fn a_failed_worker_spawn_leaves_the_taker_running() {
+        for started in [0, 1] {
+            let dir = tempdir().unwrap();
+            let offerbook = OfferBookHandle::load_or_create(dir.path()).unwrap();
+            let makers = vec![addr("1"), addr("2")];
+            {
+                let mut book = lock_debug!(offerbook.inner.write()).unwrap();
+                for maker in &makers {
+                    book.insert_candidate(maker.clone(), None, None, 170000, None);
+                }
+            }
+            let config = CoreRpcConfig {
+                url: "127.0.0.1:1".to_string(),
+                ..CoreRpcConfig::default()
+            };
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let service = OfferSyncService::new(
+                offerbook.clone(),
+                FileRegistry::new(),
+                0,
+                Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+                Arc::new(AtomicBool::new(true)),
+                shutdown.clone(),
+            );
+
+            let mut spawned = 0;
+            let result =
+                service.spawn_offer_workers_with(makers, Network::Regtest, |builder, worker| {
+                    if spawned == started {
+                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                    }
+                    spawned += 1;
+                    builder.spawn(worker)
+                });
+
+            assert!(!shutdown.load(Ordering::Relaxed));
+            if started == 0 {
+                assert!(result.is_err());
+                continue;
+            }
+            OfferSyncService::join_offer_workers(result.unwrap());
+            for maker in offerbook.all_makers().unwrap() {
+                assert!(
+                    matches!(&maker.state, MakerState::Unavailable(u) if u.attempts == 1),
+                    "{} was not polled: {:?}",
+                    maker.address,
+                    maker.state
+                );
+            }
+        }
     }
 
     #[test]
