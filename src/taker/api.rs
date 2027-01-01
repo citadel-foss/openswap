@@ -728,6 +728,18 @@ impl Taker {
             .map_err(|_| TakerError::General("Failed to lock wallet".to_string()))
     }
 
+    /// Syncs and saves the wallet in one attempt. A failure is only logged,
+    /// as the next sync catches up: retrying here would hold the wallet's
+    /// write lock for as long as the backend is down.
+    #[cfg(feature = "lightning-core")]
+    pub(crate) fn sync_wallet_once(&self) -> Result<(), TakerError> {
+        let synced = self.write_wallet()?.sync_and_save_once(&self.shutdown);
+        if let Err(e) = synced {
+            log::warn!("Wallet sync failed, the next sync catches up: {e:?}");
+        }
+        Ok(())
+    }
+
     /// What a hop may forward once the policy funding fee for `input_counts`
     /// comes off. The swap fee and sweep price are already inside
     /// `forwardable`, so this is an exact figure, not a minimum.
@@ -1094,6 +1106,43 @@ impl Taker {
             }
         }
         Ok(loaded.require_features)
+    }
+
+    /// A taker over `wallet` with no background services, whose watcher
+    /// reports every outpoint as unwatched.
+    #[cfg(all(test, feature = "lightning"))]
+    pub(crate) fn for_test(wallet: Wallet, data_dir: &std::path::Path) -> Self {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let config = TakerInitConfig::default();
+        let offerbook = OfferBookHandle::load_or_create(data_dir).expect("empty offerbook");
+        let relay_dialer = Arc::new(RelayDialer::new(
+            Vec::new(),
+            config.nostr_route(),
+            wallet.store.network,
+        ));
+        Taker {
+            backend: BackendConnector::new(config.backend.clone(), shutdown.clone()),
+            config,
+            require_features: Vec::new(),
+            network: wallet.store.network,
+            wallet: Arc::new(RwLock::new(wallet)),
+            shutdown,
+            offer_sync_handle: OfferSyncHandle::idle(offerbook.clone()),
+            offerbook,
+            relay_dialer,
+            watch_service: crate::watch_tower::service::answering(
+                crate::watch_tower::watcher::WatcherEvent::NoOutpoint,
+            ),
+            ongoing_swap: None,
+            live_swap: Arc::new(Mutex::new(None)),
+            recovery_loop: None,
+            breach_detector: None,
+            lightning: None,
+            #[cfg(feature = "integration-test")]
+            behavior: TakerBehavior::Normal,
+            #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
+            ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     /// Get reference to the wallet.

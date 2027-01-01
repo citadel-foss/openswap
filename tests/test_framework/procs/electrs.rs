@@ -30,7 +30,9 @@ pub(crate) fn init_electrsd(bitcoind: &BitcoinD, datadir: &std::path::Path) -> E
 /// electrs syncs asynchronously, so a wallet sync right after mining can read
 /// a stale tip and cache UTXOs with outdated confirmation counts — which then
 /// differs from a wallet synced after electrs caught up, failing equality
-/// assertions. `trigger()` (SIGUSR1) nudges electrs to sync on each poll.
+/// assertions. `trigger()` (SIGUSR1) nudges electrs to sync on each poll, once
+/// it has answered a request: it opens its port before it installs the signal
+/// handler, and a SIGUSR1 in between kills it.
 #[allow(dead_code)]
 pub fn wait_for_electrs_tip(bitcoind: &BitcoinD, electrsd: &ElectrsD, cfg: &ElectrumConfig) {
     let expected = bitcoind.client.get_block_count().unwrap();
@@ -40,7 +42,6 @@ pub fn wait_for_electrs_tip(bitcoind: &BitcoinD, electrsd: &ElectrsD, cfg: &Elec
     let mut last_connect_err = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        let _ = electrsd.trigger();
         if probe.is_none() {
             match Electrum::new(cfg) {
                 Ok(connected) => probe = Some(connected),
@@ -48,6 +49,7 @@ pub fn wait_for_electrs_tip(bitcoind: &BitcoinD, electrsd: &ElectrsD, cfg: &Elec
             }
         }
         if let Some(probe) = &probe {
+            let _ = electrsd.trigger();
             if probe
                 .get_block_count()
                 .map(|tip| tip >= expected)

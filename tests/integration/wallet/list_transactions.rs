@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use bitcoin::Amount;
+use bitcoin::{blockdata::constants::COINBASE_MATURITY, Amount};
 use bitcoind::bitcoincore_rpc::{
     json::GetTransactionResultDetailCategory as Category, RpcApi as _,
 };
@@ -23,6 +23,39 @@ use crate::test_framework::*;
 const UTXO_VALUE: Amount = Amount::from_sat(5_000_000);
 const UTXO_COUNT: u32 = 3;
 const SEND_AMOUNT: Amount = Amount::from_sat(1_000_000);
+
+/// Follow the same mining reward in Core and Electrum as it matures.
+#[world_test(backend = ElectrumBackend)]
+fn mining_reward_history_matches_core(node: &mut Node) {
+    let core = &node.bitcoind().client;
+    let electrum = Electrum::new(&node.electrum_config()).unwrap();
+    node.mine(1);
+    let block = core
+        .get_block(&core.get_best_block_hash().unwrap())
+        .unwrap();
+    let reward = &block.txdata[0];
+    let txid = reward.compute_txid();
+    electrum.watch_script(&reward.output[0].script_pubkey, None);
+
+    let check = |confirmations: u32| {
+        let tx = core.get_transaction(&txid, None).unwrap();
+        let rows = electrum.list_transactions(None, None, None, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.info.txid, txid);
+        assert_eq!(row.info.confirmations, confirmations as i32);
+        assert_eq!(row.detail.category, tx.details[0].category);
+        assert_eq!(row.detail.amount, tx.details[0].amount);
+        let output = electrum.get_tx_out(&txid, 0, None).unwrap().unwrap();
+        assert!(output.coinbase);
+    };
+
+    check(1);
+    node.mine(u64::from(COINBASE_MATURITY - 1));
+    check(COINBASE_MATURITY);
+    node.mine(1);
+    check(COINBASE_MATURITY + 1);
+}
 
 #[world_test(
     backend = ElectrumBackend,
@@ -224,10 +257,11 @@ fn lists_self_transfer_without_change(node: &mut Node) {
             })
             .collect::<Vec<_>>();
 
-        wait_until!(Duration::from_secs(10), every Duration::from_millis(200), "electrs to index the self-transfer", {
+        let output = wait_for!(Duration::from_secs(10), every Duration::from_millis(200), "electrs to index the self-transfer", {
             let _ = node.electrsd().trigger();
-            matches!(electrum.get_tx_out(&txid, *payment_vouts.last().unwrap(), None), Ok(Some(_)))
+            electrum.get_tx_out(&txid, *payment_vouts.last().unwrap(), None).ok().flatten()
         });
+        assert!(!output.coinbase);
 
         let assert_history = |wallet: &Wallet, confirmations| {
             let rows = wallet.get_transactions(Some(1), None).unwrap();

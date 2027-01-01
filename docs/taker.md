@@ -211,7 +211,9 @@ The balance categories are explained as follows:
 - **spendable**: Total spendable amount in wallet (regular + swap balance)
 - **swap**: All 2of2 multisig coins received in swaps
 
-Mining rewards enter the spendable balance at 101 confirmations.
+Mining rewards enter the spendable balance at 101 confirmations. In wallet
+transaction history, both Core and Electrum label a confirmed reward
+`immature` through 100 confirmations and `generate` from 101 onward.
 
 ### List All UTXOs
 
@@ -354,6 +356,7 @@ $ taker list-offers
 ```
 
 This prints the same per-maker display as `fetch-offers`, but reads only the locally cached offerbook.
+If a cached offer's bond has expired, both commands show `Expired` in the bond's value field and continue listing makers.
 
 ### Poll or Remove a Single Maker
 
@@ -649,7 +652,7 @@ $ taker verify-deniability --swap-id <swap_id>
 Proof valid: swap participated in a completed openswap
 ```
 
-If the proof is missing or doesn't check out, the command prints `Proof invalid or not found for this swap ID`.
+If the proof is missing, is invalid or can't be checked, the command prints an error on stderr and exits with status 1.
 
 ## Data, Config and Wallets
 

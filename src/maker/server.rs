@@ -5,7 +5,10 @@ use std::{
     io::ErrorKind,
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
-        atomic::Ordering::{self, Relaxed},
+        atomic::{
+            AtomicUsize,
+            Ordering::{self, Relaxed},
+        },
         Arc, Mutex, MutexGuard,
     },
     thread::{self, sleep},
@@ -40,6 +43,32 @@ use super::{
         MAX_CONCURRENT_SWAPS,
     },
 };
+
+/// The chain tip as (height, block hash), or `None` if it cannot be read.
+/// Recovery reads it before and after checking settling spends, so spends seen
+/// on different tips, as after a reorg, never settle a swap.
+///
+/// Height and hash come from one `getblockchaininfo` answer. Reading them
+/// separately could pair the old height with the hash of a same-height reorg,
+/// or the reverse, and hide the reorg.
+fn chain_tip(chain: &AnyBlockchain) -> Option<(u64, bitcoin::BlockHash)> {
+    let info = chain.get_blockchain_info().ok()?;
+    Some((info.blocks, info.best_block_hash))
+}
+
+/// Whether the tip read before checking settling spends and the tip read after
+/// name the same block. A failed read on either side counts as changed, so the
+/// spends are not trusted and recovery retries.
+fn tip_unchanged(
+    before: Option<(u64, bitcoin::BlockHash)>,
+    after: impl FnOnce() -> Option<(u64, bitcoin::BlockHash)>,
+) -> bool {
+    match before {
+        // A failed first read already means retry; skip the second request.
+        None => false,
+        Some(before) => after() == Some(before),
+    }
+}
 
 /// A live swap normally owns a route-heartbeat connection and one protocol
 /// connection. The third slot allows a replacement connection to arrive before
@@ -247,19 +276,18 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
     }
     // Fees no swap can pay leave nothing to serve, but contracts from a
     // previous run still need recovering, so start recovery-only instead of
-    // failing: an error here would shut down the recovery started below.
-    let fees_priceable = match super::api::check_fees_can_price_a_swap(&maker.config) {
-        Ok(()) => true,
-        Err(e) => {
-            log::error!(
-                "[{}] {:?}; recovery-only mode: no fidelity bond and no new swaps until the fee settings are fixed",
-                maker.config.network_port,
-                e
-            );
-            false
-        }
-    };
-    let listener = if !fees_priceable {
+    // failing: an error here would shut down the recovery started below. The
+    // error is kept and reported once recovery is done, as a failed bond or
+    // liquidity setup is.
+    let fee_error = super::api::check_fees_can_price_a_swap(&maker.config).err();
+    if let Some(e) = &fee_error {
+        log::error!(
+            "[{}] {:?}; recovery-only mode: no fidelity bond and no new swaps until the fee settings are fixed",
+            maker.config.network_port,
+            e
+        );
+    }
+    let listener = if fee_error.is_some() {
         None
     } else if maker.watch_service.is_alive() {
         // Tests reserve the port at allocation and hand the socket over, so a
@@ -298,6 +326,9 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
     #[cfg(feature = "lightning")]
     spawn_lightning_threads(&maker)?;
 
+    // Reboot recoveries still running. A maker that runs recovery-only
+    // because its setup failed stops once they are done; see the accept loop.
+    let reboot_recoveries_left = Arc::new(AtomicUsize::new(0));
     // Check for unfinished swapcoins from a previous run and start recovery.
     {
         let (inc, out) = lock_debug!(maker.wallet.read())
@@ -341,12 +372,17 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
 
             for (swap_id, (inc, out)) in groups {
                 let maker_clone = Arc::clone(&maker);
+                let left = Arc::clone(&reboot_recoveries_left);
+                left.fetch_add(1, Relaxed);
                 let handle = thread::Builder::new()
                     .name(format!("reboot-recovery-{}", maker.config.network_port))
                     .spawn(move || {
                         if let Err(e) = recover_from_swap(maker_clone, swap_id.clone(), inc, out) {
                             log::error!("Reboot recovery failed for {}: {:?}", swap_id, e);
                         }
+                        // Not on a panic: a recovery that never finished
+                        // keeps the maker up rather than ending it early.
+                        left.fetch_sub(1, Relaxed);
                     })
                     .map_err(MakerError::IO)?;
                 maker.thread_pool.add_thread(handle)?;
@@ -380,18 +416,27 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
     maker.thread_pool.add_thread(rpc_handle)?;
 
     // Only after recovery has started: the bond wait has no deadline, and
-    // contracts left from a previous run must not wait on it.
-    if let Some(maker_address) = maker_address.as_ref() {
-        log::info!(
-            "[{}] Setting up fidelity bond...",
-            maker.config.network_port
+    // contracts left from a previous run must not wait on it. Never fatal
+    // either, for the same reason as Tor above: a bond setting the wallet
+    // cannot use, or a backend error that outlasts its retries, would shut
+    // down the recovery already running. The maker runs recovery-only.
+    let (maker_address, setup_error) = match maker_address {
+        Some(maker_address) => match prepare_for_swaps(&maker, &maker_address) {
+            Ok(()) => (Some(maker_address), None),
+            Err(e) if e.is_shutdown() => return Err(e),
+            Err(e) => (None, Some(e)),
+        },
+        None => (None, fee_error),
+    };
+    // Close the port before saying so: once this line is out, the maker must
+    // already refuse connections.
+    let listener = listener.filter(|_| maker_address.is_some());
+    if let Some(e) = &setup_error {
+        log::error!(
+            "[{}] {:?}; recovery-only mode: not ready for new swaps, fix the cause and restart makerd to take swaps again",
+            maker.config.network_port,
+            e
         );
-        maker.setup_fidelity_bond(maker_address)?;
-        maker.setting_up.store(false, Relaxed);
-        spawn_nostr_broadcast_thread(&maker)?;
-        spawn_relay_sessions_thread(&maker)?;
-        log::info!("[{}] Checking swap liquidity...", maker.config.network_port);
-        maker.check_swap_liquidity()?;
     }
 
     {
@@ -444,10 +489,28 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
     }
 
     let connection_limiter = ConnectionLimiter::new();
+    // Set only when this maker stops itself because recovery is done, the
+    // one exit that reports the setup error.
+    let mut stopped_on_recovery = false;
     while !maker.is_shutdown() {
         // `maker-cli stop` drains: stop once the swaps in progress are done.
         maker.stop_if_drained()?;
         let Some(listener) = listener.as_ref() else {
+            // A setup error needs the operator, so once nothing is left to
+            // recover, stop and report it rather than idle unnoticed.
+            // The drain check above can set the shutdown flag, so recheck it:
+            // an operator stop ends cleanly even when recovery finished meanwhile.
+            if setup_error.is_some()
+                && recovery_finished(&maker, &reboot_recoveries_left)
+                && !maker.is_shutdown()
+            {
+                log::info!(
+                    "[{}] Recovery finished; stopping on the setup error",
+                    maker.config.network_port
+                );
+                stopped_on_recovery = true;
+                break;
+            }
             sleep(Duration::from_millis(100));
             continue;
         };
@@ -493,7 +556,71 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
         }
     }
 
-    Ok(())
+    // A maker that could not set up for swaps reports why only when it
+    // stopped itself because recovery is done. An operator stop (SIGTERM,
+    // SIGINT or `maker-cli stop`) ends it cleanly, as `start_server`
+    // documents, so the result is the cleanup's.
+    match setup_error {
+        Some(e) if stopped_on_recovery => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Test builds stop a maker once a reboot recovery completes, so a test can
+/// join it. A maker whose setup failed must instead reach the stop in
+/// `serve` that reports the error, so the tests for it can tell that stop
+/// apart from this one.
+#[cfg(feature = "integration-test")]
+fn stays_up_after_recovery(maker: &MakerServer) -> bool {
+    matches!(
+        maker.behavior,
+        super::handlers::MakerBehavior::FailFidelitySetup
+            | super::handlers::MakerBehavior::FailSwapLiquidityCheck
+    ) || super::api::check_fees_can_price_a_swap(&maker.config).is_err()
+}
+
+/// Whether a recovery-only maker has nothing left to recover: no reboot
+/// recovery is running and, with Lightning, no swap is left for the watchdog.
+///
+/// Without a Lightning backend no watchdog runs, so swaps restored from the
+/// wallet would never clear. They stay persisted for a restart that has a
+/// backend, and the maker stops rather than wait on them.
+fn recovery_finished(maker: &MakerServer, reboot_recoveries_left: &AtomicUsize) -> bool {
+    if reboot_recoveries_left.load(Relaxed) > 0 {
+        return false;
+    }
+    #[cfg(feature = "lightning")]
+    if maker.ln_router.is_some()
+        && maker
+            .ln_swaps
+            .lock()
+            .map_or(true, |swaps| !swaps.is_empty())
+    {
+        return false;
+    }
+    #[cfg(not(feature = "lightning"))]
+    let _ = maker;
+    true
+}
+
+/// Sets up the fidelity bond and waits for swap liquidity, then announces the
+/// bond. Announced only once both are done: until then `serve` has not reached
+/// its accept loop, and a maker that fails here runs recovery-only and must
+/// not be advertised.
+fn prepare_for_swaps(maker: &Arc<MakerServer>, maker_address: &str) -> Result<(), MakerError> {
+    log::info!(
+        "[{}] Setting up fidelity bond...",
+        maker.config.network_port
+    );
+    let bond = maker.setup_fidelity_bond(maker_address);
+    // Done with the bond, whether set up or not: a maker left recovery-only
+    // by a failed setup must not refuse spends for the rest of its run.
+    maker.setting_up.store(false, Relaxed);
+    bond?;
+    log::info!("[{}] Checking swap liquidity...", maker.config.network_port);
+    maker.check_swap_liquidity()?;
+    spawn_nostr_broadcast_thread(maker)?;
+    spawn_relay_sessions_thread(maker)
 }
 
 /// Stops the watcher, joins every thread that can touch the wallet, then saves it.
@@ -1138,6 +1265,11 @@ fn check_for_idle_states(maker: Arc<MakerServer>) -> Result<(), MakerError> {
 fn fidelity_renewal_loop(maker: Arc<MakerServer>, maker_address: &str) -> Result<(), MakerError> {
     use crate::wallet::AddressType;
 
+    log::info!(
+        "[{}] Fidelity bond renewal loop started",
+        maker.config.network_port
+    );
+
     let tick = Duration::from_secs(2);
     let mut elapsed = Duration::ZERO;
 
@@ -1478,20 +1610,229 @@ fn recover_from_swap(
                                         coin.other_privkey.is_none() && !coin.is_preimage_known()
                                     })
                                 }));
-                        // An unsettled swap keeps its coins for the next restart,
-                        // as before; only a failed cleanup save retries here.
-                        if !settled {
-                            return Ok(());
-                        }
-                        let saved = wallet.remove_swap_coins_and_save(&swap_id, true, true);
-                        drop(wallet);
-                        match saved {
-                            Ok(()) => return Ok(()),
-                            Err(error) => {
-                                log::warn!(
-                                    "Cannot save cleanup for swap {swap_id}: {error:?}; retrying"
+                        // An unsettled swap is not done: a claimable coin whose
+                        // contract is still in the mempool is swept on a later
+                        // pass, so keep retrying on the next block instead of
+                        // ending this recovery with the coin still on record.
+                        if settled {
+                            let saved = wallet.remove_swap_coins_and_save(&swap_id, true, true);
+                            drop(wallet);
+                            match saved {
+                                Ok(()) => return Ok(()),
+                                Err(error) => {
+                                    log::warn!(
+                                        "Cannot save cleanup for swap {swap_id}: {error:?}; retrying"
+                                    );
+                                    tried_at = None;
+                                }
+                            }
+                        } else {
+                            drop(wallet);
+                            // The sender may already have refunded a retained
+                            // incoming contract by timelock. The sweep skips that
+                            // spent output and no maker timelock report exists, so
+                            // the checks above never settle it. A confirmed spend
+                            // of every remaining incoming contract is terminal:
+                            // the contract pays only our hashlock or the sender's
+                            // timelock. Unconfirmed contracts and spends keep retrying.
+                            let remaining: Vec<_> = {
+                                let wallet = lock_debug!(maker.wallet.read())
+                                    .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+                                incoming_swapcoins
+                                    .iter()
+                                    .filter(|incoming| {
+                                        let key = incoming.contract_tx.compute_txid().to_string();
+                                        wallet.find_incoming_swapcoin(&key).is_some()
+                                    })
+                                    .cloned()
+                                    .collect()
+                            };
+                            // Each remaining coin's confirmed settling spend, or `None`
+                            // while one is unspent or cannot be read. The contract
+                            // output pays only our hashlock or the sender's timelock.
+                            // A Legacy cooperative sweep spends the funding output
+                            // instead, so a confirmed funding spend other than the
+                            // contract tx settles that coin too.
+                            let settling_spends: Option<Vec<_>> = (!remaining.is_empty())
+                                .then(|| maker.backend.connect())
+                                .and_then(|connected| {
+                                    connected
+                                        .inspect_err(|e| {
+                                            log::warn!(
+                                                "[{}] Could not connect to check swap {swap_id} for settling spends: {:?}",
+                                                maker.config.network_port,
+                                                e
+                                            )
+                                        })
+                                        .ok()
+                                })
+                                .and_then(|chain| {
+                                    // Spends are read one coin at a time. A reorg
+                                    // between two reads can orphan an earlier
+                                    // spend, so the tip must be the same before
+                                    // and after all reads; otherwise keep the
+                                    // coins and retry on the next block.
+                                    let tip_before = chain_tip(&chain);
+                                    let spends: Option<Vec<_>> = remaining
+                                        .iter()
+                                        .map(|incoming| {
+                                            let contract_txid =
+                                                incoming.contract_tx.compute_txid();
+                                            let outpoint = OutPoint::new(
+                                                contract_txid,
+                                                incoming.get_contract_output_vout(),
+                                            );
+                                            let contract_spend = incoming
+                                                .contract_tx
+                                                .output
+                                                .get(outpoint.vout as usize)
+                                                .and_then(|output| {
+                                                    chain
+                                                        .confirmed_spending_transaction(
+                                                            &outpoint,
+                                                            &output.script_pubkey,
+                                                        )
+                                                        .inspect_err(|e| {
+                                                            log::warn!(
+                                                                "[{}] Could not check {} for a settling spend: {:?}",
+                                                                maker.config.network_port,
+                                                                outpoint,
+                                                                e
+                                                            )
+                                                        })
+                                                        .ok()
+                                                        .flatten()
+                                                });
+                                            if let Some(tx) = contract_spend {
+                                                let ours = !incoming.is_timelock_spend(&tx);
+                                                return Some((tx, ours));
+                                            }
+                                            if incoming.protocol != ProtocolVersion::Legacy
+                                                || incoming.other_privkey.is_none()
+                                            {
+                                                return None;
+                                            }
+                                            let funding_outpoint =
+                                                incoming.contract_tx.input.first()?.previous_output;
+                                            let funding_script = match incoming
+                                                .multisig_redeemscript
+                                                .as_ref()
+                                            {
+                                                Some(redeemscript) => bitcoin::ScriptBuf::new_p2wsh(
+                                                    &redeemscript.wscript_hash(),
+                                                ),
+                                                None => chain
+                                                    .get_raw_transaction(
+                                                        &funding_outpoint.txid,
+                                                        None,
+                                                    )
+                                                    .ok()?
+                                                    .output
+                                                    .get(funding_outpoint.vout as usize)?
+                                                    .script_pubkey
+                                                    .clone(),
+                                            };
+                                            chain
+                                                .confirmed_spending_transaction(
+                                                    &funding_outpoint,
+                                                    &funding_script,
+                                                )
+                                                .inspect_err(|e| {
+                                                    log::warn!(
+                                                        "[{}] Could not check {} for a settling spend: {:?}",
+                                                        maker.config.network_port,
+                                                        funding_outpoint,
+                                                        e
+                                                    )
+                                                })
+                                                .ok()
+                                                .flatten()
+                                                .filter(|tx| tx.compute_txid() != contract_txid)
+                                                // A cooperative sweep is not a hashlock recovery.
+                                                .map(|tx| (tx, false))
+                                        })
+                                        .collect();
+                                    spends.filter(|_| {
+                                        // Nothing was read for an empty list.
+                                        if remaining.is_empty() {
+                                            return true;
+                                        }
+                                        let unchanged = tip_unchanged(tip_before, || chain_tip(&chain));
+                                        if !unchanged {
+                                            log::warn!(
+                                                "[{}] Chain tip changed or could not be read while checking swap {swap_id} for settling spends; retrying on the next block",
+                                                maker.config.network_port
+                                            );
+                                        }
+                                        unchanged
+                                    })
+                                });
+                            // A spend that is not the sender's refund is an earlier
+                            // sweep of ours. Record it with the cleanup, as the
+                            // hashlock path does, so the coins cannot go without it.
+                            if let Some(spends) = settling_spends {
+                                let saved = {
+                                    let mut wallet =
+                                        lock_debug!(maker.wallet.write()).map_err(|_| {
+                                            MakerError::General("Failed to lock wallet")
+                                        })?;
+                                    let mut recorded: HashSet<_> = wallet
+                                        .swap_reports()
+                                        .recovery
+                                        .into_iter()
+                                        .filter(|report| {
+                                            report.swap_id == swap_id
+                                                && report.role == SwapRole::Maker
+                                                && report.recovery_type == "hashlock"
+                                        })
+                                        .flat_map(|report| report.recovery_txids)
+                                        .collect();
+                                    let mut earlier_sweeps = Vec::new();
+                                    for (tx, ours) in &spends {
+                                        let txid = tx.compute_txid().to_string();
+                                        if *ours && recorded.insert(txid.clone()) {
+                                            earlier_sweeps.push(txid);
+                                        }
+                                    }
+                                    let previous_reports = wallet.store.reports.clone();
+                                    let saved = (|| {
+                                        if !earlier_sweeps.is_empty() {
+                                            RecoveryReport {
+                                                swap_id: swap_id.clone(),
+                                                role: SwapRole::Maker,
+                                                node: maker
+                                                    .data_dir
+                                                    .file_name()
+                                                    .and_then(|name| name.to_str())
+                                                    .map(str::to_owned),
+                                                recovery_type: "hashlock".to_string(),
+                                                recovery_txids: earlier_sweeps,
+                                                network: wallet.store.network.to_string(),
+                                                timestamp: crate::utill::now_secs(),
+                                            }
+                                            .store_in_wallet(&mut wallet)?;
+                                        }
+                                        wallet.remove_swap_coins_and_save(&swap_id, true, true)
+                                    })();
+                                    if saved.is_err() {
+                                        wallet.store.reports = previous_reports;
+                                    }
+                                    saved
+                                };
+                                match saved {
+                                    Ok(()) => return Ok(()),
+                                    Err(error) => {
+                                        log::warn!(
+                                            "Cannot save cleanup for swap {swap_id}: {error:?}; retrying"
+                                        );
+                                        tried_at = None;
+                                    }
+                                }
+                            } else {
+                                log::info!(
+                                    "[{}] Swap {swap_id} is not settled yet; retrying on the next block",
+                                    maker.config.network_port
                                 );
-                                tried_at = None;
                             }
                         }
                     }
@@ -1781,7 +2122,9 @@ fn recover_from_swap(
                         swap_id
                     );
                     #[cfg(feature = "integration-test")]
-                    maker.shutdown.store(true, Relaxed);
+                    if !stays_up_after_recovery(&maker) {
+                        maker.shutdown.store(true, Relaxed);
+                    }
                     return Ok(());
                 }
                 Ok(pass) => {
@@ -1984,6 +2327,10 @@ fn recover_from_swap(
             // Each remaining coin's confirmed contract spend, or `None` while one
             // is unspent or cannot be read. The contract pays only our hashlock or
             // the sender's timelock, so any confirmed spend settles it.
+            // Spends are read one coin at a time, so the tip must be the same
+            // before and after all reads: a reorg in between can orphan an
+            // earlier spend. Otherwise keep the coins and retry.
+            let tip_before = chain_tip(chain);
             let settling_spends: Option<Vec<_>> = remaining
                 .iter()
                 .map(|incoming| {
@@ -2006,6 +2353,20 @@ fn recover_from_swap(
                         .flatten()
                 })
                 .collect();
+            let settling_spends = settling_spends.filter(|_| {
+                // Nothing was read for an empty list.
+                if remaining.is_empty() {
+                    return true;
+                }
+                let unchanged = tip_unchanged(tip_before, || chain_tip(chain));
+                if !unchanged {
+                    log::warn!(
+                        "[{}] Chain tip changed or could not be read while checking swap {swap_id} for settling spends; retrying recovery",
+                        maker.config.network_port
+                    );
+                }
+                unchanged
+            });
             // A spend that is not the sender's refund is an earlier sweep of ours.
             // Record it in the wallet's reports with the cleanup, so a crash cannot
             // leave the coins gone without the report. Already recorded sweeps
@@ -2070,7 +2431,9 @@ fn recover_from_swap(
                     continue;
                 }
                 #[cfg(feature = "integration-test")]
-                maker.shutdown.store(true, Relaxed);
+                if !stays_up_after_recovery(&maker) {
+                    maker.shutdown.store(true, Relaxed);
+                }
                 return Ok(());
             }
         } else if current_height >= timelock_expiry && !incoming_swapcoins.is_empty() {
@@ -2140,7 +2503,9 @@ fn recover_from_swap(
                     continue;
                 }
                 #[cfg(feature = "integration-test")]
-                maker.shutdown.store(true, Relaxed);
+                if !stays_up_after_recovery(&maker) {
+                    maker.shutdown.store(true, Relaxed);
+                }
                 return Ok(());
             }
         }
@@ -2771,5 +3136,25 @@ mod tests {
             reader.join().unwrap(),
             Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
         ));
+    }
+
+    #[test]
+    fn tip_guard_accepts_only_the_same_tip_read_before_and_after() {
+        use bitcoin::BlockHash;
+        let a = (100, BlockHash::from_byte_array([1; 32]));
+        let same_height_other_block = (100, BlockHash::from_byte_array([2; 32]));
+        let higher = (101, BlockHash::from_byte_array([3; 32]));
+
+        assert!(tip_unchanged(Some(a), || Some(a)));
+        assert!(!tip_unchanged(Some(a), || Some(higher)));
+        assert!(!tip_unchanged(Some(higher), || Some(a)));
+        assert!(!tip_unchanged(Some(a), || Some(same_height_other_block)));
+        assert!(!tip_unchanged(Some(a), || None));
+        assert!(!tip_unchanged(None, || panic!(
+            "no second read after a failed first read"
+        )));
+        assert!(!tip_unchanged(None, || panic!(
+            "no second read after a failed first read"
+        )));
     }
 }

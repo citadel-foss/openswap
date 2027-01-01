@@ -3,7 +3,7 @@
 //! and send-to-address, verifying correct wallet behavior through the command-line interface.
 
 use bitcoin::{address::NetworkChecked, Address, Amount};
-use openswap::wallet::Wallet;
+use openswap::{protocol::common_messages::MakerToTakerMessage, wallet::Wallet};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::{
     fs::{open, Mode, OFlags},
@@ -230,6 +230,22 @@ fn backup_refuses_a_missing_wallet(node: &mut Node) {
     assert!(stderr.contains("test_wallet"), "{}", stderr);
 }
 
+/// Scripts read the exit status, so a proof that was not verified must fail.
+#[world_test(backend = BitcoindBackend)]
+fn verify_deniability_fails_without_a_proof(node: &mut Node) {
+    let taker_cli = TakerCli::new(node);
+
+    let output = taker_cli.run(&["verify-deniability", "--swap-id", "missing"]);
+
+    assert!(!output.status.success(), "{:?}", output);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("no deniability proof found for swap missing"),
+        "{}",
+        stderr
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[world_test(backend = BitcoindBackend)]
 fn backup_prompts_and_restores_an_existing_wallet(node: &mut Node) {
@@ -353,6 +369,15 @@ fn taker_cli_shows_maker_states(node: &mut Node) {
     // Recent enough that stale-maker pruning leaves it in the visible book.
     let failing_since = now - 7_200;
 
+    // A ban keeps the maker's last offer even after its bond expires.
+    let fixture = include_bytes!("../../fixtures/compat/v0.3.0/wire-maker-offer.cbor");
+    let MakerToTakerMessage::Offer(offer) = serde_cbor::from_slice(fixture).unwrap() else {
+        panic!("expected a maker offer")
+    };
+    let mut expired = json!(offer);
+    expired["fidelity"]["bond"]["conf_height"] = json!(1);
+    expired["fidelity"]["bond"]["lock_time"] = json!(100);
+
     // Seeded rather than earned: reaching these two states for real needs live
     // makers, which this binary-driven harness does not run.
     let offerbook = json!({
@@ -360,8 +385,8 @@ fn taker_cli_shows_maker_states(node: &mut Node) {
             {
                 "address": "127.0.0.1:6102",
                 "fidelity_outpoint": null,
-                "fidelity_expiry_height": null,
-                "offer": null,
+                "fidelity_expiry_height": 100,
+                "offer": expired,
                 "state": {
                     "Banned": {
                         "reason": "InvalidFidelityProof",
@@ -403,6 +428,8 @@ fn taker_cli_shows_maker_states(node: &mut Node) {
 
     let output = taker_cli.execute(&["list-offers"]);
     info!("list-offers printed:\n{output}");
+
+    assert!(output.contains("Value          : Expired"), "{}", output);
 
     // Exact ages: the seeded offsets are an hour and two hours, and the run
     // takes seconds, so nothing here can round to a different word.

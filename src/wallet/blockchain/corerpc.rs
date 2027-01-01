@@ -382,6 +382,29 @@ impl CoreRPC {
         }
     }
 
+    /// Fees of mempool transaction `txid` and of every mempool descendant:
+    /// what a replacement of `txid` has to pay above. `None` when `txid` is
+    /// not in the mempool.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn mempool_package_fee(
+        &self,
+        txid: &Txid,
+    ) -> Result<Option<bitcoin::Amount>, WalletError> {
+        // Read as raw JSON: the typed entry needs `bip125-replaceable`, which
+        // Core 32 dropped.
+        match self.rpc.call::<Value>("getmempoolentry", &[json!(txid)]) {
+            Ok(entry) => entry["fees"]["descendant"]
+                .as_f64()
+                .and_then(|btc| bitcoin::Amount::from_btc(btc).ok())
+                .map(Some)
+                .ok_or_else(|| {
+                    WalletError::General("getmempoolentry has no descendant fee".into())
+                }),
+            Err(CoreRpcError::JsonRpc(jsonrpc::Error::Rpc(ref e))) if e.code == -5 => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The mempool transaction spending `outpoint`.
     pub(crate) fn mempool_spending_transaction(
         &self,
@@ -1210,6 +1233,38 @@ pub(crate) mod tests {
             !calls.iter().any(|call| call == "getrawmempool"),
             "{:?}",
             calls
+        );
+    }
+
+    /// Core 32 leaves `bip125-replaceable` out of `getmempoolentry`; the
+    /// family fee is still read from the entry.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn package_fee_reads_a_core_32_mempool_entry() {
+        use crate::watch_tower::watcher::tests::mock_core_rpc;
+        let (url, _) = mock_core_rpc(|method, _| match method {
+            "getmempoolentry" => Ok(json!({
+                "vsize": 141, "weight": 561, "time": 0, "height": 101,
+                "descendantcount": 2, "descendantsize": 300, "ancestorcount": 1,
+                "ancestorsize": 141, "wtxid": "00".repeat(32),
+                "fees": {"base": 0.000003, "modified": 0.000003,
+                    "ancestor": 0.000003, "descendant": 0.0000195},
+                "depends": [], "spentby": [], "unbroadcast": false
+            })),
+            other => panic!("unexpected RPC {}", other),
+        });
+        let core = CoreRPC::new(&CoreRpcConfig {
+            url,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            core.mempool_package_fee(&{
+                use bitcoin::hashes::Hash;
+                Txid::from_byte_array([1; 32])
+            })
+            .unwrap(),
+            Some(bitcoin::Amount::from_sat(1950))
         );
     }
 

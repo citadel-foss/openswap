@@ -322,6 +322,10 @@ pub(crate) struct WalletStore {
     /// swap, so one swap's release must never free another's inputs.
     #[serde(default)]
     pub(crate) swap_locks: HashMap<String, SwapReservation>,
+    /// Outputs of replaced spends, saved so a restart still keeps them out
+    /// while listed unconfirmed. See `Wallet::retired_outputs`.
+    #[serde(default)]
+    pub(crate) retired_outputs: HashSet<OutPoint>,
 
     /// Pending Lightning submarine swaps by swap_id (hex payment hash).
     /// Everything needed to claim or refund the on-chain HTLC after a crash.
@@ -387,6 +391,8 @@ impl Requires for WalletStore {
             // An entry this build can't read is dropped on load, never refused.
             utxo_cache: _,
             swap_locks,
+            // An older build that drops it can read a replaced output back in.
+            retired_outputs: _,
             ln_pending_swaps,
             ln_maker_swaps,
             // Fee bookkeeping only. An older build that drops it still knows
@@ -487,6 +493,11 @@ pub struct LnMakerSwapRecord {
     /// transaction confirmed was the refund ours.
     #[serde(default)]
     pub refund_txid: Option<bitcoin::Txid>,
+    /// Feerate (sat/vB) the swap-in sweep was built at, so a restarted maker
+    /// rebuilds the same transaction. Absent from records written before
+    /// spends were priced from the market.
+    #[serde(default)]
+    pub sweep_feerate: Option<f64>,
     /// Chain tip when this swap was accepted. A swap-in's funding deadline
     /// is measured in blocks from here, since the taker must wait for the
     /// confirmations the maker demanded before it can announce.
@@ -502,9 +513,10 @@ pub struct LnMakerSwapRecord {
     pub funding_outpoint: Option<OutPoint>,
     /// The HTLC funding value, once known.
     pub funding_value: Option<bitcoin::Amount>,
-    /// Refund timing. Swap-in: the block that confirmed the funding, where the
-    /// taker's CSV refund window starts. Swap-out: the chain tip when the
-    /// maker broadcast its funding.
+    /// For swap-ins, the block that confirmed the funding and started the
+    /// taker's CSV refund window. For swap-outs, the tip at funding broadcast
+    /// or the confirmation height if recovered later. Swap-out refund timing
+    /// uses the funding output's live confirmations.
     pub funding_height: Option<u32>,
     /// Swap-out only: the block height by which the held Lightning payment
     /// must be settled, as the node reported when the payment arrived.
@@ -737,6 +749,9 @@ impl Requires for LnMakerSwapRecord {
             invoice: _,
             preimage: _,
             refund_txid: _,
+            // An older build drops it and resends the sweep at the fixed
+            // rate, which cannot replace a higher-fee one already sent.
+            sweep_feerate: _,
             accepted_height: _,
             payout_script: _,
             funding_outpoint: _,
@@ -875,6 +890,7 @@ impl WalletStore {
             pending_core_rescan: None,
             utxo_cache: HashMap::new(),
             swap_locks: HashMap::new(),
+            retired_outputs: HashSet::new(),
             ln_pending_swaps: HashMap::new(),
             ln_maker_swaps: HashMap::new(),
             ln_maker_refunds: HashMap::new(),
@@ -1426,6 +1442,7 @@ pub(crate) mod compat_support {
                     invoice: "fixture-invoice".into(),
                     preimage: Some([4; 32]),
                     refund_txid: Some(point.txid),
+                    sweep_feerate: None,
                     accepted_height: Some(123),
                     payout_script: Some(script.clone()),
                     funding_outpoint: Some(point),
@@ -2202,6 +2219,7 @@ mod tests {
                     invoice: "invoice".into(),
                     preimage: Some([8; 32]),
                     refund_txid: Some(Txid::all_zeros()),
+                    sweep_feerate: None,
                     accepted_height: Some(42),
                     payout_script: Some(ScriptBuf::from_bytes(vec![0x52])),
                     funding_outpoint: Some(cache_entry(0).0),
@@ -2354,6 +2372,7 @@ mod tests {
             invoice: "invoice".into(),
             preimage: None,
             refund_txid: None,
+            sweep_feerate: None,
             accepted_height: Some(42),
             payout_script: None,
             funding_outpoint: Some(cache_entry(0).0),
@@ -3159,6 +3178,7 @@ mod tests {
             invoice: String::new(),
             preimage: Some(preimage),
             refund_txid: None,
+            sweep_feerate: None,
             accepted_height: None,
             payout_script: None,
             funding_outpoint: None,

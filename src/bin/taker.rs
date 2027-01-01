@@ -517,7 +517,12 @@ fn display_offer(
     };
 
     let bond = &offer.fidelity.bond;
-    let bond_value = wallet.calculate_bond_value(bond, tip_height, tip_time)?;
+    // A banned maker's last offer can outlive its bond.
+    let bond_value = match wallet.calculate_bond_value(bond, tip_height, tip_time) {
+        Ok(value) => value.to_string(),
+        Err(e) if e.is_expired_bond() => "Expired".to_string(),
+        Err(e) => return Err(e.into()),
+    };
 
     Ok(format!(
         r#"{header}
@@ -1167,14 +1172,25 @@ fn run() -> Result<(), TakerError> {
             // Handled above before taker init
             unreachable!()
         }
-        Commands::VerifyDeniability { swap_id } => match taker.verify_deniability(swap_id) {
-            Ok(true) => println!("Proof valid: swap participated in a completed openswap"),
-            Ok(false) => println!("Proof invalid or not found for this swap ID"),
-            Err(e) => println!("Error: {e}"),
-        },
+        Commands::VerifyDeniability { swap_id } => {
+            require_valid_proof(taker.verify_deniability(swap_id)?)?;
+            println!("Proof valid: swap participated in a completed openswap");
+        }
     }
 
     Ok(())
+}
+
+/// Turns an invalid deniability proof into an error, so `verify-deniability`
+/// exits non-zero and scripts cannot take it for a valid one.
+fn require_valid_proof(valid: bool) -> Result<(), TakerError> {
+    if valid {
+        Ok(())
+    } else {
+        Err(TakerError::General(
+            "Proof invalid for this swap ID".to_string(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1245,6 +1261,12 @@ mod tests {
             plain.connection_type(ConnectionType::Clearnet),
             ConnectionType::Clearnet
         );
+    }
+
+    #[test]
+    fn an_invalid_deniability_proof_is_an_error() {
+        assert!(require_valid_proof(true).is_ok());
+        assert!(require_valid_proof(false).is_err());
     }
 
     #[test]
