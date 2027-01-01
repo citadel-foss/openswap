@@ -1696,18 +1696,6 @@ impl Taker {
         Ok(SpendStep::Sent(self.send_first_claim(chain, swap_id, &tx)))
     }
 
-    /// Why the first claim just recorded under `swap_id` must wait after
-    /// all, or `None` to send it.
-    ///
-    /// The gate that allowed the claim read its tip before the claim was
-    /// derived and recorded, and both take the wallet lock. A block mined in
-    /// that interval can have closed the window, and sending then publishes
-    /// `P` at or past the cutoff, where the maker can still settle our
-    /// payment and refund the HTLC. The claim stays on record, unsent, for
-    /// the next pass to judge again.
-    ///
-    /// This narrows the window to one backend read; it cannot close it,
-    /// since the node accepts a claim at whatever height it arrives.
     /// Under `TakerBehavior::HoldRecordedClaimBeforeSending`, publishes
     /// `swap_id` as held and waits for a test to release it, bounded so a
     /// test that never does cannot wedge the pass. The claim is already on
@@ -1728,6 +1716,18 @@ impl Taker {
         }
     }
 
+    /// Why the first claim just recorded under `swap_id` must wait after
+    /// all, or `None` to send it.
+    ///
+    /// The gate that allowed the claim read its tip before the claim was
+    /// derived and recorded, and both take the wallet lock. A block mined in
+    /// that interval can have closed the window, and sending then publishes
+    /// `P` at or past the cutoff, where the maker can still settle our
+    /// payment and refund the HTLC. The claim stays on record, unsent, for
+    /// the next pass to judge again.
+    ///
+    /// This narrows the window to one backend read; it cannot close it,
+    /// since the node accepts a claim at whatever height it arrives.
     fn withheld_after_recording(
         &self,
         chain: &AnyBlockchain,

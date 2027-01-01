@@ -609,10 +609,17 @@ pub(crate) fn await_spendable(
     let mut last = None;
     let mut arrived = false;
     while Instant::now() < deadline && !maker.shutdown.load(Ordering::Relaxed) {
-        let spendable = ln
-            .balances()
-            .map_err(|e| general(format!("{e:?}")))?
-            .spendable_onchain;
+        let spendable = match ln.balances() {
+            Ok(balances) => balances.spendable_onchain,
+            // A failed read is not an answer of zero: reading it that way
+            // would lower `floor` and fake a rise. The node may be briefly
+            // down, and the wait is deadline-bound, so ask again.
+            Err(e) => {
+                log::warn!("{}: reading the node's balance: {:?}", job, e);
+                std::thread::sleep(FUNDING_POLL_INTERVAL);
+                continue;
+            }
+        };
         let floor = {
             let seen = floor.get_or_insert(spendable);
             *seen = (*seen).min(spendable);
@@ -935,6 +942,46 @@ mod tests {
         assert!(
             started.elapsed() >= FUNDING_POLL_INTERVAL,
             "it returned on the balance already there, without the credit"
+        );
+    }
+
+    /// A failed balance read is not an answer, so the wait keeps asking.
+    ///
+    /// Both workers reach this wait after the step that cannot be undone: the
+    /// channel's close, or the swap that paid for its capacity. A sidecar
+    /// that times out once, or restarts, must not be what decides that a
+    /// closed channel's proceeds stay at the node for an operator to move by
+    /// hand. A read that fails is also not a reading of zero, which would
+    /// lower the floor the credit is measured from.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn the_wait_keeps_asking_after_a_failed_balance_read() {
+        use crate::lightning::MockLightningBackend;
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(MockLightningBackend::new());
+        // Already credited: only the reading of it fails, and only once.
+        node.set_onchain_balance(Amount::from_sat(500_000));
+        node.fail_next_balance_reads(1);
+        let maker = crate::maker::api::tests::compat_test_maker_with_node(
+            dir.path(),
+            node.clone() as Arc<dyn crate::lightning::LightningBackend>,
+        );
+
+        let started = Instant::now();
+        await_spendable(
+            &maker,
+            Amount::from_sat(300_000),
+            Amount::from_sat(350_000),
+            Amount::from_sat(500_000),
+            None,
+            "fund-channel",
+            "and ln-open-channel can spend them",
+        )
+        .expect("one failed read must not end a wait with a deadline left");
+        assert!(
+            started.elapsed() >= FUNDING_POLL_INTERVAL,
+            "it answered without ever retrying the failed read"
         );
     }
 

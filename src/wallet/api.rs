@@ -1282,7 +1282,6 @@ impl Wallet {
         ids
     }
 
-    /// Returns contract_txid keys of incoming swapcoins matching a swap_id.
     /// The transaction that settles one of this swap's incoming coins to
     /// `script`, if the wallet still holds that coin.
     ///
@@ -1306,6 +1305,7 @@ impl Wallet {
             })
     }
 
+    /// Returns contract_txid keys of incoming swapcoins matching a swap_id.
     pub(crate) fn incoming_keys_for_swap(&self, swap_id: &str) -> Vec<String> {
         self.store
             .incoming_swapcoins

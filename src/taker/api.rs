@@ -4466,8 +4466,8 @@ impl Taker {
     /// other threads (e.g. background workers) without requiring access to the
     /// `Taker` itself. Useful for callers that want to run a manual sync off
     /// the main thread while leaving the `Taker` free for concurrent reads.
-    pub fn offer_sync_client(&self) -> Result<OfferSyncClient, TakerError> {
-        Ok(self.offer_sync_handle.client())
+    pub fn offer_sync_client(&self) -> OfferSyncClient {
+        self.offer_sync_handle.client()
     }
 
     /// Fetches the offer from a single maker, verifies its fidelity proof, and

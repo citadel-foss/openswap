@@ -45,7 +45,7 @@ use std::{
 use bitcoin::{Address, Amount, OutPoint, Txid};
 
 use crate::{
-    lightning::{ChannelId, ChannelState},
+    lightning::{swap::htlc_funding_feerate, ChannelId, ChannelState},
     lock_debug,
     maker::{
         api::MakerServer,
@@ -54,6 +54,7 @@ use crate::{
     },
     protocol::common_messages::ProtocolVersion,
     taker::{api::ConnectionType, SwapParams},
+    utill::{fee_at_rate_sats, funding_tx_vsize},
     wallet::AddressType,
 };
 
@@ -75,6 +76,39 @@ const WALLET_CONFIRM_WAIT: Duration = Duration::from_secs(3600);
 
 /// How often the bridge thread checks whether the maker is stopping.
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What an operator can do about proceeds left in the node's on-chain
+/// wallet. There is no command that sends from the node to an address, so the
+/// only thing that spends a close this worker did not get to is a channel
+/// open. Said plainly rather than left to be discovered from `ln-node`
+/// showing a balance nothing will move.
+const TRANSFER_REMEDY: &str = "and only ln-open-channel spends them until a send command exists";
+
+/// Inputs the transfer's fee is budgeted over. The close output is one coin,
+/// so one more covers a node that has to reach for a second.
+const TRANSFER_FEE_INPUTS: usize = 2;
+
+/// What the node must hold beyond the transfer so it can pay the transfer's
+/// own fee.
+///
+/// The close credits the node, and the send that carries the proceeds to the
+/// maker pays an on-chain fee out of that same balance. `headroom` is spent
+/// in the maker's wallet on the swap's funding, so it covers nothing here.
+/// Priced as the maker prices its own HTLC funding, over a vsize model that
+/// upper-bounds the real shape, so the figure admission refuses on is the one
+/// the send will really want.
+fn transfer_fee_budget(maker: &Arc<MakerServer>) -> Result<Amount, MakerError> {
+    let feerate = {
+        let wallet = lock_debug!(maker.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        htlc_funding_feerate(&wallet.blockchain)
+    };
+    fee_at_rate_sats(funding_tx_vsize(TRANSFER_FEE_INPUTS), feerate)
+        .map(Amount::from_sat)
+        .ok_or(MakerError::General(
+            "no usable feerate to budget the transfer's fee at",
+        ))
+}
 
 /// Which channel to close, and how much of what comes back to swap.
 #[derive(Debug, Clone)]
@@ -174,10 +208,22 @@ pub fn spawn_close_into_swap(
     // request for everything the channel holds can still come up short: the
     // reply names what the channel holds so the operator can leave room.
     let returning = Amount::from_sat(channel.outbound_capacity_msat / 1000);
-    if returning < transferred {
+    // The node pays the transfer's fee out of what the close credits it, so a
+    // request that asks for everything the channel holds passes every other
+    // check and then strands the proceeds at the node — after the close, when
+    // nothing can be undone and no command sends from there to an address.
+    let transfer_fee = transfer_fee_budget(maker)?;
+    let needed = transferred
+        .checked_add(transfer_fee)
+        .ok_or(MakerError::General(
+            "the transfer and its fee are more bitcoin than there is",
+        ))?;
+    if returning < needed {
         return Err(general(format!(
-            "channel {} holds {} on this side, less than the {} this asks the close to return",
-            request.channel_id, returning, transferred
+            "channel {} holds {} on this side, less than the {} this asks the close to \
+             return plus the {} the node needs to pay the transfer's own fee; the close \
+             pays a fee of its own on top of that, so leave room for both",
+            request.channel_id, returning, transferred, transfer_fee
         )));
     }
 
@@ -303,16 +349,24 @@ fn close_into_swap(
         // then waited for by txid.
         None,
         "close-channel",
-        // There is no command that sends from the node to an address, so the
-        // only thing that spends a close this worker did not get to is a
-        // channel open. Said plainly rather than left for the operator to
-        // discover from `ln-node` showing a balance nothing will move.
-        "and only ln-open-channel spends them until a send command exists",
+        TRANSFER_REMEDY,
     )?;
 
+    // Attempted whatever the balance reads: the node's own fee is its to
+    // choose, so a reading short of the budget can still carry the send. A
+    // failure here is named for what it almost always is, because the close
+    // has happened and the operator is owed the reason.
     let txid = ln
         .send_onchain(address, Some(transferred), None)
-        .map_err(|e| general(format!("{e:?}")))?;
+        .map_err(|e| {
+            general(format!(
+                "close-channel: the node would not send {} to {}: {:?}. The transfer pays \
+             its own on-chain fee out of the node's balance, so a close that returned \
+             only the transfer leaves nothing to pay it with; the proceeds are in the \
+             node's on-chain wallet, {}",
+                transferred, address, e, TRANSFER_REMEDY
+            ))
+        })?;
     log::info!(
         "close-channel: node sent {} to {} in {}",
         transferred,
@@ -487,6 +541,54 @@ mod tests {
             format!("{:?}", no_node).contains("no Lightning backend"),
             "{:?}",
             no_node
+        );
+    }
+
+    /// A channel that returns the transfer and not a satoshi more is refused.
+    ///
+    /// The node pays the transfer's fee out of what the close credits it, so
+    /// admitting this closes the channel and then strands the proceeds: the
+    /// wait sees a credit below what the send needs, or the send itself is
+    /// refused for the fee. Either way the channel is gone and no command
+    /// sends from the node to an address.
+    #[cfg(feature = "integration-test")]
+    #[test]
+    fn a_close_leaving_nothing_for_the_transfers_fee_is_refused() {
+        use crate::{
+            lightning::{LightningBackend, MockLightningBackend, OpenChannelRequest},
+            maker::api::tests::compat_test_maker_with_node,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (node, peer) = MockLightningBackend::new_pair();
+        let maker = compat_test_maker_with_node(dir.path(), node.clone());
+        let peer_id = peer.node_info().unwrap().node_id;
+
+        // Exactly the swap and its headroom: everything the request asks the
+        // close to return, with nothing left to carry it across.
+        let capacity = Amount::from_sat(310_000);
+        node.set_onchain_balance(capacity);
+        let channel = node
+            .open_channel(OpenChannelRequest {
+                node_pubkey: peer_id,
+                address: "127.0.0.1:19735".to_string(),
+                channel_amount: capacity,
+                push_to_counterparty_msat: None,
+                announce_channel: false,
+            })
+            .unwrap();
+
+        let refused =
+            spawn_close_into_swap(&maker, request(&channel.0, &peer_id.to_string())).unwrap_err();
+        let message = format!("{:?}", refused);
+        assert!(message.contains("transfer's own fee"), "{}", message);
+        // Refused before anything irreversible: the channel is still open.
+        assert!(
+            node.list_channels()
+                .unwrap()
+                .iter()
+                .all(|c| c.state != ChannelState::Closed),
+            "the close must not have been attempted"
         );
     }
 

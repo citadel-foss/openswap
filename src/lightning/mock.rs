@@ -134,6 +134,14 @@ pub struct MockLightningBackend {
     /// kind. A job that must pay for each call it makes — the RPC reply
     /// budget `ln-fund-channel` is given, say — is held to a count with this.
     calls: AtomicUsize,
+    /// How many more [`LightningBackend::balances`] reads fail before the
+    /// node answers again, as a sidecar that is briefly down would.
+    fail_balance_reads: AtomicUsize,
+    /// What a cooperative close and an on-chain send cost this node, in that
+    /// order. Zero by default, which models a node whose chain work is free
+    /// and keeps every test that does not care about fees exact;
+    /// [`MockLightningBackend::set_chain_fees`] makes them cost something.
+    chain_fees: Mutex<(Amount, Amount)>,
 }
 
 impl Default for MockLightningBackend {
@@ -159,7 +167,26 @@ impl MockLightningBackend {
             fail_payment_record_lookups: AtomicBool::new(false),
             onchain_sender: Mutex::new(None),
             calls: AtomicUsize::new(0),
+            fail_balance_reads: AtomicUsize::new(0),
+            chain_fees: Mutex::new((Amount::ZERO, Amount::ZERO)),
         }
+    }
+
+    /// Makes the next `count` balance reads fail before the node answers
+    /// again. A waiter that treats one failed read as final gives up here,
+    /// where one that keeps asking until its deadline does not.
+    pub fn fail_next_balance_reads(&self, count: usize) {
+        self.fail_balance_reads.store(count, Ordering::SeqCst);
+    }
+
+    /// Makes this node's chain work cost something: `close` comes off what a
+    /// cooperative close credits, and `send` is charged on top of every
+    /// on-chain send, as a real node's wallet pays it.
+    ///
+    /// Both are zero until this is called, so a test that sets them is the
+    /// only one that sees them.
+    pub fn set_chain_fees(&self, close: Amount, send: Amount) {
+        *self.chain_fees.lock().unwrap() = (close, send);
     }
 
     /// How many payment-record lookups this node has answered or failed.
@@ -375,6 +402,20 @@ impl LightningBackend for MockLightningBackend {
 
     fn balances(&self) -> Result<Balances, LightningError> {
         self.count();
+        // Counted down without ever wrapping past zero, so a second reader
+        // cannot turn the last failure into an endless one.
+        let mut left = self.fail_balance_reads.load(Ordering::SeqCst);
+        while left > 0 {
+            match self.fail_balance_reads.compare_exchange(
+                left,
+                left - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Err(LightningError::General("balance read failed".to_string())),
+                Err(seen) => left = seen,
+            }
+        }
         let local = self.local.lock()?;
         let total_lightning_msat: u64 = local
             .channels
@@ -410,16 +451,27 @@ impl LightningBackend for MockLightningBackend {
         _fee_rate_sat_vb: Option<u64>,
     ) -> Result<Txid, LightningError> {
         self.count();
+        let fee = self.chain_fees.lock()?.1;
         let mut local = self.local.lock()?;
         let sent = match amount {
+            // The fee is paid on top, out of the same wallet: a balance equal
+            // to the amount is not enough to send it.
             Some(amount) => {
-                if amount > local.onchain_balance {
+                let spent = amount
+                    .checked_add(fee)
+                    .ok_or(LightningError::InsufficientFunds)?;
+                if spent > local.onchain_balance {
                     return Err(LightningError::InsufficientFunds);
                 }
-                local.onchain_balance -= amount;
+                local.onchain_balance -= spent;
                 amount
             }
-            None => std::mem::replace(&mut local.onchain_balance, Amount::ZERO),
+            // Everything, less what it costs to send it.
+            None => {
+                let held = std::mem::replace(&mut local.onchain_balance, Amount::ZERO);
+                held.checked_sub(fee)
+                    .ok_or(LightningError::InsufficientFunds)?
+            }
         };
         drop(local);
         // An installed sender owns the transaction, and its txid is the one a
@@ -478,6 +530,7 @@ impl LightningBackend for MockLightningBackend {
         _force: bool,
     ) -> Result<(), LightningError> {
         self.count();
+        let close_fee = self.chain_fees.lock()?.0;
         let mut local = self.local.lock()?;
         let channel = local
             .channels
@@ -491,7 +544,11 @@ impl LightningBackend for MockLightningBackend {
         }
         channel.state = ChannelState::Closed;
         channel.is_usable = false;
-        let refund = Amount::from_sat(channel.outbound_capacity_msat / 1000);
+        // The close pays its own fee out of the channel balance, so the node
+        // is credited less than the channel held.
+        let refund = Amount::from_sat(channel.outbound_capacity_msat / 1000)
+            .checked_sub(close_fee)
+            .unwrap_or(Amount::ZERO);
         let event = LnEvent::ChannelStateChanged {
             channel_id: channel.user_channel_id.clone(),
             counterparty: Some(channel.counterparty),
