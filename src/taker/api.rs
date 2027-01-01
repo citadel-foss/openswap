@@ -31,8 +31,8 @@ use crate::{
     maker::nostr::NOSTR_RELAYS,
     protocol::{
         common_messages::{
-            GetOffer, Hello, MakerToTakerMessage, Offer, PrivateKeyHandover, ProtocolVersion,
-            SwapDetails, SwapPrivkey, TakerToMakerMessage,
+            GetOffer, Hello, MakerToTakerMessage, Offer, PeerOfferReply, PrivateKeyHandover,
+            ProtocolVersion, SwapDetails, SwapPrivkey, TakerToMakerMessage,
         },
         contract::calculate_pubkey_from_nonce,
         features::{choose_pins, recognized, supported, unmet_by_session, unmet_for_swap, BIP324},
@@ -2203,9 +2203,9 @@ impl Taker {
         // Fetch the maker's offer before proposing swap details.
         // This gives us the fee schedule for amount verification later.
         stream.send_message(&TakerToMakerMessage::GetOffer(GetOffer))?;
-        let offer_msg: MakerToTakerMessage = stream.read_message()?;
-        match offer_msg {
-            MakerToTakerMessage::Offer(offer) => {
+        match stream.read_message()? {
+            PeerOfferReply::Offer(offer) => {
+                let offer = Offer::from(*offer);
                 log::info!(
                     "Received offer from maker {}: base_fee={}, amt_pct={}, time_pct={}",
                     maker_idx,
@@ -2249,7 +2249,7 @@ impl Taker {
                         )));
                     }
                 }
-                self.swap_state_mut()?.makers[maker_idx].offer = Some(*offer);
+                self.swap_state_mut()?.makers[maker_idx].offer = Some(offer);
             }
             other => {
                 return Err(TakerError::General(format!(

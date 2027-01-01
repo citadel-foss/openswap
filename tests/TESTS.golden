@@ -244,6 +244,8 @@ openswap protocol::common_messages::tests::compat_hello_and_unsupported_accept_f
 openswap protocol::common_messages::tests::compat_hello_frame_keeps_length_prefix_and_tag_both_ways
 openswap protocol::common_messages::tests::compat_swap_details_keep_bitcoin_fields_and_ignore_future_fields
 openswap protocol::common_messages::tests::hello_frame_starts_with_its_frozen_tag
+openswap protocol::common_messages::tests::peer_offer_reply_names_other_messages_and_skips_their_body
+openswap protocol::common_messages::tests::peer_offer_skips_bond_tx_and_unknown_fields
 openswap protocol::common_messages::tests::undecodable_messages_are_named_by_their_tag
 openswap protocol::contract2::tests::hashlock_leaf_requires_a_32_byte_preimage
 openswap protocol::contract2::tests::hashlock_parsers_reject_other_scripts
