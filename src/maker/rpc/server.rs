@@ -143,6 +143,15 @@ pub trait MakerRpc {
     fn refuses_spends(&self) -> bool {
         false
     }
+    /// Whether a drain is running: `maker-cli stop` was asked for, and the
+    /// server stops at the drain's deadline whether its work is done or not.
+    ///
+    /// Asked by `ln-fund-channel`, the one request that starts work of its
+    /// own, so it is gated with it.
+    #[cfg(feature = "lightning")]
+    fn is_draining(&self) -> bool {
+        false
+    }
     /// Where the client being served is parked, so shutdown can close it
     /// under a blocked read.
     fn rpc_client(&self) -> Option<&Mutex<Option<TcpStream>>> {
@@ -184,6 +193,34 @@ pub trait MakerRpc {
         Self: Sized,
     {
         0
+    }
+
+    /// Starts a swap that funds a channel and reports where its payment will
+    /// land. Defaulted to an error: a maker with no node has nothing to fund.
+    ///
+    /// Takes the `Arc` because the swap outlives the call: it runs on a
+    /// worker that keeps the maker alive.
+    #[cfg(feature = "lightning")]
+    fn ln_fund_channel(
+        _maker: &Arc<Self>,
+        _request: crate::maker::fund_channel::FundChannelRequest,
+    ) -> Result<crate::maker::fund_channel::FundChannelStarted, MakerError>
+    where
+        Self: Sized,
+    {
+        Err(MakerError::General("this maker has no Lightning node"))
+    }
+
+    /// Closes a channel and swaps what it returns, on a worker of its own.
+    #[cfg(feature = "lightning")]
+    fn ln_close_into_swap(
+        _maker: &Arc<Self>,
+        _request: crate::maker::close_channel::CloseIntoSwapRequest,
+    ) -> Result<crate::maker::close_channel::CloseIntoSwapStarted, MakerError>
+    where
+        Self: Sized,
+    {
+        Err(MakerError::General("this maker has no Lightning node"))
     }
 }
 
@@ -440,6 +477,46 @@ fn handle_request<M: MakerRpc>(
             force,
         } => ln_close_channel(maker, user_channel_id, counterparty, force),
         RpcMsgReq::LnNewAddress => ln_new_address(maker),
+        RpcMsgReq::LnFundChannel {
+            node_id,
+            peer_address,
+            capacity,
+            headroom,
+            makers,
+            push_msat,
+            announce,
+            protocol,
+            tor,
+        } => ln_fund_channel(
+            maker,
+            node_id,
+            peer_address,
+            capacity,
+            headroom,
+            makers,
+            push_msat,
+            announce,
+            protocol,
+            tor,
+        ),
+        RpcMsgReq::LnCloseIntoSwap {
+            channel_id,
+            node_id,
+            swap_amount,
+            headroom,
+            makers,
+            protocol,
+            tor,
+        } => ln_close_into_swap(
+            maker,
+            channel_id,
+            node_id,
+            swap_amount,
+            headroom,
+            makers,
+            protocol,
+            tor,
+        ),
         RpcMsgReq::LnRecover => ln_recover(maker),
     };
 
@@ -526,6 +603,8 @@ mod tests {
         /// Set when a drain was asked for, so a test can tell the request
         /// reached `start_drain` and not `shutdown`.
         draining: AtomicBool,
+        /// What `refuses_spends` answers: a maker still setting up its bond.
+        setting_up: bool,
     }
 
     impl MakerRpc for GuardDouble {
@@ -544,6 +623,13 @@ mod tests {
         fn start_drain(&self) {
             self.draining.store(true, Relaxed);
         }
+        fn refuses_spends(&self) -> bool {
+            self.setting_up
+        }
+        #[cfg(feature = "lightning")]
+        fn is_draining(&self) -> bool {
+            self.draining.load(Relaxed)
+        }
         #[cfg(not(feature = "integration-test"))]
         fn get_tor_hostname(&self) -> Result<String, TorError> {
             unreachable!("no request in these tests asks for the hostname")
@@ -555,6 +641,90 @@ mod tests {
         envelope: impl FnOnce(&str) -> T,
     ) -> Result<RpcMsgResp, MakerError> {
         rpc_round_trip_with_double(envelope).0
+    }
+
+    /// Funding a channel spends the maker's coins, so it waits for the bond
+    /// that is competing for them, exactly as `SendToAddress` does.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn ln_fund_channel_waits_for_the_fidelity_bond_at_startup() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let double = |setting_up| {
+            Arc::new(GuardDouble {
+                config: MakerServerConfig::default(),
+                data_dir: dir.path().to_path_buf(),
+                shutdown: ShutdownSignal::new(),
+                draining: AtomicBool::new(false),
+                setting_up,
+            })
+        };
+        let call = |maker: Arc<GuardDouble>| {
+            ln_fund_channel(
+                &maker,
+                "02".repeat(33),
+                "127.0.0.1:9735".to_string(),
+                100_000,
+                10_000,
+                vec!["maker.onion:6102".to_string()],
+                None,
+                false,
+                crate::protocol::common_messages::ProtocolVersion::Taproot,
+                false,
+            )
+        };
+
+        match call(double(true)) {
+            RpcMsgResp::ServerError(e) => assert!(e.contains("fidelity bond"), "{}", e),
+            other => panic!("a spend during setup must be refused: {:?}", other),
+        }
+        // Past the gate the request is served, and this double has no node,
+        // which is a different refusal entirely.
+        match call(double(false)) {
+            RpcMsgResp::ServerError(e) => assert!(e.contains("no Lightning node"), "{}", e),
+            other => panic!("{:?}", other),
+        }
+    }
+
+    /// A drain ends the server at its deadline with whatever is still
+    /// running, and nothing picks a channel open back up after the restart.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn ln_fund_channel_is_refused_while_the_server_drains() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let double = |draining| {
+            Arc::new(GuardDouble {
+                config: MakerServerConfig::default(),
+                data_dir: dir.path().to_path_buf(),
+                shutdown: ShutdownSignal::new(),
+                draining: AtomicBool::new(draining),
+                setting_up: false,
+            })
+        };
+        let call = |maker: Arc<GuardDouble>| {
+            ln_fund_channel(
+                &maker,
+                "02".repeat(33),
+                "127.0.0.1:9735".to_string(),
+                100_000,
+                10_000,
+                vec!["maker.onion:6102".to_string()],
+                None,
+                false,
+                crate::protocol::common_messages::ProtocolVersion::Taproot,
+                false,
+            )
+        };
+
+        match call(double(true)) {
+            RpcMsgResp::ServerError(e) => assert!(e.contains("takes no new swaps"), "{}", e),
+            other => panic!("a swap started mid-drain must be refused: {:?}", other),
+        }
+        // Not draining, the request is served: this double has no node, which
+        // is a refusal from further in.
+        match call(double(false)) {
+            RpcMsgResp::ServerError(e) => assert!(e.contains("no Lightning node"), "{}", e),
+            other => panic!("{:?}", other),
+        }
     }
 
     /// [`rpc_round_trip`], also returning the double so a test can check it.
@@ -572,6 +742,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             shutdown: ShutdownSignal::new(),
             draining: AtomicBool::new(false),
+            setting_up: false,
         });
 
         send_message(&mut client, &envelope(&cookie)).unwrap();
@@ -1018,7 +1189,12 @@ mod lightning_rpc {
     use super::{MakerRpc, RpcMsgResp};
     use crate::{
         lightning::{ChannelId, LightningBackend, OpenChannelRequest},
-        maker::rpc::{LnChannelSummary, LnNodeStatus},
+        maker::{
+            fund_channel::FundChannelRequest,
+            rpc::{LnChannelSummary, LnNodeStatus},
+        },
+        protocol::common_messages::ProtocolVersion,
+        taker::api::ConnectionType,
     };
 
     /// The backend, or the reply explaining why there is none.
@@ -1147,6 +1323,121 @@ mod lightning_rpc {
         }
     }
 
+    /// Answers as soon as the swap is on its way; see
+    /// [`spawn_fund_channel`](crate::maker::fund_channel::spawn_fund_channel)
+    /// for what runs after the reply and what a failure leaves behind.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ln_fund_channel<M: MakerRpc>(
+        maker: &Arc<M>,
+        node_id: String,
+        peer_address: String,
+        capacity: u64,
+        headroom: u64,
+        makers: Vec<String>,
+        push_msat: Option<u64>,
+        announce: bool,
+        protocol: ProtocolVersion,
+        tor: bool,
+    ) -> RpcMsgResp {
+        // The swap spends the maker's coins, so it races the fidelity bond
+        // for them exactly as `SendToAddress` would: the bond can take the
+        // inputs the swap planned on, and the swap can take the ones the bond
+        // is waiting for, leaving startup asking for another deposit.
+        if maker.refuses_spends() {
+            return RpcMsgResp::ServerError(
+                "makerd is still setting up its fidelity bond; ln-fund-channel works once that \
+                 is done"
+                    .to_string(),
+            );
+        }
+        // A drain stops the server at its deadline with whatever is still
+        // running, and nothing resumes a channel open after the restart: the
+        // swapped funds wait in the node's on-chain wallet for
+        // `ln-open-channel`. Inbound swaps are refused from the moment the
+        // drain starts, and so is this one.
+        if maker.is_draining() {
+            return RpcMsgResp::ServerError(
+                "makerd is stopping and takes no new swaps; ln-fund-channel needs a server that \
+                 is staying up"
+                    .to_string(),
+            );
+        }
+        let request = FundChannelRequest {
+            node_id,
+            peer_address,
+            capacity: Amount::from_sat(capacity),
+            headroom: Amount::from_sat(headroom),
+            makers,
+            push_msat,
+            announce,
+            connection_type: if tor {
+                ConnectionType::Tor
+            } else {
+                ConnectionType::Clearnet
+            },
+            protocol,
+        };
+        match M::ln_fund_channel(maker, request) {
+            Ok(started) => RpcMsgResp::LnFundChannelResp {
+                funding_address: started.funding_address,
+                swap_amount: started.swap_amount.to_sat(),
+            },
+            Err(e) => RpcMsgResp::ServerError(format!("{e:?}")),
+        }
+    }
+
+    /// Closes a channel and swaps what it returns.
+    ///
+    /// Gated like `ln-fund-channel`: the swap spends the maker's coins, so it
+    /// races the fidelity bond at startup, and a drain would stop the server
+    /// with the proceeds halfway through a swap.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ln_close_into_swap<M: MakerRpc>(
+        maker: &Arc<M>,
+        channel_id: String,
+        node_id: String,
+        swap_amount: u64,
+        headroom: u64,
+        makers: Vec<String>,
+        protocol: crate::protocol::common_messages::ProtocolVersion,
+        tor: bool,
+    ) -> RpcMsgResp {
+        if maker.refuses_spends() {
+            return RpcMsgResp::ServerError(
+                "makerd is still setting up its fidelity bond; ln-close-into-swap works once \
+                 that is done"
+                    .to_string(),
+            );
+        }
+        if maker.is_draining() {
+            return RpcMsgResp::ServerError(
+                "makerd is stopping and takes no new swaps; ln-close-into-swap needs a server \
+                 that is staying up"
+                    .to_string(),
+            );
+        }
+        let request = crate::maker::close_channel::CloseIntoSwapRequest {
+            channel_id,
+            node_id,
+            swap_amount: Amount::from_sat(swap_amount),
+            headroom: Amount::from_sat(headroom),
+            makers,
+            connection_type: if tor {
+                ConnectionType::Tor
+            } else {
+                ConnectionType::Clearnet
+            },
+            protocol,
+        };
+        match M::ln_close_into_swap(maker, request) {
+            Ok(started) => RpcMsgResp::LnCloseIntoSwapResp {
+                address: started.address,
+                swap_amount: started.swap_amount.to_sat(),
+            },
+            Err(e) => RpcMsgResp::ServerError(format!("{e:?}")),
+        }
+    }
+
     pub(super) fn ln_recover<M: MakerRpc>(maker: &Arc<M>) -> RpcMsgResp {
         // Deliberately not gated on a reachable backend: the pass itself
         // bails when there is none, and an operator running this wants to
@@ -1197,11 +1488,40 @@ mod lightning_rpc {
     pub(super) fn ln_new_address<M: MakerRpc>(_maker: &Arc<M>) -> RpcMsgResp {
         unsupported()
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ln_fund_channel<M: MakerRpc>(
+        _maker: &Arc<M>,
+        _node_id: String,
+        _peer_address: String,
+        _capacity: u64,
+        _headroom: u64,
+        _makers: Vec<String>,
+        _push_msat: Option<u64>,
+        _announce: bool,
+        _protocol: crate::protocol::common_messages::ProtocolVersion,
+        _tor: bool,
+    ) -> RpcMsgResp {
+        unsupported()
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ln_close_into_swap<M: MakerRpc>(
+        _maker: &Arc<M>,
+        _channel_id: String,
+        _node_id: String,
+        _swap_amount: u64,
+        _headroom: u64,
+        _makers: Vec<String>,
+        _protocol: crate::protocol::common_messages::ProtocolVersion,
+        _tor: bool,
+    ) -> RpcMsgResp {
+        unsupported()
+    }
     pub(super) fn ln_recover<M: MakerRpc>(_maker: &Arc<M>) -> RpcMsgResp {
         unsupported()
     }
 }
 
 use lightning_rpc::{
-    ln_channels, ln_close_channel, ln_new_address, ln_node, ln_open_channel, ln_recover, ln_swaps,
+    ln_channels, ln_close_channel, ln_close_into_swap, ln_fund_channel, ln_new_address, ln_node,
+    ln_open_channel, ln_recover, ln_swaps,
 };

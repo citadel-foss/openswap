@@ -83,19 +83,36 @@ pub fn backend_from_settings(
     tls_cert_path: Option<&String>,
     network: bitcoin::Network,
 ) -> Option<std::sync::Arc<dyn super::LightningBackend>> {
+    try_backend_from_settings(server_url, api_key_path, tls_cert_path, network).unwrap_or_else(
+        |reason| {
+            log::error!("{reason}; Lightning disabled");
+            None
+        },
+    )
+}
+
+#[cfg(feature = "lightning")]
+/// [`backend_from_settings`], but returns why a configured backend is
+/// unusable instead of logging it, for a caller that must decide whether it
+/// can run without one. `Ok(None)` means `ldk_server_url` is not set. The
+/// reason names the missing setting, unreadable file or unreachable sidecar,
+/// and never carries the API key.
+pub fn try_backend_from_settings(
+    server_url: Option<&String>,
+    api_key_path: Option<&String>,
+    tls_cert_path: Option<&String>,
+    network: bitcoin::Network,
+) -> Result<Option<std::sync::Arc<dyn super::LightningBackend>>, String> {
     use bitcoin::hashes::hex::DisplayHex;
-    let url = server_url?;
+    let Some(url) = server_url else {
+        return Ok(None);
+    };
     let Some(api_key_path) = api_key_path else {
-        log::error!("ldk_server_url set but ldk_api_key_path missing; Lightning disabled");
-        return None;
+        return Err("ldk_server_url set but ldk_api_key_path missing".to_string());
     };
-    let api_key = match std::fs::read(api_key_path) {
-        Ok(bytes) => bytes.to_lower_hex_string(),
-        Err(e) => {
-            log::error!("cannot read LDK api key {api_key_path}: {e}; Lightning disabled");
-            return None;
-        }
-    };
+    let api_key = std::fs::read(api_key_path)
+        .map(|bytes| bytes.to_lower_hex_string())
+        .map_err(|e| format!("cannot read LDK api key {api_key_path}: {e}"))?;
     let config = LightningConfig {
         base_url: url.clone(),
         api_key,
@@ -103,22 +120,16 @@ pub fn backend_from_settings(
         timeout_secs: DEFAULT_TIMEOUT_SECS,
         network,
     };
-    let backend = match super::LdkServerBackend::new(&config) {
-        Ok(backend) => backend,
-        Err(e) => {
-            log::error!("Lightning backend init failed: {e:?}; Lightning disabled");
-            return None;
-        }
-    };
+    let backend = super::LdkServerBackend::new(&config)
+        .map_err(|e| format!("Lightning backend init failed: {e:?}"))?;
     // Constructing the client only builds HTTP machinery; it never touches
     // the sidecar. One real call decides whether this node is actually
     // usable, so a maker does not advertise Lightning terms it cannot serve.
     if let Err(e) = super::LightningBackend::node_info(&backend) {
-        log::error!("Lightning backend at {url} is unreachable: {e:?}; Lightning disabled");
-        return None;
+        return Err(format!("Lightning backend at {url} is unreachable: {e:?}"));
     }
     log::info!("Lightning backend connected: {url}");
-    Some(std::sync::Arc::new(backend))
+    Ok(Some(std::sync::Arc::new(backend)))
 }
 
 #[cfg(test)]

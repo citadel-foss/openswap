@@ -96,6 +96,20 @@ pub const LN_SWAP_OUT_AUTH: &str = "ln-swap-out-auth";
 /// until the claim confirms and the record goes.
 pub const LN_SWAP_OUT_CLAIM: &str = "ln-swap-out-claim";
 
+/// Required by a stored taker swap-out record whose claim the backend never
+/// accepted.
+///
+/// A claim the node holds must be kept alive whatever the refund-proximity
+/// rule says; one it never took may still be withheld. A build that predates
+/// that distinction reads every recorded claim as broadcast, so it would
+/// rebroadcast a claim deliberately held back, publishing the preimage
+/// inside the headroom reserved for the maker's refund, where the maker can
+/// settle our payment and refund the HTLC too. It would also drop the field
+/// on its next save, so a later upgrade reads the claim as sent. A name it
+/// does not know makes it refuse the wallet while a claim is unsent; records
+/// written before the field read as sent and require nothing new.
+pub const LN_SWAP_OUT_CLAIM_UNSENT: &str = "ln-swap-out-claim-unsent";
+
 /// Names only stored records require. They mark a record layout an older
 /// build would misread, never a protocol flow, so they stay out of [`KNOWN`]
 /// and its pin negotiation; the same append-only rules apply.
@@ -107,6 +121,11 @@ pub const RECORD_ONLY: &[Feature] = &[
     },
     Feature {
         name: LN_SWAP_OUT_CLAIM,
+        flows: &[],
+        lightning: true,
+    },
+    Feature {
+        name: LN_SWAP_OUT_CLAIM_UNSENT,
         flows: &[],
         lightning: true,
     },

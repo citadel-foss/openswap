@@ -1282,6 +1282,29 @@ impl Wallet {
         ids
     }
 
+    /// The transaction that settles one of this swap's incoming coins to
+    /// `script`, if the wallet still holds that coin.
+    ///
+    /// A PaySwap settles its last incoming swapcoin straight to the receiver's
+    /// script, and this wallet builds and signs that spend itself, so its
+    /// txid is here and not only on the wire. Gone once the coin is pruned,
+    /// which is why a caller that needs it reads it while the swap is fresh.
+    // Asked by the maker's channel funding, which is that feature's build.
+    #[cfg(feature = "lightning")]
+    pub(crate) fn settlement_txid_paying(&self, swap_id: &str, script: &Script) -> Option<Txid> {
+        self.store
+            .incoming_swapcoins
+            .values()
+            .filter(|coin| coin.swap_id.as_deref() == Some(swap_id))
+            .find_map(|coin| {
+                let tx = coin.spending_tx.as_ref()?;
+                tx.output
+                    .iter()
+                    .any(|out| out.script_pubkey == *script)
+                    .then(|| tx.compute_txid())
+            })
+    }
+
     /// Returns contract_txid keys of incoming swapcoins matching a swap_id.
     pub(crate) fn incoming_keys_for_swap(&self, swap_id: &str) -> Vec<String> {
         self.store
