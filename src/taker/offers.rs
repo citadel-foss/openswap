@@ -25,7 +25,7 @@ use bitcoin::{Network, OutPoint};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    atomic_file::{read_json, write_json_atomically},
+    atomic_file::{read_json, write_json_atomically, FileLock},
     lock_debug,
     protocol::{
         common_messages::{
@@ -509,6 +509,10 @@ impl OfferBookHandle {
             .as_secs();
         let mut book = lock_debug!(self.inner.write())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        // Before banning: if another taker lifted an older ban on this maker, the
+        // merge drops it here and the new one is recorded. The ban holds in memory
+        // even when the file cannot be used.
+        let synced = book.sync_with_disk(&self.path);
         // The ban lives on the visible record, so a suppression record for the
         // same address would only linger where nothing can reach it again.
         book.suppressed_makers.remove(address);
@@ -517,7 +521,7 @@ impl OfferBookHandle {
             book.insert_candidate(address.clone(), None, None, now_ts, None);
         }
         book.ban(address, reason, now_ts);
-        book.write_to_disk(&self.path)
+        book.commit(&synced?, &self.path)
     }
 
     /// All current good makers
@@ -578,11 +582,12 @@ impl OfferBookHandle {
             .identity(&MakerAddress(address.to_string())))
     }
 
-    /// Persist offerbook on disk
+    /// Persist offerbook on disk, keeping the bans and BIP324 records other
+    /// takers saved there.
     pub fn persist(&self) -> Result<(), TakerError> {
-        lock_debug!(self.inner.read())
+        lock_debug!(self.inner.write())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
-            .write_to_disk(&self.path)
+            .save(&self.path)
     }
 
     /// Makes every connection through this offerbook use BIP324, as the
@@ -640,6 +645,8 @@ impl OfferBookHandle {
     pub fn remove(&self, address: &MakerAddress) -> Result<bool, TakerError> {
         let mut book = lock_debug!(self.inner.write())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        // First, so a ban only another taker knows of is removed as well.
+        let lock = book.sync_with_disk(&self.path)?;
         let before = book.makers.len();
         book.makers.retain(|m| &m.address != address);
         // Both collections, or a suppressed record would recreate the maker -
@@ -647,7 +654,7 @@ impl OfferBookHandle {
         let removed =
             book.suppressed_makers.remove(address).is_some() || book.makers.len() < before;
         if removed {
-            book.write_to_disk(&self.path)?;
+            book.commit(&lock, &self.path)?;
         }
         Ok(removed)
     }
@@ -655,6 +662,7 @@ impl OfferBookHandle {
     /// Create or load offerbook on disk
     pub fn load_or_create(data_dir: &Path) -> Result<Self, TakerError> {
         let path = data_dir.join("offerbook.json");
+        let _lock = OfferBook::lock_file(&path)?;
 
         let mut offerbook = if path.exists() {
             match OfferBook::read_from_disk(&path) {
@@ -689,6 +697,7 @@ impl OfferBookHandle {
             // cannot keep resetting the two-day age of legacy candidates.
             offerbook.write_to_disk(&path)?;
         }
+        offerbook.saved_bans = offerbook.banned_addresses();
 
         Ok(Self {
             inner: Arc::new(RwLock::new(offerbook)),
@@ -1008,7 +1017,7 @@ impl OfferSyncService {
                 log::info!("Pruned {pruned} makers not synced for at least two days");
             }
             if changed {
-                book.write_to_disk(&self.offerbook.path)?;
+                book.save(&self.offerbook.path)?;
             }
         }
 
@@ -1051,7 +1060,7 @@ impl OfferSyncService {
         for address in makers {
             book.record_offer_failure(address, &down, now);
         }
-        if let Err(e) = book.write_to_disk(&self.offerbook.path) {
+        if let Err(e) = book.save(&self.offerbook.path) {
             log::warn!("failed to persist deferred offer polls: {e:?}");
         }
         Ok(())
@@ -1136,13 +1145,13 @@ impl OfferSyncService {
             Some((oa, Err(e))) => book.record_offer_failure(&oa.address, &e, now),
             None => book.mark_failure(&addr, UnavailableReason::NoOfferResponse, now),
         }
-        // Capture the maker's final state while we still hold the write lock so
-        // a concurrent `remove` can't yank it out from under the caller.
-        let captured = book.makers.iter().find(|m| m.address == addr).cloned();
         if let Err(e) = book.save(&offerbook.path) {
             log::warn!("Failed to persist offerbook: {:?}", e);
         }
-        captured
+        // Capture the maker's final state while we still hold the write lock so
+        // a concurrent `remove` can't yank it out from under the caller. After
+        // the save, which brings in a ban another taker recorded.
+        book.makers.iter().find(|m| m.address == addr).cloned()
     }
 
     /// Performs a single offer fetch + fidelity verification cycle for one maker,
@@ -1569,6 +1578,12 @@ pub struct OfferBook {
     /// Whether `bip324_makers` gained an address no write has saved yet.
     #[serde(skip)]
     bip324_unsaved: bool,
+
+    /// The bans the file held when this book last read or wrote it. Takers on
+    /// other wallets share the file, and this tells a ban one of them added
+    /// since from one it removed.
+    #[serde(skip)]
+    saved_bans: HashSet<MakerAddress>,
 
     /// Addresses whose live discovered bonds disagree with each other or with
     /// the cached bond. Rebuilt on every sync, never persisted.
@@ -2094,12 +2109,80 @@ impl OfferBook {
         self.bip324_unsaved
     }
 
-    /// [`write_to_disk`](Self::write_to_disk), then marks every BIP324 record
-    /// saved. A failed write leaves them owed, so the next one retries.
-    fn save(&mut self, path: &Path) -> Result<(), TakerError> {
+    /// Takes the lock every writer of the offerbook at `path` holds, in this
+    /// process or another.
+    fn lock_file(path: &Path) -> Result<FileLock, TakerError> {
+        Ok(FileLock::acquire(&path.with_extension("lock"))?)
+    }
+
+    /// Every banned address, visible or suppressed.
+    fn banned_addresses(&self) -> HashSet<MakerAddress> {
+        let visible = self
+            .makers
+            .iter()
+            .filter(|m| matches!(m.state, MakerState::Banned(_)))
+            .map(|m| &m.address);
+        let suppressed = self
+            .suppressed_makers
+            .iter()
+            .filter(|(_, s)| matches!(s.state, Some(MakerState::Banned(_))))
+            .map(|(address, _)| address);
+        visible.chain(suppressed).cloned().collect()
+    }
+
+    /// Brings in the bans and BIP324 records other takers saved at `path` since
+    /// this book last read or wrote it, and returns the lock to [`commit`]
+    /// under. Everything else in the file is rebuilt by polling, so this book's
+    /// own copy wins. An unreadable file is an error and is left alone: writing
+    /// over it could drop bans only it holds.
+    ///
+    /// [`commit`]: Self::commit
+    fn sync_with_disk(&mut self, path: &Path) -> Result<FileLock, TakerError> {
+        let lock = Self::lock_file(path)?;
+        if !path.exists() {
+            return Ok(lock);
+        }
+        let mut disk = Self::read_from_disk(path)?;
+        let disk_bans = disk.banned_addresses();
+
+        // Lifted by another taker's explicit removal, which is the only way out
+        // of a ban.
+        let lifted: HashSet<_> = self.saved_bans.difference(&disk_bans).cloned().collect();
+        let added: HashSet<_> = disk_bans.difference(&self.saved_bans).cloned().collect();
+        self.makers.retain(|m| {
+            !added.contains(&m.address)
+                && !(lifted.contains(&m.address) && matches!(m.state, MakerState::Banned(_)))
+        });
+        self.suppressed_makers.retain(|address, s| {
+            !added.contains(address)
+                && !(lifted.contains(address) && matches!(s.state, Some(MakerState::Banned(_))))
+        });
+        disk.makers.retain(|m| added.contains(&m.address));
+        disk.suppressed_makers
+            .retain(|address, _| added.contains(address));
+        self.makers.append(&mut disk.makers);
+        self.suppressed_makers.extend(disk.suppressed_makers);
+
+        self.bip324_makers.append(&mut disk.bip324_makers);
+        self.saved_bans = disk_bans;
+        Ok(lock)
+    }
+
+    /// [`write_to_disk`](Self::write_to_disk) under the lock that
+    /// [`sync_with_disk`](Self::sync_with_disk) returned, then marks every ban
+    /// and BIP324 record saved. A failed write leaves them owed, so the next
+    /// one retries.
+    fn commit(&mut self, _lock: &FileLock, path: &Path) -> Result<(), TakerError> {
         self.write_to_disk(path)?;
+        self.saved_bans = self.banned_addresses();
         self.bip324_unsaved = false;
         Ok(())
+    }
+
+    /// Saves this book without losing what other takers saved.
+    fn save(&mut self, path: &Path) -> Result<(), TakerError> {
+        let lock = self.sync_with_disk(path)?;
+        self.commit(&lock, path)
     }
 
     /// Gets the list of banned makers.
@@ -2122,7 +2205,8 @@ impl OfferBook {
     }
 
     /// Writes through a temporary file and a rename. A failed write leaves the
-    /// previous offerbook, and every ban it holds, intact on disk.
+    /// previous offerbook, and every ban it holds, intact on disk. The caller
+    /// holds the [`lock_file`](Self::lock_file).
     fn write_to_disk(&self, path: &Path) -> Result<(), TakerError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -4635,6 +4719,209 @@ pub(crate) mod tests {
         assert!(handle.remove_maker(address).unwrap());
         worker.join().unwrap();
         assert!(offerbook.all_makers().unwrap().is_empty());
+    }
+
+    fn banned_on_disk(dir: &Path, address: &MakerAddress) -> bool {
+        OfferBook::read_from_disk(&dir.join("offerbook.json"))
+            .unwrap()
+            .banned_addresses()
+            .contains(address)
+    }
+
+    /// Takers on different wallets share one offerbook file. Each handle here
+    /// is one such taker, with its own copy of the book in memory.
+    #[test]
+    fn a_stale_taker_keeps_what_another_taker_saved() {
+        let dir = tempdir().unwrap();
+        let first = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let second = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let (cheat, encrypted, hidden) = (addr("6107"), addr("6108"), addr("6109"));
+        // The second taker still likes the maker the first one catches.
+        {
+            let mut book = lock_debug!(second.inner.write()).unwrap();
+            book.insert_candidate(cheat.clone(), None, None, 170000, None);
+            book.mark_success(
+                &cheat,
+                dummy_offer(&cheat.to_string()),
+                MakerProtocol::Taproot,
+                Vec::new(),
+                170000,
+            );
+        }
+        first
+            .record_proven_violation(&cheat, BanReason::ProvenViolation)
+            .unwrap();
+        first
+            .learn_transport(&encrypted.to_string(), &[BIP324.to_string()])
+            .unwrap();
+        // A migrated book can hold a ban in suppression.
+        {
+            let mut book = lock_debug!(first.inner.write()).unwrap();
+            let ban = BanRecord {
+                reason: BanReason::LegacyProvenViolation,
+                recorded_at_ts: 170000,
+            };
+            book.suppressed_makers.insert(
+                hidden.clone(),
+                SuppressedMaker {
+                    fidelity_outpoint: None,
+                    fidelity_expiry_height: None,
+                    state: Some(MakerState::Banned(ban)),
+                    legacy_proven_violation: false,
+                    retry_after_ts: 0,
+                },
+            );
+        }
+        first.persist().unwrap();
+
+        // What dropping a taker does.
+        second.persist().unwrap();
+
+        for address in [&cheat, &hidden] {
+            assert!(banned_on_disk(dir.path(), address));
+            assert!(second.is_banned(address).unwrap());
+        }
+        assert!(second
+            .active_makers(&MakerProtocol::Taproot)
+            .unwrap()
+            .is_empty());
+        assert_eq!(second.all_makers().unwrap().len(), 1);
+        let reloaded = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        for handle in [&second, &reloaded] {
+            assert_eq!(
+                handle.transport(&encrypted.to_string()).unwrap(),
+                Transport::Bip324
+            );
+        }
+    }
+
+    /// The caller of a poll acts on the state it returns, so a ban that the
+    /// poll's own save brings in must show there.
+    #[test]
+    fn a_poll_returns_the_ban_another_taker_recorded() {
+        let dir = tempdir().unwrap();
+        let first = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let second = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let address = addr("1");
+        lock_debug!(second.inner.write()).unwrap().insert_candidate(
+            address.clone(),
+            None,
+            None,
+            170000,
+            None,
+        );
+        first
+            .record_proven_violation(&address, BanReason::ProvenViolation)
+            .unwrap();
+
+        let config = CoreRpcConfig {
+            url: "127.0.0.1:1".to_string(),
+            ..CoreRpcConfig::default()
+        };
+        let polled = OfferSyncService::fetch_and_record_one(
+            address,
+            0,
+            Network::Regtest,
+            &AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap()),
+            &second,
+            170000,
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(polled.unwrap().state, MakerState::Banned(_)));
+    }
+
+    /// Merging bans must not bring back one the user removed.
+    #[test]
+    fn a_stale_taker_does_not_restore_a_removed_ban() {
+        let dir = tempdir().unwrap();
+        let first = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let second = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let address = addr("6107");
+        first
+            .record_proven_violation(&address, BanReason::ProvenViolation)
+            .unwrap();
+
+        // The second taker has not read the ban yet, and can still remove it.
+        assert!(second.remove(&address).unwrap());
+        assert!(!banned_on_disk(dir.path(), &address));
+
+        // The first still holds it in memory, and lets it go.
+        assert!(first.is_banned(&address).unwrap());
+        first.persist().unwrap();
+        assert!(!first.is_banned(&address).unwrap());
+        assert!(!banned_on_disk(dir.path(), &address));
+    }
+
+    /// A removal by another taker lifts the old ban, not one proven after it.
+    #[test]
+    fn a_violation_after_a_removal_is_banned_again() {
+        let dir = tempdir().unwrap();
+        let first = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let address = addr("6107");
+        first
+            .record_proven_violation(&address, BanReason::ProvenViolation)
+            .unwrap();
+        let second = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        assert!(second.remove(&address).unwrap());
+
+        first
+            .record_proven_violation(&address, BanReason::ProvenViolation)
+            .unwrap();
+        first.persist().unwrap();
+        second.persist().unwrap();
+        assert!(banned_on_disk(dir.path(), &address));
+        assert!(second.is_banned(&address).unwrap());
+    }
+
+    /// Writers share one temporary file name, so without the lock one renames
+    /// another's half-written book into place.
+    #[test]
+    fn takers_saving_at_once_keep_every_ban() {
+        const TAKERS: usize = 8;
+        const BANS: usize = 5;
+        let dir = tempdir().unwrap();
+        let handles: Vec<_> = (0..TAKERS)
+            .map(|_| OfferBookHandle::load_or_create(dir.path()).unwrap())
+            .collect();
+        let start = std::sync::Barrier::new(TAKERS);
+        std::thread::scope(|scope| {
+            for (taker, handle) in handles.iter().enumerate() {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for ban in 0..BANS {
+                        let address = addr(&format!("{}", 7000 + taker * BANS + ban));
+                        handle
+                            .record_proven_violation(&address, BanReason::ProvenViolation)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let saved = OfferBook::read_from_disk(&dir.path().join("offerbook.json")).unwrap();
+        assert_eq!(saved.banned_addresses().len(), TAKERS * BANS);
+    }
+
+    /// The file may hold bans this taker never read, so a save that cannot
+    /// merge them must not replace it.
+    #[test]
+    fn a_save_never_replaces_an_unreadable_offerbook() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        std::fs::write(&path, b"not json").unwrap();
+        let address = addr("6107");
+
+        assert!(handle.persist().is_err());
+        assert!(handle
+            .record_proven_violation(&address, BanReason::ProvenViolation)
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+        // The ban still holds in memory, and is saved once the file is usable.
+        assert!(handle.is_banned(&address).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        handle.persist().unwrap();
+        assert!(banned_on_disk(dir.path(), &address));
     }
 
     #[test]
