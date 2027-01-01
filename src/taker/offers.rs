@@ -29,8 +29,7 @@ use crate::{
     lock_debug,
     protocol::{
         common_messages::{
-            FidelityProof, GetOffer as RouterGetOffer,
-            MakerToTakerMessage as RouterMakerToTakerMessage, Offer,
+            FidelityProof, GetOffer as RouterGetOffer, Offer, PeerOfferReply,
             TakerToMakerMessage as RouterTakerToMakerMessage,
         },
         contract::calculate_swap_fee,
@@ -39,7 +38,7 @@ use crate::{
     },
     wallet::{
         blockchain::network_for_chain_name, verify_fidelity_checks, AnyBlockchain, Blockchain,
-        FidelityBond, FidelityError, WalletError,
+        FidelityError, WalletError,
     },
     watch_tower::{registry_storage::FileRegistry, utils::is_valid_maker_address},
 };
@@ -2276,10 +2275,8 @@ impl MakerAddress {
 
         // Read Offer
         let offer_bytes = socket.read_frame(None)?;
-        let offer_msg: RouterMakerToTakerMessage = serde_cbor::from_slice(&offer_bytes)?;
-
-        let router_offer = match offer_msg {
-            RouterMakerToTakerMessage::Offer(offer) => *offer,
+        let offer = match serde_cbor::from_slice(&offer_bytes)? {
+            PeerOfferReply::Offer(offer) => Offer::from(*offer),
             msg => {
                 return Err(ProtocolError::WrongMessage {
                     expected: "Offer".to_string(),
@@ -2291,39 +2288,12 @@ impl MakerAddress {
         // Whoever answered must hold the key the offer advertises, and a
         // refresh must come from the key on record: a bond check alone cannot
         // tell the maker from whoever owns another bond claimed for it.
-        if identity.is_some_and(|known| known != &router_offer.tweakable_point) {
+        if identity.is_some_and(|known| known != &offer.tweakable_point) {
             return Err(TakerError::General(
                 "maker's offer key differs from the one on record".into(),
             ));
         }
-        socket.authenticate(&router_offer.tweakable_point)?;
-
-        // Convert router offer to legacy Offer format for storage
-        let offer = Offer {
-            base_fee: router_offer.base_fee,
-            amount_relative_fee_pct: router_offer.amount_relative_fee_pct,
-            time_relative_fee_pct: router_offer.time_relative_fee_pct,
-            required_confirms: router_offer.required_confirms,
-            minimum_locktime: router_offer.minimum_locktime,
-            max_size: router_offer.max_size,
-            min_size: router_offer.min_size,
-            tweakable_point: router_offer.tweakable_point,
-            fidelity: FidelityProof {
-                // A peer's proof never needs the raw bond transaction:
-                // verification fetches it from the backend. Drop it so a
-                // peer cannot stuff payload into memory and the offerbook.
-                bond: FidelityBond {
-                    tx: None,
-                    extra: Default::default(),
-                    ..router_offer.fidelity.bond
-                },
-                cert_hash: router_offer.fidelity.cert_hash,
-                cert_sig: router_offer.fidelity.cert_sig,
-            },
-            tweak_chain_code: router_offer.tweak_chain_code,
-            name: router_offer.name,
-            lightning: router_offer.lightning,
-        };
+        socket.authenticate(&offer.tweakable_point)?;
 
         log::info!(
             "Successfully downloaded offer from maker: {} (protocol: Unified)",
@@ -2810,7 +2780,7 @@ pub(crate) mod tests {
     ) -> Result<(Offer, MakerProtocol, Vec<String>), TakerError> {
         use crate::{
             bip324_stream::{sign_session_id, Bip324Stream},
-            protocol::common_messages::Hello,
+            protocol::common_messages::{Hello, MakerToTakerMessage as RouterMakerToTakerMessage},
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = MakerAddress(listener.local_addr().unwrap().to_string());
