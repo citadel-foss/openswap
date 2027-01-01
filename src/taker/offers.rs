@@ -1585,6 +1585,11 @@ pub struct OfferBook {
     #[serde(skip)]
     saved_bans: HashSet<MakerAddress>,
 
+    /// Violations proved locally since the last successful commit. A remote
+    /// removal can lift a saved ban while a new violation is still pending.
+    #[serde(skip)]
+    pending_bans: HashMap<MakerAddress, BanRecord>,
+
     /// Addresses whose live discovered bonds disagree with each other or with
     /// the cached bond. Rebuilt on every sync, never persisted.
     #[serde(skip)]
@@ -2028,20 +2033,25 @@ impl OfferBook {
         let Some(maker) = self.makers.iter_mut().find(|m| &m.address == address) else {
             return;
         };
+        let record = self
+            .pending_bans
+            .entry(address.clone())
+            .or_insert(BanRecord {
+                reason,
+                recorded_at_ts: now_ts,
+            });
         if matches!(maker.state, MakerState::Banned(_)) {
             return;
         }
 
         #[cfg(debug_assertions)]
         log::debug!(
-            "[MAKER_STATE] Source: taker::offers::OfferBook::ban | Address: {} | State: {:?} -> Banned({reason:?})",
+            "[MAKER_STATE] Source: taker::offers::OfferBook::ban | Address: {} | State: {:?} -> Banned({:?})",
             maker.address,
-            maker.state
+            maker.state,
+            record.reason
         );
-        maker.state = MakerState::Banned(BanRecord {
-            reason,
-            recorded_at_ts: now_ts,
-        });
+        maker.state = MakerState::Banned(record.clone());
         maker.backend_retry_pending = false;
     }
 
@@ -2112,7 +2122,10 @@ impl OfferBook {
     /// Takes the lock every writer of the offerbook at `path` holds, in this
     /// process or another.
     fn lock_file(path: &Path) -> Result<FileLock, TakerError> {
-        Ok(FileLock::acquire(&path.with_extension("lock"))?)
+        Ok(FileLock::acquire_with_timeout(
+            &path.with_extension("lock"),
+            Duration::from_secs(5),
+        )?)
     }
 
     /// Every banned address, visible or suppressed.
@@ -2165,6 +2178,15 @@ impl OfferBook {
 
         self.bip324_makers.append(&mut disk.bip324_makers);
         self.saved_bans = disk_bans;
+        // Reapply violations after the merge, including those proved while
+        // the file was unreadable and the old ban was still in memory.
+        for (address, record) in self.pending_bans.clone() {
+            self.suppressed_makers.remove(&address);
+            if !self.makers.iter().any(|m| m.address == address) {
+                self.insert_candidate(address.clone(), None, None, record.recorded_at_ts, None);
+            }
+            self.ban(&address, record.reason, record.recorded_at_ts);
+        }
         Ok(lock)
     }
 
@@ -2175,6 +2197,7 @@ impl OfferBook {
     fn commit(&mut self, _lock: &FileLock, path: &Path) -> Result<(), TakerError> {
         self.write_to_disk(path)?;
         self.saved_bans = self.banned_addresses();
+        self.pending_bans.clear();
         self.bip324_unsaved = false;
         Ok(())
     }
@@ -4891,15 +4914,66 @@ pub(crate) mod tests {
                     start.wait();
                     for ban in 0..BANS {
                         let address = addr(&format!("{}", 7000 + taker * BANS + ban));
-                        handle
-                            .record_proven_violation(&address, BanReason::ProvenViolation)
-                            .unwrap();
+                        match handle.record_proven_violation(&address, BanReason::ProvenViolation) {
+                            Err(TakerError::IO(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                                // The violation is still pending. Retry the save without
+                                // reporting the same violation a second time.
+                                handle.persist().unwrap();
+                            }
+                            result => result.unwrap(),
+                        }
                     }
                 });
             }
         });
         let saved = OfferBook::read_from_disk(&dir.path().join("offerbook.json")).unwrap();
         assert_eq!(saved.banned_addresses().len(), TAKERS * BANS);
+    }
+
+    #[test]
+    fn a_new_violation_survives_an_unreadable_file_after_remote_removal() {
+        let dir = tempdir().unwrap();
+        let first = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let address = addr("6107");
+        first
+            .record_proven_violation(&address, BanReason::ProvenViolation)
+            .unwrap();
+        let second = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        assert!(second.remove(&address).unwrap());
+        let path = dir.path().join("offerbook.json");
+        let removed = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(first
+            .record_proven_violation(&address, BanReason::FundingWithheld)
+            .is_err());
+        assert!(first.is_banned(&address).unwrap());
+        std::fs::write(&path, removed).unwrap();
+        first.persist().unwrap();
+        let saved = OfferBook::read_from_disk(&path).unwrap();
+        assert!(
+            matches!(&saved.makers[0].state, MakerState::Banned(ban) if ban.reason == BanReason::FundingWithheld)
+        );
+        assert!(second.remove(&address).unwrap());
+        first.persist().unwrap();
+        assert!(!first.is_banned(&address).unwrap());
+    }
+
+    #[test]
+    fn a_busy_offerbook_lock_times_out_without_writing() {
+        let dir = tempdir().unwrap();
+        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let address = addr("6107");
+        let lock = OfferBook::lock_file(&handle.path).unwrap();
+        let start = std::time::Instant::now();
+        let error = handle
+            .record_proven_violation(&address, BanReason::ProvenViolation)
+            .unwrap_err();
+        assert!(matches!(error, TakerError::IO(e) if e.kind() == std::io::ErrorKind::TimedOut));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(!banned_on_disk(dir.path(), &address));
+        drop(lock);
+        handle.persist().unwrap();
+        assert!(banned_on_disk(dir.path(), &address));
     }
 
     /// The file may hold bans this taker never read, so a save that cannot
