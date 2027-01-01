@@ -449,12 +449,26 @@ impl PlaintextStream {
     /// Read the next message's raw bytes, with the deadlines of
     /// [`Bip324Stream::read_frame`].
     pub fn read_frame(&mut self, deadline: Option<Instant>) -> Result<Vec<u8>, NetError> {
-        let result = self.read_frame_inner(deadline);
+        self.read_frame_capped(deadline, MAX_RPC_MESSAGE_SIZE)
+    }
+
+    /// [`Self::read_frame`], refusing a frame longer than `max_len` bytes
+    /// before allocating for it.
+    pub(crate) fn read_frame_capped(
+        &mut self,
+        deadline: Option<Instant>,
+        max_len: usize,
+    ) -> Result<Vec<u8>, NetError> {
+        let result = self.read_frame_inner(deadline, max_len);
         set_shared_deadline(&self.deadline, None);
         result
     }
 
-    fn read_frame_inner(&mut self, deadline: Option<Instant>) -> Result<Vec<u8>, NetError> {
+    fn read_frame_inner(
+        &mut self,
+        deadline: Option<Instant>,
+        max_len: usize,
+    ) -> Result<Vec<u8>, NetError> {
         let idle_end = self.idle_timeout.map(|t| Instant::now() + t);
         let mut len_bytes = [0u8; 4];
         read_frame_start(
@@ -465,7 +479,7 @@ impl PlaintextStream {
             idle_end,
         )?;
         let len = u32::from_be_bytes(len_bytes) as usize;
-        if len > MAX_RPC_MESSAGE_SIZE {
+        if len > max_len {
             return Err(NetError::MessageTooLarge);
         }
         let mut message = vec![0u8; len];
@@ -1017,5 +1031,106 @@ mod tests {
             maker.read_frame(None),
             Err(NetError::MessageTooLarge)
         ));
+    }
+
+    /// A connected taker socket and the maker's plaintext stream over it.
+    fn plaintext_pair() -> (TcpStream, PlaintextStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let taker = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        (taker, PlaintextStream::new(socket).unwrap())
+    }
+
+    /// A 3 byte frame under a 300 ms deadline, sent as its length and then
+    /// silence, as one body byte every 200 ms, or as one length byte every
+    /// 200 ms. Both paced frames would be whole after 600 ms.
+    #[test]
+    fn a_capped_read_ends_at_its_deadline_however_the_frame_is_paced() {
+        let paces: [[&[u8]; 4]; 3] = [
+            [&[0, 0, 0, 3], &[], &[], &[]],
+            [&[0, 0, 0, 3], &[1], &[2], &[3]],
+            [&[0], &[0], &[0], &[3, 1, 2, 3]],
+        ];
+        for pieces in paces {
+            let (mut taker, mut maker) = plaintext_pair();
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let sender = thread::spawn(move || {
+                for piece in pieces {
+                    taker.write_all(piece).unwrap();
+                    thread::sleep(Duration::from_millis(200));
+                }
+            });
+            let result = maker.read_frame_capped(Some(deadline), 8);
+            sender.join().unwrap();
+            assert!(
+                matches!(
+                    result,
+                    Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
+                ),
+                "{:?}",
+                result
+            );
+        }
+    }
+
+    /// Under a cap of 3, a 3 byte frame is read, and lengths of 4 and `u32::MAX`
+    /// are refused with no body sent. `read_frame` still takes a length of
+    /// 10 MiB: it waits for the body until its 300 ms deadline.
+    #[test]
+    fn a_capped_read_refuses_a_frame_over_its_cap_from_the_length_alone() {
+        let deadline = Some(Instant::now() + Duration::from_secs(10));
+        let (mut taker, mut maker) = plaintext_pair();
+        taker.write_all(&[0, 0, 0, 3, 1, 2, 3]).unwrap();
+        assert_eq!(maker.read_frame_capped(deadline, 3).unwrap(), [1, 2, 3]);
+
+        for len in [4, u32::MAX] {
+            let (mut taker, mut maker) = plaintext_pair();
+            taker.write_all(&len.to_be_bytes()).unwrap();
+            let result = maker.read_frame_capped(deadline, 3);
+            assert!(
+                matches!(result, Err(NetError::MessageTooLarge)),
+                "{:?}",
+                result
+            );
+        }
+
+        let (mut taker, mut maker) = plaintext_pair();
+        taker
+            .write_all(&(MAX_RPC_MESSAGE_SIZE as u32).to_be_bytes())
+            .unwrap();
+        assert!(matches!(
+            maker.read_frame(Some(Instant::now() + Duration::from_millis(300))),
+            Err(NetError::Bip324Error(Bip324Error::ReadDeadlineExpired))
+        ));
+    }
+
+    /// A client that closes before any byte, inside the length or inside the
+    /// body ends the read at once, not at the 10 s deadline. Before any byte
+    /// that is `ConnectionClosed`; after one it is an `UnexpectedEof`.
+    #[test]
+    fn a_capped_read_ends_at_once_when_the_client_closes() {
+        let cuts: [&[u8]; 3] = [&[], &[0, 0], &[0, 0, 0, 3, 1]];
+        for sent in cuts {
+            let (mut taker, mut maker) = plaintext_pair();
+            taker.write_all(sent).unwrap();
+            drop(taker);
+            let result = maker.read_frame_capped(Some(Instant::now() + Duration::from_secs(10)), 8);
+            if sent.is_empty() {
+                assert!(
+                    matches!(
+                        result,
+                        Err(NetError::Bip324Error(Bip324Error::ConnectionClosed))
+                    ),
+                    "{:?}",
+                    result
+                );
+            } else {
+                assert!(
+                    matches!(&result, Err(NetError::IO(e)) if e.kind() == ErrorKind::UnexpectedEof),
+                    "{:?}",
+                    result
+                );
+            }
+        }
     }
 }
