@@ -519,6 +519,11 @@ impl Wallet {
         protocol: ProtocolVersion,
         exact_change: Option<u64>,
     ) -> Result<Vec<SplitPlan>, WalletError> {
+        if self.sweep_needs_sync {
+            return Err(WalletError::General(
+                "Refresh the wallet before planning swap funding".into(),
+            ));
+        }
         let min_split = min_contract_value_sats(protocol, fee_rate)
             .ok_or_else(|| WalletError::General("contract floor cannot be priced".to_string()))?;
         if total.to_sat() < min_split {
@@ -644,6 +649,7 @@ impl Wallet {
         destinations: &[Address],
         fee_rate: f64,
     ) -> Result<CreateFundingTxesResult, WalletError> {
+        self.sync_before_spend()?;
         let result = self.execute_funding_plan_inner(plan, spends, destinations, fee_rate);
 
         if let Err(e) = &result {

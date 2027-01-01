@@ -1254,7 +1254,11 @@ impl Taker {
             )));
         }
 
-        let available = self.read_wallet()?.get_balances()?.spendable;
+        let available = {
+            let mut wallet = self.write_wallet()?;
+            wallet.sync_before_spend()?;
+            wallet.get_balances()?.spendable
+        };
         let required = params.send_amount + FUNDING_FEE_BUFFER;
         if available < required {
             return Err(TakerError::General(format!(

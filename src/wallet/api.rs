@@ -5055,7 +5055,7 @@ impl Wallet {
 
     /// A prior sweep may have reached the network despite a failed reply or
     /// cache write. Require a fresh view of the coins before another spend.
-    pub(super) fn sync_before_spend(&mut self) -> Result<(), WalletError> {
+    pub(crate) fn sync_before_spend(&mut self) -> Result<(), WalletError> {
         self.sync_before_spend_with_timeout(Duration::from_secs(30))
     }
 
@@ -6388,6 +6388,21 @@ mod spendable_pool_tests {
                 .to_string()
                 .contains(&sent.lock().unwrap()[1].compute_txid().to_string()));
             assert!(wallet.store.utxo_cache.contains_key(&output));
+            let plan = wallet
+                .plan_funding(
+                    Amount::from_sat(20_000),
+                    1,
+                    30.0,
+                    u32::MAX,
+                    None,
+                    None,
+                    None,
+                    ProtocolVersion::Taproot,
+                )
+                .unwrap_err();
+            assert!(plan.to_string().contains("Refresh the wallet"));
+            let error = wallet.execute_funding_plan(&[], &[], 30.0).err().unwrap();
+            assert!(error.to_string().contains("refresh unavailable"));
             // A retry must stop when it cannot refresh its spent inputs.
             let retry = address_at(4).to_string();
             let error = wallet
