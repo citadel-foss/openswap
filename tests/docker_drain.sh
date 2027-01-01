@@ -45,6 +45,12 @@ case "$1:${2:-}" in
                         exit 1
                     fi
                     echo false ;;
+                replacement_state_failed|replacement_state_timeout)
+                    if [[ "$4" == openswap-makerd ]]; then
+                        if [[ "$DRAIN_CASE" == replacement_state_timeout ]]; then stall; fi
+                        exit 1
+                    fi
+                    echo true ;;
                 restore_start|seed_cancel_drain|down_failed|replacement_exited) echo false ;;
                 *) echo true ;;
             esac
@@ -71,6 +77,11 @@ case "$1:${2:-}" in
 
 
     container:inspect)
+        if [[ "$4" == '{{.Id}}' ]]; then
+            [[ "$5" == maker-container ]] || exit 1
+            if [[ "$DRAIN_CASE" == short_collision ]]; then echo maker-container-other; else echo maker-container-id; fi
+            exit 0
+        fi
         case "$DRAIN_CASE" in
             initial_inspection_failed|absent|listing_timeout) exit 1 ;;
             initial_inspection_timeout) stall; echo 'false|original-start'; exit 0 ;;
@@ -87,8 +98,8 @@ case "$1:${2:-}" in
             case "$DRAIN_CASE" in
                 post_drain_inspection_failed) exit 1 ;;
                 post_drain_inspection_timeout) stall; echo 'false|original-start'; exit 0 ;;
-                accepted_exit|down_failed|seed_graceful|seed_restarting|lookup_timeout|stop_timeout) echo 'false|original-start'; exit 0 ;;
-                accepted_restart|replacement_exited)
+                accepted_exit|short_id|survived_down|down_failed|seed_graceful|seed_restarting|lookup_timeout|stop_timeout) echo 'false|original-start'; exit 0 ;;
+                accepted_restart|replacement_exited|replacement_state_*)
                     if [[ "$polls" == 1 ]]; then
                         touch "$DRAIN_FIXTURE/replacement"
                         rm "$DRAIN_FIXTURE/config.toml"
@@ -147,6 +158,10 @@ case "$1:${2:-}" in
         echo 'true|original-start'
         ;;
     container:ls)
+        if [[ "$*" == *'id=maker-container-id'* ]]; then
+            if [[ "$DRAIN_CASE" == survived_down ]]; then echo maker-container-id; fi
+            exit 0
+        fi
         case "$DRAIN_CASE" in
             absent) ;;
             initial_inspection_timeout) echo 'maker-container-id' ;;
@@ -162,7 +177,7 @@ case "$1:${2:-}" in
                 if [[ "$DRAIN_CASE" == lookup_timeout ]]; then stall; fi
                 if [[ -f "$DRAIN_FIXTURE/replacement" ]]; then
                     case "$DRAIN_CASE" in
-                        replacement_exited) exit 1 ;;
+                        replacement_exited|replacement_state_*) exit 1 ;;
                         accepted_restart)
                             if [[ ! -f "$DRAIN_FIXTURE/config.toml" ]]; then
                                 echo 'rpc_port = 6303' > "$DRAIN_FIXTURE/config.toml"
@@ -197,7 +212,7 @@ case "$1:${2:-}" in
                 [[ "$*" == 'exec openswap-makerd maker-cli -p 127.0.0.1:6203 stop' ]]
                 if [[ "$DRAIN_CASE" == stop_timeout ]]; then stall; fi
                 case "$DRAIN_CASE" in
-                    post_drain_inspection_failed|post_drain_inspection_timeout|lookup_timeout|stop_timeout|accepted_*|replacement_exited|down_failed|deadline*|delayed_restart*|transient|seed_graceful|seed_restarting|seed_cancel_drain)
+                    post_drain_inspection_failed|post_drain_inspection_timeout|lookup_timeout|stop_timeout|accepted_*|short_id|survived_down|replacement_state_*|replacement_exited|down_failed|deadline*|delayed_restart*|transient|seed_graceful|seed_restarting|seed_cancel_drain)
                         touch "$DRAIN_FIXTURE/drained"
                         echo 'drain accepted'
                         ;;
@@ -223,12 +238,15 @@ case "$1:${2:-}" in
         ;;
     compose:exec) echo '{"initialblockdownload":false,"blocks":100}' ;;
     compose:ps)
-        if [[ "$DRAIN_CASE" == other_project ]]; then echo other-id; exit 0; fi
+        [[ "$*" != *--no-trunc* ]] || exit 1
+        if [[ "$DRAIN_CASE" == short_* ]]; then echo maker-container; exit 0; fi
+        if [[ "$DRAIN_CASE" == other_project ]]; then exit 0; fi
+        if [[ "$DRAIN_CASE" == unknown_project ]]; then exit 1; fi
         if [[ "$DRAIN_CASE" == ibd_* ]]; then
             if [[ "$DRAIN_CASE" != ibd_stopped ]]; then echo bitcoind; fi
             exit 0
         fi
-        if [[ "$DRAIN_CASE" != seed_restarting || "$*" == *--no-trunc* || "$*" == *'--status restarting'* ]]; then
+        if [[ "$DRAIN_CASE" != seed_restarting || "$*" == *-aq* || "$*" == *'--status restarting'* ]]; then
             echo 'maker-container-id'
         fi
         ;;
@@ -454,8 +472,21 @@ expect_output 'bitcoind container stopped unexpectedly'
 [[ ! -d "$fixture_dir/.docker-lifecycle.lock" ]] || fail "Stopped bitcoind left a stale lock"
 run_case ibd_cancel 1 start
 [[ ! -d "$fixture_dir/.docker-lifecycle.lock" ]] || fail "Cancelled IBD left a stale lock"
-check_stop other_project 1 1 0 0
+check_stop short_id 0 3 1 1
+expect_calls 1 '^compose ps -aq makerd$'
+check_stop short_collision 1 2 0 0
 expect_calls 0 '^update '
+check_stop survived_down 1 2 1 1
+expect_calls 1 '^update --restart=unless-stopped '
+check_stop unknown_project 1 1 0 0
+expect_calls 0 '^update '
+check_stop other_project 0 1 0 1
+expect_calls 0 '^update '
+check_stop replacement_state_failed 1 2 1 0
+expect_calls 1 '^update --restart=unless-stopped '
+check_stop replacement_state_timeout 1 2 1 0
+expect_timeout 1 5 'inspect -f .*State.Running.*openswap-makerd'
+expect_calls 1 '^update --restart=unless-stopped '
 check_stop replacement_exited 0 3 1 1
 expect_output 'Replacement makerd exited during startup.'
 check_stop policy_failed 1 1 0 0

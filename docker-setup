@@ -741,9 +741,28 @@ drain_makerd() {
     fi
     # The fixed container name is shared across Compose projects. Only
     # drain the maker that this project's stop/down will actually remove.
-    local project_maker
-    if ! project_maker=$("${docker_probe[@]}" compose ps -aq --no-trunc) ||
-        ! grep -Fxq "${policy%%|*}" <<< "$project_maker"; then
+    local project_ids candidate maker_id="${policy%%|*}" owned=false
+    # Older Compose versions lack --no-trunc. Resolve a short ID through
+    # Docker and compare the full ID before changing the restart policy.
+    local service=makerd
+    [[ "$COMPOSE_PROFILES" != *internal-tor* ]] || service=makerd-internal
+    if project_ids=$("${docker_probe[@]}" compose ps -aq "$service"); then
+        if [ -z "$project_ids" ]; then
+            print_info "This Compose project has no maker to drain."
+            return 0
+        fi
+        while IFS= read -r candidate; do
+            [[ -n "$candidate" && "$maker_id" == "$candidate"* ]] || continue
+            if [ "$candidate" != "$maker_id" ]; then
+                candidate=$("${docker_probe[@]}" container inspect -f '{{.Id}}' "$candidate") || break
+            fi
+            if [ "$candidate" = "$maker_id" ]; then
+                owned=true
+                break
+            fi
+        done <<< "$project_ids"
+    fi
+    if [ "$owned" != true ]; then
         print_error "Cannot confirm makerd belongs to this Compose project. Leaving the stack running."
         return 1
     fi
@@ -852,6 +871,14 @@ stop_stack() {
     trap 'restore_maker_restart || true; release_lifecycle_lock' EXIT
     [ "$drain" -eq 0 ] || drain_makerd || return 1
     docker compose down || return 1
+    if [ -n "${drain_container:-}" ]; then
+        local remaining
+        if ! remaining=$("${docker_probe[@]}" container ls -aq --filter "id=$drain_container") ||
+            [ -n "$remaining" ]; then
+            print_error "Could not confirm removal of makerd. Restoring its restart policy."
+            return 1
+        fi
+    fi
     drain_container=""
     trap release_lifecycle_lock EXIT
     
