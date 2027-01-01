@@ -744,9 +744,8 @@ drain_makerd() {
     local project_ids candidate maker_id="${policy%%|*}" owned=false
     # Older Compose versions lack --no-trunc. Resolve a short ID through
     # Docker and compare the full ID before changing the restart policy.
-    local service=makerd
-    [[ "$COMPOSE_PROFILES" != *internal-tor* ]] || service=makerd-internal
-    if project_ids=$("${docker_probe[@]}" compose ps -aq "$service"); then
+    # The saved Tor mode may have changed since the stack started.
+    if project_ids=$("${docker_probe[@]}" compose ps -aq makerd makerd-internal); then
         if [ -z "$project_ids" ]; then
             print_info "This Compose project has no maker to drain."
             return 0
@@ -870,7 +869,16 @@ stop_stack() {
 
     trap 'restore_maker_restart || true; release_lifecycle_lock' EXIT
     [ "$drain" -eq 0 ] || drain_makerd || return 1
-    docker compose down || return 1
+    # Include the previous Tor profile when the configuration changed.
+    local down_profiles="$COMPOSE_PROFILES"
+    if [ "$drain" -eq 1 ]; then
+        if [[ "$COMPOSE_PROFILES" == *internal-tor* ]]; then
+            down_profiles="$COMPOSE_PROFILES,external-tor"
+        else
+            down_profiles="$COMPOSE_PROFILES,internal-tor"
+        fi
+    fi
+    COMPOSE_PROFILES="$down_profiles" docker compose down || return 1
     if [ -n "${drain_container:-}" ]; then
         local remaining
         if ! remaining=$("${docker_probe[@]}" container ls -aq --filter "id=$drain_container") ||

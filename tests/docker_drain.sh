@@ -98,7 +98,7 @@ case "$1:${2:-}" in
             case "$DRAIN_CASE" in
                 post_drain_inspection_failed) exit 1 ;;
                 post_drain_inspection_timeout) stall; echo 'false|original-start'; exit 0 ;;
-                accepted_exit|short_id|survived_down|down_failed|seed_graceful|seed_restarting|lookup_timeout|stop_timeout) echo 'false|original-start'; exit 0 ;;
+                accepted_exit|changed_tor|short_id|survived_down|down_failed|seed_graceful|seed_restarting|lookup_timeout|stop_timeout) echo 'false|original-start'; exit 0 ;;
                 accepted_restart|replacement_exited|replacement_state_*)
                     if [[ "$polls" == 1 ]]; then
                         touch "$DRAIN_FIXTURE/replacement"
@@ -212,7 +212,7 @@ case "$1:${2:-}" in
                 [[ "$*" == 'exec openswap-makerd maker-cli -p 127.0.0.1:6203 stop' ]]
                 if [[ "$DRAIN_CASE" == stop_timeout ]]; then stall; fi
                 case "$DRAIN_CASE" in
-                    post_drain_inspection_failed|post_drain_inspection_timeout|lookup_timeout|stop_timeout|accepted_*|short_id|survived_down|replacement_state_*|replacement_exited|down_failed|deadline*|delayed_restart*|transient|seed_graceful|seed_restarting|seed_cancel_drain)
+                    post_drain_inspection_failed|post_drain_inspection_timeout|lookup_timeout|stop_timeout|accepted_*|changed_tor|short_id|survived_down|replacement_state_*|replacement_exited|down_failed|deadline*|delayed_restart*|transient|seed_graceful|seed_restarting|seed_cancel_drain)
                         touch "$DRAIN_FIXTURE/drained"
                         echo 'drain accepted'
                         ;;
@@ -239,6 +239,10 @@ case "$1:${2:-}" in
     compose:exec) echo '{"initialblockdownload":false,"blocks":100}' ;;
     compose:ps)
         [[ "$*" != *--no-trunc* ]] || exit 1
+        if [[ "$DRAIN_CASE" == changed_tor ]]; then
+            if [[ "$*" == *makerd-internal* ]]; then echo maker-container-id; fi
+            exit 0
+        fi
         if [[ "$DRAIN_CASE" == short_* ]]; then echo maker-container; exit 0; fi
         if [[ "$DRAIN_CASE" == other_project ]]; then exit 0; fi
         if [[ "$DRAIN_CASE" == unknown_project ]]; then exit 1; fi
@@ -251,6 +255,9 @@ case "$1:${2:-}" in
         fi
         ;;
     compose:down)
+        if [[ "$DRAIN_CASE" == changed_tor ]]; then
+            [[ "$COMPOSE_PROFILES" == *internal-tor* && "$COMPOSE_PROFILES" == *external-tor* ]] || exit 1
+        fi
         if [[ "$DRAIN_CASE" == down_failed ]]; then exit 1; fi
         ;;
     compose:logs)
@@ -473,7 +480,10 @@ expect_output 'bitcoind container stopped unexpectedly'
 run_case ibd_cancel 1 start
 [[ ! -d "$fixture_dir/.docker-lifecycle.lock" ]] || fail "Cancelled IBD left a stale lock"
 check_stop short_id 0 3 1 1
-expect_calls 1 '^compose ps -aq makerd$'
+expect_calls 1 '^compose ps -aq makerd makerd-internal$'
+check_stop changed_tor 0 2 1 1
+expect_calls 1 '^compose ps -aq makerd makerd-internal$'
+expect_calls 1 '^container ls -aq --filter id=maker-container-id$'
 check_stop short_collision 1 2 0 0
 expect_calls 0 '^update '
 check_stop survived_down 1 2 1 1
