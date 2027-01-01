@@ -324,6 +324,7 @@ openswap taker::api::tests::compat_v023_maker_hello_cannot_repin_a_new_taker
 openswap taker::api::tests::handover_hello_deadline_includes_a_partial_reply
 openswap taker::api::tests::hello_sent_slowly_fails_within_the_assembly_limit
 openswap taker::api::tests::init_taker_config_persists_lightning_settings
+openswap taker::api::tests::payswap_skips_a_cached_out_of_range_lightning_fee
 openswap taker::api::tests::taker_config_debug_hides_wallet_password
 openswap taker::api::tests::the_read_timeout_applies_after_the_hello
 openswap taker::background_services::tests::a_heartbeat_reconnect_never_downgrades_a_maker_known_for_bip324
@@ -365,11 +366,13 @@ openswap taker::lightning_swap::tests::authorization_exchanges_run_within_the_wi
 openswap taker::lightning_swap::tests::authorization_reply_read_stops_at_its_deadline
 openswap taker::lightning_swap::tests::authorization_retries_only_ask_again_refusals
 openswap taker::lightning_swap::tests::authorization_retries_stop_at_the_window
+openswap taker::lightning_swap::tests::auto_pick_skips_cached_out_of_range_lightning_fees
 openswap taker::lightning_swap::tests::claim_records_from_before_the_attempt_field_load
 openswap taker::lightning_swap::tests::claim_replacements_double_up_to_the_cap
 openswap taker::lightning_swap::tests::cltv_delta_above_u16_is_rejected_not_truncated
 openswap taker::lightning_swap::tests::early_reject_silence_and_complete_rejection
 openswap taker::lightning_swap::tests::early_reject_window_is_not_stretched_by_a_slow_reply
+openswap taker::lightning_swap::tests::final_sync::handshake_refuses_a_live_lightning_fee_outside_the_range
 openswap taker::lightning_swap::tests::final_sync::recovery_returns_while_the_wallet_backend_is_down
 openswap taker::lightning_swap::tests::final_sync::routed_swap_returns_while_the_wallet_backend_is_down
 openswap taker::lightning_swap::tests::final_sync::swap_out_returns_while_the_wallet_backend_is_down
@@ -408,7 +411,10 @@ openswap taker::offers::tests::compat_offerbook_ignores_future_fields_but_refuse
 openswap taker::offers::tests::compat_offerbook_round_trips_all_states_through_v023
 openswap taker::offers::tests::discovery_replaces_spent_bond_metadata
 openswap taker::offers::tests::draining_sync_requests_preserves_polls_and_removals
+openswap taker::offers::tests::every_offer_fee_percentage_must_be_finite_and_in_range
 openswap taker::offers::tests::expired_bond_removes_its_suppression_record
+openswap taker::offers::tests::failed_legacy_migration_write_stops_startup
+openswap taker::offers::tests::failed_offerbook_repair_write_still_returns_the_repaired_book
 openswap taker::offers::tests::failed_offerbook_write_preserves_existing_file
 openswap taker::offers::tests::fidelity_candidate_transitions_enforce_one_live_bond
 openswap taker::offers::tests::groups_every_live_bond_claiming_an_address
@@ -424,7 +430,14 @@ openswap taker::offers::tests::mark_failure_keeps_one_unbroken_run
 openswap taker::offers::tests::mark_success_clears_an_unavailable_state
 openswap taker::offers::tests::offer_sync_records_bip324_before_the_offer_arrives
 openswap taker::offers::tests::offer_sync_requiring_bip324_never_retries_in_plaintext
+openswap taker::offers::tests::offerbook_load_drops_only_null_fee_lightning_terms
+openswap taker::offers::tests::offerbook_load_keeps_unknown_numbers_exact
 openswap taker::offers::tests::offerbook_load_removes_invalid_persisted_addresses
+openswap taker::offers::tests::offerbook_repair_does_not_mask_other_corruption
+openswap taker::offers::tests::offerbook_repair_keeps_a_ban_saved_while_it_waits
+openswap taker::offers::tests::offerbook_repair_keeps_array_form_records
+openswap taker::offers::tests::offerbook_repair_keeps_fields_this_build_does_not_know
+openswap taker::offers::tests::offerbook_save_waits_for_the_shared_lock
 openswap taker::offers::tests::offered_fidelity_outpoint_must_match_discovery
 openswap taker::offers::tests::only_a_manual_delete_lifts_a_ban
 openswap taker::offers::tests::removal_clears_the_suppression_record_too

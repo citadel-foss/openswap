@@ -404,9 +404,13 @@ mod tests {
     use bitcoind::tempfile::tempdir;
 
     use super::*;
-    use crate::atomic_file::read_json;
+    use serde::de::DeserializeOwned;
     #[cfg(unix)]
     use std::{fs::OpenOptions, io::Write, process::Command, thread};
+
+    fn read_json<T: DeserializeOwned>(path: &Path) -> serde_json::Result<T> {
+        serde_json::from_slice(&std::fs::read(path).unwrap())
+    }
 
     #[derive(Deserialize)]
     struct CompatV023Blocklist {
