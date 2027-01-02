@@ -6,7 +6,7 @@
 //! by the OpenSwap protocol.
 
 use std::{
-    io,
+    io::{self, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -97,6 +97,17 @@ pub(crate) fn connect_relay(
     route: &NostrRoute,
     timeout: Duration,
 ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, tungstenite::Error> {
+    connect_relay_over(relay_url, route, timeout, |tcp| tcp)
+}
+
+/// [`connect_relay`] with the TCP stream passed through `wrap` before the
+/// TLS and websocket handshakes, so the caller can bound its reads.
+pub(crate) fn connect_relay_over<S: Read + Write>(
+    relay_url: &str,
+    route: &NostrRoute,
+    timeout: Duration,
+    wrap: impl FnOnce(TcpStream) -> S,
+) -> Result<WebSocket<MaybeTlsStream<S>>, tungstenite::Error> {
     let invalid_relay = || io::Error::new(io::ErrorKind::InvalidInput, "invalid relay url");
     let uri: Uri = relay_url.parse().map_err(|_| invalid_relay())?;
     let scheme = uri.scheme_str().ok_or_else(invalid_relay)?;
@@ -128,7 +139,7 @@ pub(crate) fn connect_relay(
 
     tcp.set_read_timeout(Some(NOSTR_IO_TIMEOUT))?;
     tcp.set_write_timeout(Some(NOSTR_IO_TIMEOUT))?;
-    match tungstenite::client_tls_with_config(relay_url, tcp, None, None) {
+    match tungstenite::client_tls_with_config(relay_url, wrap(tcp), None, None) {
         Ok((ws, _)) => Ok(ws),
         Err(tungstenite::HandshakeError::Failure(e)) => Err(e),
         Err(tungstenite::HandshakeError::Interrupted(_)) => {

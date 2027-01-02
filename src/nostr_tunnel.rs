@@ -13,10 +13,12 @@
 //! unacknowledged for [`GIVE_UP`] is reset.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::TryInto,
     io::{self, ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -40,7 +42,7 @@ use tungstenite::{stream::MaybeTlsStream, Message, WebSocket};
 
 use crate::{
     bip324_stream::BIP324_PREAMBLE,
-    maker::nostr::{connect_relay, NostrRoute},
+    maker::nostr::{connect_relay_over, NostrRoute},
 };
 
 /// Bytes of the stream one event carries.
@@ -601,6 +603,40 @@ impl Drop for RelayHub {
     }
 }
 
+/// A relay's TCP stream whose reads fail with `WouldBlock` once `until` has
+/// passed. A websocket read returns only a whole message, so without this a
+/// relay that keeps sending parts of one could hold it past a read phase.
+struct ReadDeadline {
+    tcp: TcpStream,
+    until: Rc<Cell<Option<Instant>>>,
+}
+
+impl Read for ReadDeadline {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self
+            .until
+            .get()
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for ReadDeadline {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// A websocket to a relay, its reads bounded by a [`ReadDeadline`].
+type RelaySocket = WebSocket<MaybeTlsStream<ReadDeadline>>;
+
 /// One relay connection of a [`RelayHub`], reconnected until shutdown.
 struct RelayLink {
     relay: String,
@@ -617,10 +653,15 @@ impl RelayLink {
     fn run(self) {
         let mut backoff = Duration::from_secs(1);
         while !self.shutdown.load(Ordering::SeqCst) {
-            match connect_relay(&self.relay, &self.route, self.connect_timeout) {
+            let read_until = Rc::new(Cell::new(None));
+            let deadline = |tcp| ReadDeadline {
+                tcp,
+                until: read_until.clone(),
+            };
+            match connect_relay_over(&self.relay, &self.route, self.connect_timeout, deadline) {
                 Ok(socket) => {
                     backoff = Duration::from_secs(1);
-                    if let Err(e) = self.serve(socket) {
+                    if let Err(e) = self.serve(socket, &read_until) {
                         log::debug!("Nostr relay link to {} dropped: {e}", self.relay);
                     }
                 }
@@ -634,10 +675,14 @@ impl RelayLink {
         }
     }
 
-    fn serve(&self, mut socket: WebSocket<MaybeTlsStream<TcpStream>>) -> tungstenite::Result<()> {
+    fn serve(
+        &self,
+        mut socket: RelaySocket,
+        read_until: &Cell<Option<Instant>>,
+    ) -> tungstenite::Result<()> {
         let tcp = match socket.get_mut() {
-            MaybeTlsStream::Plain(tcp) => Some(tcp),
-            MaybeTlsStream::Rustls(tls) => Some(&mut tls.sock),
+            MaybeTlsStream::Plain(stream) => Some(&mut stream.tcp),
+            MaybeTlsStream::Rustls(tls) => Some(&mut tls.sock.tcp),
             _ => None,
         };
         if let Some(tcp) = tcp {
@@ -651,7 +696,7 @@ impl RelayLink {
         );
         socket.send(Message::Text(request.as_json().into()))?;
         let mut counted = false;
-        let result = self.pump(&mut socket, &mut counted);
+        let result = self.pump(&mut socket, read_until, &mut counted);
         if counted {
             self.subscribed.fetch_sub(1, Ordering::SeqCst);
         }
@@ -661,7 +706,8 @@ impl RelayLink {
 
     fn pump(
         &self,
-        socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+        socket: &mut RelaySocket,
+        read_until: &Cell<Option<Instant>>,
         counted: &mut bool,
     ) -> tungstenite::Result<()> {
         let mut heard = Instant::now();
@@ -674,6 +720,7 @@ impl RelayLink {
                 }
             }
             let until = Instant::now() + RELAY_POLL;
+            read_until.set(Some(until));
             for _ in 0..RELAY_READ_BATCH {
                 match socket.read() {
                     Ok(message) => {
@@ -1887,6 +1934,68 @@ mod tests {
             waited < Duration::from_secs(1),
             "a queued frame waited {:?} behind a steady trickle of relay messages",
             waited
+        );
+    }
+
+    #[test]
+    fn a_relay_link_sends_and_stops_while_a_relay_trickles_one_unfinished_message() {
+        use tungstenite::protocol::frame::{
+            coding::{Data, OpCode},
+            Frame,
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = format!("ws://{}", listener.local_addr().unwrap());
+        let (accepted_tx, accepted) = unbounded();
+        let (received_tx, received) = unbounded();
+        let (closed_tx, closed) = unbounded();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            if !matches!(socket.read(), Ok(Message::Text(_))) {
+                return;
+            }
+            socket
+                .get_mut()
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            accepted_tx.send(()).unwrap();
+            let mut opcode = OpCode::Data(Data::Text);
+            loop {
+                let fragment = Frame::message(Vec::new(), opcode, false);
+                opcode = OpCode::Data(Data::Continue);
+                if socket.send(Message::Frame(fragment)).is_err() {
+                    break;
+                }
+                match socket.read() {
+                    Ok(Message::Text(text)) if text.as_str() == "queued" => {
+                        let _ = received_tx.send(());
+                    }
+                    Ok(Message::Close(_)) => break,
+                    Ok(_) => {}
+                    Err(tungstenite::Error::Io(e))
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = closed_tx.send(());
+        });
+        let hub = RelayHub::start(
+            &[relay],
+            &NostrRoute::Direct,
+            Filter::new(),
+            Duration::from_secs(5),
+        );
+        accepted.recv_timeout(Duration::from_secs(10)).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        hub.links[0].try_send("queued".to_string()).unwrap();
+        assert!(
+            received.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "a queued frame waited behind a message the relay never finished"
+        );
+        drop(hub);
+        assert!(
+            closed.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "a dropped hub kept its link reading a message the relay never finished"
         );
     }
 
