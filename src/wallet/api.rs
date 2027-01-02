@@ -3971,10 +3971,21 @@ impl Wallet {
         }
     }
 
+    /// Creates a 2-of-2 P2WSH address with `other_pubkey`, watches it on the
+    /// backend, and returns it with our new private key.
+    /// Errors if `other_pubkey` is not compressed.
     pub(crate) fn create_and_import_swap_address(
         &mut self,
         other_pubkey: &PublicKey,
     ) -> Result<(Address, SecretKey), WalletError> {
+        // Standard SegWit v0 spend policy needs compressed keys. Core's `wsh()` parser
+        // enforces that, but Electrum has no such check.
+        if !other_pubkey.compressed {
+            return Err(WalletError::General(
+                "Swap multisig key must be compressed".to_string(),
+            ));
+        }
+
         let (my_pubkey, my_privkey) = generate_keypair();
 
         // create_multisig_reedemscript already follows BIP67 lexicographic ordering.
@@ -4025,15 +4036,21 @@ impl Wallet {
         descriptors_to_import.extend(self.get_unimported_wallet_desc(AddressType::P2TR)?);
 
         // Import swapcoin descriptors (Legacy only — multisig + contract redeemscripts)
+        // `wsh()` accepts only compressed keys, and Taproot coins have no multisig.
         for sc in self.store.incoming_swapcoins.values() {
             if let (Some(my_pubkey), Some(other_pubkey)) = (sc.my_pubkey, sc.other_pubkey) {
-                let descriptor_without_checksum =
-                    format!("wsh(sortedmulti(2,{},{}))", other_pubkey, my_pubkey);
-                descriptors_to_import.push(format!(
-                    "{}#{}",
-                    descriptor_without_checksum,
-                    compute_checksum(&descriptor_without_checksum)?
-                ));
+                if sc.protocol == ProtocolVersion::Legacy
+                    && my_pubkey.compressed
+                    && other_pubkey.compressed
+                {
+                    let descriptor_without_checksum =
+                        format!("wsh(sortedmulti(2,{},{}))", other_pubkey, my_pubkey);
+                    descriptors_to_import.push(format!(
+                        "{}#{}",
+                        descriptor_without_checksum,
+                        compute_checksum(&descriptor_without_checksum)?
+                    ));
+                }
             }
             if let Some(ref redeemscript) = sc.contract_redeemscript {
                 let contract_spk = redeemscript_to_scriptpubkey(redeemscript)?;
@@ -4048,13 +4065,18 @@ impl Wallet {
 
         for sc in self.store.outgoing_swapcoins.values() {
             if let (Some(my_pubkey), Some(other_pubkey)) = (sc.my_pubkey, sc.other_pubkey) {
-                let descriptor_without_checksum =
-                    format!("wsh(sortedmulti(2,{},{}))", other_pubkey, my_pubkey);
-                descriptors_to_import.push(format!(
-                    "{}#{}",
-                    descriptor_without_checksum,
-                    compute_checksum(&descriptor_without_checksum)?
-                ));
+                if sc.protocol == ProtocolVersion::Legacy
+                    && my_pubkey.compressed
+                    && other_pubkey.compressed
+                {
+                    let descriptor_without_checksum =
+                        format!("wsh(sortedmulti(2,{},{}))", other_pubkey, my_pubkey);
+                    descriptors_to_import.push(format!(
+                        "{}#{}",
+                        descriptor_without_checksum,
+                        compute_checksum(&descriptor_without_checksum)?
+                    ));
+                }
             }
             if let Some(ref redeemscript) = sc.contract_redeemscript {
                 let contract_spk = redeemscript_to_scriptpubkey(redeemscript)?;
@@ -5684,7 +5706,6 @@ pub(crate) mod test_support {
 
     /// Puts a confirmed seed coin in the wallet's UTXO cache, for tests that
     /// spend without a sync. Nothing checks its script, so neither does this.
-    #[cfg(feature = "lightning")]
     pub(crate) fn add_seed_coin(wallet: &mut Wallet, outpoint: OutPoint, value: Amount) {
         let entry = ListUnspentResultEntry {
             txid: outpoint.txid,
@@ -8230,10 +8251,11 @@ mod mempool_deferral_tests {
     use crate::{
         protocol::contract::{create_contract_redeemscript, Hash160},
         wallet::{
-            blockchain::SCRIPT_CACHE_TTL,
+            blockchain::{CoreRPC, SCRIPT_CACHE_TTL},
             swapcoin::{IncomingSwapCoin, OutgoingSwapCoin},
-            BondReplacement, FidelityBond, FidelityError,
+            BondReplacement, CoreRpcConfig, FidelityBond, FidelityError,
         },
+        watch_tower::watcher::tests::mock_core_rpc,
     };
     use bitcoin::{
         absolute::LockTime,
@@ -10359,6 +10381,111 @@ mod mempool_deferral_tests {
         assert_eq!(
             redeem.output[0].script_pubkey,
             first_address.script_pubkey()
+        );
+    }
+
+    /// Only Legacy coins with two compressed keys import a multisig descriptor;
+    /// a contract script is imported either way.
+    #[test]
+    fn multisig_descriptors_need_a_legacy_coin_with_compressed_keys() {
+        let (url, _) = mock_core_rpc(|method, _| match method {
+            "getnetworkinfo" => Ok(json!({"version": 280100})),
+            "listwallets" => Ok(json!(["descriptor-test"])),
+            "getwalletinfo" => Ok(json!({"descriptors": true, "scanning": false})),
+            "listdescriptors" => Ok(json!({"descriptors": []})),
+            other => Err(json!({"code": -32601, "message": format!("unexpected {other}")})),
+        });
+        let core = CoreRPC::new(&CoreRpcConfig {
+            url,
+            wallet_name: "descriptor-test".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = stub_wallet(
+            &temp_dir.path().join("wallet.cbor"),
+            AnyBlockchain::CoreRPC(core),
+        );
+
+        let compressed = pubkey(4);
+        let uncompressed = PublicKey::new_uncompressed(compressed.inner);
+        let taproot_outgoing = taproot_coin_and_recovery().0;
+        let taproot_incoming = IncomingSwapCoin::new_taproot(
+            key(2),
+            taproot_outgoing.hashlock_script.clone().unwrap(),
+            taproot_outgoing.timelock_script.clone().unwrap(),
+            taproot_outgoing.contract_tx.clone(),
+            Amount::from_sat(50_000),
+            1,
+        );
+
+        let my_key = pubkey(1);
+        let my_uncompressed = PublicKey::new_uncompressed(my_key.inner);
+        for (mut incoming, mut outgoing, my_pubkey, other_pubkey, multisig, raw) in [
+            (
+                taproot_incoming.clone(),
+                taproot_outgoing.clone(),
+                my_key,
+                uncompressed,
+                0,
+                0,
+            ),
+            (taproot_incoming, taproot_outgoing, my_key, compressed, 0, 0),
+            (incoming_coin(), outgoing_coin(), my_key, compressed, 1, 1),
+            (incoming_coin(), outgoing_coin(), my_key, uncompressed, 0, 1),
+            (
+                incoming_coin(),
+                outgoing_coin(),
+                my_uncompressed,
+                compressed,
+                0,
+                1,
+            ),
+        ] {
+            incoming.my_pubkey = Some(my_pubkey);
+            incoming.other_pubkey = Some(other_pubkey);
+            outgoing.my_pubkey = Some(my_pubkey);
+            outgoing.other_pubkey = Some(other_pubkey);
+
+            // One direction at a time, so neither can stand in for the other.
+            for is_incoming in [true, false] {
+                wallet.store.incoming_swapcoins.clear();
+                wallet.store.outgoing_swapcoins.clear();
+                if is_incoming {
+                    wallet.add_incoming_swapcoin(&incoming);
+                } else {
+                    wallet.add_outgoing_swapcoin(&outgoing);
+                }
+                let descriptors = wallet.descriptors_to_import().unwrap();
+                let count = |prefix| {
+                    descriptors
+                        .iter()
+                        .filter(|descriptor| descriptor.starts_with(prefix))
+                        .count()
+                };
+                assert_eq!(
+                    (count("wsh(sortedmulti("), count("raw(")),
+                    (multisig, raw),
+                    "{:?}, incoming: {is_incoming}, my key: {my_pubkey}, other key: {other_pubkey}",
+                    incoming.protocol
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn electrum_swap_address_needs_a_compressed_key() {
+        let url = start_electrum_stub(StubChain::with(&[]));
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = stub_wallet(&temp_dir.path().join("wallet.cbor"), electrum(&url));
+
+        let err = wallet
+            .create_and_import_swap_address(&PublicKey::new_uncompressed(pubkey(4).inner))
+            .unwrap_err();
+        assert!(
+            matches!(&err, WalletError::General(msg) if msg.contains("must be compressed")),
+            "{:?}",
+            err
         );
     }
 }

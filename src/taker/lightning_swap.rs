@@ -42,7 +42,9 @@ use crate::{
         Preimage,
     },
     protocol::{
-        common_messages::{GetOffer, MakerToTakerMessage, Offer, TakerToMakerMessage},
+        common_messages::{
+            GetOffer, MakerToTakerMessage, Offer, PeerOfferReply, TakerToMakerMessage,
+        },
         features::{choose_pins, unmet_for_swap},
         lightning_messages::{
             LightningMakerMessage, LightningOffer, LightningTakerMessage, LnHtlcFunded,
@@ -829,10 +831,10 @@ fn read_offer(socket: &mut PeerStream) -> Result<Offer, TakerError> {
     let bytes = socket
         .read_frame(None)
         .map_err(|e| general(format!("offer reply: {e:?}")))?;
-    let msg: MakerToTakerMessage =
+    let msg: PeerOfferReply =
         serde_cbor::from_slice(&bytes).map_err(|e| general(format!("bad offer: {e:?}")))?;
     match msg {
-        MakerToTakerMessage::Offer(offer) => Ok(*offer),
+        PeerOfferReply::Offer(offer) => Ok((*offer).into()),
         other => Err(general(format!("expected Offer, got {other:?}"))),
     }
 }

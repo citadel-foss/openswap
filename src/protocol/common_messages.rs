@@ -1,7 +1,11 @@
 //! Common OpenSwap Protocol Messages and Top-Level Message Enums.
 
-use bitcoin::{bip32::ChainCode, hashes::sha256d::Hash, Amount, PublicKey};
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use bitcoin::{
+    absolute::LockTime, bip32::ChainCode, hashes::sha256d::Hash, Amount, OutPoint, PublicKey,
+};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_cbor::Value;
 
 use super::{
@@ -184,7 +188,8 @@ pub struct SwapDetails {
     pub timelock: u32,
     /// Relative locktime offset (Taproot only). The time fee is priced on this negotiated
     /// offset, not the funding height, so it is fixed at negotiation and identical on both
-    /// sides. Not bound to the real lock duration; assess the CSV transition as the real fix.
+    /// sides. To admit a swap, the maker requires `refund_locktime_offset <= 1008` and
+    /// `timelock <= maker tip + refund_locktime_offset + 6`.
     pub refund_locktime_offset: u16,
 }
 
@@ -311,6 +316,113 @@ pub enum MakerToTakerMessage {
     Unsupported(UnsupportedMessage),
 }
 
+/// A [`FidelityBond`] as a peer sends it. Wallet files keep the raw transaction
+/// and unknown fields; from a peer both only fill our memory, so decoding skips
+/// them.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PeerFidelityBond {
+    outpoint: OutPoint,
+    amount: Amount,
+    lock_time: LockTime,
+    pubkey: PublicKey,
+    conf_height: Option<u32>,
+    is_spent: bool,
+    bond_index: u32,
+    /// Never needed: verification fetches the transaction from the backend.
+    #[serde(default, rename = "tx")]
+    _tx: Option<IgnoredAny>,
+}
+
+impl From<PeerFidelityBond> for FidelityBond {
+    fn from(bond: PeerFidelityBond) -> Self {
+        Self {
+            outpoint: bond.outpoint,
+            amount: bond.amount,
+            lock_time: bond.lock_time,
+            pubkey: bond.pubkey,
+            conf_height: bond.conf_height,
+            is_spent: bond.is_spent,
+            bond_index: bond.bond_index,
+            tx: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// A [`FidelityProof`] as a peer sends it.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PeerFidelityProof {
+    bond: PeerFidelityBond,
+    cert_hash: Hash,
+    cert_sig: bitcoin::secp256k1::ecdsa::Signature,
+}
+
+impl From<PeerFidelityProof> for FidelityProof {
+    fn from(proof: PeerFidelityProof) -> Self {
+        Self {
+            bond: proof.bond.into(),
+            cert_hash: proof.cert_hash,
+            cert_sig: proof.cert_sig,
+        }
+    }
+}
+
+/// An [`Offer`] as a peer sends it. Its fields and defaults must match `Offer`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PeerOffer {
+    base_fee: u64,
+    amount_relative_fee_pct: f64,
+    time_relative_fee_pct: f64,
+    required_confirms: u32,
+    minimum_locktime: u16,
+    max_size: u64,
+    min_size: u64,
+    tweakable_point: PublicKey,
+    fidelity: PeerFidelityProof,
+    tweak_chain_code: ChainCode,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    lightning: Option<LightningOffer>,
+}
+
+impl From<PeerOffer> for Offer {
+    fn from(offer: PeerOffer) -> Self {
+        Self {
+            base_fee: offer.base_fee,
+            amount_relative_fee_pct: offer.amount_relative_fee_pct,
+            time_relative_fee_pct: offer.time_relative_fee_pct,
+            required_confirms: offer.required_confirms,
+            minimum_locktime: offer.minimum_locktime,
+            max_size: offer.max_size,
+            min_size: offer.min_size,
+            tweakable_point: offer.tweakable_point,
+            fidelity: offer.fidelity.into(),
+            tweak_chain_code: offer.tweak_chain_code,
+            name: offer.name,
+            lightning: offer.lightning,
+        }
+    }
+}
+
+/// A maker's reply to [`GetOffer`]: a [`MakerToTakerMessage`] of which only the
+/// offer is decoded. Any other known variant keeps its name for the error, and
+/// its body is skipped.
+#[derive(Debug, Deserialize)]
+pub(crate) enum PeerOfferReply {
+    Offer(Box<PeerOffer>),
+    Hello(IgnoredAny),
+    AckSwapDetails(IgnoredAny),
+    RespContractSigsForSender(IgnoredAny),
+    ReqContractSigsAsRecvrAndSender(IgnoredAny),
+    RespContractSigsForRecvr(IgnoredAny),
+    LegacyPrivateKeyHandover(IgnoredAny),
+    TaprootContractData(IgnoredAny),
+    TaprootPrivateKeyHandover(IgnoredAny),
+    Lightning(IgnoredAny),
+    Unsupported(IgnoredAny),
+}
+
 /// The variant name of an externally tagged message: a one-entry map's key or
 /// bare text. Lets a receiver name a message it can't decode.
 fn variant_name(value: &Value) -> Option<(&str, Option<&Value>)> {
@@ -351,7 +463,6 @@ mod tests {
     use crate::utill::send_message;
     use serde_cbor::value::to_value;
     use std::{
-        collections::BTreeMap,
         io::Read,
         net::{TcpListener, TcpStream},
     };
@@ -488,5 +599,88 @@ mod tests {
         };
         assert_eq!(decoded, details);
         assert_eq!(decoded.protocol(), Some(ProtocolVersion::Taproot));
+    }
+
+    /// A released maker's `Offer` message with one field of its bond set to `field`.
+    fn offer_with_bond_field(name: &str, field: Value) -> Vec<u8> {
+        let fixture = include_bytes!("../../tests/fixtures/compat/v0.3.0/wire-maker-offer.cbor");
+        let mut message: Value = serde_cbor::from_slice(fixture).unwrap();
+        let mut value = &mut message;
+        for key in ["Offer", "fidelity", "bond"] {
+            let Value::Map(map) = value else { panic!() };
+            value = map.get_mut(&Value::Text(key.into())).unwrap();
+        }
+        let Value::Map(bond) = value else { panic!() };
+        bond.insert(Value::Text(name.into()), field);
+        serde_cbor::to_vec(&message).unwrap()
+    }
+
+    fn decode_peer_offer(bytes: &[u8]) -> Offer {
+        let PeerOfferReply::Offer(offer) = serde_cbor::from_slice(bytes).unwrap() else {
+            panic!()
+        };
+        (*offer).into()
+    }
+
+    #[test]
+    fn peer_offer_skips_bond_tx_and_unknown_fields() {
+        let nested = Value::Array(vec![Value::Bytes(vec![7; 1024]); 64]);
+        let bytes = offer_with_bond_field("future", nested);
+
+        // The normal decoder keeps both, and they survive a storage round trip.
+        let MakerToTakerMessage::Offer(mut expected) = serde_cbor::from_slice(&bytes).unwrap()
+        else {
+            panic!()
+        };
+        let bond = &mut expected.fidelity.bond;
+        assert!(bond.tx.is_some() && bond.extra.contains_key("future"));
+        let stored: FidelityBond =
+            serde_cbor::from_slice(&serde_cbor::to_vec(bond).unwrap()).unwrap();
+        assert_eq!(stored, *bond);
+
+        // The peer decoder drops exactly those two.
+        bond.tx = None;
+        bond.extra.clear();
+        let offer = decode_peer_offer(&bytes);
+        assert_eq!(offer, *expected);
+        assert_eq!(
+            offer
+                .fidelity
+                .bond
+                .generate_cert_hash("fixture-maker.onion:21", &offer.tweakable_point),
+            offer.fidelity.cert_hash
+        );
+
+        // The lowest CBOR integer does not fit the buffer `extra` goes through.
+        let bytes = offer_with_bond_field("future", Value::Integer(-(1 << 64)));
+        assert!(serde_cbor::from_slice::<MakerToTakerMessage>(&bytes).is_err());
+        assert_eq!(decode_peer_offer(&bytes), *expected);
+
+        // Only a decoder that never parses `tx` accepts one that is no transaction.
+        let bytes = offer_with_bond_field("tx", Value::Text("not a transaction".into()));
+        assert!(serde_cbor::from_slice::<MakerToTakerMessage>(&bytes).is_err());
+        assert_eq!(decode_peer_offer(&bytes), *expected);
+    }
+
+    #[test]
+    fn peer_offer_reply_names_other_messages_and_skips_their_body() {
+        for tag in [
+            "Hello",
+            "AckSwapDetails",
+            "RespContractSigsForSender",
+            "ReqContractSigsAsRecvrAndSender",
+            "RespContractSigsForRecvr",
+            "LegacyPrivateKeyHandover",
+            "TaprootContractData",
+            "TaprootPrivateKeyHandover",
+            "Lightning",
+            "Unsupported",
+        ] {
+            let bytes = tagged(tag, Value::Array(vec![Value::Null; 1024]));
+            let reply: PeerOfferReply = serde_cbor::from_slice(&bytes).unwrap();
+            assert_eq!(format!("{reply:?}"), format!("{tag}(IgnoredAny)"));
+        }
+        let unknown = tagged("FutureThing", Value::Null);
+        assert!(serde_cbor::from_slice::<PeerOfferReply>(&unknown).is_err());
     }
 }
