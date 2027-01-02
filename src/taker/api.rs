@@ -824,7 +824,7 @@ impl Taker {
 
         let require_features = Self::init_taker_config(&config, &data_dir)?;
 
-        let connector = BackendConnector::new(backend, shutdown.clone());
+        let connector = BackendConnector::new(backend.clone(), shutdown.clone());
 
         // Init OfferBook Sync
         let offerbook = OfferBookHandle::load_or_create(&data_dir)?;
@@ -833,7 +833,7 @@ impl Taker {
             &offerbook,
             registry,
             config.socks_port,
-            Arc::new(connector.connect()?),
+            backend,
             initial_sync_complete,
             shutdown.clone(),
         )?;
@@ -1098,15 +1098,15 @@ impl Taker {
         offerbook: &OfferBookHandle,
         registry: FileRegistry,
         socks_port: u16,
-        chain: Arc<AnyBlockchain>,
+        backend: BackendConfig,
         initial_sync_complete: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
     ) -> Result<OfferSyncHandle, TakerError> {
-        OfferSyncService::new(
+        OfferSyncService::from_config(
             offerbook.clone(),
             registry,
             socks_port,
-            chain,
+            backend,
             initial_sync_complete,
             shutdown,
         )
@@ -4293,8 +4293,9 @@ impl Taker {
 
     /// Fetches the offer from a single maker, verifies its fidelity proof, and
     /// stores the result in the offerbook. Adds the maker to the offerbook if
-    /// it is not already present. Blocks until the poll completes and returns
-    /// the maker's final state.
+    /// it is not already present. Returns the maker's final state, or an error
+    /// after waiting five minutes, time in the queue included. A poll already
+    /// accepted may still finish after that and update the offerbook.
     pub fn poll_maker(&self, address: String) -> Result<MakerOfferCandidate, TakerError> {
         let parsed = MakerAddress::try_from(address)
             .map_err(|e| TakerError::General(format!("Invalid maker address: {e}")))?;
@@ -5268,7 +5269,11 @@ mod tests {
     }
 
     use super::*;
-    use crate::protocol::features::{unmet_for_flow, KNOWN};
+    use crate::{
+        protocol::features::{unmet_for_flow, KNOWN},
+        taker::offers::MakerState,
+        wallet::{blockchain::mock_electrum, ElectrumConfig},
+    };
     use serde_cbor::{value::to_value, Value};
 
     fn test_dial() -> PeerDial {
@@ -5278,7 +5283,12 @@ mod tests {
             network: bitcoin::Network::Regtest,
         }
     }
-    use std::{collections::BTreeMap, net::TcpListener, thread};
+    use std::{
+        collections::BTreeMap,
+        net::{Shutdown, SocketAddr, TcpListener},
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
 
     fn compat_hello_reply(reply: Value, needed: &[String]) -> Result<Vec<String>, TakerError> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5576,6 +5586,114 @@ mod tests {
         };
         assert!(Taker::init_taker_config(&config, dir.path()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    /// The wallet, the watcher and discovery each hold an Electrum session, so
+    /// a server that allows one more must be enough for the startup offer sync.
+    #[test]
+    fn startup_offer_sync_needs_one_electrum_session() {
+        const SESSIONS: usize = 4;
+        /// Ends the proxy however the test ends. Declared before the taker, so
+        /// it drops after the taker has closed its sessions.
+        struct StopProxy(Arc<AtomicBool>, SocketAddr, Option<thread::JoinHandle<()>>);
+        impl Drop for StopProxy {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                // Wakes the proxy to see the stop.
+                let _ = TcpStream::connect(self.1);
+                let ended = self.2.take().unwrap().join();
+                assert!(ended.is_ok() || thread::panicking());
+            }
+        }
+        let server = mock_electrum(|_, _| Ok(serde_json::Value::Null));
+        let upstream = server.url.strip_prefix("tcp://").unwrap().to_string();
+        // A proxy that leaves any session over the limit unanswered.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let url = format!("tcp://{proxy_addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let proxy = thread::spawn(move || {
+            let open = &AtomicUsize::new(0);
+            // The scope also joins the threads of every session.
+            thread::scope(|scope| {
+                for mut client in listener.incoming().flatten() {
+                    while open.load(Ordering::SeqCst) >= SESSIONS && !stopped.load(Ordering::SeqCst)
+                    {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    if stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    open.fetch_add(1, Ordering::SeqCst);
+                    let mut server = TcpStream::connect(&upstream).unwrap();
+                    let mut replies = server.try_clone().unwrap();
+                    let mut answered = client.try_clone().unwrap();
+                    scope.spawn(move || std::io::copy(&mut replies, &mut answered));
+                    scope.spawn(move || {
+                        let _ = std::io::copy(&mut client, &mut server);
+                        let _ = server.shutdown(Shutdown::Both);
+                        open.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            });
+        });
+        let _proxy = StopProxy(stop, proxy_addr, Some(proxy));
+
+        // A maker due for a poll, which runs only once the preflight is done.
+        let address = if cfg!(feature = "integration-test") {
+            "127.0.0.1:1"
+        } else {
+            "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion"
+        };
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let book = serde_json::json!({ "makers": [{
+            "address": address,
+            "fidelity_outpoint": null,
+            "offer": null,
+            "state": { "Unavailable": {
+                "reason": "AwaitingOffer", "since_ts": null, "last_attempt_ts": null, "attempts": 0
+            } },
+            "protocol": null,
+            "last_offer_update_ts": null,
+            "next_offer_check_ts": null,
+        }] });
+        fs::write(dir.path().join("offerbook.json"), book.to_string()).unwrap();
+        let taker = Taker::init(TakerInitConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            backend: BackendConfig::Electrum(ElectrumConfig {
+                url,
+                max_retries: 0,
+                ..Default::default()
+            }),
+            password: Some("test".to_string()),
+            connection_type: ConnectionType::Clearnet,
+            // Nothing listens here, so the maker and the relay are unreachable.
+            socks_port: 1,
+            nostr_relays: vec!["ws://127.0.0.1:1".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let started = Instant::now();
+        loop {
+            let polled = matches!(
+                &taker.offerbook.all_makers().unwrap()[0].state,
+                MakerState::Unavailable(state) if state.attempts > 0
+            );
+            // Every session the startup asks for: the three held ones, the
+            // preflight's and the fetch worker's.
+            let calls = server.calls.lock().unwrap().clone();
+            let opened = calls.iter().filter(|c| *c == "server.features").count();
+            if polled && opened > SESSIONS {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the startup offer sync is waiting for a session"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

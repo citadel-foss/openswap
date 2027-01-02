@@ -21,7 +21,7 @@ mod corerpc;
 mod electrum;
 
 #[cfg(test)]
-pub(crate) use corerpc::tests::ZmqPublisher;
+pub(crate) use corerpc::tests::{blockchain_info, mock_core_config, ZmqPublisher};
 pub use corerpc::{CoreRPC, CoreRpcConfig};
 #[cfg(test)]
 pub(crate) use electrum::tests::{mock_electrum, scripthash, MockElectrum};
@@ -426,7 +426,8 @@ pub enum AnyBlockchain {
 }
 
 /// Opens backend connections outside the wallet lock: a connect can retry for minutes.
-/// Holds the config and shutdown flag the wallet's own backend was built from.
+/// Holds the config the wallet's own backend was built from, and the shutdown flag
+/// of whoever owns the connections.
 #[derive(Clone)]
 pub(crate) struct BackendConnector {
     config: BackendConfig,
@@ -470,6 +471,14 @@ impl AnyBlockchain {
             BackendConfig::Electrum(cfg) => Ok(AnyBlockchain::Electrum(
                 Electrum::with_shutdown_flag(cfg, shutdown)?,
             )),
+        }
+    }
+
+    /// The config this connection was opened with.
+    pub(crate) fn config(&self) -> BackendConfig {
+        match self {
+            AnyBlockchain::CoreRPC(b) => BackendConfig::CoreRpc(b.config.clone()),
+            AnyBlockchain::Electrum(b) => BackendConfig::Electrum(b.config.clone()),
         }
     }
 

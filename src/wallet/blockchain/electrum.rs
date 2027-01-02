@@ -589,7 +589,7 @@ pub struct Electrum {
     inner: Mutex<ElectrumClient>,
     /// Connection config, retained so a fresh independent connection can be
     /// built via [`Electrum::reconnect`] (the watchtower needs its own).
-    config: ElectrumConfig,
+    pub(super) config: ElectrumConfig,
     /// Ping cadence for `poll_event`, resolved from the config at construction.
     ping_interval: Duration,
     /// Set when a call's connection fails or `call` rebuilds the client.

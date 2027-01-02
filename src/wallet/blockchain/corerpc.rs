@@ -227,7 +227,7 @@ pub struct CoreRPC {
     rpc: Client,
     /// Same endpoint as `rpc`, with [`RESCAN_TIMEOUT`] for the calls that rescan.
     rescan_rpc: Arc<Client>,
-    config: CoreRpcConfig,
+    pub(super) config: CoreRpcConfig,
     /// `rawtx`/`rawblock` subscriber, established lazily by the watchtower.
     zmq: ZmqSubscriber,
     /// Set by the owner to stop waiting for a pending rescan.
@@ -1453,6 +1453,14 @@ pub(crate) mod tests {
     fn mock_core(
         replies: Vec<(&'static str, Value)>,
     ) -> (CoreRPC, thread::JoinHandle<Vec<String>>) {
+        let (config, server) = mock_core_config(replies);
+        (CoreRPC::new(&config).unwrap(), server)
+    }
+
+    /// [`mock_core`] for a test that opens the connections itself.
+    pub(crate) fn mock_core_config(
+        replies: Vec<(&'static str, Value)>,
+    ) -> (CoreRpcConfig, thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock core");
         let addr = listener.local_addr().unwrap();
         let expected = replies.len();
@@ -1479,12 +1487,11 @@ pub(crate) mod tests {
             }
             seen
         });
-        let core = CoreRPC::new(&CoreRpcConfig {
+        let config = CoreRpcConfig {
             url: addr.to_string(),
             ..Default::default()
-        })
-        .unwrap();
-        (core, server)
+        };
+        (config, server)
     }
 
     #[test]
@@ -1674,7 +1681,7 @@ pub(crate) mod tests {
         assert!(!parent_shutdown.load(Ordering::SeqCst));
     }
 
-    fn blockchain_info(chain: &str) -> Value {
+    pub(crate) fn blockchain_info(chain: &str) -> Value {
         json!({ "chain": chain, "blocks": 0, "headers": 0,
             "bestblockhash": "0".repeat(64), "difficulty": 0.0,
             "mediantime": 0, "verificationprogress": 1.0, "initialblockdownload": false,

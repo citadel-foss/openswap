@@ -1078,8 +1078,26 @@ pub(crate) fn socks5_connect(
     let deadline = Instant::now() + timeout;
 
     let proxy = std::net::SocketAddr::from(([127, 0, 0, 1], socks_port));
-    let mut socket = TcpStream::connect_timeout(&proxy, timeout)?;
+    let socket = TcpStream::connect_timeout(&proxy, timeout)?;
+    let socket = socks5_handshake(socket, target_host, target_port, auth, deadline)?;
+    // The deadline only bounded the handshake. Callers get the socket with the
+    // timeouts they asked for, as before.
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
+    Ok(socket)
+}
 
+/// The handshake of [`socks5_connect`] over a `socket` already connected to the
+/// proxy, for a caller that must be able to close it while Tor is dialing. The
+/// caller sets the timeouts of the returned socket.
+#[cfg(not(feature = "integration-test"))]
+pub(crate) fn socks5_handshake(
+    mut socket: TcpStream,
+    target_host: &str,
+    target_port: u16,
+    auth: Option<(&str, &str)>,
+    deadline: Instant,
+) -> io::Result<TcpStream> {
     // Greeting: always offer no-auth, plus password when credentials exist.
     let mut greeting = vec![5u8];
     match auth {
@@ -1161,10 +1179,6 @@ pub(crate) fn socks5_connect(
         4 => read_socks_bytes_by(&mut socket, &mut [0u8; 18], deadline)?,
         t => return Err(io::Error::other(format!("unknown socks address type: {t}"))),
     }
-    // The deadline only bounded the handshake. Callers get the socket with the
-    // timeouts they asked for, as before.
-    socket.set_read_timeout(Some(timeout))?;
-    socket.set_write_timeout(Some(timeout))?;
     Ok(socket)
 }
 
