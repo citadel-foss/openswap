@@ -33,7 +33,7 @@ use crate::{
 };
 
 use super::{
-    api::MakerServer,
+    api::{MakerServer, RecoveringSwap},
     error::MakerError,
     handlers::{
         emit_maker_success_report, handle_message_in_session, ConnectionState, Maker,
@@ -370,11 +370,14 @@ fn serve(maker: Arc<MakerServer>) -> Result<(), MakerError> {
             for (swap_id, (inc, out)) in groups {
                 let maker_clone = Arc::clone(&maker);
                 let left = Arc::clone(&reboot_recoveries_left);
+                let recovering = maker.hold_recovering_id(&swap_id);
                 left.fetch_add(1, Relaxed);
                 let handle = thread::Builder::new()
                     .name(format!("reboot-recovery-{}", maker.config.network_port))
                     .spawn(move || {
-                        if let Err(e) = recover_from_swap(maker_clone, swap_id.clone(), inc, out) {
+                        if let Err(e) =
+                            recover_from_swap(maker_clone, swap_id.clone(), inc, out, recovering)
+                        {
                             log::error!("Reboot recovery failed for {}: {:?}", swap_id, e);
                         }
                         // Not on a panic: a recovery that never finished
@@ -1167,9 +1170,9 @@ fn check_for_idle_states(maker: Arc<MakerServer>) -> Result<(), MakerError> {
             break;
         }
 
-        let idle_swaps = maker.drain_idle_swaps(IDLE_CONNECTION_TIMEOUT)?;
+        let idle_swaps = maker.drain_idle_swaps_for_recovery(IDLE_CONNECTION_TIMEOUT)?;
 
-        for idle in idle_swaps {
+        for (idle, recovering) in idle_swaps {
             log::error!(
                 "[{}] Potential dropped connection from taker. Swap {} idle. Recovering from swap",
                 maker.config.network_port,
@@ -1197,6 +1200,7 @@ fn check_for_idle_states(maker: Arc<MakerServer>) -> Result<(), MakerError> {
                         idle.swap_id,
                         idle.incoming_swapcoins,
                         idle.outgoing_swapcoins,
+                        recovering,
                     ) {
                         log::error!("Failed to recover from swap {}: {:?}", swap_id, e);
                     }
@@ -1489,11 +1493,15 @@ fn check_for_preimage(
 ///    We extract it via the watch tower and sweep our incoming swapcoins.
 /// 2. **Timelock** (outgoing swapcoins): After the timelock expires, we reclaim
 ///    our outgoing funds via the timelock spending path.
+///
+/// The cleanups delete by swap id, so `_recovering` keeps new swaps off the id
+/// until this returns.
 fn recover_from_swap(
     maker: Arc<MakerServer>,
     swap_id: String,
     incoming_swapcoins: Vec<crate::wallet::swapcoin::IncomingSwapCoin>,
     outgoing_swapcoins: Vec<crate::wallet::swapcoin::OutgoingSwapCoin>,
+    _recovering: RecoveringSwap,
 ) -> Result<(), MakerError> {
     // The watcher hears each new block, so asking the server every pass is waste.
     // The fallback uses its own connection, kept while the watcher is down and dropped on error:

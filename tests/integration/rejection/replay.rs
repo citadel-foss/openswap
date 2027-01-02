@@ -6,6 +6,7 @@ use bitcoin::Amount;
 use openswap::{
     protocol::common_messages::ProtocolVersion,
     taker::{SwapParams, TakerBehavior},
+    utill::funding_fee_policy_sats,
 };
 
 use crate::test_framework::*;
@@ -353,7 +354,8 @@ fn maker_rejects_concurrent_replayed_taproot_contract_data(world: &mut World) {
 
 /// The genuinely concurrent Legacy arm: swap 1's handler parks in the proof's
 /// confirmation wait holding the claim, so swap 2's replay is rejected at the
-/// claim without ever waiting. Exactly one swap may be funded.
+/// claim without ever waiting. Swap 2 negotiates another feerate, which moves the
+/// contract txid, so only the funding outpoint gives the replay away.
 #[world_test(
     backend = BitcoindBackend,
     maker_behaviors = [Normal],
@@ -366,23 +368,28 @@ fn maker_rejects_concurrent_replayed_taproot_contract_data(world: &mut World) {
     ],
 )]
 fn maker_rejects_concurrent_replayed_legacy_proof_of_funding(world: &mut World) {
-    let (taker1, taker2, maker_address, log_path, log_offset) = concurrent_replay_setup(world);
+    let (mut taker1, mut taker2, maker_address, log_path, log_offset) =
+        concurrent_replay_setup(world);
 
-    let params = |address: &str| {
-        SwapParams::new(ProtocolVersion::Legacy, Amount::from_sat(500_000), 1)
+    // The taker's one-input funding fee comes out of the amount it declares.
+    // Adding it back declares the same amount at any feerate, or the maker's
+    // amount check would refuse the replay before the claim.
+    let params = |feerate: u64| {
+        let funding_fee = funding_fee_policy_sats(1, u32::MAX, feerate as f64).unwrap();
+        let send_amount = Amount::from_sat(500_000 + funding_fee);
+        SwapParams::new(ProtocolVersion::Legacy, send_amount, 1)
             .with_tx_count(1)
-            .with_preferred_makers(vec![address.to_string()])
+            .with_feerate(feerate)
+            .with_preferred_makers(vec![maker_address.clone()])
     };
 
-    let run_swap = |mut taker: TakerHandle, address: String| {
-        thread::spawn(move || {
-            let summary = taker
-                .prepare(params(&address))
-                .expect("prepare must succeed");
-            taker.start(&summary.swap_id)
-        })
-    };
-    let swap1 = run_swap(taker1, maker_address.clone());
+    let swap1_params = params(1);
+    let swap1 = thread::spawn(move || {
+        let summary = taker1
+            .prepare(swap1_params)
+            .expect("prepare 1 must succeed");
+        taker1.start(&summary.swap_id)
+    });
 
     // Barrier: swap 1's handler is inside the confirmation wait.
     wait_for_log_after(
@@ -393,21 +400,32 @@ fn maker_rejects_concurrent_replayed_legacy_proof_of_funding(world: &mut World) 
         Duration::from_secs(120),
     );
 
-    let swap2 = run_swap(taker2, maker_address.clone());
-
     // The claim sits before the confirmation wait: swap 2's replay is
     // rejected while swap 1 is still parked — no block is needed for it.
+    let summary2 = taker2.prepare(params(3)).expect("prepare 2 must succeed");
+    let swap2 = taker2.start(&summary2.swap_id);
+    assert!(
+        swap2.is_err(),
+        "the maker must reject the concurrent replayed proof of funding"
+    );
     wait_for_log_after(
         &log_path,
         log_offset,
-        "already in use",
+        "Funding outpoint already in use",
         1,
-        Duration::from_secs(120),
+        Duration::from_secs(60),
     );
+    assert_log!(log_path, since log_offset; {
+        // The contract txids differ, so neither txid guard may be what refused.
+        lacks "ontract txid already in use",
+        // The maker must not build or send any funding while swap 1 waits.
+        lacks "outgoing swapcoins, requesting signatures",
+        lacks "SECURITY: Broadcasting",
+    });
 
     world.framework().set_block_gen_paused(false);
 
-    // Swap 1's wait observes the confirmation and funds exactly one hop.
+    // Swap 1's wait observes the confirmation and prepares its batch.
     wait_for_log_after(
         &log_path,
         log_offset,
@@ -415,16 +433,16 @@ fn maker_rejects_concurrent_replayed_legacy_proof_of_funding(world: &mut World) 
         1,
         Duration::from_secs(180),
     );
-    // The maker must fund exactly one hop across both swaps.
+    // Exactly one batch is prepared for signing across both swaps. It is never
+    // funded: swap 1's taker exits before returning its signatures.
     assert_log!(log_path, since log_offset; {
         count("outgoing swapcoins, requesting signatures") == 1,
     });
 
     let swap1_result = swap1.join().expect("swap 1 thread panicked");
-    let swap2_result = swap2.join().expect("swap 2 thread panicked");
     assert!(
-        swap1_result.is_err() && swap2_result.is_err(),
-        "neither swap may complete: the loser is rejected, the winner's counterpart is gone"
+        swap1_result.is_err(),
+        "swap 1 must not complete: its taker dies once the maker answers"
     );
 }
 

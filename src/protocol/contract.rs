@@ -1757,8 +1757,8 @@ mod test {
     #[test]
     fn short_multisig_redeemscript_is_rejected() {
         // The maker reads these pubkeys straight out of a peer's
-        // `ProofOfFunding` (maker/legacy_handlers.rs:248), before
-        // `check_reedemscript_is_multisig` runs in `verify_proof_of_funding`.
+        // `ProofOfFunding` in `process_proof_of_funding`, before
+        // `check_reedemscript_is_multisig` runs in `verify_proof_of_funding_terms`.
         let pub1 = PublicKey::from_str(
             "032e58afe51f9ed8ad3cc7897f634d881fdbe49a81564629ded8156bebd2ffd1af",
         )

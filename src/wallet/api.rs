@@ -929,6 +929,23 @@ impl Wallet {
         self.store.incoming_swapcoins.get(contract_txid)
     }
 
+    /// True when a saved incoming swapcoin outside `swap_id` spends one of
+    /// `outpoints`. A coin with no swap id counts as another swap's.
+    pub(crate) fn other_swap_spends_outpoint(
+        &self,
+        swap_id: &str,
+        outpoints: &HashSet<OutPoint>,
+    ) -> bool {
+        self.store.incoming_swapcoins.values().any(|sc| {
+            sc.swap_id.as_deref() != Some(swap_id)
+                && sc
+                    .contract_tx
+                    .input
+                    .first()
+                    .is_some_and(|input| outpoints.contains(&input.previous_output))
+        })
+    }
+
     /// Finds a incoming swap coin by contract txid (mutable).
     pub(crate) fn find_incoming_swapcoin_mut(
         &mut self,

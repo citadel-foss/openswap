@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock, RwLock, Weak,
+        Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -59,6 +59,7 @@ use super::{
         past_refund_deadline, ConnectionState, FundingGuard, Maker as MakerTrait, MakerConfig,
         SwapPhase, MAX_CONCURRENT_SWAPS, MAX_UNFUNDED_ADMISSIONS, MIN_CONTRACT_REACTION_TIME,
     },
+    legacy_handlers::funding_watch,
     rpc::server::MakerRpc,
 };
 
@@ -231,6 +232,12 @@ struct SwapState {
     /// swapcoins exist. This is what makes a concurrent duplicate fail at
     /// claim time instead of after both swaps funded the next hop.
     claimed_incoming_txids: Vec<Txid>,
+    /// Legacy funding outpoints claimed with those txids. The txid moves with
+    /// the negotiated feerate; the outpoint is the money and never does.
+    claimed_incoming_outpoints: Vec<OutPoint>,
+    /// Watches a Legacy proof registered. Nothing else removes them if the swap
+    /// ends before its batch is stored.
+    proof_watches: Vec<(OutPoint, bitcoin::ScriptBuf)>,
     /// Pending funding transactions (for Legacy protocol).
     /// Stored until signature exchange completes, then broadcast.
     pending_funding_txes: Vec<Transaction>,
@@ -273,6 +280,8 @@ impl Default for SwapState {
             incoming_swapcoins: Vec::new(),
             outgoing_swapcoins: Vec::new(),
             claimed_incoming_txids: Vec::new(),
+            claimed_incoming_outpoints: Vec::new(),
+            proof_watches: Vec::new(),
             pending_funding_txes: Vec::new(),
             funding_broadcast_txids: Vec::new(),
             service_fee_sats: 0,
@@ -894,10 +903,11 @@ pub struct MakerServer {
     settling_swaps: AtomicUsize,
     /// When the last swap finished settling, for the drain's replay grace.
     last_settled: Mutex<Option<Instant>>,
-    /// Serializes funding claims, so two passes for one swap cannot both claim.
-    funding_claims: Mutex<()>,
     /// Swaps whose funding step a handler is running.
     funding_in_progress: Mutex<HashSet<String>>,
+    /// Swaps handed to recovery, which deletes wallet records by swap id. A new
+    /// admission of the id would lose its own records to that cleanup.
+    recovering_swaps: Arc<Mutex<HashSet<String>>>,
     /// Recently completed handovers, retained for exact retry replay.
     completed_handovers: Mutex<HashMap<String, CompletedHandover>>,
     /// Watch service for contract monitoring.
@@ -989,6 +999,25 @@ impl Drop for SettlingSwap<'_> {
             *last = Some(Instant::now());
         }
         self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Refuses new admissions of a swap id while its recovery runs; see
+/// [`MakerServer::drain_idle_swaps_for_recovery`]. Dropping it releases the
+/// recovery hold.
+#[must_use = "dropping the guard releases the recovery hold on the swap id"]
+pub struct RecoveringSwap {
+    recovering: Arc<Mutex<HashSet<String>>>,
+    swap_id: String,
+}
+
+impl Drop for RecoveringSwap {
+    fn drop(&mut self) {
+        // Released even if the lock is poisoned, or the id stays refused for good.
+        self.recovering
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.swap_id);
     }
 }
 
@@ -1230,8 +1259,8 @@ impl MakerServer {
             drain_deadline: OnceLock::new(),
             settling_swaps: AtomicUsize::new(0),
             last_settled: Mutex::new(None),
-            funding_claims: Mutex::new(()),
             funding_in_progress: Mutex::new(HashSet::new()),
+            recovering_swaps: Arc::new(Mutex::new(HashSet::new())),
             watch_service,
             completed_handovers: Mutex::new(HashMap::new()),
             thread_pool: Arc::new(ThreadPool::new(config.network_port)),
@@ -1949,7 +1978,20 @@ impl MakerServer {
 
     /// Atomically release stale unfunded reservations and drain swaps requiring recovery.
     /// Returns swap data only for entries with on-chain recovery material.
+    ///
+    /// No recovery hold remains on return. A caller that runs recovery must keep new
+    /// swaps off the ids itself, or use [`Self::drain_idle_swaps_for_recovery`].
     pub fn drain_idle_swaps(&self, timeout: Duration) -> Result<Vec<IdleSwapData>, MakerError> {
+        let drained = self.drain_idle_swaps_for_recovery(timeout)?;
+        Ok(drained.into_iter().map(|(idle, _)| idle).collect())
+    }
+
+    /// [`Self::drain_idle_swaps`], with a guard per swap that keeps its id refused
+    /// at admission. Hold each guard until that swap's recovery ends.
+    pub fn drain_idle_swaps_for_recovery(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<(IdleSwapData, RecoveringSwap)>, MakerError> {
         // Read before the lock: a chain round trip while holding `ongoing_swaps`
         // would stall every handler. A failure here must not kill the recovery
         // thread, so this cycle falls back to the idle timeout alone.
@@ -1965,6 +2007,14 @@ impl MakerServer {
             }
         };
 
+        #[cfg(test)]
+        if let Some(hook) = tests::BEFORE_DRAIN.take() {
+            hook();
+        }
+        // Lock order: wallet, then `ongoing_swaps`. An entry and its reservation go
+        // together, or a new admission of the id could lose its own reservation.
+        let mut wallet = lock_debug!(self.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
         let mut swaps =
             lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
         let mut idle = Vec::new();
@@ -1976,13 +2026,27 @@ impl MakerServer {
             .filter(|(_, state)| state.is_unfunded() && state.last_activity.elapsed() > timeout)
             .map(|(id, _)| id.clone())
             .collect();
+        let mut freed = false;
         for id in &unfunded_ids {
-            swaps.remove(id);
+            // Unwatched under the lock: once the claims are free, this could remove
+            // the next owner's watches.
+            if let Some(state) = swaps.remove(id) {
+                for (outpoint, spk) in state.proof_watches {
+                    self.unwatch_outpoint(outpoint, spk);
+                }
+            }
+            // A swap can claim its coins just before its state stops reading as
+            // unfunded; never leave that claim behind with the dropped entry.
+            freed |= wallet.release_swap_locks(id, None);
             log::info!(
                 "[{}] Released idle unfunded swap {}",
                 self.config.network_port,
                 id
             );
+        }
+        // Before the funded swaps leave memory: a failed save must not lose them.
+        if freed {
+            wallet.save_to_disk().map_err(MakerError::Wallet)?;
         }
 
         // Carries why each swap was drained: an operator reading "dropped connection"
@@ -2015,33 +2079,34 @@ impl MakerServer {
                 );
             }
             if let Some(state) = swaps.remove(&id) {
-                idle.push(IdleSwapData {
+                // Held under the swaps lock, so no admission sees the id free.
+                let recovering = self.hold_recovering_id(&id);
+                let data = IdleSwapData {
                     swap_id: id,
                     protocol: state.negotiated.protocol,
                     swap_amount_sat: state.negotiated.swap_amount.to_sat(),
                     incoming_swapcoins: state.incoming_swapcoins,
                     outgoing_swapcoins: state.outgoing_swapcoins,
                     funding_broadcast_txids: state.funding_broadcast_txids,
-                });
-            }
-        }
-
-        drop(swaps);
-        // A swap can claim its coins just before its state stops reading as
-        // unfunded; never leave that claim behind with the dropped entry.
-        {
-            let mut wallet = lock_debug!(self.wallet.write())
-                .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-            let mut freed = false;
-            for id in &unfunded_ids {
-                freed |= wallet.release_swap_locks(id, None);
-            }
-            if freed {
-                wallet.save_to_disk().map_err(MakerError::Wallet)?;
+                };
+                idle.push((data, recovering));
             }
         }
 
         Ok(idle)
+    }
+
+    /// Keeps `swap_id` refused at admission until the guard drops. Never fails: a
+    /// poisoned lock must not cost a swap its recovery.
+    pub(crate) fn hold_recovering_id(&self, swap_id: &str) -> RecoveringSwap {
+        self.recovering_swaps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(swap_id.to_string());
+        RecoveringSwap {
+            recovering: self.recovering_swaps.clone(),
+            swap_id: swap_id.to_string(),
+        }
     }
 
     /// After a restart nothing in memory owns a reservation. Keep one only while
@@ -2399,6 +2464,7 @@ impl MakerServer {
     fn execute_frozen_plan(
         &self,
         swap_id: &str,
+        swap_start_time: Instant,
         plan: &[SplitPlan],
         gross: Amount,
         addresses: &[bitcoin::Address],
@@ -2414,30 +2480,22 @@ impl MakerServer {
             feerate
         };
 
-        // Once a swap has claimed coins, every later pass reuses exactly that
-        // claim: some of its funding may be out, or a concurrent pass may be
-        // building from it. The lock makes the check and the claim one step.
-        let _claiming =
-            lock_debug!(self.funding_claims.lock()).map_err(|_| MakerError::MutexPossion)?;
-        let (claimed, terms, service_fee) = {
-            let swaps =
-                lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
-            let state = swaps
-                .get(swap_id)
-                .ok_or(MakerError::General("No stored state for this swap"))?;
-            (
-                (!state.claimed_plan.is_empty()).then(|| state.claimed_plan.clone()),
-                state.negotiated,
-                state.service_fee_sats,
-            )
-        };
-        let fresh = claimed.is_none();
-
         // Coins are claimed only now, once the previous party's funding has
         // confirmed: an admission alone costs the taker nothing.
         let plan = {
+            // Lock order: wallet, then `ongoing_swaps`. Both stay held through the
+            // claim, so two passes cannot both claim, and the claim cannot land on
+            // a drained or newer admission of this id.
             let mut wallet = lock_debug!(self.wallet.write())
                 .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+            let mut swaps =
+                lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+            let state = own_admission(&mut swaps, swap_id, swap_start_time)?;
+            // Once a swap has claimed coins, every later pass reuses exactly that
+            // claim: some of its funding may be out, or a concurrent pass may be
+            // building from it.
+            let claimed = (!state.claimed_plan.is_empty()).then(|| state.claimed_plan.clone());
+            let fresh = claimed.is_none();
             let inputs = |plan: &[SplitPlan]| -> Vec<OutPoint> {
                 plan.iter()
                     .flat_map(|split| split.utxos.iter().copied())
@@ -2466,7 +2524,8 @@ impl MakerServer {
             } else if wallet.claim_swap_inputs(swap_id, &inputs(plan)) {
                 Ok(plan.to_vec())
             } else {
-                replan_funding(&wallet, &terms, service_fee, plan, gross).and_then(|replanned| {
+                let (terms, service_fee) = (&state.negotiated, state.service_fee_sats);
+                replan_funding(&wallet, terms, service_fee, plan, gross).and_then(|replanned| {
                     if !wallet.claim_swap_inputs(swap_id, &inputs(&replanned)) {
                         return Err(MakerError::General(
                             "Re-planned funding inputs are not free",
@@ -2491,28 +2550,10 @@ impl MakerServer {
                     wallet.release_swap_locks(swap_id, None);
                     return Err(MakerError::Wallet(e));
                 }
+                state.claimed_plan = plan.clone();
             }
             plan
         };
-        if fresh {
-            let mut swaps =
-                lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
-            if let Some(state) = swaps.get_mut(swap_id) {
-                state.claimed_plan = plan.clone();
-            } else {
-                drop(swaps);
-                // The idle drain dropped the swap while we claimed, so nothing
-                // would ever release this claim.
-                let mut wallet = lock_debug!(self.wallet.write())
-                    .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-                wallet.release_swap_locks(swap_id, None);
-                wallet.save_to_disk().map_err(MakerError::Wallet)?;
-                return Err(MakerError::General(
-                    "Swap plan expired; the taker must send new SwapDetails",
-                ));
-            }
-        }
-        drop(_claiming);
         #[cfg(feature = "integration-test")]
         if self.behavior() == MakerBehavior::AbandonFundingClaim {
             log::warn!(
@@ -2522,6 +2563,10 @@ impl MakerServer {
             return Err(MakerError::General("Test: abandoning the funding claim"));
         }
 
+        #[cfg(test)]
+        if let Some(hook) = tests::BEFORE_BUILD.take() {
+            hook();
+        }
         let mut funding_txes = Vec::with_capacity(plan.len());
         let mut payment_output_positions = Vec::with_capacity(plan.len());
         let mut total_miner_fee = 0u64;
@@ -2544,19 +2589,20 @@ impl MakerServer {
                     payment_output_positions.extend(result.payment_output_positions);
                 }
                 Err(e) => {
-                    if let Ok(mut wallet) = lock_debug!(self.wallet.write()) {
+                    let mut wallet = lock_debug!(self.wallet.write())
+                        .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+                    let mut swaps = lock_debug!(self.ongoing_swaps.lock())
+                        .map_err(|_| MakerError::MutexPossion)?;
+                    // A drain already dealt with this claim, and the id's
+                    // reservation may now belong to a newer admission.
+                    if let Ok(state) = own_admission(&mut swaps, swap_id, swap_start_time) {
+                        // The claim is gone, so the next pass must claim afresh.
+                        state.claimed_plan.clear();
                         // Persist it: `swap_locks` is restored from disk, so an
                         // unsaved release comes back as a stale reservation.
                         if wallet.release_swap_locks(swap_id, None) {
                             let _ = wallet.save_to_disk();
                         }
-                    }
-                    // The claim is gone, so the next pass must claim afresh.
-                    if let Some(state) = lock_debug!(self.ongoing_swaps.lock())
-                        .map_err(|_| MakerError::MutexPossion)?
-                        .get_mut(swap_id)
-                    {
-                        state.claimed_plan.clear();
                     }
                     return Err(MakerError::Wallet(e));
                 }
@@ -2688,6 +2734,22 @@ impl LiveSwapCounts {
     fn at_cap(&self) -> bool {
         self.funded >= MAX_CONCURRENT_SWAPS || self.unfunded >= MAX_UNFUNDED_ADMISSIONS
     }
+}
+
+/// The stored state of `swap_id`, if it is still the admission that began at
+/// `swap_start_time`. A handler that outlived its admission must not act on a
+/// newer one that reused the id.
+fn own_admission<'a>(
+    swaps: &'a mut HashMap<String, SwapState>,
+    swap_id: &str,
+    swap_start_time: Instant,
+) -> Result<&'a mut SwapState, MakerError> {
+    swaps
+        .get_mut(swap_id)
+        .filter(|stored| stored.swap_start_time == swap_start_time)
+        .ok_or(MakerError::General(
+            "Swap plan expired; the taker must send new SwapDetails",
+        ))
 }
 
 /// True when a swap other than `except_swap_id` already holds one of `txids`,
@@ -2982,9 +3044,10 @@ impl MakerTrait for MakerServer {
         self.watch_service.is_alive()
     }
 
-    fn create_funding_transactions(
+    fn create_admitted_funding_transactions(
         &self,
         swap_id: &str,
+        swap_start_time: Instant,
         amount: Amount,
         addresses: &[bitcoin::Address],
         feerate: f64,
@@ -3013,7 +3076,7 @@ impl MakerTrait for MakerServer {
         };
 
         let (funding_txes, payment_output_positions, _) =
-            self.execute_frozen_plan(swap_id, &plan, amount, addresses, feerate)?;
+            self.execute_frozen_plan(swap_id, swap_start_time, &plan, amount, addresses, feerate)?;
         Ok((funding_txes, payment_output_positions))
     }
 
@@ -3029,9 +3092,10 @@ impl MakerTrait for MakerServer {
 
     /// Waits on a fresh backend connection so no wallet lock is held for the
     /// wait's duration; the shared wait bounds arrival and confirmation.
-    fn wait_for_txs_on_chain(
+    fn wait_for_admitted_txs(
         &self,
         swap_id: &str,
+        swap_start_time: Instant,
         txids: &[bitcoin::Txid],
         required_confirms: u32,
     ) -> Result<(), MakerError> {
@@ -3044,10 +3108,10 @@ impl MakerTrait for MakerServer {
         let chain = self.backend.connect().map_err(MakerError::Wallet)?;
         // The wait can outlast the idle-drain timeout, so the per-poll hook
         // refreshes this swap's stored activity: a live handler never drains.
-        // If the swap is gone anyway, the wait stops.
+        // If the swap is gone or its id was admitted anew, the wait stops.
         let keep_alive = || {
             if let Ok(mut swaps) = lock_debug!(self.ongoing_swaps.lock()) {
-                if let Some(state) = swaps.get_mut(swap_id) {
+                if let Ok(state) = own_admission(&mut swaps, swap_id, swap_start_time) {
                     state.last_activity = Instant::now();
                     return false;
                 }
@@ -3175,9 +3239,10 @@ impl MakerTrait for MakerServer {
             .any(|(outpoint, _)| outpoint.txid == *txid))
     }
 
-    fn claim_incoming_contract_txids(
+    fn claim_admitted_contract_txids(
         &self,
         swap_id: &str,
+        swap_start_time: Instant,
         txids: &[Txid],
     ) -> Result<(), MakerError> {
         let mut swaps =
@@ -3186,9 +3251,7 @@ impl MakerTrait for MakerServer {
         if claimed_elsewhere {
             return Err(MakerError::General("Contract txid already in use"));
         }
-        let state = swaps
-            .get_mut(swap_id)
-            .ok_or(MakerError::General("No stored state for this swap"))?;
+        let state = own_admission(&mut swaps, swap_id, swap_start_time)?;
         // A retry re-sends the same contracts. A different list would drop the
         // first claim while its handler still holds those contracts, freeing
         // them for another swap to claim.
@@ -3197,6 +3260,109 @@ impl MakerTrait for MakerServer {
         }
         state.claimed_incoming_txids = txids.to_vec();
         state.last_activity = Instant::now();
+        Ok(())
+    }
+
+    fn claim_incoming_funding_outpoints(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
+        outpoints: &[OutPoint],
+    ) -> Result<(), MakerError> {
+        let requested: HashSet<OutPoint> = outpoints.iter().copied().collect();
+        if requested.len() != outpoints.len() {
+            return Err(MakerError::General("Duplicate funding outpoint"));
+        }
+        // Lock order: wallet, then `ongoing_swaps`. Both stay held to the end, so
+        // a swap cannot move from memory to disk between the two checks.
+        let wallet = lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        let mut swaps =
+            lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        let claimed_elsewhere = wallet.other_swap_spends_outpoint(swap_id, &requested)
+            || swaps.iter().any(|(id, state)| {
+                id.as_str() != swap_id
+                    && state
+                        .claimed_incoming_outpoints
+                        .iter()
+                        .chain(
+                            state
+                                .incoming_swapcoins
+                                .iter()
+                                .filter_map(|sc| sc.contract_tx.input.first())
+                                .map(|input| &input.previous_output),
+                        )
+                        .any(|outpoint| requested.contains(outpoint))
+            });
+        if claimed_elsewhere {
+            return Err(MakerError::General("Funding outpoint already in use"));
+        }
+        let state = own_admission(&mut swaps, swap_id, swap_start_time)?;
+        // As with the txids, a retry must not swap out what it first claimed.
+        if !state.claimed_incoming_outpoints.is_empty()
+            && state.claimed_incoming_outpoints != outpoints
+        {
+            return Err(MakerError::General(
+                "Funding outpoints differ from the claim",
+            ));
+        }
+        state.claimed_incoming_outpoints = outpoints.to_vec();
+        state.last_activity = Instant::now();
+        Ok(())
+    }
+
+    fn register_proof_watches(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
+        incoming: &[IncomingSwapCoin],
+    ) -> Result<(), MakerError> {
+        // Held throughout, so a drain sees every watch registered here or none.
+        let mut swaps =
+            lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        let state = own_admission(&mut swaps, swap_id, swap_start_time)?;
+        for coin in incoming {
+            let txid = coin.contract_tx.compute_txid();
+            let mut watches: Vec<_> = (0..)
+                .zip(&coin.contract_tx.output)
+                .map(|(vout, txout)| (OutPoint::new(txid, vout), txout.script_pubkey.clone()))
+                .collect();
+            watches.push(funding_watch(coin).ok_or(MakerError::General(
+                "Incoming swapcoin has no funding watch",
+            ))?);
+            for watch in watches {
+                self.register_watch_outpoint(watch.0, watch.1.clone())?;
+                // A retried proof registers the same watches again.
+                if !state.proof_watches.contains(&watch) {
+                    state.proof_watches.push(watch);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn release_unverified_claims(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
+    ) -> Result<(), MakerError> {
+        let mut swaps =
+            lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        // Incoming coins are stored only once a proof has passed, and the swap
+        // built on that proof still needs its claims.
+        if let Some(state) = swaps.get_mut(swap_id).filter(|stored| {
+            stored.swap_start_time == swap_start_time && stored.incoming_swapcoins.is_empty()
+        }) {
+            // Unwatched before the claims are free, or this could remove the next
+            // owner's watches.
+            for (outpoint, spk) in state.proof_watches.drain(..) {
+                self.unwatch_outpoint(outpoint, spk);
+            }
+            state.claimed_incoming_outpoints.clear();
+            state.claimed_incoming_txids.clear();
+            // The next proof may name other funding, with its own refund deadline.
+            state.funding_confirmation_height = None;
+        }
         Ok(())
     }
 
@@ -3222,13 +3388,43 @@ impl MakerTrait for MakerServer {
 
     fn save_funding_batch(
         &self,
-        incoming: &[crate::wallet::swapcoin::IncomingSwapCoin],
-        outgoing: &[crate::wallet::swapcoin::OutgoingSwapCoin],
+        swap_id: &str,
+        expected_start_time: Instant,
+        incoming: &[IncomingSwapCoin],
+        outgoing: &[OutgoingSwapCoin],
     ) -> Result<(), MakerError> {
-        lock_debug!(self.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+        // Lock order: wallet, then `ongoing_swaps`. Both stay held through the
+        // save, so a drain cannot free the claims before the wallet holds them.
+        let mut wallet = lock_debug!(self.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        let mut swaps =
+            lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        let stored = own_admission(&mut swaps, swap_id, expected_start_time)?;
+        let incoming_txs = || incoming.iter().map(|sc| &sc.contract_tx);
+        let holds_txids = incoming_txs()
+            .map(Transaction::compute_txid)
+            .eq(stored.claimed_incoming_txids.iter().copied());
+        // Only Legacy claims outpoints: a Taproot contract tx is itself the funding.
+        let holds_outpoints = stored.negotiated.protocol != ProtocolVersion::Legacy
+            || incoming_txs()
+                .flat_map(|tx| &tx.input)
+                .map(|input| input.previous_output)
+                .eq(stored.claimed_incoming_outpoints.iter().copied());
+        if !holds_txids || !holds_outpoints {
+            return Err(MakerError::General(
+                "Swap no longer holds its incoming funding",
+            ));
+        }
+        #[cfg(test)]
+        if let Some(hook) = tests::BEFORE_BATCH_WRITE.take() {
+            hook();
+        }
+        wallet
             .save_funding_batch(incoming, outgoing)
-            .map_err(MakerError::Wallet)
+            .map_err(MakerError::Wallet)?;
+        // The handler still has work to do; the drain must not read this as idle.
+        stored.last_activity = Instant::now();
+        Ok(())
     }
 
     fn restart_funding_grace(&self, swap_id: &str) -> Result<(), MakerError> {
@@ -3361,12 +3557,12 @@ impl MakerTrait for MakerServer {
         Ok(())
     }
 
-    fn store_connection_state(
+    fn store_admission_state(
         &self,
         swap_id: &str,
         state: &ConnectionState,
         admission: bool,
-    ) -> Result<(), MakerError> {
+    ) -> Result<(Instant, Vec<SplitPlan>), MakerError> {
         // Plan before taking the swaps lock for the write: the pool snapshot,
         // the planner's sort and the policy netting are the expensive part, and
         // the wallet read lock is shared. Cheap rejections come first: a fresh
@@ -3431,7 +3627,21 @@ impl MakerTrait for MakerServer {
         } else {
             None
         };
+        #[cfg(test)]
+        if let Some(hook) = tests::AFTER_PLANNING.take() {
+            hook(self, swap_id);
+        }
 
+        // Lock order: wallet, then `ongoing_swaps`. A new admission holds both to
+        // the end, so no funding batch can be saved between its check and insert.
+        let wallet = if planned.is_some() {
+            Some(
+                lock_debug!(self.wallet.read())
+                    .map_err(|_| MakerError::General("Failed to lock wallet"))?,
+            )
+        } else {
+            None
+        };
         let mut swaps = lock_debug!(self.ongoing_swaps.lock())?;
 
         // A resent SwapDetails for a live swap is a reconnect after a dropped
@@ -3445,6 +3655,7 @@ impl MakerTrait for MakerServer {
             if !mismatched {
                 swap_state.last_activity = Instant::now();
             }
+            let admitted = (swap_state.swap_start_time, swap_state.funding_plan.clone());
             drop(swaps);
             if mismatched {
                 log::warn!(
@@ -3454,7 +3665,7 @@ impl MakerTrait for MakerServer {
                 );
                 return Err(MakerError::SwapParamMismatch);
             }
-            return Ok(());
+            return Ok(admitted);
         }
         // Refused only here, because the same swap may have been admitted by
         // another connection since the first lookup; its resend must succeed.
@@ -3469,6 +3680,35 @@ impl MakerTrait for MakerServer {
             ));
         }
 
+        // While we planned, another admission of this id may have saved its funding
+        // and drained. Admitting now would let the id reuse that saved funding.
+        if wallet
+            .as_ref()
+            .is_some_and(|wallet| wallet.swap_ids().contains(swap_id))
+        {
+            log::warn!(
+                "[{}] Rejecting SwapDetails for {}: its swap was saved to disk while we planned",
+                self.config.network_port,
+                swap_id,
+            );
+            return Err(MakerError::General("Swap id belongs to an unfinished swap"));
+        }
+
+        // A recovery may own this id with nothing on disk to show for it: a batch
+        // drained before its save. Its cleanup would delete this swap's records.
+        if planned.is_some()
+            && lock_debug!(self.recovering_swaps.lock())
+                .map_err(|_| MakerError::MutexPossion)?
+                .contains(swap_id)
+        {
+            log::warn!(
+                "[{}] Rejecting SwapDetails for {}: an earlier swap with this id is in recovery",
+                self.config.network_port,
+                swap_id,
+            );
+            return Err(MakerError::General("Swap id is still in recovery"));
+        }
+
         // A drain may have started while we planned. Checked under the lock the
         // drain decides under, so the swap is either rejected here and leaves
         // no state, or inserted before the drain looks and waited for.
@@ -3476,9 +3716,8 @@ impl MakerTrait for MakerServer {
         if planned.is_some() && self.behavior == MakerBehavior::DrainDuringAdmission {
             self.start_drain();
         }
-        if planned.is_some() && self.is_draining() {
-            drop(swaps);
-            return self.refuse_if_draining(swap_id);
+        if planned.is_some() {
+            self.refuse_if_draining(swap_id)?;
         }
 
         // The cap read before planning is only a cheap early reject: planning
@@ -3520,7 +3759,7 @@ impl MakerTrait for MakerServer {
             || swap_state.funding_plan.len() != state.funding_plan.len()
         {
             log::debug!(
-                "[SWAP_STATE] Source: maker::api::store_connection_state | Role: Maker | SwapID: {} | Phase: {:?} | FundingBroadcastTxids: {} | Incoming: {} | Outgoing: {} | FundingSplits: {}",
+                "[SWAP_STATE] Source: maker::api::store_admission_state | Role: Maker | SwapID: {} | Phase: {:?} | FundingBroadcastTxids: {} | Incoming: {} | Outgoing: {} | FundingSplits: {}",
                 swap_id,
                 state.phase,
                 state.funding_broadcast_txids.len(),
@@ -3554,9 +3793,7 @@ impl MakerTrait for MakerServer {
             state.protocol,
             state.outgoing_swapcoins.len()
         );
-        drop(swaps);
-
-        Ok(())
+        Ok((swap_state.swap_start_time, swap_state.funding_plan.clone()))
     }
 
     fn get_connection_state(&self, swap_id: &str) -> Result<Option<ConnectionState>, MakerError> {
@@ -3762,7 +3999,7 @@ impl MakerTrait for MakerServer {
         Ok(sigs)
     }
 
-    fn verify_proof_of_funding(
+    fn verify_proof_of_funding_terms(
         &self,
         message: &crate::protocol::legacy_messages::ProofOfFunding,
     ) -> Result<crate::protocol::Hash160, MakerError> {
@@ -3789,45 +4026,9 @@ impl MakerTrait for MakerServer {
 
         let min_reaction_time = MIN_CONTRACT_REACTION_TIME;
         let mut hashvalue: Option<crate::protocol::Hash160> = None;
-        // Each proof can be valid on its own, but repeating one outpoint makes the
-        // maker count the same incoming value twice and fund excess outgoing value.
-        let mut seen_outpoints = HashSet::with_capacity(message.confirmed_funding_txes.len());
-        let mut funding_confirmed_at: Option<u32> = None;
-
-        // Validate the cheap shape of every proof before waiting: a bad locktime
-        // must cost the peer a rejection, not the whole confirmation window.
-        let mut funding_txids = Vec::with_capacity(message.confirmed_funding_txes.len());
-        for funding_info in &message.confirmed_funding_txes {
-            let locktime = read_contract_locktime(&funding_info.contract_redeemscript)?;
-            if locktime.saturating_sub(message.refund_locktime) < min_reaction_time {
-                return Err(MakerError::General(
-                    "Next hop locktime too close to current hop locktime",
-                ));
-            }
-            let multisig_spk = redeemscript_to_scriptpubkey(&funding_info.multisig_redeemscript)?;
-            let funding_output_index = funding_info
-                .funding_tx
-                .output
-                .iter()
-                .position(|o| o.script_pubkey == multisig_spk)
-                .ok_or(MakerError::General("Funding output not found"))?
-                as u32;
-            let funding_txid = funding_info.funding_tx.compute_txid();
-            // Each proof can be valid on its own, but repeating one outpoint makes
-            // the maker count the same incoming value twice and fund excess outgoing.
-            if !seen_outpoints.insert(OutPoint {
-                txid: funding_txid,
-                vout: funding_output_index,
-            }) {
-                return Err(MakerError::General("Duplicate funding outpoint"));
-            }
-            funding_txids.push(funding_txid);
-        }
-
-        // Check the funding txs are confirmed to required depth, one wait for the
-        // whole batch. Same confirm source as the taproot path: the operator's
-        // config, not a hardcoded 1.
-        self.wait_for_txs_on_chain(&message.id, &funding_txids, self.config.required_confirms)?;
+        let wallet_read = lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        let (_, tweakable_pubkey, _) = wallet_read.get_tweakable_keypair()?;
 
         for funding_info in &message.confirmed_funding_txes {
             // Check that the new locktime is sufficiently short enough
@@ -3850,44 +4051,12 @@ impl MakerTrait for MakerServer {
                 .ok_or(MakerError::General("Funding output not found"))?
                 as u32;
 
-            let funding_txid = funding_info.funding_tx.compute_txid();
             let funding_outpoint = OutPoint {
-                txid: funding_txid,
+                txid: funding_info.funding_tx.compute_txid(),
                 vout: funding_output_index,
             };
 
-            let wallet_read = lock_debug!(self.wallet.read())
-                .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-
-            // A confirmed txid says nothing about its outputs. Without this the taker
-            // can prove funding with an outpoint it has already spent, and the maker
-            // funds the next hop against value it can never claim. Mempool spends
-            // count: a spend we can already see will confirm before our next hop.
-            if wallet_read
-                .blockchain
-                .get_tx_out(&funding_txid, funding_output_index, None)
-                .map_err(MakerError::Wallet)?
-                .is_none()
-            {
-                return Err(MakerError::General("Funding output already spent"));
-            }
-
-            // Earliest confirmation binds: that contract's refund window opens first.
-            if let Some(height) = wallet_read
-                .blockchain
-                .tx_block_height(&funding_txid)
-                .map_err(MakerError::Wallet)?
-            {
-                let height = height as u32;
-                funding_confirmed_at = Some(match funding_confirmed_at {
-                    Some(earliest) => earliest.min(height),
-                    None => height,
-                });
-            }
-
             check_reedemscript_is_multisig(&funding_info.multisig_redeemscript)?;
-
-            let (_, tweakable_pubkey, _) = wallet_read.get_tweakable_keypair()?;
 
             check_multisig_has_pubkey(
                 &funding_info.multisig_redeemscript,
@@ -3917,29 +4086,78 @@ impl MakerTrait for MakerServer {
             }
         }
 
-        // Legacy's refund deadline is counted from this height and nothing later can
-        // recover it, so record it while the proof is still in hand.
-        if let Some(height) = funding_confirmed_at {
-            if let Some(state) = lock_debug!(self.ongoing_swaps.lock())
-                .map_err(|_| MakerError::MutexPossion)?
-                .get_mut(&message.id)
-            {
-                state.funding_confirmation_height = Some(height);
-            }
-        }
-
         let hashvalue = hashvalue.ok_or(MakerError::General("No hashvalue found in contracts"))?;
         log::info!(
-            "[{}] Proof of funding verified successfully, hashvalue={:?}",
+            "[{}] Proof of funding terms verified, hashvalue={:?}",
             self.config.network_port,
             hashvalue.to_byte_array()
         );
         Ok(hashvalue)
     }
 
-    fn initialize_swap(
+    fn confirm_proof_of_funding(
         &self,
         swap_id: &str,
+        swap_start_time: Instant,
+        funding_outpoints: &[OutPoint],
+    ) -> Result<(), MakerError> {
+        // Check the funding txs are confirmed to required depth, one wait for the
+        // whole batch. Same confirm source as the taproot path: the operator's
+        // config, not a hardcoded 1.
+        let funding_txids: Vec<Txid> = funding_outpoints.iter().map(|o| o.txid).collect();
+        self.wait_for_admitted_txs(
+            swap_id,
+            swap_start_time,
+            &funding_txids,
+            self.config.required_confirms,
+        )?;
+
+        let mut funding_confirmed_at: Option<u32> = None;
+        for outpoint in funding_outpoints {
+            let wallet = lock_debug!(self.wallet.read())
+                .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+            // A confirmed txid says nothing about its outputs. Without this the taker
+            // can prove funding with an outpoint it has already spent, and the maker
+            // funds the next hop against value it can never claim. Mempool spends
+            // count: a spend we can already see will confirm before our next hop.
+            if wallet
+                .blockchain
+                .get_tx_out(&outpoint.txid, outpoint.vout, None)
+                .map_err(MakerError::Wallet)?
+                .is_none()
+            {
+                return Err(MakerError::General("Funding output already spent"));
+            }
+
+            // Earliest confirmation binds: that contract's refund window opens first.
+            if let Some(height) = wallet
+                .blockchain
+                .tx_block_height(&outpoint.txid)
+                .map_err(MakerError::Wallet)?
+            {
+                let height = height as u32;
+                funding_confirmed_at = Some(match funding_confirmed_at {
+                    Some(earliest) => earliest.min(height),
+                    None => height,
+                });
+            }
+        }
+
+        // Legacy's refund deadline is counted from this height and nothing later can
+        // recover it, so record it while the proof is still in hand.
+        let mut swaps =
+            lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        let state = own_admission(&mut swaps, swap_id, swap_start_time)?;
+        if funding_confirmed_at.is_some() {
+            state.funding_confirmation_height = funding_confirmed_at;
+        }
+        Ok(())
+    }
+
+    fn initialize_admitted_swap(
+        &self,
+        swap_id: &str,
+        swap_start_time: Instant,
         send_amount: Amount,
         next_multisig_pubkeys: &[PublicKey],
         next_hashlock_pubkeys: &[PublicKey],
@@ -3988,6 +4206,7 @@ impl MakerTrait for MakerServer {
 
         let (funding_txes, payment_output_positions, total_miner_fee) = self.execute_frozen_plan(
             swap_id,
+            swap_start_time,
             &plan,
             send_amount,
             &openswap_addresses,
@@ -4888,26 +5107,46 @@ pub(crate) mod tests {
     use super::{
         check_fees_can_price_a_swap, min_swap_amount, swap_cost_floor, BackendConnector,
         ConnectionState, MakerError, MakerServer, MakerServerConfig, MakerTrait, NegotiatedTerms,
-        ShutdownSignal, SwapPhase, SwapState, ThreadPool, WatchService, MIN_SWAP_STEP_SATS,
-        REFUND_LOCKTIME_BASE, UNPRICEABLE_FEES,
+        ShutdownSignal, SplitPlan, SwapPhase, SwapState, ThreadPool, WatchService,
+        MIN_CONTRACT_REACTION_TIME, MIN_SWAP_STEP_SATS, REFUND_LOCKTIME_BASE, UNPRICEABLE_FEES,
     };
     use crate::{
-        protocol::{contract::calculate_swap_fee, ProtocolVersion},
-        utill::MIN_RELAY_FEE_RATE,
-        wallet::{
-            seed_cli::WalletInUse, swapcoin::OutgoingSwapCoin, test_wallet, FidelityError,
-            WalletError, MIN_FIDELITY_BOND_AMOUNT_SATS,
+        maker::legacy_handlers::handle_legacy_message,
+        protocol::{
+            common_messages::{PrivateKeyHandover, SwapPrivkey},
+            contract::{
+                calculate_pubkey_from_nonce, calculate_swap_fee, create_contract_redeemscript,
+                create_multisig_redeemscript,
+            },
+            contract2::{create_hashlock_script, create_taproot_script, create_timelock_script},
+            legacy_messages::{FundingTxInfo, LegacyTakerMessage, ProofOfFunding},
+            Hash160, ProtocolVersion,
         },
-        watch_tower::{service::answering, watcher::WatcherEvent},
+        utill::{redeemscript_to_scriptpubkey, MIN_RELAY_FEE_RATE},
+        wallet::{
+            add_seed_coin,
+            blockchain::mock_electrum,
+            seed_cli::WalletInUse,
+            swapcoin::{IncomingSwapCoin, OutgoingSwapCoin},
+            test_wallet, BackendConfig, ElectrumConfig, FidelityError, WalletError, WalletStore,
+            MIN_FIDELITY_BOND_AMOUNT_SATS,
+        },
+        watch_tower::{
+            service::answering,
+            watcher::{WatcherCommand, WatcherEvent},
+        },
     };
     use bitcoin::{
         absolute::LockTime,
+        consensus::encode::serialize_hex,
         hashes::Hash,
         secp256k1::{Secp256k1, SecretKey},
         transaction::Version,
-        Amount, OutPoint, PublicKey, ScriptBuf, Transaction, Txid,
+        Address, Amount, Network, OutPoint, PublicKey, ScriptBuf, Transaction, TxIn, TxOut, Txid,
     };
+    use serde_json::{json, Value};
     use std::{
+        cell::Cell,
         collections::{HashMap, HashSet},
         path::Path,
         sync::{
@@ -4917,6 +5156,25 @@ pub(crate) mod tests {
         thread,
         time::{Duration, Instant},
     };
+
+    type AdmissionHook = fn(&MakerServer, &str);
+    type RaceHook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        /// Runs once in this thread's next store, after an admission is planned
+        /// and before it takes its locks: the gap a competing admission can use.
+        pub(super) static AFTER_PLANNING: Cell<Option<AdmissionHook>> =
+            const { Cell::new(None) };
+        /// Runs once in this thread's next drain, just before it locks the swaps.
+        pub(super) static BEFORE_DRAIN: Cell<Option<RaceHook>> = const { Cell::new(None) };
+        /// Runs once in this thread's next batch save, after its ownership checks
+        /// and before the wallet write.
+        pub(super) static BEFORE_BATCH_WRITE: Cell<Option<RaceHook>> =
+            const { Cell::new(None) };
+        /// Runs once in this thread's next funding, after it claimed its coins
+        /// and before it builds from them: no lock is held in between.
+        pub(super) static BEFORE_BUILD: Cell<Option<RaceHook>> = const { Cell::new(None) };
+    }
 
     /// A breach query the watcher cannot answer, or for a watch it no longer
     /// has, must not read as "not breached": the swap would carry on while
@@ -5174,8 +5432,8 @@ pub(crate) mod tests {
             drain_deadline: OnceLock::new(),
             settling_swaps: AtomicUsize::new(0),
             last_settled: Mutex::new(None),
-            funding_claims: Mutex::new(()),
             funding_in_progress: Mutex::new(HashSet::new()),
+            recovering_swaps: Arc::new(Mutex::new(HashSet::new())),
             completed_handovers: Mutex::new(HashMap::new()),
             watch_service,
             thread_pool: Arc::new(ThreadPool::new(0)),
@@ -5226,22 +5484,7 @@ pub(crate) mod tests {
     fn compat_maker_reservations_and_readmission_use_saved_coins() {
         let dir = tempfile::tempdir().unwrap();
         let maker = compat_test_maker(dir.path(), Vec::new());
-        let secret = SecretKey::from_slice(&[2; 32]).unwrap();
-        let mut coin = OutgoingSwapCoin::new_legacy(
-            secret,
-            PublicKey::new(secret.public_key(&Secp256k1::new())),
-            Transaction {
-                version: Version::TWO,
-                lock_time: LockTime::ZERO,
-                input: Vec::new(),
-                output: Vec::new(),
-            },
-            ScriptBuf::new(),
-            secret,
-            Amount::from_sat(50_000),
-            1,
-        );
-        coin.swap_id = Some("owned".into());
+        let mut coin = outgoing_coin("owned");
         coin.committed = true;
         coin.hash_preimage = Some([7; 32]);
         {
@@ -5285,6 +5528,844 @@ pub(crate) mod tests {
         (maker, state)
     }
 
+    /// A maker with admitted swaps "a" and "b", neither funded yet.
+    fn maker_with_two_swaps(dir: &Path) -> Arc<MakerServer> {
+        let maker = compat_test_maker(dir, Vec::new());
+        for id in ["a", "b"] {
+            let state = SwapState::default();
+            maker.ongoing_swaps.lock().unwrap().insert(id.into(), state);
+        }
+        maker
+    }
+
+    /// The start time a handler of the current admission of `id` carries.
+    fn admitted_at(maker: &MakerServer, id: &str) -> Instant {
+        maker.ongoing_swaps.lock().unwrap()[id].swap_start_time
+    }
+
+    fn claim_outpoints(
+        maker: &MakerServer,
+        id: &str,
+        outpoints: &[OutPoint],
+    ) -> Result<(), MakerError> {
+        maker.claim_incoming_funding_outpoints(id, admitted_at(maker, id), outpoints)
+    }
+
+    fn claim_txids(maker: &MakerServer, id: &str, txids: &[Txid]) -> Result<(), MakerError> {
+        maker.claim_admitted_contract_txids(id, admitted_at(maker, id), txids)
+    }
+
+    /// The incoming coin a swap builds over `funding`; `fee` stands in for the
+    /// negotiated feerate, which moves the contract txid.
+    fn incoming_coin(funding: OutPoint, fee: u64, swap_id: Option<&str>) -> IncomingSwapCoin {
+        let secret = SecretKey::from_slice(&[2; 32]).unwrap();
+        let mut coin = IncomingSwapCoin::new_legacy(
+            secret,
+            PublicKey::new(secret.public_key(&Secp256k1::new())),
+            Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: funding,
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(50_000 - fee),
+                    script_pubkey: ScriptBuf::new(),
+                }],
+            },
+            ScriptBuf::new(),
+            secret,
+            Amount::from_sat(50_000),
+            fee,
+        );
+        coin.swap_id = swap_id.map(String::from);
+        coin
+    }
+
+    fn outgoing_coin(swap_id: &str) -> OutgoingSwapCoin {
+        let secret = SecretKey::from_slice(&[2; 32]).unwrap();
+        let mut coin = OutgoingSwapCoin::new_legacy(
+            secret,
+            PublicKey::new(secret.public_key(&Secp256k1::new())),
+            Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: Vec::new(),
+                output: Vec::new(),
+            },
+            ScriptBuf::new(),
+            secret,
+            Amount::from_sat(50_000),
+            1,
+        );
+        coin.swap_id = Some(swap_id.into());
+        coin
+    }
+
+    /// The wallet file of the maker at `dir`, as a restart reads it.
+    fn saved_store(dir: &Path) -> WalletStore {
+        WalletStore::read_from_disk(&dir.join("wallet"), Some("test-password".into()))
+            .unwrap()
+            .0
+    }
+
+    /// Memory and disk must agree that `coins` coins were saved each way.
+    fn assert_batch_saved(maker: &MakerServer, dir: &Path, coins: usize) {
+        let reopened_dir = tempfile::tempdir().unwrap();
+        let mut reopened = test_wallet(&reopened_dir.path().join("wallet"));
+        reopened.store = saved_store(dir);
+        for wallet in [&*maker.wallet.read().unwrap(), &reopened] {
+            assert_eq!(wallet.get_incoming_swapcoins_count(), coins);
+            assert_eq!(wallet.get_outgoing_swapcoins_count(), coins);
+        }
+    }
+
+    fn assert_refused(result: Result<(), MakerError>, reason: &str) {
+        assert!(
+            matches!(&result, Err(MakerError::General(e)) if *e == reason),
+            "expected {:?}, got {:?}",
+            reason,
+            result
+        );
+    }
+
+    #[test]
+    fn funding_claim_refuses_a_repeated_outpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = maker_with_two_swaps(dir.path());
+        let funding = OutPoint::new(Txid::all_zeros(), 0);
+        assert_refused(
+            claim_outpoints(&maker, "a", &[funding, funding]),
+            "Duplicate funding outpoint",
+        );
+        // The refused request must leave no claim behind.
+        claim_outpoints(&maker, "b", &[funding]).unwrap();
+    }
+
+    /// The attack: one funding output under two feerates gives two contract
+    /// txids, so the txid claim passes and only the outpoint claim refuses.
+    #[test]
+    fn funding_claim_refuses_another_live_swaps_outpoint_at_any_feerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = maker_with_two_swaps(dir.path());
+        let funding = OutPoint::new(Txid::all_zeros(), 0);
+        for (id, fee) in [("a", 1), ("b", 2)] {
+            let txid = incoming_coin(funding, fee, None).contract_tx.compute_txid();
+            claim_txids(&maker, id, &[txid]).unwrap();
+        }
+        claim_outpoints(&maker, "a", &[funding]).unwrap();
+        let reuse = || claim_outpoints(&maker, "b", &[funding]);
+        assert_refused(reuse(), "Funding outpoint already in use");
+
+        // A live coin alone still holds the outpoint.
+        {
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            let state = swaps.get_mut("a").unwrap();
+            state.claimed_incoming_outpoints.clear();
+            state.incoming_swapcoins = vec![incoming_coin(funding, 1, Some("a"))];
+        }
+        assert_refused(reuse(), "Funding outpoint already in use");
+
+        // The claim leaves with the swap, so an unfunded one frees it.
+        maker.remove_swap_state("a").unwrap();
+        reuse().unwrap();
+    }
+
+    #[test]
+    fn funding_claim_retry_must_repeat_the_same_outpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = maker_with_two_swaps(dir.path());
+        let [first, second] = [0, 1].map(|vout| OutPoint::new(Txid::all_zeros(), vout));
+        for _ in 0..2 {
+            claim_outpoints(&maker, "a", &[first]).unwrap();
+        }
+        assert_refused(
+            claim_outpoints(&maker, "a", &[second]),
+            "Funding outpoints differ from the claim",
+        );
+        // Another output of the same funding tx is different money.
+        claim_outpoints(&maker, "b", &[second]).unwrap();
+    }
+
+    /// The race: the idle drain takes the swap after the handler's last liveness
+    /// check. Its claim is free then, so saving and funding would back two swaps.
+    #[test]
+    fn funding_batch_save_refuses_a_drained_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = maker_with_two_swaps(dir.path());
+        // Written up front, so the file can show that nothing was added.
+        maker.wallet.read().unwrap().save_to_disk().unwrap();
+        let funding = OutPoint::new(Txid::all_zeros(), 0);
+        let mut state = ConnectionState::new(ProtocolVersion::Legacy);
+        state.incoming_swapcoins = vec![incoming_coin(funding, 1, Some("a"))];
+        state.outgoing_swapcoins = vec![outgoing_coin("a")];
+        let txid = state.incoming_swapcoins[0].contract_tx.compute_txid();
+        let admit = |start: Instant| {
+            let stored = SwapState {
+                outgoing_swapcoins: state.outgoing_swapcoins.clone(),
+                swap_start_time: start,
+                ..Default::default()
+            };
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            swaps.insert("a".into(), stored);
+        };
+        let claim = || {
+            claim_outpoints(&maker, "a", &[funding]).unwrap();
+            claim_txids(&maker, "a", &[txid]).unwrap();
+        };
+        let save = |state: &ConnectionState| {
+            maker.save_funding_batch(
+                "a",
+                state.swap_start_time,
+                &state.incoming_swapcoins,
+                &state.outgoing_swapcoins,
+            )
+        };
+        let assert_saved = |coins: usize| assert_batch_saved(&maker, dir.path(), coins);
+        let expired = "Swap plan expired; the taker must send new SwapDetails";
+        let unclaimed = "Swap no longer holds its incoming funding";
+
+        admit(state.swap_start_time);
+        claim();
+        thread::sleep(Duration::from_millis(2));
+        let drained = maker.drain_idle_swaps(Duration::from_millis(1)).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_refused(save(&state), expired);
+        assert_saved(0);
+
+        // Nor may a handover that arrived before the drain put the coins back.
+        let mut late = state.clone();
+        late.swap_id = Some("a".into());
+        late.phase = SwapPhase::AwaitingPrivateKeyHandover;
+        // With no script to watch, the handler skips its backend spend check.
+        late.incoming_swapcoins[0].multisig_redeemscript = None;
+        let message = LegacyTakerMessage::PrivateKeyHandover(PrivateKeyHandover {
+            id: "a".into(),
+            privkeys: vec![SwapPrivkey {
+                identifier: ScriptBuf::new(),
+                key: SecretKey::from_slice(&[2; 32]).unwrap(),
+            }],
+        });
+        assert_refused(
+            handle_legacy_message(&maker, &mut late, message).map(drop),
+            expired,
+        );
+        assert_saved(0);
+
+        // A new admission of the same id is not this handler's swap, and it
+        // cannot save either before it claims the funding itself.
+        let mut readmitted = state.clone();
+        readmitted.swap_start_time += Duration::from_secs(1);
+        admit(readmitted.swap_start_time);
+        let stale = state.swap_start_time;
+        assert_refused(
+            maker.claim_incoming_funding_outpoints("a", stale, &[funding]),
+            expired,
+        );
+        assert_refused(
+            maker.claim_admitted_contract_txids("a", stale, &[txid]),
+            expired,
+        );
+        {
+            let swaps = maker.ongoing_swaps.lock().unwrap();
+            assert!(swaps["a"].claimed_incoming_outpoints.is_empty());
+            assert!(swaps["a"].claimed_incoming_txids.is_empty());
+        }
+        assert_refused(save(&state), expired);
+        assert_refused(save(&readmitted), unclaimed);
+        claim_txids(&maker, "a", &[txid]).unwrap();
+        assert_refused(save(&readmitted), unclaimed);
+        assert_saved(0);
+
+        claim();
+        save(&readmitted).unwrap();
+        assert_saved(1);
+    }
+
+    /// The race: the drain is about to lock the swaps while a save sits between
+    /// its ownership check and its write. The save must keep the drain out.
+    #[test]
+    fn drain_cannot_split_a_funding_batch_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = maker_with_two_swaps(dir.path());
+        let funding = OutPoint::new(Txid::all_zeros(), 0);
+        let incoming = incoming_coin(funding, 1, Some("a"));
+        let outgoing = outgoing_coin("a");
+        claim_outpoints(&maker, "a", &[funding]).unwrap();
+        claim_txids(&maker, "a", &[incoming.contract_tx.compute_txid()]).unwrap();
+        {
+            // Idle for long enough that the drain takes it if it gets the lock.
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            let state = swaps.get_mut("a").unwrap();
+            state.outgoing_swapcoins = vec![outgoing.clone()];
+            state.last_activity = Instant::now() - Duration::from_secs(120);
+        }
+
+        let (at_gate_tx, at_gate_rx) = mpsc::channel();
+        let (checked_tx, checked_rx) = mpsc::channel();
+        let draining = maker.clone();
+        let drain = thread::spawn(move || {
+            BEFORE_DRAIN.set(Some(Box::new(move || {
+                at_gate_tx.send(()).unwrap();
+                checked_rx.recv().unwrap();
+            })));
+            draining.drain_idle_swaps(Duration::from_secs(60)).unwrap()
+        });
+        at_gate_rx.recv().unwrap();
+
+        let saving = maker.clone();
+        BEFORE_BATCH_WRITE.set(Some(Box::new(move || {
+            checked_tx.send(()).unwrap();
+            // Long enough for the drain to take the lock if the save let go of it.
+            thread::sleep(Duration::from_millis(200));
+            assert!(
+                saving.ongoing_swaps.try_lock().is_err(),
+                "the save released the swaps between its check and its write"
+            );
+        })));
+        let start = admitted_at(&maker, "a");
+        maker
+            .save_funding_batch("a", start, &[incoming], &[outgoing])
+            .unwrap();
+
+        // The drain ran second, and the save had refreshed the swap.
+        assert!(drain.join().unwrap().is_empty());
+        assert!(maker.ongoing_swaps.lock().unwrap().contains_key("a"));
+        assert_batch_saved(&maker, dir.path(), 1);
+    }
+
+    /// A handler that outlived its admission must not reserve coins, confirm a
+    /// proof or release a claim under an id that a newer admission now holds.
+    #[test]
+    fn funding_claim_refuses_a_replaced_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = maker_with_two_swaps(dir.path());
+        let coin = OutPoint::new(Txid::all_zeros(), 0);
+        let value = Amount::from_sat(1_000_000);
+        add_seed_coin(&mut maker.wallet.write().unwrap(), coin, value);
+        let plan = [SplitPlan {
+            utxos: vec![coin],
+            value: Amount::from_sat(500_000),
+        }];
+        // With no addresses the plan's coins are claimed and nothing is built.
+        let fund = |start: Instant, addresses: &[Address]| {
+            maker
+                .execute_frozen_plan("a", start, &plan, plan[0].value, addresses, 1.0)
+                .map(drop)
+        };
+        let reserved = || maker.wallet.read().unwrap().store.swap_locks.len();
+
+        let current = admitted_at(&maker, "a");
+        let other = current + Duration::from_secs(1);
+        let expired = "Swap plan expired; the taker must send new SwapDetails";
+        assert_refused(fund(other, &[]), expired);
+        assert_eq!(reserved(), 0);
+        assert!(maker.ongoing_swaps.lock().unwrap()["a"]
+            .claimed_plan
+            .is_empty());
+
+        // The confirmation wait stops. With nothing to wait for, the check
+        // after the wait refuses instead.
+        let waited = maker.confirm_proof_of_funding("a", other, &[coin]);
+        assert!(
+            matches!(
+                waited,
+                Err(MakerError::Wallet(WalletError::Interrupted(
+                    "Abort requested"
+                )))
+            ),
+            "{:?}",
+            waited
+        );
+        assert_refused(maker.confirm_proof_of_funding("a", other, &[]), expired);
+
+        fund(current, &[]).unwrap();
+        assert_eq!(reserved(), 1);
+
+        // The id is admitted anew between this handler's claim and its build,
+        // which then fails because its coin is gone.
+        let newer_coin = OutPoint::new(Txid::all_zeros(), 1);
+        let replaced = maker.clone();
+        BEFORE_BUILD.set(Some(Box::new(move || {
+            let mut wallet = replaced.wallet.write().unwrap();
+            // Naming the coin also drops it from the wallet's cache.
+            wallet.release_swap_locks("a", Some(&[coin]));
+            wallet.reserve_swap_locks("a", &[newer_coin]);
+            let newer = SwapState {
+                swap_start_time: other,
+                claimed_plan: vec![SplitPlan {
+                    utxos: vec![newer_coin],
+                    value,
+                }],
+                ..Default::default()
+            };
+            let mut swaps = replaced.ongoing_swaps.lock().unwrap();
+            swaps.insert("a".into(), newer);
+        })));
+        let address = Address::p2wsh(&ScriptBuf::new(), Network::Regtest);
+        let failed = fund(current, &[address]);
+        assert!(
+            matches!(&failed, Err(MakerError::Wallet(WalletError::General(e)))
+                if e.contains("is no longer in the wallet")),
+            "{:?}",
+            failed
+        );
+        let wallet = maker.wallet.read().unwrap();
+        assert!(wallet.store.swap_locks["a"].outpoints.contains(&newer_coin));
+        let swaps = maker.ongoing_swaps.lock().unwrap();
+        assert_eq!(swaps["a"].claimed_plan[0].utxos, [newer_coin]);
+    }
+
+    /// Taproot claims no outpoints, so its txid claim alone guards the save.
+    #[test]
+    fn taproot_batch_save_needs_its_txid_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = maker_with_two_swaps(dir.path());
+        let mut swaps = maker.ongoing_swaps.lock().unwrap();
+        swaps.get_mut("a").unwrap().negotiated.protocol = ProtocolVersion::Taproot;
+        drop(swaps);
+        let secret = SecretKey::from_slice(&[2; 32]).unwrap();
+        let (key, _) = secret.x_only_public_key(&Secp256k1::new());
+        let value = Amount::from_sat(50_000);
+        let hashlock = create_hashlock_script(&[7; 32], &key);
+        // The maker's own hop refunds sooner than the one that pays it.
+        let [(incoming_tx, incoming_timelock), (outgoing_tx, outgoing_timelock)] =
+            [(0, 200), (1, 100)].map(|(vout, height)| {
+                let locktime = LockTime::from_height(height).unwrap();
+                let timelock = create_timelock_script(locktime, &key);
+                let (script_pubkey, _) =
+                    create_taproot_script(hashlock.clone(), timelock.clone(), key).unwrap();
+                let funding = OutPoint::new(Txid::all_zeros(), vout);
+                let mut tx = incoming_coin(funding, 0, None).contract_tx;
+                tx.output = vec![TxOut {
+                    value,
+                    script_pubkey,
+                }];
+                (tx, timelock)
+            });
+        let txid = incoming_tx.compute_txid();
+        let mut incoming = IncomingSwapCoin::new_taproot(
+            secret,
+            hashlock.clone(),
+            incoming_timelock,
+            incoming_tx,
+            value,
+            1,
+        );
+        let mut outgoing = OutgoingSwapCoin::new_taproot(
+            secret,
+            hashlock,
+            outgoing_timelock,
+            outgoing_tx,
+            value,
+            1,
+        );
+        incoming.swap_id = Some("a".into());
+        outgoing.swap_id = Some("a".into());
+        let (incoming, outgoing) = ([incoming], [outgoing]);
+        let save = || {
+            let start = admitted_at(&maker, "a");
+            maker.save_funding_batch("a", start, &incoming, &outgoing)
+        };
+        assert_refused(save(), "Swap no longer holds its incoming funding");
+        claim_txids(&maker, "a", &[txid]).unwrap();
+        save().unwrap();
+        assert_batch_saved(&maker, dir.path(), 1);
+    }
+
+    /// Methods v0.2.3 shipped name only the swap id. They must keep working, and
+    /// act on the admission that holds the id.
+    #[test]
+    fn released_maker_methods_act_on_the_stored_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = maker_with_two_swaps(dir.path());
+        let txid = Txid::all_zeros();
+        maker.claim_incoming_contract_txids("a", &[txid]).unwrap();
+        assert_eq!(
+            maker.ongoing_swaps.lock().unwrap()["a"].claimed_incoming_txids,
+            [txid]
+        );
+        assert_refused(
+            maker.claim_incoming_contract_txids("b", &[txid]),
+            "Contract txid already in use",
+        );
+        assert_refused(
+            maker.claim_incoming_contract_txids("gone", &[txid]),
+            "No stored state for this swap",
+        );
+    }
+
+    /// The attack: a proof that names someone's funding and then fails would
+    /// block their swap for as long as keepalives hold the failed one open.
+    #[test]
+    fn refused_legacy_proof_frees_its_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut maker = maker_with_two_swaps(dir.path());
+        let (watch_tx, watches) = mpsc::channel();
+        Arc::get_mut(&mut maker).unwrap().watch_service = WatchService::spawn(
+            watch_tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            || Ok(()),
+        )
+        .unwrap();
+        // What was registered and what was unwatched since the last call.
+        let watch_commands = || {
+            let (mut registered, mut unwatched) = (Vec::new(), Vec::new());
+            for command in watches.try_iter() {
+                match command {
+                    WatcherCommand::RegisterWatchRequest {
+                        outpoint,
+                        script_pubkey,
+                    } => registered.push((outpoint, script_pubkey)),
+                    WatcherCommand::Unwatch {
+                        outpoint,
+                        script_pubkey,
+                    } => unwatched.push((outpoint, script_pubkey)),
+                    _ => {}
+                }
+            }
+            (registered, unwatched)
+        };
+        let no_commands = (Vec::new(), Vec::new());
+        let nonce = SecretKey::from_slice(&[3; 32]).unwrap();
+        let tweakable = maker.get_tweakable_keypair().unwrap().1;
+        let pubkey = calculate_pubkey_from_nonce(&tweakable, &nonce).unwrap();
+        let multisig_redeemscript = create_multisig_redeemscript(&pubkey, &pubkey);
+        let funding_tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: Vec::new(),
+            output: vec![TxOut {
+                value: Amount::from_sat(500_000),
+                script_pubkey: redeemscript_to_scriptpubkey(&multisig_redeemscript).unwrap(),
+            }],
+        };
+        let funding = OutPoint::new(funding_tx.compute_txid(), 0);
+        let funding_spk = funding_tx.output[0].script_pubkey.clone();
+        // A chain where the funding is mined and unspent, and a fee no swap can
+        // pay: a good proof passes, then its build fails after registering.
+        let server = mock_electrum({
+            let funding_hex = serialize_hex(&funding_tx);
+            move |method, _| match method {
+                "blockchain.transaction.get" => Ok(json!(funding_hex)),
+                "blockchain.scripthash.get_history" => {
+                    Ok(json!([{ "tx_hash": funding.txid, "height": 1 }]))
+                }
+                "blockchain.scripthash.listunspent" => Ok(json!([
+                    { "tx_hash": funding.txid, "tx_pos": 0, "height": 1, "value": 500_000 }
+                ])),
+                _ => Ok(Value::Null),
+            }
+        });
+        let inner = Arc::get_mut(&mut maker).unwrap();
+        inner.config.base_fee = 1_000_000;
+        inner.backend = BackendConnector::new(
+            BackendConfig::Electrum(ElectrumConfig {
+                url: server.url.clone(),
+                ..Default::default()
+            }),
+            // Its own flag: the maker's would stop the connect before the wait.
+            Arc::new(AtomicBool::new(false)),
+        );
+        inner.wallet.write().unwrap().blockchain = inner.backend.connect().unwrap();
+
+        let mut state = ConnectionState::new(ProtocolVersion::Legacy);
+        state.swap_id = Some("a".into());
+        state.phase = SwapPhase::AwaitingContractData;
+        state.swap_amount = Amount::from_sat(500_000);
+        state.incoming_count = 1;
+        state.swap_feerate = 1.0;
+        state.timelock = 20;
+        state.swap_start_time = admitted_at(&maker, "a");
+        let contract = |locktime: u16| {
+            create_contract_redeemscript(&pubkey, &pubkey, &Hash160::hash(&[7; 32]), &locktime)
+        };
+        let agreed = contract(20 + MIN_CONTRACT_REACTION_TIME);
+        let binding = (funding, redeemscript_to_scriptpubkey(&agreed).unwrap());
+        maker
+            .wallet
+            .write()
+            .unwrap()
+            .cache_prevout_to_contract(&[binding])
+            .unwrap();
+        let mut proof = ProofOfFunding {
+            id: "a".into(),
+            confirmed_funding_txes: vec![FundingTxInfo {
+                funding_tx,
+                multisig_redeemscript,
+                multisig_nonce: nonce,
+                // Both hops share one locktime, which is refused on sight.
+                contract_redeemscript: contract(20),
+                hashlock_nonce: nonce,
+            }],
+            next_openswap_info: Vec::new(),
+            refund_locktime: 20,
+        };
+        let send = |state: &mut ConnectionState, proof: &ProofOfFunding| {
+            let message = LegacyTakerMessage::ProofOfFunding(proof.clone());
+            handle_legacy_message(&maker, state, message).map(drop)
+        };
+
+        // Refused before the claim: "b" holds the funding, yet the terms are
+        // what the maker names.
+        claim_outpoints(&maker, "b", &[funding]).unwrap();
+        assert_refused(
+            send(&mut state, &proof),
+            "Next hop locktime too close to current hop locktime",
+        );
+        proof.confirmed_funding_txes[0].contract_redeemscript = agreed;
+        assert_refused(send(&mut state, &proof), "Funding outpoint already in use");
+        let start_b = admitted_at(&maker, "b");
+        maker.release_unverified_claims("b", start_b).unwrap();
+        // "b" may be watching that funding, so the refused proof left it alone.
+        assert_eq!(watch_commands(), no_commands);
+
+        // A build that fails after registering removes exactly what it registered.
+        assert_refused(send(&mut state, &proof), "Swap fee exceeds incoming amount");
+        let contract_tx = &state.incoming_swapcoins[0].contract_tx;
+        let txid = contract_tx.compute_txid();
+        let proof_watches = vec![
+            (
+                OutPoint::new(txid, 0),
+                contract_tx.output[0].script_pubkey.clone(),
+            ),
+            (funding, funding_spk),
+        ];
+        let rolled_back = (proof_watches.clone(), proof_watches);
+        assert_eq!(watch_commands(), rolled_back);
+
+        // Good terms again, so this claims, then fails in the confirmation wait. The
+        // shutdown flag ends that wait at once instead of after its full timeout.
+        maker.shutdown.store(true, Ordering::SeqCst);
+        let refuse = |state: &mut ConnectionState| {
+            let result = send(state, &proof);
+            assert!(
+                matches!(result, Err(MakerError::Wallet(WalletError::Interrupted(_)))),
+                "{:?}",
+                result
+            );
+        };
+        // A height an earlier failed proof recorded, and one a passed proof did.
+        let set_height = || {
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            swaps.get_mut("a").unwrap().funding_confirmation_height = Some(90);
+        };
+        let height = || maker.ongoing_swaps.lock().unwrap()["a"].funding_confirmation_height;
+        set_height();
+        refuse(&mut state);
+        // It failed before it registered any watch, so there is none to remove.
+        assert_eq!(watch_commands(), no_commands);
+        assert_eq!(height(), None);
+
+        // An idle drain before the build fails removes them too, and no late one
+        // can follow.
+        let start_a = state.swap_start_time;
+        let watch =
+            |incoming: &[IncomingSwapCoin]| maker.register_proof_watches("a", start_a, incoming);
+        watch(&state.incoming_swapcoins).unwrap();
+        let admission = {
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            let stored = swaps.get_mut("a").unwrap();
+            let admission = SwapState {
+                proof_watches: Vec::new(),
+                ..stored.clone()
+            };
+            stored.phase = SwapPhase::AwaitingContractData;
+            stored.last_activity = Instant::now() - Duration::from_secs(120);
+            admission
+        };
+        let drained = maker.drain_idle_swaps(Duration::from_secs(60)).unwrap();
+        assert!(drained.is_empty());
+        assert_eq!(watch_commands(), rolled_back);
+        assert_refused(
+            watch(&state.incoming_swapcoins),
+            "Swap plan expired; the taker must send new SwapDetails",
+        );
+        let mut swaps = maker.ongoing_swaps.lock().unwrap();
+        swaps.insert("a".into(), admission);
+        drop(swaps);
+
+        claim_outpoints(&maker, "b", &[funding]).unwrap();
+        claim_txids(&maker, "b", &[txid]).unwrap();
+        maker.remove_swap_state("b").unwrap();
+
+        // Another admission's late failure must not free this one's claims.
+        claim_outpoints(&maker, "a", &[funding]).unwrap();
+        claim_txids(&maker, "a", &[txid]).unwrap();
+        let assert_held = || {
+            let swaps = maker.ongoing_swaps.lock().unwrap();
+            assert_eq!(swaps["a"].claimed_incoming_outpoints, [funding]);
+            assert_eq!(swaps["a"].claimed_incoming_txids, [txid]);
+        };
+        let other_admission = state.swap_start_time + Duration::from_secs(1);
+        maker
+            .release_unverified_claims("a", other_admission)
+            .unwrap();
+        assert_held();
+
+        // Nor may a failed retry, once an earlier proof has passed.
+        let mut swaps = maker.ongoing_swaps.lock().unwrap();
+        swaps.get_mut("a").unwrap().incoming_swapcoins = state.incoming_swapcoins.clone();
+        drop(swaps);
+        set_height();
+        refuse(&mut state);
+        assert_held();
+        assert_eq!(watch_commands(), no_commands);
+        assert_eq!(height(), Some(90));
+    }
+
+    /// The race: while this admission plans, another one of the same id saves
+    /// its funding and drains, so only the re-check under the locks sees it.
+    #[test]
+    fn admission_refuses_an_id_saved_while_it_planned() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        add_seed_coin(
+            &mut maker.wallet.write().unwrap(),
+            OutPoint::new(Txid::all_zeros(), 0),
+            Amount::from_sat(1_000_000),
+        );
+        let mut state = ConnectionState::new(ProtocolVersion::Legacy);
+        state.swap_amount = Amount::from_sat(500_000);
+        state.tx_count = 1;
+        state.incoming_count = 1;
+        state.max_input_budget = 2;
+        state.swap_feerate = 1.0;
+
+        AFTER_PLANNING.set(Some(|maker, swap_id| {
+            maker
+                .save_outgoing_swapcoin(&outgoing_coin(swap_id))
+                .unwrap();
+        }));
+        assert_refused(
+            maker.store_connection_state("raced", &state, true),
+            "Swap id belongs to an unfinished swap",
+        );
+        assert!(
+            AFTER_PLANNING.take().is_none(),
+            "planning was never reached"
+        );
+        assert!(maker.ongoing_swaps.lock().unwrap().is_empty());
+
+        // The same terms under an id nobody saved are admitted.
+        maker.store_connection_state("free", &state, true).unwrap();
+    }
+
+    /// The race: a batch drained before its save leaves nothing on disk, yet its
+    /// recovery deletes wallet records by swap id until it ends.
+    #[test]
+    fn admission_refuses_an_id_still_in_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = maker_with_two_swaps(dir.path());
+        add_seed_coin(
+            &mut maker.wallet.write().unwrap(),
+            OutPoint::new(Txid::all_zeros(), 0),
+            Amount::from_sat(1_000_000),
+        );
+        {
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            let state = swaps.get_mut("a").unwrap();
+            state.outgoing_swapcoins = vec![outgoing_coin("a")];
+            state.last_activity = Instant::now() - Duration::from_secs(120);
+        }
+        let drained = maker
+            .drain_idle_swaps_for_recovery(Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(drained.len(), 1);
+
+        let mut state = ConnectionState::new(ProtocolVersion::Legacy);
+        state.swap_amount = Amount::from_sat(500_000);
+        state.tx_count = 1;
+        state.incoming_count = 1;
+        state.max_input_budget = 2;
+        state.swap_feerate = 1.0;
+        let admit = || maker.store_connection_state("a", &state, true);
+        // Refused from the drain on, before the recovery thread has even started.
+        assert_refused(admit(), "Swap id is still in recovery");
+        // The guard alone holds the id, so a dispatch that drops it, as a
+        // failed thread spawn does, frees the id.
+        drop(drained);
+        admit().unwrap();
+    }
+
+    /// The race: a drain that drops the entry first and its reservation later can
+    /// free what a new admission of the id reserved in between.
+    #[test]
+    fn drain_drops_an_entry_and_its_reservation_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = maker_with_two_swaps(dir.path());
+        maker
+            .wallet
+            .write()
+            .unwrap()
+            .reserve_swap_locks("a", &[OutPoint::new(Txid::all_zeros(), 0)]);
+        {
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            let state = swaps.get_mut("a").unwrap();
+            state.phase = SwapPhase::AwaitingContractData;
+            state.last_activity = Instant::now() - Duration::from_secs(120);
+        }
+
+        let (at_gate_tx, at_gate_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let draining = maker.clone();
+        let drain = thread::spawn(move || {
+            BEFORE_DRAIN.set(Some(Box::new(move || {
+                at_gate_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+            })));
+            draining.drain_idle_swaps(Duration::from_secs(60)).unwrap()
+        });
+        at_gate_rx.recv().unwrap();
+        // While the reservation cannot be released, the entry must stay too.
+        let wallet = maker.wallet.read().unwrap();
+        go_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        // Never waits: a drain holding the swaps first would be waiting for us.
+        assert!(
+            maker
+                .ongoing_swaps
+                .try_lock()
+                .is_ok_and(|swaps| swaps.contains_key("a")),
+            "the drain took the swaps before the wallet"
+        );
+        assert!(wallet.store.swap_locks.contains_key("a"));
+        drop(wallet);
+
+        assert!(drain.join().unwrap().is_empty());
+        assert!(!maker.ongoing_swaps.lock().unwrap().contains_key("a"));
+        assert!(maker.wallet.read().unwrap().store.swap_locks.is_empty());
+    }
+
+    /// After a restart only the wallet knows the outpoint is taken. A saved
+    /// coin with no swap id has no provable owner, so it refuses everyone.
+    #[test]
+    fn funding_claim_refuses_a_saved_coins_outpoint_after_restart() {
+        let funding = OutPoint::new(Txid::all_zeros(), 0);
+        for (owner, refused) in [(Some("gone"), true), (None, true), (Some("a"), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let maker = maker_with_two_swaps(dir.path());
+            maker
+                .save_incoming_swapcoin(&incoming_coin(funding, 1, owner))
+                .unwrap();
+            drop(maker);
+
+            // The restarted maker knows only what the wallet file holds.
+            let saved = saved_store(dir.path());
+            let restarted_dir = tempfile::tempdir().unwrap();
+            let maker = maker_with_two_swaps(restarted_dir.path());
+            maker.wallet.write().unwrap().store = saved;
+            let result = claim_outpoints(&maker, "a", &[funding]);
+            if refused {
+                assert_refused(result, "Funding outpoint already in use");
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
     /// Without a drain the serve loop's check does nothing. With one and no
     /// swap in progress, the maker stops at once.
     #[test]
@@ -5317,7 +6398,10 @@ pub(crate) mod tests {
         ));
         assert!(!maker.ongoing_swaps.lock().unwrap().contains_key("new"));
 
-        maker.store_connection_state("live", &state, true).unwrap();
+        // The resend gets the live admission's start time, not its own.
+        let (start, _) = maker.store_admission_state("live", &state, true).unwrap();
+        assert_eq!(start, admitted_at(&maker, "live"));
+        assert_ne!(start, state.swap_start_time);
         assert!(!maker.shutdown.load(Ordering::SeqCst));
     }
 

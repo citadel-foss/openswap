@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bitcoin::{secp256k1::SecretKey, Amount, PublicKey, ScriptBuf, Txid};
+use bitcoin::{secp256k1::SecretKey, Amount, OutPoint, PublicKey, ScriptBuf, Txid};
 
 use super::{
     error::MakerError,
@@ -21,7 +21,8 @@ use crate::{
             create_multisig_redeemscript, create_receivers_contract_tx,
             read_pubkeys_from_multisig_redeemscript,
         },
-        legacy_messages::{FundingTxInfo, LegacyTakerMessage},
+        legacy_messages::{FundingTxInfo, LegacyTakerMessage, ProofOfFunding},
+        Hash160,
     },
     utill::{redeemscript_to_scriptpubkey, sweep_fee_policy_sats},
     wallet::{
@@ -164,7 +165,7 @@ fn process_req_contract_sigs_for_sender<M: Maker>(
 fn process_proof_of_funding<M: Maker>(
     maker: &Arc<M>,
     state: &mut ConnectionState,
-    pof: crate::protocol::legacy_messages::ProofOfFunding,
+    pof: ProofOfFunding,
 ) -> Result<Option<MakerToTakerMessage>, MakerError> {
     // Allow re-processing in AwaitingSignaturesOrPreimage: when the taker retries
     // after substituting a failed next-hop maker, it reconnects and re-sends
@@ -270,11 +271,9 @@ fn process_proof_of_funding<M: Maker>(
         ));
     }
 
-    // Claim the incoming contract txids before the confirmation wait inside
-    // `verify_proof_of_funding`, matching the Taproot order: a concurrent
-    // duplicate is rejected here, not after parking a handler for a full
-    // confirmation window. A same-swap retry re-claims its own txids. An
-    // error after this point leaves the claim to the swap drain.
+    // Claim the funding outpoints and contract txids before the confirmation wait:
+    // a concurrent duplicate must not park a handler. A same-swap retry re-claims
+    // its own; a failed first proof or the drain frees both.
     let (tweakable_privkey, _, _) = maker.get_tweakable_keypair()?;
     let secp = bitcoin::secp256k1::Secp256k1::new();
 
@@ -345,15 +344,48 @@ fn process_proof_of_funding<M: Maker>(
         .iter()
         .map(|sc| sc.contract_tx.compute_txid())
         .collect();
+    let funding_outpoints: Vec<OutPoint> = state
+        .incoming_swapcoins
+        .iter()
+        .map(|sc| sc.contract_tx.input[0].previous_output)
+        .collect();
+    // Checked before the claim: a proof we can refuse on sight must not hold
+    // another swap's funding through the confirmation wait.
+    let hashvalue = maker.verify_proof_of_funding_terms(&pof)?;
     // Held from the claim through the stored state: a reconnect resending
     // ProofOfFunding meanwhile is refused instead of building a second batch.
     let _funding = maker.begin_funding(&pof.id)?;
     #[cfg(feature = "integration-test")]
     super::handlers::pause_in_funding_step(maker.as_ref(), &pof.id);
-    maker.claim_incoming_contract_txids(&pof.id, &incoming_txids)?;
+    // The txids alone would let one funding output back a second swap at another
+    // feerate, so the outpoints are claimed too.
+    let response = maker
+        .claim_incoming_funding_outpoints(&pof.id, state.swap_start_time, &funding_outpoints)
+        .and_then(|_| {
+            maker.claim_admitted_contract_txids(&pof.id, state.swap_start_time, &incoming_txids)
+        })
+        .and_then(|_| {
+            maker.confirm_proof_of_funding(&pof.id, state.swap_start_time, &funding_outpoints)
+        })
+        .and_then(|_| build_outgoing_batch(maker, state, &pof, hashvalue, incoming_amount));
+    // A proof that stored no batch must not keep its claims: keepalives would
+    // hold them forever and block the swap the funding really belongs to. Its
+    // watches go too, as nothing else would ever remove them.
+    if response.is_err() {
+        maker.release_unverified_claims(&pof.id, state.swap_start_time)?;
+    }
+    response
+}
 
-    let hashvalue = maker.verify_proof_of_funding(&pof)?;
-
+/// Fund the next hop against a confirmed proof and store the batch. Separate so
+/// its caller can free the incoming claims on any error in here.
+fn build_outgoing_batch<M: Maker>(
+    maker: &Arc<M>,
+    state: &mut ConnectionState,
+    pof: &ProofOfFunding,
+    hashvalue: Hash160,
+    incoming_amount: Amount,
+) -> Result<Option<MakerToTakerMessage>, MakerError> {
     for funding_info in &pof.confirmed_funding_txes {
         maker.screen_funding_tx(&funding_info.funding_tx)?;
     }
@@ -376,22 +408,7 @@ fn process_proof_of_funding<M: Maker>(
     // Watch the incoming contract outputs for a hashlock or timelock spend, and
     // the funding outpoint behind each one: the taker holds its contract fully
     // signed, and only a watch on the funding sees that contract broadcast.
-    for incoming in &state.incoming_swapcoins {
-        let txid = incoming.contract_tx.compute_txid();
-        for (vout, txout) in incoming.contract_tx.output.iter().enumerate() {
-            maker.register_watch_outpoint(
-                bitcoin::OutPoint {
-                    txid,
-                    vout: vout as u32,
-                },
-                txout.script_pubkey.clone(),
-            )?;
-        }
-        let (outpoint, spk) = funding_watch(incoming).ok_or(MakerError::General(
-            "Incoming swapcoin has no funding watch",
-        ))?;
-        maker.register_watch_outpoint(outpoint, spk)?;
-    }
+    maker.register_proof_watches(&pof.id, state.swap_start_time, &state.incoming_swapcoins)?;
 
     log::info!(
         "[{}] Created {} incoming swapcoins, total amount: {}",
@@ -413,7 +430,7 @@ fn process_proof_of_funding<M: Maker>(
             .ok_or(MakerError::General("Sweep fee overflow"))?,
     );
     // Incoming amount and count are exact now, so this equals the forwardable
-    // the admission plan was frozen on; `initialize_swap` rejects any drift.
+    // the admission plan was frozen on; `initialize_admitted_swap` rejects any drift.
     let forwardable = incoming_amount
         .checked_sub(swap_fee)
         .and_then(|amt| amt.checked_sub(sweep_fee))
@@ -457,8 +474,9 @@ fn process_proof_of_funding<M: Maker>(
         .collect();
 
     // Executes the plan frozen at admission; its coins are claimed only now.
-    let (funding_txes, mut outgoing_swapcoins, _mining_fees) = maker.initialize_swap(
+    let (funding_txes, mut outgoing_swapcoins, _mining_fees) = maker.initialize_admitted_swap(
         &pof.id,
+        state.swap_start_time,
         forwardable,
         &next_multisig_pubkeys,
         &next_hashlock_pubkeys,
@@ -714,7 +732,12 @@ fn process_resp_contract_sigs_for_recvr_and_sender<M: Maker>(
     // store BEFORE broadcasting funding txs. Without this, a crash after
     // broadcast leaves the wallet with no record of these swapcoins,
     // making timelock recovery impossible.
-    maker.save_funding_batch(&state.incoming_swapcoins, &state.outgoing_swapcoins)?;
+    maker.save_funding_batch(
+        &resp.id,
+        state.swap_start_time,
+        &state.incoming_swapcoins,
+        &state.outgoing_swapcoins,
+    )?;
 
     refuse_if_breached(maker.as_ref(), &resp.id)?;
     refuse_if_funding_spent(maker.as_ref(), state, &resp.id)?;
@@ -1046,9 +1069,14 @@ fn process_legacy_handover<M: Maker>(
             incoming.other_privkey = Some(privkey.key);
         }
     }
-    for incoming in &state.incoming_swapcoins {
-        maker.save_incoming_swapcoin(incoming)?;
-    }
+    // A swap drained since this message arrived is recovery's now: saving its coins
+    // again could put back a claim on funding another swap has taken.
+    maker.save_funding_batch(
+        &handover.id,
+        state.swap_start_time,
+        &state.incoming_swapcoins,
+        &[],
+    )?;
 
     // Mark swap as completed — sweep happens in the server loop after the
     // response is delivered to the taker.
@@ -1134,7 +1162,9 @@ fn refuse_if_funding_spent(
 }
 
 /// Find the index of the funding output in the funding transaction.
-fn find_funding_output_index(funding_tx_info: &FundingTxInfo) -> Result<u32, MakerError> {
+pub(super) fn find_funding_output_index(
+    funding_tx_info: &FundingTxInfo,
+) -> Result<u32, MakerError> {
     let multisig_spk = redeemscript_to_scriptpubkey(&funding_tx_info.multisig_redeemscript)
         .map_err(|e| {
             MakerError::General(format!("Failed to convert redeemscript: {:?}", e).leak())
