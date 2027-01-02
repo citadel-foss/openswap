@@ -507,7 +507,8 @@ pub(crate) fn read_hashlock_pubkey_from_contract(
     Ok(PublicKey::from_slice(&redeemscript.to_bytes()[27..60])?)
 }
 
-/// Read the timelock pubkey from a contract redeem script.
+/// Read the timelock pubkey from a contract redeem script. It must be compressed:
+/// nodes do not relay a segwit spend with any other key, so a refund would stall.
 pub(crate) fn read_timelock_pubkey_from_contract(
     redeemscript: &Script,
 ) -> Result<PublicKey, ProtocolError> {
@@ -516,7 +517,15 @@ pub(crate) fn read_timelock_pubkey_from_contract(
         .nth(10)
         .ok_or(ProtocolError::General("contract redeemscript too short"))??
     {
-        Instruction::PushBytes(pubkey_bytes) => Ok(PublicKey::from_slice(pubkey_bytes.as_bytes())?),
+        Instruction::PushBytes(pubkey_bytes) => {
+            let pubkey = PublicKey::from_slice(pubkey_bytes.as_bytes())?;
+            if !pubkey.compressed {
+                return Err(ProtocolError::General(
+                    "Contract timelock pubkey must be compressed",
+                ));
+            }
+            Ok(pubkey)
+        }
         Instruction::Op(_) => Err(ProtocolError::General(
             "Contract redeemscript has no timelock pubkey",
         )),
@@ -639,6 +648,11 @@ pub(crate) fn is_contract_out_valid(
     if *hashvalue == Hash160::hash(&[]) {
         return Err(ProtocolError::General(
             "Contract hashvalue is the hash of an empty preimage",
+        ));
+    }
+    if !timelock_pubkey.compressed {
+        return Err(ProtocolError::General(
+            "Contract timelock pubkey must be compressed",
         ));
     }
 
@@ -818,6 +832,51 @@ mod test {
         let last = tampered.len() - 1;
         tampered[last] = opcodes::all::OP_CHECKSIGVERIFY.to_u8();
         assert!(check_contract_redeemscript_template(Script::from_bytes(&tampered)).is_err());
+    }
+
+    #[test]
+    fn contract_timelock_pubkey_must_be_compressed() {
+        let secp = Secp256k1::new();
+        let key =
+            |b: u8| PublicKey::new(SecretKey::from_slice(&[b; 32]).unwrap().public_key(&secp));
+        let (hashlock_pk, compressed) = (key(1), key(2));
+        let uncompressed = PublicKey::new_uncompressed(compressed.inner);
+        let hashvalue = Hash160::hash(&[9u8; 32]);
+        let locktime = 140u16;
+
+        let check = |timelock_pk: &PublicKey| {
+            let contract =
+                create_contract_redeemscript(&hashlock_pk, timelock_pk, &hashvalue, &locktime);
+            let output = TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: redeemscript_to_scriptpubkey(&contract).unwrap(),
+            };
+            [
+                read_timelock_pubkey_from_contract(&contract)
+                    .map(|read| assert_eq!(read, *timelock_pk)),
+                check_contract_redeemscript_template(&contract),
+                is_contract_out_valid(
+                    &output,
+                    &hashlock_pk,
+                    timelock_pk,
+                    &hashvalue,
+                    &locktime,
+                    &0,
+                ),
+            ]
+        };
+
+        for result in check(&compressed) {
+            result.unwrap();
+        }
+        for result in check(&uncompressed) {
+            let error = result.unwrap_err();
+            assert!(
+                format!("{error:?}").contains("timelock pubkey must be compressed"),
+                "{:?}",
+                error
+            );
+        }
     }
 
     fn read_pubkeys_from_contract_reedimscript(

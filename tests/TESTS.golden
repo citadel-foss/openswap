@@ -257,6 +257,7 @@ openswap protocol::contract2::tests::unsized_hashlock_leaf_is_only_read_from_sto
 openswap protocol::contract::test::calculate_swap_fee_normal
 openswap protocol::contract::test::claimed_amounts_above_the_cap_are_rejected_before_summing
 openswap protocol::contract::test::contract_template_check_rejects_lookalike_scripts
+openswap protocol::contract::test::contract_timelock_pubkey_must_be_compressed
 openswap protocol::contract::test::contract_tx_rejects_funding_below_the_fee
 openswap protocol::contract::test::hashvalue_reader_rejects_the_swapout_script
 openswap protocol::contract::test::ln_swapout_auth_scripts_are_told_apart_from_preimage_only_ones
@@ -362,6 +363,9 @@ openswap taker::config::tests::test_missing_fields
 openswap taker::config::tests::test_missing_file
 openswap taker::config::tests::test_valid_config
 openswap taker::config::tests::unreadable_values_are_refused
+openswap taker::legacy_swap::tests::a_changed_nonce_is_blamed_on_the_maker_that_returned_it
+openswap taker::legacy_swap::tests::an_invalid_forwarded_sender_sig_is_blamed_on_its_signer
+openswap taker::legacy_verification::tests::forwarded_sender_sigs_must_come_from_the_receiving_maker
 openswap taker::legacy_verification::tests::receiver_sigs_must_come_from_the_funding_maker
 openswap taker::lightning_swap::tests::a_claim_step_over_the_fee_cap_is_clamped_to_it
 openswap taker::lightning_swap::tests::a_claim_that_fails_to_save_is_not_kept_in_memory

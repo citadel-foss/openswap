@@ -3769,8 +3769,8 @@ impl MakerTrait for MakerServer {
         use super::handlers::MIN_CONTRACT_REACTION_TIME;
         use crate::{
             protocol::contract::{
-                check_hashlock_has_pubkey, check_multisig_has_pubkey,
-                check_reedemscript_is_multisig, read_contract_locktime,
+                check_contract_redeemscript_template, check_hashlock_has_pubkey,
+                check_multisig_has_pubkey, check_reedemscript_is_multisig, read_contract_locktime,
                 read_hashvalue_from_contract,
             },
             utill::redeemscript_to_scriptpubkey,
@@ -3813,6 +3813,7 @@ impl MakerTrait for MakerServer {
                     "Contract hashvalue is the hash of an empty preimage",
                 ));
             }
+            check_contract_redeemscript_template(&funding_info.contract_redeemscript)?;
             let multisig_spk = redeemscript_to_scriptpubkey(&funding_info.multisig_redeemscript)?;
             let funding_output_index = funding_info
                 .funding_tx
@@ -4916,6 +4917,7 @@ pub(crate) mod tests {
     use bitcoin::{
         absolute::LockTime,
         hashes::Hash,
+        opcodes::all::OP_CHECKSIGVERIFY,
         secp256k1::{Secp256k1, SecretKey},
         transaction::Version,
         Amount, OutPoint, PublicKey, ScriptBuf, Transaction, TxOut, Txid,
@@ -5294,7 +5296,15 @@ pub(crate) mod tests {
         let (key1, nonce) = generate_keypair();
         let (key2, _) = generate_keypair();
         let hashvalue = Hash160::hash(&[7; 32]);
-        let verify = |multisig_redeemscript: ScriptBuf, hashvalue: Hash160| {
+        let contract = |hashvalue: &Hash160, timelock_pubkey: &PublicKey| {
+            create_contract_redeemscript(
+                &key1,
+                timelock_pubkey,
+                hashvalue,
+                &MIN_CONTRACT_REACTION_TIME,
+            )
+        };
+        let verify = |multisig_redeemscript: ScriptBuf, contract_redeemscript: ScriptBuf| {
             let funding_tx = Transaction {
                 version: Version::TWO,
                 lock_time: LockTime::ZERO,
@@ -5311,12 +5321,7 @@ pub(crate) mod tests {
                         funding_tx,
                         multisig_redeemscript,
                         multisig_nonce: nonce,
-                        contract_redeemscript: create_contract_redeemscript(
-                            &key1,
-                            &key2,
-                            &hashvalue,
-                            &MIN_CONTRACT_REACTION_TIME,
-                        ),
+                        contract_redeemscript,
                         hashlock_nonce: nonce,
                     }],
                     next_openswap_info: Vec::new(),
@@ -5332,13 +5337,22 @@ pub(crate) mod tests {
         reversed[36..69].copy_from_slice(&canonical.as_bytes()[2..35]);
         let repeated = create_multisig_redeemscript(&key1, &key1);
 
-        for (multisig, hashvalue, expected) in [
-            (canonical.clone(), hashvalue, "Abort requested"),
-            (reversed.into(), hashvalue, "not in canonical order"),
-            (repeated, hashvalue, "repeats one pubkey"),
-            (canonical, Hash160::hash(&[]), "hash of an empty preimage"),
+        let valid = contract(&hashvalue, &key2);
+        let empty_hash = contract(&Hash160::hash(&[]), &key2);
+        let uncompressed = contract(&hashvalue, &PublicKey::new_uncompressed(key2.inner));
+        // Every field still reads correctly, but the last opcode is wrong.
+        let mut lookalike = valid.to_bytes();
+        *lookalike.last_mut().unwrap() = OP_CHECKSIGVERIFY.to_u8();
+
+        for (multisig, contract, expected) in [
+            (canonical.clone(), valid.clone(), "Abort requested"),
+            (reversed.into(), valid.clone(), "not in canonical order"),
+            (repeated, valid, "repeats one pubkey"),
+            (canonical.clone(), empty_hash, "an empty preimage"),
+            (canonical.clone(), uncompressed, "must be compressed"),
+            (canonical, lookalike.into(), "expected contract template"),
         ] {
-            let error = verify(multisig, hashvalue);
+            let error = verify(multisig, contract);
             assert!(error.contains(expected), "{}: {}", expected, error);
         }
         maker.watch_service.shutdown();
