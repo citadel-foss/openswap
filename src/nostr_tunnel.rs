@@ -953,11 +953,14 @@ enum Admission {
     /// Drop the frame. The opening frame may still be on its way, and the
     /// taker sends it again until it is acknowledged.
     Wait,
+    /// Remember the session as ended without answering: its taker cancelled
+    /// it, so an opening still on its way must not start it.
+    Forget,
 }
 
 fn admit(frame: &Frame, ended: bool) -> Admission {
     match &frame.body {
-        Body::Reset => Admission::Wait,
+        Body::Reset => Admission::Forget,
         _ if ended => Admission::Refuse,
         _ if opens_bip324(frame) => Admission::Open,
         Body::Data { seq: 0, .. } => Admission::Refuse,
@@ -1027,7 +1030,8 @@ impl Sessions {
     /// Hands `frame` of session `key` to that session, or to a new one
     /// `start` begins. Returns the reset to answer with when the session is
     /// refused, which is then remembered as ended so no later copy of its
-    /// opening starts it.
+    /// opening starts it. A session its taker resets before it starts is
+    /// remembered as ended too, with no answer.
     fn route(
         &mut self,
         key: (PublicKey, SessionId),
@@ -1045,6 +1049,10 @@ impl Sessions {
         };
         match admit(&frame, self.ended.contains(&key)) {
             Admission::Wait => return None,
+            Admission::Forget => {
+                self.ended.insert(key);
+                return None;
+            }
             Admission::Refuse => {}
             Admission::Open if self.open.len() >= MAX_SESSIONS => {
                 log::warn!("Refusing a Nostr session: {MAX_SESSIONS} are open");
@@ -1375,8 +1383,8 @@ mod tests {
             body: Body::Reset,
             ..data(0, &[])
         };
-        assert_eq!(admit(&reset, false), Admission::Wait);
-        assert_eq!(admit(&reset, true), Admission::Wait);
+        assert_eq!(admit(&reset, false), Admission::Forget);
+        assert_eq!(admit(&reset, true), Admission::Forget);
         assert_eq!(admit(&data(0, &[0, 0, 0, 5]), false), Admission::Refuse);
         assert_eq!(admit(&ahead, true), Admission::Refuse);
         assert_eq!(admit(&data(0, &BIP324_PREAMBLE), true), Admission::Refuse);
@@ -1597,6 +1605,29 @@ mod tests {
             "the relay paused {:?}, long enough for a feed that checks only when idle to end",
             longest_gap
         );
+    }
+
+    #[test]
+    fn a_session_cancelled_before_its_opening_arrives_never_starts() {
+        let taker = Keys::generate().public_key();
+        let mut sessions = Sessions::new();
+        let started = std::cell::Cell::new(0);
+        let start = |_: Frame| -> io::Result<Started> {
+            started.set(started.get() + 1);
+            Ok((unbounded().0, Arc::new(AtomicBool::new(false))))
+        };
+        let reset = Frame {
+            session: [7; 16],
+            ack: 0,
+            body: Body::Reset,
+        };
+        assert!(sessions.route((taker, [7; 16]), reset, start).is_none());
+        sessions.route((taker, [7; 16]), opening([7; 16]), start);
+        assert_eq!(started.get(), 0, "a cancelled session started");
+        assert!(sessions
+            .route((taker, [8; 16]), opening([8; 16]), start)
+            .is_none());
+        assert_eq!(started.get(), 1);
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub use config::TakerConfig;
 pub use api::TakerBehavior;
 pub use api::{MakerFeeInfo, SwapParams, SwapSummary, Taker, TakerInitConfig};
 pub use offers::{
-    format_state, BanReason, BanRecord, MakerOfferCandidate, MakerProtocol, MakerState, OfferBook,
-    UnavailableReason, UnavailableState,
+    format_candidate_state, format_state, BanReason, BanRecord, MakerOfferCandidate, MakerProtocol,
+    MakerState, OfferBook, UnavailableReason, UnavailableState,
 };
 pub use payment::PaymentQuote;

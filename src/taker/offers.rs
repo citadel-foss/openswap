@@ -2514,6 +2514,17 @@ pub fn format_state(state: &MakerState, now_ts: u64) -> String {
     }
 }
 
+/// A maker's state for the listing, with a note when its stored offer is too
+/// old for a route, as after a long clearnet run shows an onion maker again.
+pub fn format_candidate_state(candidate: &MakerOfferCandidate, now_ts: u64) -> String {
+    let state = format_state(&candidate.state, now_ts);
+    if matches!(candidate.state, MakerState::Good) && !candidate.offer_is_current(now_ts) {
+        format!("{state} (offer out of date, run `fetch-offers`)")
+    } else {
+        state
+    }
+}
+
 /// Plain-words age for the maker listing, so a reader never meets a raw
 /// timestamp.
 fn elapsed_since(then_ts: u64, now_ts: u64) -> String {
@@ -3863,6 +3874,28 @@ pub(crate) mod tests {
         assert_eq!(
             format_state(&banned, now_ts),
             "Banned: an invalid fidelity proof (1 hour ago)"
+        );
+    }
+
+    #[test]
+    fn a_good_maker_with_an_out_of_date_offer_says_so() {
+        let now_ts = 1_000_000;
+        let mut maker = candidate(addr("listed"));
+        maker.state = MakerState::Good;
+        maker.last_offer_update_ts = Some(now_ts - STALE_MAKER_AGE.as_secs() + 1);
+        assert_eq!(format_candidate_state(&maker, now_ts), "Good");
+        maker.last_offer_update_ts = Some(now_ts - STALE_MAKER_AGE.as_secs());
+        assert_eq!(
+            format_candidate_state(&maker, now_ts),
+            "Good (offer out of date, run `fetch-offers`)"
+        );
+        maker.state = MakerState::Banned(BanRecord {
+            reason: BanReason::InvalidFidelityProof,
+            recorded_at_ts: now_ts,
+        });
+        assert_eq!(
+            format_candidate_state(&maker, now_ts),
+            "Banned: an invalid fidelity proof (0 seconds ago)"
         );
     }
 

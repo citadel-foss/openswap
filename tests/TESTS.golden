@@ -255,6 +255,7 @@ openswap nostr_tunnel::tests::a_relay_link_reads_while_a_backlog_drains
 openswap nostr_tunnel::tests::a_relay_link_sends_and_stops_while_a_relay_trickles_one_unfinished_message
 openswap nostr_tunnel::tests::a_relay_link_sends_between_a_steady_trickle_of_relay_messages
 openswap nostr_tunnel::tests::a_relay_that_stops_reading_is_reconnected
+openswap nostr_tunnel::tests::a_session_cancelled_before_its_opening_arrives_never_starts
 openswap nostr_tunnel::tests::a_session_feed_ends_while_a_relay_keeps_sending
 openswap nostr_tunnel::tests::a_session_opens_only_as_bip324
 openswap nostr_tunnel::tests::a_session_whose_peer_acknowledges_blindly_ends_soon_after_its_local_socket
@@ -435,6 +436,7 @@ openswap taker::offers::tests::a_corrupt_offerbook_stops_the_taker_and_is_never_
 openswap taker::offers::tests::a_disputed_maker_is_tied_to_the_bond_it_proves
 openswap taker::offers::tests::a_failed_worker_spawn_leaves_the_taker_running
 openswap taker::offers::tests::a_forged_bond_claim_cannot_remove_an_authenticated_maker
+openswap taker::offers::tests::a_good_maker_with_an_out_of_date_offer_says_so
 openswap taker::offers::tests::a_lone_claim_against_the_cached_bond_is_proven_not_trusted
 openswap taker::offers::tests::a_maker_met_over_bip324_keeps_it_for_good
 openswap taker::offers::tests::a_manual_poll_the_backend_cannot_serve_keeps_the_maker_due

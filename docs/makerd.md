@@ -27,7 +27,7 @@ A Maker can run without Tor. Set `connection_type = "clearnet"` in `config.toml`
 
 The relays see the Maker's IP address, the Taker's, which `npub` talks to which key and when, and how much data passes. They do not see what is said. Tor hides more. A clearnet Maker reaches its relays directly and needs no Tor.
 
-A Tor Maker that switches to clearnet while it holds a live bond keeps that bond, and the bond still commits to its onion. Takers cannot reach the Maker until its next bond, which commits to the `npub`. To switch without that gap, switch once the live bond has expired.
+A Maker that changes `connection_type`, in either direction, while it holds a live bond keeps that bond, and the bond still commits to the old address: its onion after a switch to clearnet, or its `npub` after a switch back to Tor. Takers cannot reach the Maker at the new address until its next bond. A bond stays locked for months, so to switch without that gap, switch once the live bond has expired.
 
 ## Data, Configuration, and Wallets
 
