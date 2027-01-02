@@ -3609,10 +3609,7 @@ pub(crate) mod tests {
         let other = addr("6144");
         let bond = OutPoint::new(Txid::from_slice(&[51; 32]).unwrap(), 0);
         let book = OfferBook {
-            makers: vec![
-                good_maker(address.clone(), bond, 0),
-                candidate(other.clone()),
-            ],
+            makers: vec![good_maker(address.clone(), bond, 0)],
             ..Default::default()
         };
         book.write_to_disk(&path).unwrap();
@@ -3639,6 +3636,10 @@ pub(crate) mod tests {
         let blocker = path.with_extension("partial");
         std::fs::create_dir(&blocker).unwrap();
         service.run_once().unwrap();
+        lock_debug!(offerbook.inner.write())
+            .unwrap()
+            .makers
+            .push(candidate(other.clone()));
         service.run_once().unwrap();
         assert!(offerbook.last_sync_ts() > 0);
         assert!(
