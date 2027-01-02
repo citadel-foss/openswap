@@ -35,7 +35,10 @@ use crate::{
             ProtocolVersion, SwapDetails, SwapPrivkey, TakerToMakerMessage,
         },
         contract::calculate_pubkey_from_nonce,
-        features::{choose_pins, recognized, supported, unmet_by_session, unmet_for_swap, BIP324},
+        features::{
+            choose_pins, recognized, supported, unmet_by_session, unmet_for_flow, unmet_for_swap,
+            BIP324,
+        },
     },
     utill::{
         funding_fee_policy_sats, generate_maker_keys, get_taker_dir, set_config_key,
@@ -1868,7 +1871,25 @@ impl Taker {
                 ProtocolVersion::Taproot => MakerProtocol::Taproot,
             };
 
-            let available_makers = self.offerbook.active_makers(&maker_protocol)?;
+            let flow = protocol.feature_name();
+            let mut available_makers = self.offerbook.active_makers(&maker_protocol)?;
+            let mut excluded = 0;
+            available_makers.retain(|maker| {
+                match may_serve_flow(&maker.features, &self.require_features, flow) {
+                    Ok(()) => true,
+                    Err(missing) => {
+                        excluded += 1;
+                        log::info!(
+                            "Skipping maker {} for {flow}, missing features {missing:?}",
+                            maker.address
+                        );
+                        false
+                    }
+                }
+            });
+            if excluded > 0 {
+                log::info!("Excluded {excluded} maker(s) with incompatible features for {flow}");
+            }
 
             if available_makers.is_empty() {
                 return Err(TakerError::NotEnoughMakersInOfferBook);
@@ -3324,6 +3345,27 @@ pub(crate) fn handshake_with_maker(
         .collect();
     require_listed(needed, &features)?;
     Ok(features)
+}
+
+/// Check the last cached Hello before allocating a route slot or spare.
+/// A maker that upgrades can remain excluded until its next offer refresh.
+/// Negotiation checks the live Hello, including transport requirements.
+/// Older books have no cached features, so an empty list leaves the maker eligible.
+fn may_serve_flow(features: &[String], required: &[String], flow: &str) -> Result<(), Vec<String>> {
+    if features.is_empty() {
+        return Ok(());
+    }
+    let mut missing = unmet_for_flow(required, &choose_pins(flow, features), flow)
+        .err()
+        .unwrap_or_default();
+    if !features.iter().any(|name| name == flow) {
+        missing.push(flow.to_string());
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
 }
 
 /// Fails unless `features` holds every name in `needed`.
@@ -5644,5 +5686,92 @@ mod tests {
         assert_eq!(reloaded.socks_port, 19050);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The makers are listed cheapest first, so only its features can keep an
+    /// earlier one out of the route and the spares.
+    #[cfg(feature = "lightning")]
+    #[test]
+    fn auto_selection_skips_makers_whose_features_cannot_serve_the_swap() {
+        use crate::{
+            protocol::features::TAPROOT_SIZED_HASHLOCK,
+            taker::offers::{
+                tests::{addr, candidate, dummy_offer},
+                MakerState,
+            },
+            wallet::test_wallet,
+        };
+
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut taker = Taker::for_test(test_wallet(&dir.path().join("w")), dir.path());
+        let makers: [(&str, &[&str]); 4] = [
+            ("6102", &["legacy"]),
+            ("6103", &["taproot"]),
+            ("6104", &["taproot", TAPROOT_SIZED_HASHLOCK]),
+            // Saved before features were recorded: its live Hello decides.
+            ("6105", &[]),
+        ];
+        for (base_fee, (id, features)) in makers.iter().enumerate() {
+            let mut maker = candidate(addr(id));
+            let mut offer = dummy_offer("maker");
+            offer.max_size = 1_000;
+            offer.base_fee = base_fee as u64;
+            maker.offer = Some(offer);
+            maker.state = MakerState::Good;
+            maker.protocol = Some(MakerProtocol::Unified);
+            maker.features = features.iter().map(|name| name.to_string()).collect();
+            lock_debug!(taker.offerbook.inner.write())
+                .unwrap()
+                .makers
+                .push(maker);
+        }
+
+        let mut select = |protocol, maker_count| {
+            taker.ongoing_swap = Some(OngoingSwapState {
+                params: SwapParams::new(protocol, Amount::from_sat(1_000), maker_count),
+                ..Default::default()
+            });
+            taker.discover_makers()?;
+            let swap = taker.ongoing_swap.take().unwrap();
+            let route: Vec<_> = swap.makers.into_iter().map(|m| m.address).collect();
+            Ok::<_, TakerError>((route, swap.spare_makers))
+        };
+        assert_eq!(
+            select(ProtocolVersion::Taproot, 1).unwrap(),
+            (vec![addr("6104")], vec![addr("6105")])
+        );
+        assert_eq!(
+            select(ProtocolVersion::Legacy, 1).unwrap(),
+            (vec![addr("6102")], vec![addr("6105")])
+        );
+        // Too few able makers fails here, not maker by maker in negotiation.
+        assert!(matches!(
+            select(ProtocolVersion::Taproot, 3),
+            Err(TakerError::NotEnoughMakersInOfferBook)
+        ));
+    }
+
+    /// `require_features` counts as it does in negotiation.
+    #[test]
+    fn a_configured_requirement_narrows_maker_selection() {
+        let names = |list: &[&str]| -> Vec<String> { list.iter().map(|n| n.to_string()).collect() };
+        let maker = names(&["legacy", "taproot", "taproot-sized-hashlock"]);
+        assert!(may_serve_flow(&maker, &[], "legacy").is_ok());
+        assert!(may_serve_flow(&maker, &[], "taproot").is_ok());
+        let unknown = names(&["some-future-rule"]);
+        assert_eq!(
+            may_serve_flow(&maker, &unknown, "legacy").unwrap_err(),
+            unknown
+        );
+        // The session meets a transport requirement, so it cannot rule one out.
+        assert!(may_serve_flow(&maker, &names(&[BIP324]), "legacy").is_ok());
+        assert_eq!(
+            may_serve_flow(&names(&["taproot"]), &[], "legacy").unwrap_err(),
+            ["legacy"]
+        );
+        assert_eq!(
+            may_serve_flow(&names(&["taproot"]), &[], "taproot").unwrap_err(),
+            ["taproot-sized-hashlock"]
+        );
     }
 }

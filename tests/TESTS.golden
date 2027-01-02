@@ -302,6 +302,7 @@ openswap security::tests::v2_container_is_refused_by_old_readers
 openswap security::tests::v2_container_refuses_unknown_versions_and_edited_headers
 openswap security::tests::v2_version_precedes_requirements_password_and_payload
 openswap taker::api::tests::a_bip324_hello_from_an_unproven_peer_records_nothing
+openswap taker::api::tests::a_configured_requirement_narrows_maker_selection
 openswap taker::api::tests::a_greeting_by_a_deadline_ends_by_it
 openswap taker::api::tests::a_hello_refused_for_a_missing_feature_still_records_bip324
 openswap taker::api::tests::a_hello_that_is_never_answered_times_out_at_the_given_timeout
@@ -314,6 +315,7 @@ openswap taker::api::tests::a_plaintext_retry_shares_the_hello_budget
 openswap taker::api::tests::a_probe_reaches_a_maker_from_before_bip324_in_plaintext
 openswap taker::api::tests::a_probe_stays_on_bip324_with_a_maker_that_serves_it
 openswap taker::api::tests::a_taker_requiring_bip324_never_retries_in_plaintext
+openswap taker::api::tests::auto_selection_skips_makers_whose_features_cannot_serve_the_swap
 openswap taker::api::tests::clearnet_connect_enforces_the_supplied_timeout
 openswap taker::api::tests::compat_hello_accepts_many_future_names_and_fields
 openswap taker::api::tests::compat_hello_keeps_recognized_names_bounded_by_registry

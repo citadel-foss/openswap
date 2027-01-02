@@ -2681,7 +2681,7 @@ pub(crate) mod tests {
         return MakerAddress(format!("127.0.0.1:{_id}"));
     }
 
-    fn candidate(address: MakerAddress) -> MakerOfferCandidate {
+    pub(crate) fn candidate(address: MakerAddress) -> MakerOfferCandidate {
         MakerOfferCandidate {
             address,
             fidelity_outpoint: None,
