@@ -1145,7 +1145,9 @@ impl OfferSyncService {
                 book.sync_unsaved = true;
             }
             if book.sync_unsaved {
-                book.save(&self.offerbook.path)?;
+                if let Err(e) = book.save(&self.offerbook.path) {
+                    log::warn!("failed to persist offerbook sync, retrying next sync: {e:?}");
+                }
             }
         }
 
@@ -3596,16 +3598,21 @@ pub(crate) mod tests {
         assert_selectable(&book, true, "backed");
     }
 
-    /// A failed offerbook save leaves the sync dirty, so the next sync retries
-    /// persisting `unbacked_makers` even when nothing else changes.
+    /// A failed offerbook save logs and keeps polling, while leaving the sync
+    /// dirty so the next sync retries persisting `unbacked_makers` even when
+    /// nothing else changes.
     #[test]
     fn an_unbacked_maker_that_failed_to_save_is_saved_by_the_next_sync() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("offerbook.json");
         let address = addr("6143");
+        let other = addr("6144");
         let bond = OutPoint::new(Txid::from_slice(&[51; 32]).unwrap(), 0);
         let book = OfferBook {
-            makers: vec![good_maker(address.clone(), bond, 0)],
+            makers: vec![
+                good_maker(address.clone(), bond, 0),
+                candidate(other.clone()),
+            ],
             ..Default::default()
         };
         book.write_to_disk(&path).unwrap();
@@ -3631,7 +3638,19 @@ pub(crate) mod tests {
 
         let blocker = path.with_extension("partial");
         std::fs::create_dir(&blocker).unwrap();
-        assert!(service.run_once().is_err());
+        service.run_once().unwrap();
+        service.run_once().unwrap();
+        assert!(offerbook.last_sync_ts() > 0);
+        assert!(
+            offerbook
+                .snapshot()
+                .unwrap()
+                .makers
+                .iter()
+                .find(|m| m.address == other)
+                .unwrap()
+                .backend_retry_pending
+        );
         assert!(OfferBook::read_from_disk(&path)
             .unwrap()
             .unbacked_makers
