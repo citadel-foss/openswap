@@ -60,6 +60,7 @@ pub struct WorldBuilder<B> {
     maker_behaviors: Vec<MakerBehavior>,
     taker_behaviors: Vec<TakerBehavior>,
     fee_overrides: Option<Vec<Option<MakerFeeOverride>>>,
+    maker_confirms: Vec<u32>,
     check_blocklist: bool,
     #[cfg(feature = "lightning")]
     maker_lightning: Vec<Arc<dyn LightningBackend>>,
@@ -96,6 +97,13 @@ impl<B: TestBackend> WorldBuilder<B> {
         overrides: impl IntoIterator<Item = Option<MakerFeeOverride>>,
     ) -> Self {
         self.fee_overrides = Some(overrides.into_iter().collect());
+        self
+    }
+
+    /// Per-maker `required_confirms`, in maker order, set once `init` has built
+    /// the makers. A maker without one keeps the default of 1.
+    pub fn maker_confirms(mut self, confirms: impl IntoIterator<Item = u32>) -> Self {
+        self.maker_confirms = confirms.into_iter().collect();
         self
     }
 
@@ -145,6 +153,12 @@ impl<B: TestBackend> WorldBuilder<B> {
             self.maker_behaviors.len(),
             self.maker_count
         );
+        assert!(
+            self.maker_confirms.len() <= self.maker_count,
+            "{} maker confirmation depths for {} makers",
+            self.maker_confirms.len(),
+            self.maker_count
+        );
         // Lightning nodes past the actor count would be dropped the same way.
         #[cfg(feature = "lightning")]
         {
@@ -163,7 +177,7 @@ impl<B: TestBackend> WorldBuilder<B> {
         }
         let maker_count = self.maker_count;
         #[cfg_attr(not(feature = "lightning"), allow(unused_mut))]
-        let (framework, mut takers, makers, block_generation) = TestFramework::init::<B>(
+        let (framework, mut takers, mut makers, block_generation) = TestFramework::init::<B>(
             maker_count,
             self.fee_overrides
                 .unwrap_or_else(|| vec![None; maker_count]),
@@ -173,6 +187,12 @@ impl<B: TestBackend> WorldBuilder<B> {
             #[cfg(feature = "lightning")]
             self.maker_lightning,
         );
+        for (maker, confirms) in makers.iter_mut().zip(self.maker_confirms) {
+            Arc::get_mut(maker)
+                .expect("a maker is not shared before it starts")
+                .config
+                .required_confirms = confirms;
+        }
         #[cfg(feature = "lightning")]
         for (taker, node) in takers.iter_mut().zip(self.taker_lightning) {
             taker.set_lightning_backend(node);
@@ -216,6 +236,7 @@ impl World {
             maker_behaviors: Vec::new(),
             taker_behaviors: Vec::new(),
             fee_overrides: None,
+            maker_confirms: Vec::new(),
             check_blocklist: false,
             #[cfg(feature = "lightning")]
             maker_lightning: Vec::new(),

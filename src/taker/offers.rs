@@ -775,7 +775,7 @@ impl OfferSyncHandle {
     /// A handle with no sync thread behind it; see [`Taker::for_test`].
     ///
     /// [`Taker::for_test`]: super::api::Taker::for_test
-    #[cfg(all(test, feature = "lightning"))]
+    #[cfg(test)]
     pub(crate) fn idle(offerbook: OfferBookHandle) -> Self {
         Self {
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -2681,7 +2681,7 @@ pub(crate) mod tests {
         return MakerAddress(format!("127.0.0.1:{_id}"));
     }
 
-    fn candidate(address: MakerAddress) -> MakerOfferCandidate {
+    pub(crate) fn candidate(address: MakerAddress) -> MakerOfferCandidate {
         MakerOfferCandidate {
             address,
             fidelity_outpoint: None,

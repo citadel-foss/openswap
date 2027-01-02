@@ -64,7 +64,7 @@ name = "default-maker"
 - `base_fee`: A fixed fee charged by the Maker for providing its services (in satoshis).
 - `amount_relative_fee_pct`: A percentage fee based on the swap amount.
 - `time_relative_fee_pct`: A percentage fee based on the swap duration.
-- `required_confirms`: Number of confirmations required for funding transactions (default: 1). Must be at least 1: the maker refuses to start with 0.
+- `required_confirms`: Number of confirmations required for funding transactions (default: 1). Must be at least 1: the maker refuses to start with 0. Takers skip makers that ask for more than 3 in on-chain swaps.
 - `check_blocklist`: When `true`, your node refuses a swap if the coins paid into it come straight from an address on your blocklist. Defaults to `false`. See [the blocklist doc](./blocklist.md).
 - `name`: The public name takers see for your maker. Defaults to `default-maker`. It must be 1 to 32 characters long. It must not contain control characters, the invisible characters such as tabs and line breaks. Otherwise the maker refuses to start.
 - `ldk_server_url`, `ldk_api_key_path`, `ldk_tls_cert_path`: Optional settings that connect your maker to a Lightning node. They are absent by default. See [the Lightning doc](./lightning.md).

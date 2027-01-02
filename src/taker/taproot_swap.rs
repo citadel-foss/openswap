@@ -554,7 +554,8 @@ impl Taker {
                         .iter()
                         .map(|tx| tx.compute_txid())
                         .collect();
-                    let required_confirms = self.swap_state()?.params.required_confirms;
+                    // The next maker receives this batch, so its depth counts too.
+                    let required_confirms = self.swap_state()?.funding_confirms(i + 1);
                     log::info!(
                         "Waiting for maker {}'s Taproot funding to confirm ({} tx), keeping the swap alive...",
                         i,
@@ -806,7 +807,9 @@ impl Taker {
             .iter()
             .map(|sc| sc.contract_tx.compute_txid())
             .collect();
-        let required_confirms = self.swap_state()?.params.required_confirms;
+        // Waited out before the contract data is sent: once it is, maker 0's own
+        // wait would run against our read timeout for its reply.
+        let required_confirms = self.swap_state()?.funding_confirms(0);
 
         // Test hook: send contract data while the funding is mempool-only or
         // withheld entirely, so the maker's defences meet unconfirmed funding.
