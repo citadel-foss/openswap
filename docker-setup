@@ -611,12 +611,284 @@ start_stack() {
     start_makerd
 }
 
+# Return 2 for an authenticated older maker that lacks drain support.
+# The deadline bounds both the RPC-port lookup and the stop request.
+request_makerd_drain() {
+    local name="$1" timeout_cmd="$2" deadline="$3"
+    local rpc_port stop_output stop_status
+    local unconfirmed="Could not confirm makerd accepted the drain. Leaving the stack running. Retry the command or use --now to stop immediately."
+    # Only the port saved by the running maker identifies the endpoint. A
+    # default port on the host may belong to a different maker.
+    local remaining lookup_wait
+    while :; do
+        remaining=$((deadline - SECONDS))
+        if (( remaining <= 0 )); then
+            print_error "$unconfirmed"
+            return 1
+        fi
+        lookup_wait=$((remaining < 5 ? remaining : 5))
+        if rpc_port=$("$timeout_cmd" --foreground -s KILL "$lookup_wait" docker exec "$name" sed -nE \
+            's/^[[:blank:]]*rpc_port[[:blank:]]*=[[:blank:]]*([0-9]+)[[:blank:]]*(#.*)?$/\1/p' \
+            /home/openswap/.openswap/maker/config.toml 2>/dev/null) &&
+            [[ "$rpc_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( rpc_port <= 65535 )); then
+            [ "${4:-}" = replacement ] || break
+            # The previous process may have left a stale port and cookie.
+            remaining=$((deadline - SECONDS))
+            if (( remaining <= 0 )); then
+                print_error "$unconfirmed"
+                return 1
+            fi
+            if "$timeout_cmd" --foreground -s KILL "$((remaining < 5 ? remaining : 5))" \
+                docker exec "$name" maker-cli -p "127.0.0.1:$rpc_port" send-ping >/dev/null 2>&1; then
+                break
+            fi
+        elif [ "${4:-}" != replacement ]; then
+            print_error "Cannot confirm makerd's RPC port. Leaving the stack running. Retry the command or use --now to stop immediately."
+            return 1
+        fi
+        # A replacement can exit before its RPC endpoint becomes ready.
+        remaining=$((deadline - SECONDS))
+        if (( remaining > 0 )); then
+            local running
+            if ! running=$("$timeout_cmd" --foreground -s KILL "$((remaining < 5 ? remaining : 5))" \
+                docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null); then
+                print_error "$unconfirmed"
+                return 1
+            fi
+            if [ "$running" = false ]; then
+                print_info "Replacement makerd exited during startup."
+                return 0
+            fi
+        fi
+        # Retry readiness only. An ambiguous stop request must fail closed.
+        if (( SECONDS < deadline )); then sleep 1; fi
+    done
+    # Allow the maker CLI's 20-second write and read budgets plus Docker startup.
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+        print_error "$unconfirmed"
+        return 1
+    fi
+    local stop_wait=$((remaining < 45 ? remaining : 45))
+    if stop_output=$("$timeout_cmd" --foreground -s KILL "$stop_wait" docker exec "$name" maker-cli \
+        -p "127.0.0.1:$rpc_port" stop 2>&1); then
+        [ -z "$stop_output" ] || printf '%s\n' "$stop_output"
+    else
+        stop_status=$?
+        [ -z "$stop_output" ] || printf '%s\n' "$stop_output" >&2
+        # Older makers report an unknown request after authenticating the
+        # caller. An authentication or transport failure cannot confirm that.
+        if [ "$stop_status" -eq 1 ] && [[ "$stop_output" == 'unknown request:'* ]] &&
+            [ "${stop_output##*$'\n'}" = 'Error: General("makerd rejected the request")' ]; then
+            if [ "${4:-}" = replacement ]; then
+                print_error "$unconfirmed"
+                return 1
+            fi
+            print_warning "This makerd does not support draining. Stopping it at once."
+            return 2
+        fi
+        print_error "$unconfirmed"
+        return 1
+    fi
+}
+
+# Let makerd finish its swaps (an hour at most), with five more minutes for
+# shutdown. Docker may restart it on exit, so stop the container on return.
+drain_makerd() {
+    local name="openswap-makerd" limit=3900 timeout_cmd="" format='{{.State.Running}}|{{.State.StartedAt}}'
+    local started state containers attempt fails=0 start elapsed remaining inspect_wait next_report=60
+    local drain_status policy
+    drain_container=""
+    local unknown_state="Cannot confirm makerd's state. Leaving the stack running. Retry the command or use --now to stop immediately."
+    docker_probe=(docker)
+    if command -v timeout >/dev/null; then
+        timeout_cmd=timeout
+    elif command -v gtimeout >/dev/null; then
+        timeout_cmd=gtimeout
+    fi
+    if [ -n "$timeout_cmd" ]; then
+        docker_probe=("$timeout_cmd" --foreground -s KILL 5 docker)
+    fi
+
+    # A failed inspect can be a transient daemon error. Confirm absence with
+    # a successful listing, or leave the stack running if retries fail.
+    for ((attempt = 1; attempt <= 5; attempt++)); do
+        if state=$("${docker_probe[@]}" container inspect -f "$format" "$name" 2>/dev/null); then
+            [ "${state%%|*}" = "true" ] || return 0
+            started=${state#*|}
+            break
+        fi
+        if containers=$("${docker_probe[@]}" container ls -aq --filter "name=^/$name$" 2>/dev/null) &&
+            [ -z "$containers" ]; then
+            return 0
+        fi
+        if [ "$attempt" -eq 5 ]; then
+            print_error "$unknown_state"
+            return 1
+        fi
+        sleep 1
+    done
+
+    if [ -z "$timeout_cmd" ]; then
+        print_error "Graceful stop needs timeout (gtimeout on macOS). Install GNU coreutils or use --now."
+        return 1
+    fi
+    # Prevent a new process from admitting swaps between the final inspection
+    # and Compose's stop. Restore the policy if the operation is abandoned.
+    if ! policy=$("${docker_probe[@]}" inspect -f '{{.Id}}|{{.HostConfig.RestartPolicy.Name}}{{if .HostConfig.RestartPolicy.MaximumRetryCount}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}}{{end}}' "$name"); then
+        print_error "$unknown_state"
+        return 1
+    fi
+    # The fixed container name is shared across Compose projects. Only
+    # drain the maker that this project's stop/down will actually remove.
+    local project_ids candidate maker_id="${policy%%|*}" owned=false
+    # Older Compose versions lack --no-trunc. Resolve a short ID through
+    # Docker and compare the full ID before changing the restart policy.
+    # The saved Tor mode may have changed since the stack started.
+    if project_ids=$("${docker_probe[@]}" compose ps -aq makerd makerd-internal); then
+        if [ -z "$project_ids" ]; then
+            print_info "This Compose project has no maker to drain."
+            return 0
+        fi
+        while IFS= read -r candidate; do
+            [[ -n "$candidate" && "$maker_id" == "$candidate"* ]] || continue
+            if [ "$candidate" != "$maker_id" ]; then
+                candidate=$("${docker_probe[@]}" container inspect -f '{{.Id}}' "$candidate") || break
+            fi
+            if [ "$candidate" = "$maker_id" ]; then
+                owned=true
+                break
+            fi
+        done <<< "$project_ids"
+    fi
+    if [ "$owned" != true ]; then
+        print_error "Cannot confirm makerd belongs to this Compose project. Leaving the stack running."
+        return 1
+    fi
+    if [ -n "${policy#*|}" ] && [ "${policy#*|}" != no ]; then
+        drain_container=${policy%%|*}
+        drain_policy=${policy#*|}
+        if ! "${docker_probe[@]}" update --restart=no "$drain_container" >/dev/null; then
+            print_error "$unknown_state"
+            return 1
+        fi
+    fi
+    print_info "Asking makerd to finish its swaps. Waiting up to 65 minutes including shutdown..."
+    print_info "Press Ctrl+C to stop waiting. makerd keeps draining on its own."
+    if request_makerd_drain "$name" "$timeout_cmd" "$((SECONDS + 50))"; then
+        :
+    else
+        drain_status=$?
+        if [ "$drain_status" -eq 2 ]; then return 0; fi
+        return 1
+    fi
+    start=$SECONDS
+    while (( (remaining = limit - (SECONDS - start)) > 0 )); do
+        inspect_wait=$((remaining < 5 ? remaining : 5))
+        # A failed or timed-out inspect says nothing about whether makerd exited.
+        if state=$("$timeout_cmd" --foreground -s KILL "$inspect_wait" docker container inspect \
+            -f "$format" "$name" 2>/dev/null); then
+            fails=0
+            if [ "${state%%|*}" != "true" ]; then
+                print_info "makerd has exited."
+                return 0
+            fi
+            if [ "${state#*|}" != "$started" ]; then
+                print_info "makerd restarted while waiting. Asking the replacement to drain..."
+                started=${state#*|}
+                request_makerd_drain "$name" "$timeout_cmd" "$((start + limit))" replacement || return 1
+            fi
+        else
+            fails=$((fails + 1))
+            if [ "$fails" -ge 5 ]; then
+                print_error "$unknown_state"
+                return 1
+            fi
+        fi
+        elapsed=$((SECONDS - start))
+        remaining=$((limit - elapsed))
+        if (( remaining <= 0 )); then
+            break
+        fi
+        if (( elapsed >= next_report )); then
+            print_info "Still waiting for makerd ($((elapsed / 60)) min)..."
+            next_report=$(( (elapsed / 60 + 1) * 60 ))
+        fi
+        sleep "$((remaining < 5 ? remaining : 5))"
+    done
+    if [ "$fails" -gt 0 ]; then
+        print_error "$unknown_state"
+        return 1
+    fi
+    print_error "makerd is still running after 65 minutes. Leaving the stack running. Use --now to stop immediately."
+    return 1
+}
+
+# On cancellation, a process that already exited needs an explicit start.
+# After a successful seed stop, Compose starts it once the seed command ends.
+restore_maker_restart() {
+    [ -n "${drain_container:-}" ] || return 0
+    local id="$drain_container" running attempt
+    # The same bounded Docker probe is available to the EXIT and signal traps.
+    for attempt in 1 2 3; do
+        if "${docker_probe[@]}" update --restart="$drain_policy" "$id" >/dev/null; then
+            if [ "${1:-}" = stopped ]; then
+                drain_container=""
+                return 0
+            fi
+            if running=$("${docker_probe[@]}" inspect -f '{{.State.Running}}' "$id") &&
+                { [ "$running" = true ] || "${docker_probe[@]}" start "$id" >/dev/null; }; then
+                drain_container=""
+                return 0
+            fi
+        fi
+        if [ "$attempt" -lt 3 ]; then sleep 1; fi
+    done
+    print_error "Could not restore makerd's restart policy or confirm startup. Check ./docker-setup status."
+    return 1
+}
+
+# The --now flag of stop, restart, show-seed and attach-seed: skip the drain.
+want_drain() {
+    case "${1:-}" in
+        "") return 0 ;;
+        --now) return 1 ;;
+        *)
+            print_error "Unknown option: $1 (only --now is accepted)"
+            exit 1
+            ;;
+    esac
+}
+
 stop_stack() {
+    local drain=1
+    want_drain "${1:-}" || drain=0
     print_info "Stopping OpenSwap stack..."
     cd "$SCRIPT_DIR"
     setup_env
-    
-    docker compose down
+
+    trap 'restore_maker_restart || true; release_lifecycle_lock' EXIT
+    [ "$drain" -eq 0 ] || drain_makerd || return 1
+    # Include the previous Tor profile when the configuration changed.
+    local down_profiles="$COMPOSE_PROFILES"
+    if [ "$drain" -eq 1 ]; then
+        if [[ "$COMPOSE_PROFILES" == *internal-tor* ]]; then
+            down_profiles="$COMPOSE_PROFILES,external-tor"
+        else
+            down_profiles="$COMPOSE_PROFILES,internal-tor"
+        fi
+    fi
+    COMPOSE_PROFILES="$down_profiles" docker compose down || return 1
+    if [ -n "${drain_container:-}" ]; then
+        local remaining
+        if ! remaining=$("${docker_probe[@]}" container ls -aq --filter "id=$drain_container") ||
+            [ -n "$remaining" ]; then
+            print_error "Could not confirm removal of makerd. Restoring its restart policy."
+            return 1
+        fi
+    fi
+    drain_container=""
+    trap release_lifecycle_lock EXIT
     
     print_success "OpenSwap stack stopped"
 }
@@ -654,15 +926,13 @@ wait_for_ibd_complete() {
         fi
     }
     
-    trap 'cleanup_logs; trap - EXIT INT TERM; exit 1' INT TERM
-    trap 'cleanup_logs' EXIT
+    trap 'exit 1' INT TERM HUP
+    trap 'cleanup_logs; release_lifecycle_lock' EXIT
     
     while true; do
         sleep 30
         
         if ! docker compose ps 2>/dev/null | grep -q "bitcoind"; then
-            cleanup_logs
-            trap - EXIT INT TERM
             print_error "bitcoind container stopped unexpectedly"
             exit 1
         fi
@@ -678,7 +948,8 @@ wait_for_ibd_complete() {
         if [ "$ibd_status" == "false" ]; then
             print_success "Bitcoin Initial Block Download complete!"
             cleanup_logs
-            trap - EXIT INT TERM
+            trap - INT TERM HUP
+            trap release_lifecycle_lock EXIT
             return 0
         fi
     done
@@ -696,9 +967,10 @@ start_makerd() {
         print_info "Creating maker wallet..."
         docker compose run --rm --no-deps \
             -e MAKER_INIT_ONLY=1 "$service" || { print_error "Wallet creation failed"; exit 1; }
-        print_warning "Seed not backed up yet. To show it and confirm your backup, run:"
+        print_warning "Once the maker RPC socket is listening, show the seed and confirm your backup:"
         print_warning "  ./docker-setup show-seed"
-        print_warning "It stops makerd for a moment. To only view the words while makerd runs:"
+        print_warning "You can do this before funding the wallet. It stops makerd for a moment."
+        print_warning "To only view the words while makerd runs:"
         print_warning "  docker exec -it openswap-makerd makerd -w ${BITCOIN_WALLET_NAME:-openswap-maker} show-seed"
     fi
     
@@ -726,11 +998,15 @@ start_makerd() {
         echo -e "${YELLOW}==============================================================${NC}"
         echo ""
 
+        # The lifecycle operation is complete. A log viewer must not block
+        # shutdown or seed commands from a second terminal.
+        release_lifecycle_lock
+        trap - EXIT
         docker compose logs -f makerd-internal makerd 2>/dev/null
     else
         print_error "Failed to start makerd service"
         print_info "Closing all services..."
-        stop_stack
+        stop_stack --now
         exit 1
     fi
 }
@@ -738,7 +1014,8 @@ start_makerd() {
 # Run show-seed or attach-seed on the maker wallet. The running maker holds the
 # wallet, so stop it first and start it again after; Docker keeps no log of the run.
 run_seed_command() {
-    local cmd="$1"
+    local cmd="$1" drain=1
+    want_drain "${2:-}" || drain=0
     cd "$SCRIPT_DIR"
     setup_env
     if [[ ! -t 0 || ! -t 1 ]]; then
@@ -751,15 +1028,21 @@ run_seed_command() {
     [[ "$COMPOSE_PROFILES" != *"internal-tor"* ]] || service="makerd-internal"
 
     # Start the maker again even if the operator interrupts us.
-    seed_restart_service="" seed_pid="" seed_container="openswap-seed-$$"
+    seed_restart_service="" seed_drain_pending="" seed_pid="" seed_container="openswap-seed-$$"
     trap 'seed_interrupted 130' INT
     trap 'seed_interrupted 143' TERM
     trap 'seed_interrupted 129' HUP
-    trap 'restart_after_seed || true' EXIT
-    if [ -n "$(docker compose ps -q --status running "$service")" ]; then
-        seed_restart_service="$service"
+    trap 'restart_after_seed || true; release_lifecycle_lock' EXIT
+    if [ -n "$(docker compose ps -q --status running --status restarting "$service")" ]; then
         print_info "Stopping makerd so $cmd can save the wallet..."
+        if [ "$drain" -eq 1 ]; then
+            seed_drain_pending=1
+            drain_makerd || return 1
+            seed_drain_pending=""
+        fi
+        seed_restart_service="$service"
         docker compose stop "$service"
+        restore_maker_restart stopped || return 1
     fi
 
     # Run in the background so a signal reaches the traps at once, not after
@@ -774,7 +1057,8 @@ run_seed_command() {
 
     # A maker left down matters more than the seed command's status.
     restart_after_seed || exit 1
-    trap - EXIT INT TERM HUP
+    trap - INT TERM HUP
+    trap release_lifecycle_lock EXIT
     return "$status"
 }
 
@@ -790,6 +1074,9 @@ seed_interrupted() {
         docker rm -f "$seed_container" >/dev/null 2>&1 || true
     fi
     [ "$status" -ne 0 ] || status="$1"
+    if [ -n "$seed_drain_pending" ]; then
+        print_info "Seed command cancelled. If makerd is draining, Docker will restart it when it exits."
+    fi
     restart_after_seed || true
     exit "$status"
 }
@@ -797,7 +1084,11 @@ seed_interrupted() {
 # Start the maker stopped by run_seed_command, at most once. Signals are
 # ignored from here so a second Ctrl-C can't cut the restart short.
 restart_after_seed() {
-    [ -n "$seed_restart_service" ] || return 0
+    if [ -z "$seed_restart_service" ]; then
+        restore_maker_restart || return 1
+        return 0
+    fi
+    restore_maker_restart stopped || return 1
     local service="$seed_restart_service"
     seed_restart_service=""
     trap '' INT TERM HUP
@@ -844,15 +1135,18 @@ show_help() {
     echo "  start [options]  Start the full OpenSwap stack"
     echo "                   Options:"
     echo "                     -d, --default   Use default configuration without prompting"
-    echo "  stop             Stop the OpenSwap stack"
-    echo "  restart          Restart the OpenSwap stack"
+    echo "  stop [--now]     Stop the OpenSwap stack. makerd first finishes the swaps"
+    echo "                   in progress (up to 65 minutes including shutdown). --now stops it at once"
+    echo "                   Older makers without drain support stop immediately. If the maker's"
+    echo "                   state, RPC port, or drain reply is uncertain, the stack stays running."
+    echo "  restart [--now]  Restart the OpenSwap stack, the same way"
     echo "  logs [service]   Show logs (optionally for specific service)"
     echo "                   Services: bitcoind, tor, makerd-internal (bundled Tor), makerd (your own Tor)"
     echo "  status           Show status of running services"
     echo "  shell            Open shell in a new container"
-    echo "  show-seed        Show the maker seed phrase and confirm your backup"
+    echo "  show-seed [--now]  Show the maker seed phrase and confirm your backup"
     echo "                   (stops makerd while it runs, then starts it again)"
-    echo "  attach-seed      Add the original seed phrase to a maker wallet that has none"
+    echo "  attach-seed [--now]  Add the original seed phrase to a maker wallet that has none"
     echo ""
     echo "Individual application commands:"
     echo "  makerd [args]   Run makerd with arguments"
@@ -867,6 +1161,38 @@ show_help() {
     echo "  $0 maker-cli send-ping"
     echo "  $0 logs makerd-internal"
 }
+
+# Hold the same lock through drain, cleanup, and any subsequent startup.
+# A second command must not mistake our temporary restart=no for a user setting.
+release_lifecycle_lock() {
+    if [ -n "${lifecycle_dir:-}" ]; then
+        rmdir "$lifecycle_dir"
+        lifecycle_dir=""
+    elif [ "${lifecycle_flock:-}" = 1 ]; then
+        exec 9<&-
+        lifecycle_flock=""
+    fi
+}
+
+case "${1:-}" in
+    start|stop|restart|show-seed|attach-seed)
+        if command -v flock >/dev/null; then
+            exec 9<"$SCRIPT_DIR"
+            lifecycle_flock=1
+            if ! flock -n 9; then
+                print_error "Another OpenSwap lifecycle command is running."
+                exit 1
+            fi
+        else
+            lifecycle_dir="$SCRIPT_DIR/.docker-lifecycle.lock"
+            if ! mkdir "$lifecycle_dir" 2>/dev/null; then
+                print_error "Cannot acquire $lifecycle_dir. Check for another lifecycle command."
+                exit 1
+            fi
+            trap release_lifecycle_lock EXIT
+        fi
+        ;;
+esac
 
 case "${1:-}" in
     "configure")
@@ -885,10 +1211,10 @@ case "${1:-}" in
         start_stack "${@:2}"
     ;;
     "stop")
-        stop_stack
+        stop_stack "${2:-}"
     ;;
     "restart")
-        stop_stack
+        stop_stack "${2:-}"
         sleep 2
         start_stack
     ;;
@@ -906,7 +1232,7 @@ case "${1:-}" in
     ;;
     "show-seed"|"attach-seed")
         check_docker
-        run_seed_command "$1"
+        run_seed_command "$1" "${2:-}"
     ;;
     "makerd"|"maker-cli"|"taker"|"bitcoin-cli")
         run_command "$@"
