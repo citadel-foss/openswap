@@ -3928,16 +3928,13 @@ impl Taker {
             .map(|m| m.address.to_string())
             .collect();
 
-        // Funding txids from outgoing swapcoins
+        // The taker funds the first hop. Taproot uses the contract tx itself.
         let funding_txids: Vec<Vec<String>> = if !swap.outgoing_swapcoins.is_empty() {
             vec![swap
                 .outgoing_swapcoins
                 .iter()
-                .filter_map(|sc| {
-                    sc.funding_tx
-                        .as_ref()
-                        .map(|tx| tx.compute_txid().to_string())
-                })
+                .filter_map(Wallet::own_funding)
+                .map(|tx| tx.compute_txid().to_string())
                 .collect()]
         } else {
             vec![]

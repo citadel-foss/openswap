@@ -640,6 +640,8 @@ To see the whole report of one swap, pass its id. This prints the UTXOs too, but
 $ taker list-swaps --swap-id <swap_id>
 ```
 
+For a completed swap, `funding_txids[0]` lists the transactions the taker used to fund the first hop, one txid per split. On Taproot these are the contract transactions themselves.
+
 ### Verifying a Deniability Proof
 
 After a completed swap, you can verify the deniability proof for a specific swap ID:

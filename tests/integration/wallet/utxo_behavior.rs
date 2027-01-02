@@ -795,7 +795,7 @@ fn run_degraded_split_swap(world: &mut World, protocol: ProtocolVersion, params:
     let swap_start_height = chain_tip(world.bitcoind()) + 1;
     let max_input_budget = params.max_input_budget;
 
-    world
+    let mut report = world
         .taker_mut()
         .swap(params)
         .expect("swap must complete with degraded splits");
@@ -858,6 +858,14 @@ fn run_degraded_split_swap(world: &mut World, protocol: ProtocolVersion, params:
         "the taker must fund with 3 single-input splits"
     );
     assert_eq!(maker_funding.len(), 1, "the maker must fund 1 split");
+
+    // Compare the first hop with the taker's mined splits, ignoring mining order.
+    let mut expected: Vec<_> = taker_funding.iter().map(ToString::to_string).collect();
+    expected.sort_unstable();
+    assert_eq!(report.funding_txids.len(), 1);
+    report.funding_txids[0].sort_unstable();
+    assert_eq!(report.funding_txids[0], expected);
+
     let maker_funding = maker_funding[0];
     assert_eq!(
         input_count(maker_funding),
