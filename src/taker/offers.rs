@@ -42,27 +42,33 @@ use crate::{
         blockchain::network_for_chain_name, verify_fidelity_checks, AnyBlockchain, Blockchain,
         FidelityError, WalletError, MAX_FIDELITY_TIMELOCK,
     },
-    watch_tower::{registry_storage::FileRegistry, utils::is_valid_maker_address},
+    watch_tower::{
+        registry_storage::FileRegistry,
+        utils::{clearnet_identity, is_valid_maker_address, process_fidelity},
+    },
 };
-
-#[cfg(not(feature = "integration-test"))]
-use crate::utill::socks5_connect;
 
 /// Maximum number of attempts to connect to a maker.
 const FIRST_CONNECT_ATTEMPTS: u32 = 2;
 /// Tor's default `SocksTimeout`. Cutting the onion setup off sooner marks
 /// healthy makers unresponsive; this way Tor decides when it is unreachable.
+/// It also bounds the wait for a relay to take a session's subscription.
 #[cfg(not(feature = "integration-test"))]
 const TOR_CONNECT_TIMEOUT_SEC: u64 = 120;
+/// Integration tests reach loopback and a local relay, which answer at once.
+#[cfg(feature = "integration-test")]
+const TOR_CONNECT_TIMEOUT_SEC: u64 = 10;
 /// Timeout in seconds for each read and write once connected.
 const FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC: u64 = 30;
 /// Sleep delay in milliseconds between connection retry attempts.
 const FIRST_CONNECT_SLEEP_DELAY_SEC: u64 = 1000;
 
 use super::{
-    api::{Transport, Transports},
+    api::{capped, dial_maker_within, ConnectionType, Transport, Transports},
+    background_services::{can_reach, PeerDial},
     error::TakerError,
 };
+use crate::nostr_tunnel::RelayDialer;
 
 enum SyncCommand {
     SyncNow(mpsc::Sender<()>),
@@ -194,7 +200,9 @@ pub struct MakerOfferCandidate {
     #[serde(default)]
     pub first_seen_ts: Option<u64>,
 
-    /// Whether a local backend failure is awaiting a non-penalizing retry.
+    /// Whether a poll the taker could not make for a reason of its own, a
+    /// backend failure or the maker being out of its reach, is awaiting a
+    /// non-penalizing retry. Such a maker does not go stale meanwhile.
     #[serde(default)]
     pub backend_retry_pending: bool,
 
@@ -496,9 +504,54 @@ pub struct OfferBookHandle {
     is_syncing: Arc<AtomicBool>,
     last_sync_ts: Arc<AtomicU64>,
     bip324_required: Arc<AtomicBool>,
+    reach: Arc<RwLock<Reach>>,
+}
+
+/// Which makers a taker can reach, as [`can_reach`] decides. Makers out of
+/// reach stay in the offerbook with their offers and keys, so a taker that
+/// returns to a route reaching them still checks them against what it knew,
+/// but no listing, route or poll uses them meanwhile.
+#[derive(Debug, Clone, Copy)]
+struct Reach {
+    connection_type: ConnectionType,
+    relays: bool,
+}
+
+impl Default for Reach {
+    fn default() -> Self {
+        Self {
+            connection_type: ConnectionType::Tor,
+            relays: false,
+        }
+    }
+}
+
+impl Reach {
+    fn admits(&self, address: &MakerAddress) -> bool {
+        can_reach(self.connection_type, self.relays, &address.0)
+    }
+
+    /// Whether `maker` shows in listings: reachable, or banned, as a ban is
+    /// shown wherever its maker is.
+    fn shows(&self, address: &MakerAddress, state: &MakerState) -> bool {
+        matches!(state, MakerState::Banned(_)) || self.admits(address)
+    }
 }
 
 impl OfferBookHandle {
+    fn reach(&self) -> Reach {
+        self.reach.read().map(|reach| *reach).unwrap_or_default()
+    }
+
+    fn set_reach(&self, connection_type: ConnectionType, relays: bool) {
+        if let Ok(mut reach) = self.reach.write() {
+            *reach = Reach {
+                connection_type,
+                relays,
+            };
+        }
+    }
+
     /// Returns true if the offerbook sync is currently running.
     pub fn is_syncing(&self) -> bool {
         self.is_syncing.load(Ordering::Relaxed)
@@ -515,6 +568,10 @@ impl OfferBookHandle {
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
             .clone();
         snapshot.retain_valid_addresses();
+        let reach = self.reach();
+        snapshot
+            .makers
+            .retain(|maker| reach.shows(&maker.address, &maker.state));
         Ok(snapshot)
     }
 
@@ -550,16 +607,22 @@ impl OfferBookHandle {
         &self,
         protocol: &MakerProtocol,
     ) -> Result<Vec<OfferAndAddress>, TakerError> {
-        Ok(lock_debug!(self.inner.read())
-            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
-            .active_makers(protocol))
+        let reach = self.reach();
+        let book = lock_debug!(self.inner.read())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        let mut makers = book.active_makers(protocol);
+        makers.retain(|maker| reach.admits(&maker.address));
+        Ok(makers)
     }
 
     /// Fetch all good makers
     pub fn good_makers(&self) -> Result<Vec<OfferAndAddress>, TakerError> {
-        Ok(lock_debug!(self.inner.read())
-            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
-            .good_makers())
+        let reach = self.reach();
+        let book = lock_debug!(self.inner.read())
+            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+        let mut makers = book.good_makers();
+        makers.retain(|maker| reach.admits(&maker.address));
+        Ok(makers)
     }
 
     /// All banned makers
@@ -590,9 +653,12 @@ impl OfferBookHandle {
 
     /// Fetch all makers, whatever state they are in
     pub fn all_makers(&self) -> Result<Vec<MakerOfferCandidate>, TakerError> {
-        Ok(lock_debug!(self.inner.read())
+        let reach = self.reach();
+        let mut makers = lock_debug!(self.inner.read())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
-            .all_makers())
+            .all_makers();
+        makers.retain(|maker| reach.shows(&maker.address, &maker.state));
+        Ok(makers)
     }
 
     /// The tweakable key of the offer last stored for `address`, whatever state
@@ -723,6 +789,7 @@ impl OfferBookHandle {
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
             bip324_required: Arc::new(AtomicBool::new(false)),
+            reach: Arc::new(RwLock::new(Reach::default())),
         })
     }
 }
@@ -755,6 +822,10 @@ pub struct OfferSyncService {
     /// Shared with the handle and the fetch workers so shutdown stops new
     /// fetches; in-flight ones abort via the backend's own flag.
     shutdown: Arc<AtomicBool>,
+    /// Tor or clearnet, from the taker's config.
+    connection_type: ConnectionType,
+    /// Reaches makers known by their `npub`; without it none is polled.
+    relays: Option<Arc<RelayDialer>>,
 }
 
 /// OfferSync handle, use for shutting down OfferSyncService
@@ -947,6 +1018,36 @@ impl OfferSyncService {
             blockchain,
             initial_sync_complete,
             shutdown,
+            connection_type: ConnectionType::Tor,
+            relays: None,
+        }
+    }
+
+    /// Reach makers as a taker with `connection_type` does: makers known by
+    /// their `npub` over `relays`, onions only through Tor.
+    pub(crate) fn reach_with(
+        mut self,
+        connection_type: ConnectionType,
+        relays: Arc<RelayDialer>,
+    ) -> Self {
+        self.connection_type = connection_type;
+        self.relays = Some(relays);
+        self.offerbook.set_reach(connection_type, true);
+        self
+    }
+
+    /// Whether this taker can reach `address` at all.
+    fn can_reach(&self, address: &MakerAddress) -> bool {
+        self.offerbook.reach().admits(address)
+    }
+
+    /// How a fetch on `network` reaches makers.
+    fn dial(&self, network: Network) -> PeerDial {
+        PeerDial {
+            connection_type: self.connection_type,
+            socks_port: self.socks_port,
+            network,
+            relays: self.relays.clone(),
         }
     }
 
@@ -1049,7 +1150,7 @@ impl OfferSyncService {
             if !expired || height == 0 {
                 registry_candidates.insert((address.clone(), outpoint));
             }
-            if expired {
+            if expired || !self.can_reach(&address) {
                 continue;
             }
             match is_unspent(outpoint) {
@@ -1105,9 +1206,10 @@ impl OfferSyncService {
         {
             let mut book = lock_debug!(self.offerbook.inner.write())
                 .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+            let deferred = book.defer_unreachable(|address| self.can_reach(address));
             let pruned = book.prune_stale_makers(now);
             let expired_suppressions = book.prune_expired_suppressions(height);
-            let mut changed = pruned > 0 || expired_suppressions > 0;
+            let mut changed = deferred || pruned > 0 || expired_suppressions > 0;
             changed |= book.expired_bonds != expired_bonds;
             book.expired_bonds = expired_bonds;
             for (outpoint, backed) in bond_backing {
@@ -1127,6 +1229,7 @@ impl OfferSyncService {
                 // must not take the ban with it.
                 book.makers.retain(|maker| {
                     matches!(maker.state, MakerState::Banned(_))
+                        || !self.can_reach(&maker.address)
                         || maker.offer.is_some()
                         || maker.fidelity_outpoint.is_none_or(|outpoint| {
                             registry_candidates.contains(&(maker.address.clone(), outpoint))
@@ -1167,6 +1270,7 @@ impl OfferSyncService {
                                 .is_none_or(|bond| !live_bonds.contains(&bond))
                     })
             });
+            to_poll.retain(|address| self.can_reach(address));
             to_poll
         };
 
@@ -1223,11 +1327,9 @@ impl OfferSyncService {
     /// worker pool and the manual `poll_one` path. Returns the recorded maker, or
     /// `None` if no entry exists for `addr` after the update (e.g. a concurrent
     /// `remove` raced the poll).
-    #[allow(clippy::too_many_arguments)]
     fn fetch_and_record_one(
         addr: MakerAddress,
-        socks_port: u16,
-        network: Network,
+        dial: &PeerDial,
         blockchain: &AnyBlockchain,
         offerbook: &OfferBookHandle,
         now: u64,
@@ -1249,8 +1351,7 @@ impl OfferSyncService {
         };
         let transports = Transports::from_offerbook(offerbook.clone());
         let downloaded = addr.clone().download_offer_with_retries(
-            socks_port,
-            network,
+            dial,
             &transports,
             identity.as_ref(),
             shutdown,
@@ -1308,7 +1409,8 @@ impl OfferSyncService {
     /// Returns the maker's final state after the poll, or `None` if a
     /// concurrent `remove` evicted the entry before the recorded state could
     /// be captured. Fails if the poll cannot run: a poisoned offerbook lock,
-    /// or a backend that cannot name its network.
+    /// or a backend that cannot name its network, which first schedules the
+    /// same non-penalizing retry a periodic sync would.
     fn poll_one(&self, address: MakerAddress) -> Result<Option<MakerOfferCandidate>, TakerError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1333,11 +1435,23 @@ impl OfferSyncService {
             return Ok(Some(banned));
         }
 
-        let network = self.network()?;
+        let network = match self.network() {
+            Ok(network) => network,
+            Err(e) => {
+                let cause = TakerError::General(format!("backend cannot name its network: {e:?}"));
+                self.defer_polls(std::slice::from_ref(&address), cause, now)?;
+                return Err(e);
+            }
+        };
+        let dial = self.dial(network);
+        if !dial.can_reach(&address.0) {
+            return Err(TakerError::General(format!(
+                "maker {address} is reachable only over Tor, and this taker runs without it"
+            )));
+        }
         Ok(Self::fetch_and_record_one(
             address,
-            self.socks_port,
-            network,
+            &dial,
             &self.blockchain,
             &self.offerbook,
             now,
@@ -1378,7 +1492,7 @@ impl OfferSyncService {
 
         let queue = Arc::new(Mutex::new(makers.into_iter()));
         let offerbook = self.offerbook.clone();
-        let socks_port = self.socks_port;
+        let dial = self.dial(network);
         let blockchain = self.blockchain.clone();
         let shutdown = self.shutdown.clone();
 
@@ -1387,6 +1501,7 @@ impl OfferSyncService {
         for i in 0..workers {
             let queue = Arc::clone(&queue);
             let offerbook = offerbook.clone();
+            let dial = dial.clone();
             let blockchain = blockchain.clone();
             let shutdown = shutdown.clone();
 
@@ -1423,7 +1538,7 @@ impl OfferSyncService {
                             .as_secs();
 
                         let _ = Self::fetch_and_record_one(
-                            addr, socks_port, network, &backend, &offerbook, now, &shutdown,
+                            addr, &dial, &backend, &offerbook, now, &shutdown,
                         );
                     }
                 }),
@@ -1663,6 +1778,33 @@ fn ensure_announced_outpoint_matches(
     Ok(())
 }
 
+/// Checks that the bond of a maker known by its `npub` announces that `npub`.
+/// Discovery finds such a maker only through that announcement, but a maker
+/// polled by hand has none to match, and its certificate alone binds the bond
+/// to whatever identity it names. Onion makers keep the base rule, as older
+/// onion bonds may carry no announcement.
+fn ensure_bond_announces_npub(
+    transaction: &bitcoin::Transaction,
+    confirmation_height: u32,
+    address: &str,
+) -> Result<(), OfferCheckError> {
+    if clearnet_identity(address).is_none() {
+        return Ok(());
+    }
+    let announced =
+        process_fidelity(transaction, confirmation_height.into()).map(|found| found.onion);
+    if announced.as_deref() == Some(address) {
+        return Ok(());
+    }
+    Err(OfferCheckError::Lifecycle(
+        UnavailableReason::BondUnverified,
+        TakerError::General(format!(
+            "Fidelity bond {} announces {announced:?}, not the npub {address} it was offered for",
+            transaction.compute_txid()
+        )),
+    ))
+}
+
 /// Verifies the bond behind a downloaded offer. Failing to see `proven_bond`,
 /// which this maker proved before, is retried rather than held against it.
 fn verify_offered_bond(
@@ -1725,6 +1867,7 @@ fn verify_fidelity_with_backend(
                 )),
             )
         })? as u32;
+    ensure_bond_announces_npub(&transaction, confirmation_height, onion_addr)?;
 
     verify_fidelity_checks(
         proof,
@@ -2078,6 +2221,23 @@ impl OfferBook {
             backend_retry_pending: false,
             next_offer_check_ts: None,
         });
+    }
+
+    /// Marks every maker `reachable` rejects as owed a non-penalizing poll, so
+    /// staleness takes neither its offer nor its key while it is out of
+    /// reach, nor when it comes back before a poll has reached it.
+    fn defer_unreachable(&mut self, reachable: impl Fn(&MakerAddress) -> bool) -> bool {
+        let mut changed = false;
+        for maker in &mut self.makers {
+            if !maker.backend_retry_pending
+                && !matches!(maker.state, MakerState::Banned(_))
+                && !reachable(&maker.address)
+            {
+                maker.backend_retry_pending = true;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// The bond output and script of every maker that has proven one. Bans are
@@ -2557,8 +2717,7 @@ impl TryFrom<String> for MakerAddress {
 impl MakerAddress {
     fn download_offer_with_retries(
         self,
-        socks_port: u16,
-        network: Network,
+        dial: &PeerDial,
         transports: &Transports,
         identity: Option<&bitcoin::PublicKey>,
         shutdown: &AtomicBool,
@@ -2567,10 +2726,7 @@ impl MakerAddress {
             if shutdown.load(Ordering::Relaxed) {
                 return None;
             }
-            match self
-                .clone()
-                .download_offer_auto(socks_port, network, transports, identity)
-            {
+            match self.clone().download_offer_auto(dial, transports, identity) {
                 Ok(offer) => return Some(offer),
                 Err(e) if attempt < FIRST_CONNECT_ATTEMPTS => {
                     log::debug!(
@@ -2601,13 +2757,11 @@ impl MakerAddress {
 
     fn download_offer_auto(
         self,
-        socks_port: u16,
-        network: Network,
+        dial: &PeerDial,
         transports: &Transports,
         identity: Option<&bitcoin::PublicKey>,
     ) -> Result<OfferAndAddress, TakerError> {
-        let (offer, protocol, features) =
-            self.fetch_offer(socks_port, network, transports, identity)?;
+        let (offer, protocol, features) = self.fetch_offer(dial, transports, identity)?;
         Ok(OfferAndAddress {
             offer,
             address: self,
@@ -2622,8 +2776,7 @@ impl MakerAddress {
     /// [`Transports::open`].
     fn fetch_offer(
         &self,
-        socks_port: u16,
-        network: Network,
+        dial: &PeerDial,
         transports: &Transports,
         identity: Option<&bitcoin::PublicKey>,
     ) -> Result<(Offer, MakerProtocol, Vec<String>), TakerError> {
@@ -2632,35 +2785,20 @@ impl MakerAddress {
         }
         log::debug!("Downloading offer from maker: {}", self);
 
-        let connect = || -> Result<std::net::TcpStream, TakerError> {
-            #[cfg(feature = "integration-test")]
-            let socket = {
-                let _ = socks_port;
-                // Integration test: self.0 is "ip:port"
-                TcpStream::connect(self.to_string())?
-            };
-            #[cfg(not(feature = "integration-test"))]
-            let socket = {
-                use crate::protocol::common_messages::OPENSWAP_PORT;
-
-                // Production: self.0 is a .onion hostname, connect via the Tor proxy
-                socks5_connect(
-                    socks_port,
-                    &self.0,
-                    OPENSWAP_PORT,
-                    None,
-                    Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC),
-                )?
-            };
-            socket
-                .set_read_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
+        let connect = |most| -> Result<std::net::TcpStream, TakerError> {
+            let socket = dial_maker_within(
+                &self.0,
+                dial,
+                Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC),
+                capped(most, Duration::from_secs(TOR_CONNECT_TIMEOUT_SEC)),
+            )?;
             socket
                 .set_write_timeout(Some(Duration::from_secs(FIRST_CONNECT_ATTEMPT_TIMEOUT_SEC)))?;
             Ok(socket)
         };
         let (mut socket, features) = transports.open(
             connect,
-            network,
+            dial.network,
             &self.0,
             identity,
             &[],
@@ -2772,6 +2910,16 @@ impl fmt::Display for BanReason {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(feature = "integration-test")]
+    fn regtest_dial() -> PeerDial {
+        PeerDial {
+            connection_type: ConnectionType::Tor,
+            socks_port: 0,
+            network: Network::Regtest,
+            relays: None,
+        }
+    }
     use crate::{
         wallet::{blockchain::mock_electrum, CoreRPC, CoreRpcConfig, Electrum, ElectrumConfig},
         watch_tower::{
@@ -3209,13 +3357,14 @@ pub(crate) mod tests {
         let dir = tempdir().unwrap();
         let transports =
             Transports::from_offerbook(OfferBookHandle::load_or_create(dir.path()).unwrap());
-        let fetched = address.fetch_offer(0, Network::Regtest, &transports, identity);
+        let fetched = address.fetch_offer(&regtest_dial(), &transports, identity);
         maker.join().unwrap();
         fetched
     }
 
-    /// An offer refresh is accepted only from the key on record: an answer
-    /// that proves another key, its own offer's, does not replace it.
+    /// An offer refresh is accepted only from the key on record: a session
+    /// that proves another key, its own offer's, is refused before its offer
+    /// can replace it.
     #[cfg(feature = "integration-test")]
     #[test]
     fn an_offer_refresh_must_come_from_the_key_on_record() {
@@ -3226,7 +3375,7 @@ pub(crate) mod tests {
 
         let error = fetch_from_dummy_maker(Some(&other)).unwrap_err();
         assert!(
-            format!("{error:?}").contains("differs from the one on record"),
+            format!("{error:?}").contains("did not prove its key on record"),
             "{:?}",
             error
         );
@@ -4295,6 +4444,140 @@ pub(crate) mod tests {
         assert!(OfferBook::read_from_disk(&path).unwrap().makers.is_empty());
     }
 
+    fn bond_announcing(announced: &str, lock: u32) -> bitcoin::Transaction {
+        use bitcoin::{
+            absolute::{Height, LockTime},
+            script::PushBytesBuf,
+            transaction::Version,
+            Amount, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
+        };
+        let expiry = lock + crate::wallet::MIN_FIDELITY_TIMELOCK;
+        let payload = PushBytesBuf::try_from(format!("{announced}#{expiry}").into_bytes()).unwrap();
+        let mut bond = vec![0x00, 0x20];
+        bond.extend_from_slice(&[1u8; 32]);
+        Transaction {
+            version: Version(2),
+            lock_time: LockTime::Blocks(Height::from_consensus(lock).unwrap()),
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ZERO,
+                witness: Witness::new(),
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(crate::wallet::MIN_FIDELITY_BOND_AMOUNT_SATS),
+                    script_pubkey: bond.into(),
+                },
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: ScriptBuf::new_op_return(payload),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_bond_offered_for_an_npub_must_announce_it() {
+        use nostr::nips::nip19::ToBech32;
+        let npub = |byte: u8| {
+            nostr::Keys::new(nostr::SecretKey::from_slice(&[byte; 32]).unwrap())
+                .public_key()
+                .to_bech32()
+                .unwrap()
+        };
+        let (ours, theirs) = (npub(3), npub(4));
+        let lock = 500;
+        assert!(ensure_bond_announces_npub(&bond_announcing(&ours, lock), lock, &ours).is_ok());
+        assert!(matches!(
+            ensure_bond_announces_npub(&bond_announcing(&theirs, lock), lock, &ours),
+            Err(OfferCheckError::Lifecycle(
+                UnavailableReason::BondUnverified,
+                _
+            ))
+        ));
+        let onion = addr("6116").to_string();
+        assert!(ensure_bond_announces_npub(&bond_announcing(&theirs, lock), lock, &onion).is_ok());
+    }
+
+    #[test]
+    fn a_clearnet_run_keeps_onion_makers_for_a_return_to_tor() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let address = addr("6115");
+        let offer = dummy_offer(&address.to_string());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let refreshed = now - STALE_MAKER_AGE.as_secs() - 1;
+        let book = OfferBook {
+            makers: vec![MakerOfferCandidate {
+                address: address.clone(),
+                fidelity_outpoint: Some(offer.fidelity.bond.outpoint),
+                fidelity_expiry_height: Some(1_000),
+                offer: Some(offer.clone()),
+                state: MakerState::Good,
+                legacy_proven_violation: false,
+                protocol: Some(MakerProtocol::Taproot),
+                features: Vec::new(),
+                last_offer_update_ts: Some(refreshed),
+                first_seen_ts: Some(refreshed),
+                backend_retry_pending: false,
+                next_offer_check_ts: None,
+            }],
+            ..Default::default()
+        };
+        book.write_to_disk(&path).unwrap();
+        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let config = CoreRpcConfig {
+            url: "127.0.0.1:0".to_string(),
+            ..CoreRpcConfig::default()
+        };
+        let service = OfferSyncService::new(
+            handle.clone(),
+            FileRegistry::new(),
+            0,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .reach_with(
+            ConnectionType::Clearnet,
+            Arc::new(crate::nostr_tunnel::RelayDialer::new(
+                Vec::new(),
+                crate::maker::nostr::NostrRoute::Direct,
+                bitcoin::Network::Regtest,
+            )),
+        );
+
+        service.run_once().unwrap();
+        assert!(handle.all_makers().unwrap().is_empty());
+        assert!(handle.good_makers().unwrap().is_empty());
+        assert!(handle.snapshot().unwrap().makers.is_empty());
+        let mut stored = OfferBook::read_from_disk(&path).unwrap();
+        assert_eq!(stored.makers.len(), 1, "the onion maker left the offerbook");
+        assert_eq!(stored.makers[0].offer, Some(offer.clone()));
+        assert_eq!(
+            stored.prune_stale_makers(now + STALE_MAKER_AGE.as_secs()),
+            0,
+            "back on Tor, the maker went stale before a poll could reach it"
+        );
+
+        handle.set_reach(ConnectionType::Tor, true);
+        let back = handle.all_makers().unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].offer, Some(offer));
+        let selectable = |makers: Vec<OfferAndAddress>| {
+            makers.into_iter().map(|m| m.address).collect::<Vec<_>>() == [address.clone()]
+        };
+        assert!(
+            selectable(handle.good_makers().unwrap())
+                && selectable(handle.active_makers(&MakerProtocol::Taproot).unwrap()),
+            "back on Tor, the maker is not selectable as it would be had it stayed in reach"
+        );
+    }
+
     #[test]
     fn sync_removes_cached_fidelity_without_exact_registry_match() {
         let dir = tempdir().unwrap();
@@ -4343,6 +4626,7 @@ pub(crate) mod tests {
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
             bip324_required: Arc::new(AtomicBool::new(false)),
+            reach: Arc::new(RwLock::new(Reach::default())),
         };
         let config = CoreRpcConfig {
             url: "127.0.0.1:0".to_string(),
@@ -5143,7 +5427,7 @@ pub(crate) mod tests {
         });
 
         assert!(address
-            .fetch_offer(0, Network::Regtest, &transports, None)
+            .fetch_offer(&regtest_dial(), &transports, None)
             .is_err());
         maker.join().unwrap();
         assert_eq!(
@@ -5176,7 +5460,7 @@ pub(crate) mod tests {
         });
 
         assert!(address
-            .fetch_offer(0, Network::Regtest, &transports, None)
+            .fetch_offer(&regtest_dial(), &transports, None)
             .is_err());
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
     }
@@ -5408,6 +5692,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_ban_is_terminal_and_persists() {
+        let now = crate::utill::now_secs();
         let dir = std::env::temp_dir().join(format!(
             "offerbook-violation-{}",
             bip39::rand::random::<u64>()
@@ -5433,7 +5718,7 @@ pub(crate) mod tests {
             dummy_offer(&address.to_string()),
             MakerProtocol::Taproot,
             Vec::new(),
-            170000,
+            now,
         );
         let snapshot = handle.snapshot().unwrap();
         assert_eq!(
@@ -5449,14 +5734,14 @@ pub(crate) mod tests {
         let honest = addr("6108");
         {
             let mut book = lock_debug!(handle.inner.write()).unwrap();
-            book.insert_candidate(honest.clone(), None, None, 170000, None);
-            book.mark_failure(&honest, UnavailableReason::NoOfferResponse, 170000);
+            book.insert_candidate(honest.clone(), None, None, now, None);
+            book.mark_failure(&honest, UnavailableReason::NoOfferResponse, now);
             book.mark_success(
                 &honest,
                 dummy_offer(&honest.to_string()),
                 MakerProtocol::Taproot,
                 Vec::new(),
-                170000,
+                now,
             );
         }
         let actives = handle.active_makers(&MakerProtocol::Taproot).unwrap();
@@ -5534,6 +5819,7 @@ pub(crate) mod tests {
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
             bip324_required: Arc::new(AtomicBool::new(false)),
+            reach: Arc::new(RwLock::new(Reach::default())),
         };
 
         assert!(handle.good_makers().unwrap().is_empty());
@@ -5562,6 +5848,7 @@ pub(crate) mod tests {
             is_syncing: Arc::new(AtomicBool::new(false)),
             last_sync_ts: Arc::new(AtomicU64::new(0)),
             bip324_required: Arc::new(AtomicBool::new(false)),
+            reach: Arc::new(RwLock::new(Reach::default())),
         };
         let config = CoreRpcConfig {
             url: "127.0.0.1:0".to_string(),
@@ -5588,6 +5875,29 @@ pub(crate) mod tests {
         let (service, address, now) = sync_of_a_nearly_stale_maker(&path);
 
         service.run_once().unwrap();
+
+        for mut book in [
+            service.offerbook.snapshot().unwrap(),
+            OfferBook::read_from_disk(&path).unwrap(),
+        ] {
+            assert!(book.makers[0].backend_retry_pending);
+            assert!(book.makers[0]
+                .next_offer_check_ts
+                .is_some_and(|ts| ts > now));
+            assert_eq!(book.prune_stale_makers(now + 3_600), 0);
+            assert_eq!(book.makers[0].address, address);
+        }
+    }
+
+    /// A manual poll the backend cannot serve fails, after scheduling the same
+    /// non-penalizing retry, so the maker is not pruned for it either.
+    #[test]
+    fn a_manual_poll_the_backend_cannot_serve_keeps_the_maker_due() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let (service, address, now) = sync_of_a_nearly_stale_maker(&path);
+
+        assert!(service.poll_one(address.clone()).is_err());
 
         for mut book in [
             service.offerbook.snapshot().unwrap(),

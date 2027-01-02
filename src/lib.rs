@@ -12,6 +12,7 @@ pub mod error;
 #[cfg(feature = "lightning-core")]
 pub mod lightning;
 pub mod maker;
+pub(crate) mod nostr_tunnel;
 pub mod protocol;
 pub mod security;
 pub mod taker;

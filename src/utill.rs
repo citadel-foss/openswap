@@ -983,6 +983,40 @@ fn quote_control_string(s: &str) -> String {
     quoted
 }
 
+/// How a node reaches its peers: makers, and the Nostr relays used to find
+/// them and, for makers known by their `npub`, to swap with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionType {
+    /// Without Tor: relays directly, and only makers known by their `npub`.
+    Clearnet,
+    /// Through the Tor SOCKS proxy.
+    #[default]
+    Tor,
+}
+
+impl FromStr for ConnectionType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "tor" => Ok(Self::Tor),
+            "clearnet" => Ok(Self::Clearnet),
+            _ => Err(format!(
+                "unknown connection type {s:?}: expected \"tor\" or \"clearnet\""
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectionType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tor => "tor",
+            Self::Clearnet => "clearnet",
+        })
+    }
+}
+
 /// Authenticate against the Tor control port and report bootstrap progress.
 ///
 /// Returns `Ok(())` once the control connection authenticates. A still-starting

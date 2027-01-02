@@ -27,7 +27,7 @@ use tungstenite::{stream::MaybeTlsStream, Message};
 
 use crate::{
     lock_debug,
-    maker::nostr::{connect_nostr_websocket, swap_kind, EXPIRATION_SECS},
+    maker::nostr::{connect_nostr_websocket, swap_kind, NostrRoute, EXPIRATION_SECS},
     wallet::{AnyBlockchain, Blockchain},
     watch_tower::{
         registry_storage::FileRegistry,
@@ -53,6 +53,31 @@ pub fn run_discovery(
     initial_sync_complete: Arc<AtomicBool>,
     relays: &[String],
     nostr_tor_config: (u16, String),
+) -> Result<(), WatcherError> {
+    let (socks_port, auth_password) = nostr_tor_config;
+    run_discovery_via(
+        blockchain,
+        network,
+        registry,
+        shutdown,
+        initial_sync_complete,
+        relays,
+        &NostrRoute::Tor {
+            socks_port,
+            auth_password,
+        },
+    )
+}
+
+/// [`run_discovery`], reaching the relays over `route`.
+pub(crate) fn run_discovery_via(
+    blockchain: AnyBlockchain,
+    network: Network,
+    registry: FileRegistry,
+    shutdown: Arc<AtomicBool>,
+    initial_sync_complete: Arc<AtomicBool>,
+    relays: &[String],
+    route: &NostrRoute,
 ) -> Result<(), WatcherError> {
     let kind = Kind::Custom(swap_kind(network));
     log::info!(
@@ -95,7 +120,7 @@ pub fn run_discovery(
         let relay = relay.to_string();
         let session_shutdown = shutdown.clone();
         let registry = Arc::clone(&registry);
-        let nostr_tor_config = nostr_tor_config.clone();
+        let route = route.clone();
         let session_tx = event_tx.clone();
         let tcp_slot = Arc::new(Mutex::new(None));
         tcp_slots.push(Arc::clone(&tcp_slot));
@@ -110,7 +135,7 @@ pub fn run_discovery(
                     session_shutdown,
                     session_tx,
                     &tcp_slot,
-                    (nostr_tor_config.0, nostr_tor_config.1.as_str()),
+                    &route,
                 );
             }) {
             Ok(handle) => handle,
@@ -244,7 +269,7 @@ fn run_nostr_session_for_relay(
     shutdown: Arc<AtomicBool>,
     event_tx: crossbeam_channel::Sender<(Arc<str>, RelayMessage<'static>)>,
     tcp_slot: &Mutex<Option<TcpStream>>,
-    nostr_tor_config: (u16, &str),
+    route: &NostrRoute,
 ) {
     let relay_url_arc: Arc<str> = Arc::from(relay_url);
     log::info!("Starting Nostr session | relay={relay_url}");
@@ -257,7 +282,7 @@ fn run_nostr_session_for_relay(
             shutdown.clone(),
             &event_tx,
             tcp_slot,
-            nostr_tor_config,
+            route,
         );
         // A finished connection's clone would otherwise keep its socket open.
         if let Ok(mut tcp) = lock_debug!(tcp_slot.lock()) {
@@ -293,9 +318,9 @@ fn connect_and_run_once(
     shutdown: Arc<AtomicBool>,
     event_tx: &crossbeam_channel::Sender<(Arc<str>, RelayMessage<'static>)>,
     tcp_slot: &Mutex<Option<TcpStream>>,
-    nostr_tor_config: (u16, &str),
+    route: &NostrRoute,
 ) -> Result<(), WatcherError> {
-    let mut socket = connect_nostr_websocket(relay_url, nostr_tor_config.0, nostr_tor_config.1)?;
+    let mut socket = connect_nostr_websocket(relay_url, route)?;
 
     let since = registry.load_nostr_cursor(relay_url)?.map(Timestamp::from);
 
