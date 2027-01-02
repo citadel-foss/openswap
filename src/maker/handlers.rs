@@ -11,7 +11,7 @@ use bitcoin::{bip32::ChainCode, Amount, OutPoint, PublicKey, Transaction, Txid};
 
 use bitcoind::bitcoincore_rpc::{jsonrpc::error::Error as JsonRpcError, Error as BitcoinRpcError};
 
-use super::error::MakerError;
+use super::{error::MakerError, legacy_handlers::funding_may_be_sent};
 use crate::{
     protocol::{
         common_messages::{
@@ -298,8 +298,8 @@ pub struct ConnectionState {
     pub swap_start_time: Instant,
 }
 
-/// Phases of a swap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Phases of a swap, declared in protocol order: a later phase compares greater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SwapPhase {
     /// Initial state, awaiting hello.
     AwaitingHello,
@@ -362,17 +362,18 @@ impl ConnectionState {
     }
 
     /// Enforce that the current phase matches one of the expected phases.
+    /// The error is static and the detail is logged: a peer can repeat this at
+    /// will, and a leaked message would grow memory each time.
     pub fn expect_phase(&self, expected: &[SwapPhase]) -> Result<(), MakerError> {
         if expected.contains(&self.phase) {
             Ok(())
         } else {
-            Err(MakerError::General(
-                format!(
-                    "Unexpected message in phase {:?} (expected one of {:?})",
-                    self.phase, expected
-                )
-                .leak(),
-            ))
+            log::warn!(
+                "Unexpected message in phase {:?} (expected one of {:?})",
+                self.phase,
+                expected
+            );
+            Err(MakerError::General("Unexpected message in this swap phase"))
         }
     }
 
@@ -527,6 +528,17 @@ pub trait Maker: Send + Sync {
     /// Refuses while another handler holds it for the same swap.
     fn begin_funding(&self, swap_id: &str) -> Result<FundingGuard<'_>, MakerError>;
 
+    /// Take before saving the signed Legacy batch, and again before each send.
+    /// Hold until that step is recorded, so idle recovery cannot take the swap
+    /// midway. Refuses once recovery owns it. The default adds no protection.
+    fn begin_funding_send(
+        &self,
+        _swap_id: &str,
+        _expected_start_time: Instant,
+    ) -> Result<Option<FundingGuard<'_>>, MakerError> {
+        Ok(None)
+    }
+
     /// Broadcast a transaction.
     fn broadcast_transaction(&self, tx: &Transaction) -> Result<bitcoin::Txid, MakerError>;
 
@@ -541,6 +553,21 @@ pub trait Maker: Send + Sync {
     /// Record one successfully broadcast funding txid, so a mid-batch failure
     /// is never read back as "never broadcast". Called per send, not at batch end.
     fn record_funding_broadcast(&self, swap_id: &str, txid: &Txid) -> Result<(), MakerError>;
+
+    /// Record one accepted Legacy send and save `committed`, the coins it funds.
+    /// The default saves each coin, then records the txid. Override it to make
+    /// both one step, so a crash between them cannot leave half a record.
+    fn record_legacy_funding_broadcast(
+        &self,
+        swap_id: &str,
+        txid: &Txid,
+        committed: &[OutgoingSwapCoin],
+    ) -> Result<(), MakerError> {
+        for coin in committed {
+            self.save_outgoing_swapcoin(coin)?;
+        }
+        self.record_funding_broadcast(swap_id, txid)
+    }
 
     /// Whether the backend still reports this contract outpoint unspent
     /// (mempool spends count). A lock or backend failure is an error, never
@@ -613,6 +640,8 @@ pub trait Maker: Send + Sync {
 
     /// Store connection state for persistence across connections.
     /// `admission` is set only when storing from a fresh SwapDetails message.
+    /// Any other Legacy store may not move the phase back or drop a recorded
+    /// broadcast; one that would is refused and changes nothing.
     fn store_connection_state(
         &self,
         swap_id: &str,
@@ -628,6 +657,28 @@ pub trait Maker: Send + Sync {
 
     /// Remove connection state for a completed swap.
     fn remove_connection_state(&self, swap_id: &str) -> Result<(), MakerError>;
+
+    /// Errs unless the swap is still the admission that started at
+    /// `expected_start_time`. Refreshes its idle timer only while no funding may
+    /// have been sent, so a retry cannot put off idle recovery.
+    /// The default checks and refreshes in separate steps. Override it to do
+    /// both under one lock, so the swap cannot change in between.
+    fn touch_unfunded_connection_state(
+        &self,
+        swap_id: &str,
+        expected_start_time: Instant,
+    ) -> Result<(), MakerError> {
+        let stored = self
+            .get_connection_state(swap_id)?
+            .filter(|stored| stored.swap_start_time == expected_start_time)
+            .ok_or(MakerError::General(
+                "Swap plan expired; the taker must send new SwapDetails",
+            ))?;
+        if !funding_may_be_sent(&stored.funding_broadcast_txids, &stored.outgoing_swapcoins) {
+            self.touch_connection_state(swap_id)?;
+        }
+        Ok(())
+    }
 
     /// Store a swap report in the wallet and save it.
     fn save_report(&self, report: &MakerReport) -> Result<(), MakerError>;

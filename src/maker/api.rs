@@ -59,6 +59,7 @@ use super::{
         past_refund_deadline, ConnectionState, FundingGuard, Maker as MakerTrait, MakerConfig,
         SwapPhase, MAX_CONCURRENT_SWAPS, MAX_UNFUNDED_ADMISSIONS, MIN_CONTRACT_REACTION_TIME,
     },
+    legacy_handlers::{commit_funded_by, funding_may_be_sent},
     rpc::server::MakerRpc,
 };
 
@@ -898,6 +899,9 @@ pub struct MakerServer {
     funding_claims: Mutex<()>,
     /// Swaps whose funding step a handler is running.
     funding_in_progress: Mutex<HashSet<String>>,
+    /// Swaps whose signed Legacy batch is being saved or sent. The idle drain
+    /// skips them. Lock order: `ongoing_swaps` first, then this.
+    funding_sends: Mutex<HashSet<String>>,
     /// Recently completed handovers, retained for exact retry replay.
     completed_handovers: Mutex<HashMap<String, CompletedHandover>>,
     /// Watch service for contract monitoring.
@@ -1232,6 +1236,7 @@ impl MakerServer {
             last_settled: Mutex::new(None),
             funding_claims: Mutex::new(()),
             funding_in_progress: Mutex::new(HashSet::new()),
+            funding_sends: Mutex::new(HashSet::new()),
             watch_service,
             completed_handovers: Mutex::new(HashMap::new()),
             thread_pool: Arc::new(ThreadPool::new(config.network_port)),
@@ -1985,12 +1990,16 @@ impl MakerServer {
             );
         }
 
+        // A send in flight keeps its swap until the next pass, or recovery would
+        // work from a copy that misses that send.
+        let sending =
+            lock_debug!(self.funding_sends.lock()).map_err(|_| MakerError::MutexPossion)?;
         // Carries why each swap was drained: an operator reading "dropped connection"
         // for a taker that never dropped would go looking for the wrong fault.
         let stale_ids: Vec<(String, bool)> = swaps
             .iter()
             .filter_map(|(id, state)| {
-                if state.outgoing_swapcoins.is_empty() {
+                if state.outgoing_swapcoins.is_empty() || sending.contains(id) {
                     return None;
                 }
                 let past_deadline = current_height.is_some_and(|height| {
@@ -2005,6 +2014,7 @@ impl MakerServer {
                     .then(|| (id.clone(), past_deadline))
             })
             .collect();
+        drop(sending);
 
         for (id, past_deadline) in stale_ids {
             if past_deadline {
@@ -3070,6 +3080,23 @@ impl MakerTrait for MakerServer {
         FundingGuard::acquire(&self.funding_in_progress, swap_id)
     }
 
+    fn begin_funding_send(
+        &self,
+        swap_id: &str,
+        expected_start_time: Instant,
+    ) -> Result<Option<FundingGuard<'_>>, MakerError> {
+        // Marked under the lock the drain decides under, so either the drain
+        // sees the mark or this sees that the drain took the swap.
+        let swaps = lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        swaps
+            .get(swap_id)
+            .filter(|stored| stored.swap_start_time == expected_start_time)
+            .ok_or(MakerError::General(
+                "Swap was handed to recovery; not sending its funding",
+            ))?;
+        FundingGuard::acquire(&self.funding_sends, swap_id).map(Some)
+    }
+
     fn broadcast_transaction(&self, tx: &Transaction) -> Result<bitcoin::Txid, MakerError> {
         let wallet = lock_debug!(self.wallet.read())
             .map_err(|_| MakerError::General("Failed to lock wallet"))?;
@@ -3108,6 +3135,13 @@ impl MakerTrait for MakerServer {
         if !state.funding_broadcast_txids.contains(txid) {
             state.funding_broadcast_txids.push(*txid);
         }
+        // Under the same lock as the txid, and before the wallet write below can
+        // fail, so recovery never sees one without the other. The Taproot
+        // handler commits its own coins.
+        let committed = match state.negotiated.protocol {
+            ProtocolVersion::Legacy => commit_funded_by(&mut state.outgoing_swapcoins, txid),
+            ProtocolVersion::Taproot => Vec::new(),
+        };
         // Each proved send is activity: a long batch must not read as idle.
         state.last_activity = Instant::now();
         // Broadcast accepted is a proved outcome, so this tx's reserved inputs
@@ -3128,14 +3162,30 @@ impl MakerTrait for MakerServer {
             .map(|tx| tx.input.iter().map(|i| i.previous_output).collect())
             .unwrap_or_default();
         drop(swaps);
-        if !spent_inputs.is_empty() {
+        if !spent_inputs.is_empty() || !committed.is_empty() {
             let mut wallet = lock_debug!(self.wallet.write())
                 .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-            if wallet.release_swap_locks(swap_id, Some(&spent_inputs)) {
+            // One write for both: a coin whose inputs are free must read as sent.
+            for coin in &committed {
+                wallet.add_outgoing_swapcoin(coin);
+            }
+            let freed = wallet.release_swap_locks(swap_id, Some(&spent_inputs));
+            if freed || !committed.is_empty() {
                 wallet.save_to_disk().map_err(MakerError::Wallet)?;
             }
         }
         Ok(())
+    }
+
+    fn record_legacy_funding_broadcast(
+        &self,
+        swap_id: &str,
+        txid: &Txid,
+        _committed: &[OutgoingSwapCoin],
+    ) -> Result<(), MakerError> {
+        // Commits the live swap's own coins, in one wallet write with the
+        // release of their inputs, so the caller's copies are not needed.
+        self.record_funding_broadcast(swap_id, txid)
     }
 
     fn contract_output_unspent(&self, outpoint: &OutPoint) -> Result<bool, MakerError> {
@@ -3511,6 +3561,26 @@ impl MakerTrait for MakerServer {
                 "Swap plan expired; the taker must send new SwapDetails",
             ));
         }
+        // A second connection can hold an older copy of the same admission.
+        // Storing it would hide funding already sent from idle recovery.
+        let regresses = swaps.get(swap_id).is_some_and(|stored| {
+            stored.negotiated.protocol == ProtocolVersion::Legacy
+                && (state.phase < stored.phase
+                    || stored
+                        .funding_broadcast_txids
+                        .iter()
+                        .any(|txid| !state.funding_broadcast_txids.contains(txid)))
+        });
+        if !admission && regresses {
+            log::warn!(
+                "[{}] Rejecting outdated state for swap {}: the stored swap is further along",
+                self.config.network_port,
+                swap_id
+            );
+            return Err(MakerError::General(
+                "Swap state is older than the stored swap",
+            ));
+        }
         let swap_state = swaps.entry(swap_id.to_string()).or_default();
         #[cfg(debug_assertions)]
         if swap_state.phase != state.phase
@@ -3595,6 +3665,27 @@ impl MakerTrait for MakerServer {
 
     fn remove_connection_state(&self, swap_id: &str) -> Result<(), MakerError> {
         self.remove_swap_state(swap_id)
+    }
+
+    fn touch_unfunded_connection_state(
+        &self,
+        swap_id: &str,
+        expected_start_time: Instant,
+    ) -> Result<(), MakerError> {
+        let mut swaps =
+            lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
+        // Checked under the lock that updates: since the caller read the swap,
+        // recovery may have taken it or another handler may have signed it.
+        let stored = swaps
+            .get_mut(swap_id)
+            .filter(|stored| stored.swap_start_time == expected_start_time)
+            .ok_or(MakerError::General(
+                "Swap plan expired; the taker must send new SwapDetails",
+            ))?;
+        if !funding_may_be_sent(&stored.funding_broadcast_txids, &stored.outgoing_swapcoins) {
+            stored.last_activity = Instant::now();
+        }
+        Ok(())
     }
 
     fn swap_past_refund_deadline(&self, swap_id: &str) -> Result<bool, MakerError> {
@@ -4892,21 +4983,36 @@ pub(crate) mod tests {
         REFUND_LOCKTIME_BASE, UNPRICEABLE_FEES,
     };
     use crate::{
-        protocol::{contract::calculate_swap_fee, ProtocolVersion},
+        maker::legacy_handlers::handle_legacy_message,
+        protocol::{
+            contract::{calculate_swap_fee, create_multisig_redeemscript, sign_contract_tx},
+            legacy_messages::{
+                LegacyTakerMessage, ProofOfFunding, ReqContractSigsForSender,
+                RespContractSigsForRecvrAndSender,
+            },
+            ProtocolVersion,
+        },
         utill::MIN_RELAY_FEE_RATE,
         wallet::{
-            seed_cli::WalletInUse, swapcoin::OutgoingSwapCoin, test_wallet, FidelityError,
-            WalletError, MIN_FIDELITY_BOND_AMOUNT_SATS,
+            blockchain::{mock_electrum, MockElectrum},
+            seed_cli::WalletInUse,
+            swapcoin::{IncomingSwapCoin, OutgoingSwapCoin},
+            test_wallet, AnyBlockchain, Electrum, ElectrumConfig, FidelityError, WalletError,
+            WalletStore, MIN_FIDELITY_BOND_AMOUNT_SATS,
         },
         watch_tower::{service::answering, watcher::WatcherEvent},
     };
     use bitcoin::{
         absolute::LockTime,
+        consensus::encode::serialize_hex,
+        constants::genesis_block,
         hashes::Hash,
         secp256k1::{Secp256k1, SecretKey},
+        sighash::EcdsaSighashType,
         transaction::Version,
-        Amount, OutPoint, PublicKey, ScriptBuf, Transaction, Txid,
+        Amount, Network, OutPoint, PublicKey, ScriptBuf, Transaction, TxIn, TxOut, Txid,
     };
+    use serde_json::json;
     use std::{
         collections::{HashMap, HashSet},
         path::Path,
@@ -5176,6 +5282,7 @@ pub(crate) mod tests {
             last_settled: Mutex::new(None),
             funding_claims: Mutex::new(()),
             funding_in_progress: Mutex::new(HashSet::new()),
+            funding_sends: Mutex::new(HashSet::new()),
             completed_handovers: Mutex::new(HashMap::new()),
             watch_service,
             thread_pool: Arc::new(ThreadPool::new(0)),
@@ -5283,6 +5390,606 @@ pub(crate) mod tests {
             },
         );
         (maker, state)
+    }
+
+    /// Key the taker signs the maker's outgoing contract with.
+    fn taker_key() -> SecretKey {
+        SecretKey::from_slice(&[3; 32]).unwrap()
+    }
+
+    /// A Legacy swap waiting for contract signatures on one unsigned outgoing
+    /// coin, with its inputs reserved and its last activity a minute ago.
+    fn maker_awaiting_sigs(dir: &Path) -> (Arc<MakerServer>, ConnectionState) {
+        let (mut maker, mut state) = maker_with_a_live_swap(dir);
+        // The default test watcher exits after one message, such as a watch
+        // registration, and would then fail the liveness check.
+        Arc::get_mut(&mut maker).unwrap().watch_service = answering(WatcherEvent::NoOutpoint);
+        let funding = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let mut contract_tx = funding.clone();
+        contract_tx.input[0].previous_output = OutPoint::new(funding.compute_txid(), 0);
+        let mut coin = OutgoingSwapCoin::new_legacy(
+            SecretKey::from_slice(&[2; 32]).unwrap(),
+            PublicKey::new(taker_key().public_key(&Secp256k1::new())),
+            contract_tx,
+            ScriptBuf::new(),
+            taker_key(),
+            Amount::from_sat(50_000),
+            1,
+        );
+        coin.swap_id = Some("live".into());
+        state.swap_id = Some("live".into());
+        state.swap_feerate = 1.0;
+        state.phase = SwapPhase::AwaitingSignaturesOrPreimage;
+        state.outgoing_swapcoins = vec![coin];
+        state.pending_funding_txes = vec![funding];
+        maker
+            .wallet
+            .write()
+            .unwrap()
+            .reserve_swap_locks("live", &[OutPoint::null()]);
+        let mut swaps = maker.ongoing_swaps.lock().unwrap();
+        let live = swaps.get_mut("live").unwrap();
+        state.swap_start_time = live.swap_start_time;
+        live.negotiated = NegotiatedTerms::from(&state);
+        live.phase = state.phase;
+        live.outgoing_swapcoins = state.outgoing_swapcoins.clone();
+        live.pending_funding_txes = state.pending_funding_txes.clone();
+        live.last_activity = Instant::now() - Duration::from_secs(60);
+        drop(swaps);
+        (maker, state)
+    }
+
+    /// The taker's answer for the outgoing contract, signed with `key`.
+    fn contract_sigs(state: &ConnectionState, key: &SecretKey) -> LegacyTakerMessage {
+        let coin = &state.outgoing_swapcoins[0];
+        let multisig =
+            create_multisig_redeemscript(&coin.my_pubkey.unwrap(), &coin.other_pubkey.unwrap());
+        let sig = sign_contract_tx(&coin.contract_tx, &multisig, coin.funding_amount, key).unwrap();
+        LegacyTakerMessage::RespContractSigsForRecvrAndSender(RespContractSigsForRecvrAndSender {
+            id: "live".into(),
+            receivers_sigs: Vec::new(),
+            senders_sigs: vec![sig],
+        })
+    }
+
+    /// An incoming coin with the same keys, amount and contract as `outgoing`,
+    /// so the taker's one signature is valid for both.
+    fn incoming_twin(outgoing: &OutgoingSwapCoin) -> IncomingSwapCoin {
+        IncomingSwapCoin::new_legacy(
+            outgoing.my_privkey.unwrap(),
+            outgoing.other_pubkey.unwrap(),
+            outgoing.contract_tx.clone(),
+            ScriptBuf::new(),
+            taker_key(),
+            outgoing.funding_amount,
+            1,
+        )
+    }
+
+    /// Asserts the stored swap and its reservation survived, still idle.
+    fn assert_kept_idle(maker: &MakerServer, phase: SwapPhase, broadcast: &[Txid]) {
+        let swaps = maker.ongoing_swaps.lock().unwrap();
+        let live = swaps.get("live").expect("the swap must stay stored");
+        assert_eq!(live.phase, phase);
+        assert_eq!(live.funding_broadcast_txids, broadcast);
+        assert_eq!(live.outgoing_swapcoins.len(), 1);
+        assert!(live.last_activity.elapsed() >= Duration::from_secs(60));
+        let wallet = maker.wallet.read().unwrap();
+        assert!(wallet.store.swap_locks.contains_key("live"));
+    }
+
+    /// A connection still in the signature phase cannot act on a swap another
+    /// connection has funded, nor keep it from going idle.
+    #[test]
+    fn stale_connection_leaves_a_funded_swap_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, stale) = maker_awaiting_sigs(dir.path());
+        let sent = [stale.pending_funding_txes[0].compute_txid()];
+        {
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            let live = swaps.get_mut("live").unwrap();
+            live.phase = SwapPhase::AwaitingPrivateKeyHandover;
+            live.funding_broadcast_txids = sent.to_vec();
+        }
+        let sender_request =
+            LegacyTakerMessage::ReqContractSigsForSender(ReqContractSigsForSender {
+                id: "live".into(),
+                txs_info: Vec::new(),
+                hashvalue: Hash::all_zeros(),
+                locktime: 0,
+            });
+        let bad_sigs = contract_sigs(&stale, &SecretKey::from_slice(&[9; 32]).unwrap());
+        for message in [bad_sigs, sender_request] {
+            let mut connection = stale.clone();
+            let error = handle_legacy_message(&maker, &mut connection, message).unwrap_err();
+            assert!(format!("{error:?}").contains("Unexpected message in this swap phase"));
+            // Reading the stored swap must not age the connection itself.
+            assert_eq!(connection.last_activity, stale.last_activity);
+            assert_kept_idle(&maker, SwapPhase::AwaitingPrivateKeyHandover, &sent);
+        }
+    }
+
+    /// Points the maker's wallet at a mock server.
+    fn use_electrum(maker: &MakerServer, url: &str) {
+        maker.wallet.write().unwrap().blockchain = AnyBlockchain::Electrum(
+            Electrum::new(&ElectrumConfig {
+                url: url.to_string(),
+                ..Default::default()
+            })
+            .expect("connect to mock electrum"),
+        );
+    }
+
+    /// Signatures good for a batch since replaced must be checked against the
+    /// live batch, and must not touch a swap idle recovery still needs.
+    #[test]
+    fn bad_sigs_after_a_broadcast_keep_the_swap_for_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, mut stale) = maker_awaiting_sigs(dir.path());
+        let mut funding = stale.pending_funding_txes[0].clone();
+        funding.version = Version::ONE;
+        let sent = [funding.compute_txid()];
+        let mut contract_tx = stale.outgoing_swapcoins[0].contract_tx.clone();
+        contract_tx.input[0].previous_output = OutPoint::new(sent[0], 0);
+        {
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            let live = swaps.get_mut("live").unwrap();
+            live.outgoing_swapcoins[0].contract_tx = contract_tx.clone();
+            live.pending_funding_txes = vec![funding];
+            live.funding_broadcast_txids = sent.to_vec();
+        }
+        let old_sigs = contract_sigs(&stale, &taker_key());
+        let error = handle_legacy_message(&maker, &mut stale, old_sigs).unwrap_err();
+        assert!(format!("{error:?}").contains("Sender signature verification failed"));
+        assert_kept_idle(&maker, SwapPhase::AwaitingSignaturesOrPreimage, &sent);
+        let swaps = maker.ongoing_swaps.lock().unwrap();
+        assert_eq!(swaps["live"].outgoing_swapcoins[0].contract_tx, contract_tx);
+    }
+
+    /// The signature handler takes the funding guard before it reads the stored
+    /// swap, or a batch rebuilt in between would be sent from the old copy.
+    #[test]
+    fn sigs_read_the_stored_swap_under_the_funding_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, mut state) = maker_awaiting_sigs(dir.path());
+        let old_sigs = contract_sigs(&state, &taker_key());
+        // Holding the swaps blocks the handler at its first read of them.
+        let mut swaps = maker.ongoing_swaps.lock().unwrap();
+        let handler_maker = maker.clone();
+        let handler =
+            thread::spawn(move || handle_legacy_message(&handler_maker, &mut state, old_sigs));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !maker.funding_in_progress.lock().unwrap().contains("live") {
+            assert!(Instant::now() < deadline, "swap read before the guard");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // The handler must check against this batch, not the one it came with.
+        let coin = &mut swaps.get_mut("live").unwrap().outgoing_swapcoins[0];
+        coin.contract_tx.input[0].previous_output = OutPoint::null();
+        drop(swaps);
+        let error = handler.join().unwrap().unwrap_err();
+        assert!(format!("{error:?}").contains("Sender signature verification failed"));
+    }
+
+    /// Once the batch is signed and the previous hop has broadcast its
+    /// contract, resending valid signatures must not keep the swap from idling,
+    /// whether the watcher or only the backend reports the spend.
+    #[test]
+    fn replayed_sigs_after_a_breach_leave_the_swap_idle() {
+        for watcher_sees_it in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut maker, mut state) = maker_awaiting_sigs(dir.path());
+            let LegacyTakerMessage::RespContractSigsForRecvrAndSender(mut sigs) =
+                contract_sigs(&state, &taker_key())
+            else {
+                unreachable!()
+            };
+            let incoming = incoming_twin(&state.outgoing_swapcoins[0]);
+            let spender = incoming.contract_tx.clone();
+            sigs.receivers_sigs = sigs.senders_sigs.clone();
+            Arc::get_mut(&mut maker).unwrap().watch_service = answering(WatcherEvent::UtxoSpent {
+                outpoint: spender.input[0].previous_output,
+                spending_tx: watcher_sees_it.then(|| spender.clone()),
+            });
+            // The backend knows the funding but no longer lists its output.
+            let funding_hex = serialize_hex(&state.pending_funding_txes[0]);
+            let server = mock_electrum(move |method, _| match method {
+                "blockchain.transaction.get" => Ok(json!(funding_hex)),
+                "blockchain.scripthash.listunspent" => Ok(json!([])),
+                _ => Err(json!({ "code": 2, "message": "unexpected" })),
+            });
+            use_electrum(&maker, &server.url);
+            {
+                let mut swaps = maker.ongoing_swaps.lock().unwrap();
+                let live = swaps.get_mut("live").unwrap();
+                live.incoming_swapcoins = vec![incoming];
+                live.outgoing_swapcoins[0].others_contract_sig = Some(sigs.senders_sigs[0]);
+            }
+            let replay = LegacyTakerMessage::RespContractSigsForRecvrAndSender(sigs);
+            let error = handle_legacy_message(&maker, &mut state, replay).unwrap_err();
+            let expected = watcher_sees_it.then(|| spender.compute_txid());
+            assert!(matches!(
+                error,
+                MakerError::ContractBroadcast { spending_txid, .. } if spending_txid == expected
+            ));
+            let calls = server.calls.lock().unwrap();
+            let asked_backend = calls.contains(&"blockchain.scripthash.listunspent".to_string());
+            assert_eq!(asked_backend, !watcher_sees_it);
+            assert_kept_idle(&maker, SwapPhase::AwaitingSignaturesOrPreimage, &[]);
+            maker.watch_service.shutdown();
+        }
+    }
+
+    /// Points the maker at a chain where the swap's refund deadline passes as
+    /// soon as its incoming funding is recorded as confirmed.
+    fn use_a_late_tip(maker: &MakerServer) -> MockElectrum {
+        let server = mock_electrum(|_, _| Err(json!({ "code": 2, "message": "unexpected" })));
+        server.set_tip(1_000, &genesis_block(Network::Regtest).header);
+        use_electrum(maker, &server.url);
+        server
+    }
+
+    /// Records the live swap's incoming funding as confirmed long ago.
+    fn confirm_incoming_long_ago(maker: &MakerServer) {
+        let mut swaps = maker.ongoing_swaps.lock().unwrap();
+        swaps.get_mut("live").unwrap().funding_confirmation_height = Some(0);
+    }
+
+    /// Recovery cannot take a swap during a send, even past the refund
+    /// deadline, and no send can start once recovery took it.
+    #[test]
+    fn a_funding_send_and_the_drain_exclude_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, state) = maker_awaiting_sigs(dir.path());
+        let _server = use_a_late_tip(&maker);
+        let start = state.swap_start_time;
+        let send = maker.begin_funding_send("live", start).unwrap();
+        assert!(send.is_some());
+        confirm_incoming_long_ago(&maker);
+        assert!(maker.drain_idle_swaps(Duration::ZERO).unwrap().is_empty());
+        drop(send);
+
+        // The swap is not idle by this timeout: only the deadline drains it.
+        let idle = Duration::from_secs(3_600);
+        assert_eq!(maker.drain_idle_swaps(idle).unwrap().len(), 1);
+        assert!(matches!(
+            maker.begin_funding_send("live", start),
+            Err(MakerError::General(
+                "Swap was handed to recovery; not sending its funding"
+            ))
+        ));
+    }
+
+    /// The Legacy refund timelock starts when the contract confirms, so funding
+    /// confirmed long ago must not by itself stop valid signatures from sending.
+    #[test]
+    fn valid_sigs_long_after_the_funding_confirmed_still_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, mut state) = maker_awaiting_sigs(dir.path());
+        let server = use_a_late_tip(&maker);
+        confirm_incoming_long_ago(&maker);
+
+        let good_sigs = contract_sigs(&state, &taker_key());
+        // The mock refuses the send itself; reaching it is the point.
+        handle_legacy_message(&maker, &mut state, good_sigs).unwrap_err();
+        let calls = server.calls.lock().unwrap();
+        assert!(calls.contains(&"blockchain.transaction.broadcast".to_string()));
+    }
+
+    /// The signed batch reaches the wallet only under the mark that keeps
+    /// recovery out: a handler that cannot take the mark writes nothing.
+    #[test]
+    fn signed_batch_is_not_saved_without_the_send_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, mut state) = maker_awaiting_sigs(dir.path());
+        let _held = maker
+            .begin_funding_send("live", state.swap_start_time)
+            .unwrap();
+
+        let good_sigs = contract_sigs(&state, &taker_key());
+        let error = handle_legacy_message(&maker, &mut state, good_sigs).unwrap_err();
+        assert!(format!("{error:?}").contains("already in progress"));
+        // Valid signatures alone are not activity: only the guarded store is.
+        assert_kept_idle(&maker, SwapPhase::AwaitingSignaturesOrPreimage, &[]);
+        let wallet = maker.wallet.read().unwrap();
+        assert!(wallet.outgoing_keys_for_swap("live").is_empty());
+        let swaps = maker.ongoing_swaps.lock().unwrap();
+        let coin = &swaps["live"].outgoing_swapcoins[0];
+        assert!(coin.others_contract_sig.is_none());
+    }
+
+    /// Bad signatures change nothing, even from a new connection that restored
+    /// the current batch. The abandoned swap then goes idle and is drained.
+    #[test]
+    fn bad_sigs_on_an_unsent_swap_leave_it_to_idle_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, state) = maker_awaiting_sigs(dir.path());
+        let bad_sigs = contract_sigs(&state, &SecretKey::from_slice(&[9; 32]).unwrap());
+        for _ in 0..2 {
+            let mut restored = maker.get_connection_state("live").unwrap().unwrap();
+            handle_legacy_message(&maker, &mut restored, bad_sigs.clone()).unwrap_err();
+            assert_kept_idle(&maker, SwapPhase::AwaitingSignaturesOrPreimage, &[]);
+        }
+        let drained = maker.drain_idle_swaps(Duration::from_secs(30)).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert!(maker.ongoing_swaps.lock().unwrap().is_empty());
+    }
+
+    /// The guarded touch refuses a missing or replaced admission, and refreshes
+    /// the caller's own only while no funding may have been sent.
+    #[test]
+    fn unfunded_touch_skips_a_signed_or_newer_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, state) = maker_awaiting_sigs(dir.path());
+        let start = state.swap_start_time;
+        let touch = |start| {
+            maker
+                .touch_unfunded_connection_state("live", start)
+                .unwrap()
+        };
+        let set_committed = |committed| {
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            swaps.get_mut("live").unwrap().outgoing_swapcoins[0].committed = committed;
+        };
+
+        for (id, start) in [("live", start + Duration::from_secs(1)), ("gone", start)] {
+            assert!(matches!(
+                maker.touch_unfunded_connection_state(id, start),
+                Err(MakerError::General(
+                    "Swap plan expired; the taker must send new SwapDetails"
+                ))
+            ));
+        }
+        assert_kept_idle(&maker, SwapPhase::AwaitingSignaturesOrPreimage, &[]);
+
+        set_committed(true);
+        touch(start);
+        assert_kept_idle(&maker, SwapPhase::AwaitingSignaturesOrPreimage, &[]);
+
+        // Signed but not committed, with no send recorded: what a first send
+        // that failed, yet may have relayed, leaves behind.
+        set_committed(false);
+        let LegacyTakerMessage::RespContractSigsForRecvrAndSender(sigs) =
+            contract_sigs(&state, &taker_key())
+        else {
+            unreachable!()
+        };
+        let set_sig = |sig| {
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            swaps.get_mut("live").unwrap().outgoing_swapcoins[0].others_contract_sig = sig;
+        };
+        set_sig(Some(sigs.senders_sigs[0]));
+        touch(start);
+        assert_kept_idle(&maker, SwapPhase::AwaitingSignaturesOrPreimage, &[]);
+
+        set_sig(None);
+        touch(start);
+        let swaps = maker.ongoing_swaps.lock().unwrap();
+        assert!(swaps["live"].last_activity.elapsed() < Duration::from_secs(60));
+    }
+
+    /// A send that errs may still have relayed. The live swap already holds
+    /// the signed batch, so neither bad signatures nor a new proof of funding
+    /// can drop or replace it, and an idle drain hands it to recovery.
+    #[test]
+    fn failed_send_leaves_the_signed_batch_for_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, state) = maker_awaiting_sigs(dir.path());
+        // At each send, records whether the live swap already holds the signed
+        // batch and whether the send mark is held, then fails it. Asserted
+        // below: a panic in here would be lost.
+        let signed_at_send = Arc::new(Mutex::new(Vec::new()));
+        let (seen, live_maker) = (signed_at_send.clone(), Arc::downgrade(&maker));
+        let server = mock_electrum(move |method, _| {
+            if method != "blockchain.transaction.broadcast" {
+                return Err(json!({ "code": 2, "message": "missing transaction" }));
+            }
+            let maker = live_maker.upgrade().unwrap();
+            let swaps = maker.ongoing_swaps.lock().unwrap();
+            let signed = swaps.get("live").is_some_and(|live| {
+                live.outgoing_swapcoins
+                    .iter()
+                    .any(|coin| coin.others_contract_sig.is_some())
+            });
+            let marked = maker.funding_sends.lock().unwrap().contains("live");
+            seen.lock().unwrap().push((signed, marked));
+            Err(json!({ "code": 1, "message": "mock send failure" }))
+        });
+        use_electrum(&maker, &server.url);
+
+        let good_sigs = contract_sigs(&state, &taker_key());
+        let error = handle_legacy_message(&maker, &mut state.clone(), good_sigs).unwrap_err();
+        assert!(format!("{error:?}").contains("mock send failure"));
+        assert_eq!(*signed_at_send.lock().unwrap(), [(true, true)]);
+        let bad_sigs = contract_sigs(&state, &SecretKey::from_slice(&[9; 32]).unwrap());
+        handle_legacy_message(&maker, &mut state.clone(), bad_sigs).unwrap_err();
+        let proof = LegacyTakerMessage::ProofOfFunding(ProofOfFunding {
+            id: "live".into(),
+            confirmed_funding_txes: Vec::new(),
+            next_openswap_info: Vec::new(),
+            refund_locktime: 0,
+        });
+        let error = handle_legacy_message(&maker, &mut state.clone(), proof).unwrap_err();
+        assert!(matches!(
+            error,
+            MakerError::General("ProofOfFunding resent after the funding batch was signed")
+        ));
+
+        let drained = maker.drain_idle_swaps(Duration::ZERO).unwrap();
+        let coin = &drained[0].outgoing_swapcoins[0];
+        assert!(coin.others_contract_sig.is_some());
+        // Once drained, a late handler cannot store its batch, so it never sends.
+        maker
+            .store_connection_state("live", &state, false)
+            .unwrap_err();
+    }
+
+    /// A signature that verifies but declares another sighash type makes an
+    /// invalid witness, so it must not replace a usable one, in either list.
+    #[test]
+    fn sigs_without_sighash_all_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, mut state) = maker_awaiting_sigs(dir.path());
+        let LegacyTakerMessage::RespContractSigsForRecvrAndSender(mut good) =
+            contract_sigs(&state, &taker_key())
+        else {
+            unreachable!()
+        };
+        good.receivers_sigs = good.senders_sigs.clone();
+        let incoming = incoming_twin(&state.outgoing_swapcoins[0]);
+        let mut swaps = maker.ongoing_swaps.lock().unwrap();
+        swaps.get_mut("live").unwrap().incoming_swapcoins = vec![incoming];
+        drop(swaps);
+
+        let (mut bad_receiver, mut bad_sender) = (good.clone(), good);
+        bad_receiver.receivers_sigs[0].sighash_type = EcdsaSighashType::None;
+        bad_sender.senders_sigs[0].sighash_type = EcdsaSighashType::None;
+        for bad in [bad_receiver, bad_sender] {
+            let message = LegacyTakerMessage::RespContractSigsForRecvrAndSender(bad);
+            let error = handle_legacy_message(&maker, &mut state, message).unwrap_err();
+            assert!(matches!(
+                error,
+                MakerError::General("Contract signature does not use SIGHASH_ALL")
+            ));
+            assert_kept_idle(&maker, SwapPhase::AwaitingSignaturesOrPreimage, &[]);
+            let swaps = maker.ongoing_swaps.lock().unwrap();
+            let live = &swaps["live"];
+            assert!(live.incoming_swapcoins[0].others_contract_sig.is_none());
+            assert!(live.outgoing_swapcoins[0].others_contract_sig.is_none());
+        }
+    }
+
+    /// Once a send is accepted, recovery gets its txid and its committed coin
+    /// together, whether a second send or the first one's wallet save fails.
+    /// A wallet that did save agrees, and frees only the accepted send's input.
+    #[test]
+    fn an_accepted_send_is_committed_live_before_a_later_failure() {
+        for save_fails in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (maker, mut state) = maker_awaiting_sigs(dir.path());
+            let mut sigs = Vec::new();
+            let unsent_input = OutPoint::new(Txid::all_zeros(), 1);
+            // A second split saves the wallet again before its send, which
+            // would hide a missing save after the first.
+            if !save_fails {
+                let mut funding = state.pending_funding_txes[0].clone();
+                funding.input[0].previous_output = unsent_input;
+                maker
+                    .wallet
+                    .write()
+                    .unwrap()
+                    .reserve_swap_locks("live", &[unsent_input]);
+                let mut coin = state.outgoing_swapcoins[0].clone();
+                coin.contract_tx.input[0].previous_output =
+                    OutPoint::new(funding.compute_txid(), 0);
+                state.outgoing_swapcoins.push(coin);
+                state.pending_funding_txes.push(funding);
+            }
+            for coin in &state.outgoing_swapcoins {
+                let multisig = create_multisig_redeemscript(
+                    &coin.my_pubkey.unwrap(),
+                    &coin.other_pubkey.unwrap(),
+                );
+                let (tx, amount) = (&coin.contract_tx, coin.funding_amount);
+                sigs.push(sign_contract_tx(tx, &multisig, amount, &taker_key()).unwrap());
+            }
+            maker.store_connection_state("live", &state, false).unwrap();
+
+            let first = state.pending_funding_txes[0].compute_txid();
+            let sends = AtomicUsize::new(0);
+            let wallet_file = dir.path().join("wallet");
+            let server = mock_electrum(move |method, _| {
+                if method != "blockchain.transaction.broadcast" {
+                    return Err(json!({ "code": 2, "message": "missing transaction" }));
+                }
+                if sends.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err(json!({ "code": 1, "message": "mock send failure" }));
+                }
+                if save_fails {
+                    // A directory in its place makes every later save fail.
+                    std::fs::remove_file(&wallet_file).unwrap();
+                    std::fs::create_dir(&wallet_file).unwrap();
+                }
+                Ok(json!(first.to_string()))
+            });
+            use_electrum(&maker, &server.url);
+
+            let message = LegacyTakerMessage::RespContractSigsForRecvrAndSender(
+                RespContractSigsForRecvrAndSender {
+                    id: "live".into(),
+                    receivers_sigs: Vec::new(),
+                    senders_sigs: sigs,
+                },
+            );
+            let error = handle_legacy_message(&maker, &mut state, message).unwrap_err();
+            if save_fails {
+                let save_failed = matches!(error, MakerError::Wallet(WalletError::IO(_)));
+                assert!(save_failed, "{:?}", error);
+            } else {
+                let error = format!("{error:?}");
+                assert!(error.contains("mock send failure"), "{}", error);
+                let path = dir.path().join("wallet");
+                let mut saved = test_wallet(&dir.path().join("reloaded"));
+                (saved.store, _) =
+                    WalletStore::read_from_disk(&path, Some("test-password".into())).unwrap();
+                let committed = state.outgoing_swapcoins.iter().map(|coin| {
+                    let key = coin.contract_tx.compute_txid().to_string();
+                    saved.remove_outgoing_swapcoin(&key).unwrap().committed
+                });
+                assert_eq!(committed.collect::<Vec<_>>(), [true, false]);
+                let held = &saved.store.swap_locks["live"].outpoints;
+                assert_eq!(held.iter().collect::<Vec<_>>(), [&unsent_input]);
+            }
+
+            let drained = maker.drain_idle_swaps(Duration::ZERO).unwrap();
+            assert_eq!(drained[0].funding_broadcast_txids, [first]);
+            let coins = &drained[0].outgoing_swapcoins;
+            assert!(coins[0].committed && coins[1..].iter().all(|coin| !coin.committed));
+        }
+    }
+
+    /// A Legacy store may repeat or advance the stored swap. One that moves
+    /// the phase back or forgets a broadcast is refused and changes nothing.
+    #[test]
+    fn legacy_store_refuses_an_older_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, mut state) = maker_awaiting_sigs(dir.path());
+        let sent = [state.pending_funding_txes[0].compute_txid()];
+        maker.store_connection_state("live", &state, false).unwrap();
+        state.phase = SwapPhase::AwaitingPrivateKeyHandover;
+        state.funding_broadcast_txids = sent.to_vec();
+        maker.store_connection_state("live", &state, false).unwrap();
+        maker
+            .ongoing_swaps
+            .lock()
+            .unwrap()
+            .get_mut("live")
+            .unwrap()
+            .last_activity = Instant::now() - Duration::from_secs(60);
+
+        let mut earlier_phase = state.clone();
+        earlier_phase.phase = SwapPhase::AwaitingSignaturesOrPreimage;
+        let mut lost_broadcast = state.clone();
+        lost_broadcast.funding_broadcast_txids.clear();
+        for older in [earlier_phase, lost_broadcast] {
+            let error = maker
+                .store_connection_state("live", &older, false)
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                MakerError::General("Swap state is older than the stored swap")
+            ));
+            assert_kept_idle(&maker, SwapPhase::AwaitingPrivateKeyHandover, &sent);
+        }
     }
 
     /// Without a drain the serve loop's check does nothing. With one and no
