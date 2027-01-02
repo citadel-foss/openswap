@@ -12,7 +12,8 @@ use bitcoind::bitcoincore_rpc::jsonrpc::base64;
 use crossterm::{
     cursor::MoveTo,
     event::{
-        read, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, MouseButton, MouseEventKind,
+        read, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+        MouseButton, MouseEventKind,
     },
     execute, queue,
     style::Print,
@@ -1475,10 +1476,13 @@ where
 }
 
 /// Interactive Selection by User for Utxos
+///
+/// Returns `None` if the user cancelled. An empty list means the user confirmed
+/// without picking a coin, which leaves the choice to `Wallet::coin_select`.
 pub fn interactive_select(
     mut choices: Vec<(ListUnspentResultEntry, UTXOSpendInfo)>,
     required_amount: Amount,
-) -> Result<Vec<(ListUnspentResultEntry, UTXOSpendInfo)>, WalletError> {
+) -> Result<Option<Vec<(ListUnspentResultEntry, UTXOSpendInfo)>>, WalletError> {
     if choices.is_empty() {
         return Err(WalletError::General("No UTXOs available".to_string()));
     }
@@ -1497,7 +1501,6 @@ pub fn interactive_select(
         UTXOSpendInfo::SweptCoin { .. } => 1,
         _ => 2,
     });
-    let mut selected = vec![false; choices.len()];
     let mut stdout = stdout();
 
     enable_raw_mode()?;
@@ -1508,7 +1511,34 @@ pub fn interactive_select(
         MoveTo(0, 0)
     )?;
 
-    let (terminal_width, terminal_height) = size().unwrap_or((100, 30));
+    let terminal_size = size().unwrap_or((100, 30));
+    let picked = pick_utxos(choices, terminal_size, &mut stdout, read)?;
+
+    execute!(stdout, DisableMouseCapture, Clear(ClearType::All))?;
+    disable_raw_mode()?;
+
+    if let Some(selected_utxo) = &picked {
+        println!("Selected UTXOs:");
+        for utxo in selected_utxo.iter() {
+            println!("  - {} BTC ({})", utxo.0.amount.to_btc(), utxo.0.txid);
+        }
+
+        let total_selected: Amount = selected_utxo.iter().map(|(u, _)| u.amount).sum();
+        println!("Total selected amount: {} BTC", total_selected.to_btc());
+    }
+
+    Ok(picked)
+}
+
+/// The picker of [`interactive_select`], with the same return value. The
+/// terminal is passed in, so that tests can run it without one.
+fn pick_utxos<W: Write>(
+    choices: Vec<(ListUnspentResultEntry, UTXOSpendInfo)>,
+    (terminal_width, terminal_height): (u16, u16),
+    mut stdout: W,
+    mut read: impl FnMut() -> io::Result<Event>,
+) -> Result<Option<Vec<(ListUnspentResultEntry, UTXOSpendInfo)>>, WalletError> {
+    let mut selected = vec![false; choices.len()];
     const BOX_WIDTH: usize = 18;
     const COL_SPACING: usize = 20;
     const MIN_MARGIN: usize = 4; // Minimum margin from terminal edges
@@ -1526,11 +1556,11 @@ pub fn interactive_select(
     let mut scroll_offset = 0;
     let max_scroll = total_rows.saturating_sub(visible_rows);
 
-    let render_header = |stdout: &mut io::Stdout| -> Result<(), WalletError> {
+    let render_header = |stdout: &mut W| -> Result<(), WalletError> {
         queue!(
             stdout,
             MoveTo(0, 0),
-            Print("\x1b[1m👆 CLICK on any UTXO to select/deselect, ↑↓ to scroll, Press ESC/Enter to exit\x1b[0m"),
+            Print("\x1b[1m👆 CLICK a UTXO to select/deselect, ↑↓ to scroll, Enter confirms, ESC cancels\x1b[0m"),
             MoveTo(0, 1),
             Print("\x1b[1;31m⚠️  WARNING: Pick either Regular Coin OR Swap Coin, or else transaction will fail!\x1b[0m")
         )?;
@@ -1540,7 +1570,7 @@ pub fn interactive_select(
 
     // Render only a singular UTXO box (for selection updates)
     // Once this box has been rendered, we will only update those grids triggered by keyboard clicks
-    let render_utxo_grid = |stdout: &mut io::Stdout,
+    let render_utxo_grid = |stdout: &mut W,
                             choices: &[(ListUnspentResultEntry, UTXOSpendInfo)],
                             selected: &[bool],
                             scroll_offset: usize|
@@ -1630,7 +1660,7 @@ pub fn interactive_select(
     render_header(&mut stdout)?;
     render_utxo_grid(&mut stdout, &choices, &selected, scroll_offset)?;
 
-    loop {
+    let exit = loop {
         match read()? {
             Event::Mouse(mouse_event)
                 if mouse_event.kind == MouseEventKind::Down(MouseButton::Left) =>
@@ -1669,15 +1699,19 @@ pub fn interactive_select(
                     scroll_offset = (scroll_offset + visible_rows).min(max_scroll);
                     render_utxo_grid(&mut stdout, &choices, &selected, scroll_offset)?;
                 }
-                KeyCode::Esc | KeyCode::Enter => break,
-                _ => {}
+                _ => {
+                    if let Some(exit) = picker_exit(&key_event) {
+                        break exit;
+                    }
+                }
             },
             _ => {}
         }
-    }
+    };
 
-    execute!(stdout, DisableMouseCapture, Clear(ClearType::All))?;
-    disable_raw_mode()?;
+    if exit == PickerExit::Cancelled {
+        return Ok(None);
+    }
 
     let selected_utxo = choices
         .into_iter()
@@ -1686,15 +1720,27 @@ pub fn interactive_select(
         .map(|(choice, _)| choice)
         .collect::<Vec<_>>();
 
-    println!("Selected UTXOs:");
-    for utxo in selected_utxo.iter() {
-        println!("  - {} BTC ({})", utxo.0.amount.to_btc(), utxo.0.txid);
+    Ok(Some(selected_utxo))
+}
+
+/// How the user left the picker of [`interactive_select`].
+#[derive(Debug, PartialEq, Eq)]
+enum PickerExit {
+    Confirmed,
+    Cancelled,
+}
+
+/// How `key` closes the picker, or `None` if it does not. In raw mode Ctrl-C
+/// arrives here as a key press and raises no SIGINT.
+fn picker_exit(key: &KeyEvent) -> Option<PickerExit> {
+    match key.code {
+        KeyCode::Enter => Some(PickerExit::Confirmed),
+        KeyCode::Esc => Some(PickerExit::Cancelled),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(PickerExit::Cancelled)
+        }
+        _ => None,
     }
-
-    let total_selected: Amount = selected_utxo.iter().map(|(u, _)| u.amount).sum();
-    println!("Total selected amount: {} BTC", total_selected.to_btc());
-
-    Ok(selected_utxo)
 }
 
 #[cfg(test)]
@@ -1809,8 +1855,12 @@ mod tests {
         secp256k1::Scalar,
         PubkeyHash,
     };
+    use crossterm::event::MouseEvent;
 
-    use crate::protocol::common_messages::{Hello, MakerToTakerMessage};
+    use crate::{
+        protocol::common_messages::{Hello, MakerToTakerMessage},
+        wallet::AddressType,
+    };
 
     use super::*;
 
@@ -2647,6 +2697,64 @@ mod tests {
             );
             assert!(!partial.exists());
         }
+    }
+
+    #[test]
+    fn picker_esc_and_ctrl_c_cancel_but_enter_confirms() {
+        let coin = |vout| {
+            let amount = Amount::from_sat(50_000);
+            (
+                ListUnspentResultEntry {
+                    txid: bitcoin::Txid::all_zeros(),
+                    vout,
+                    address: None,
+                    label: None,
+                    redeem_script: None,
+                    witness_script: None,
+                    script_pub_key: ScriptBuf::new(),
+                    amount,
+                    confirmations: 1,
+                    spendable: true,
+                    solvable: true,
+                    descriptor: None,
+                    safe: true,
+                },
+                UTXOSpendInfo::SeedCoin {
+                    path: "m/0/0".into(),
+                    input_value: amount,
+                    address_type: AddressType::P2WPKH,
+                },
+            )
+        };
+        // The vouts picked from coins 0 and 1 by `events`, or `None` on cancel.
+        // Reading past the last event is an error, so `events` must close the picker.
+        let pick = |events: Vec<Event>| {
+            let mut events = events.into_iter();
+            let read = || events.next().ok_or_else(|| ErrorKind::UnexpectedEof.into());
+            pick_utxos(vec![coin(0), coin(1)], (100, 30), io::sink(), read)
+                .unwrap()
+                .map(|picked| picked.iter().map(|(utxo, _)| utxo.vout).collect::<Vec<_>>())
+        };
+        let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+        let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let plain_c = key(KeyCode::Char('c'), KeyModifiers::NONE);
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        // Inside the second box of the first row.
+        let click_coin_1 = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 25,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        for cancel in [esc, ctrl_c] {
+            assert_eq!(pick(vec![cancel.clone()]), None);
+            assert_eq!(pick(vec![click_coin_1.clone(), cancel]), None);
+        }
+        assert_eq!(pick(vec![enter.clone()]), Some(vec![]));
+        assert_eq!(pick(vec![click_coin_1, enter.clone()]), Some(vec![1]));
+        assert_eq!(pick(vec![plain_c, enter]), Some(vec![]));
     }
 
     #[test]

@@ -442,7 +442,7 @@ Options:
 
 The `--tx-count`, `--tx-counts`, `--max-input-budget`, and `--feerate` parameters are explained in [the fee policy](./fee-policy.md).
 
-By default, the command opens an interactive UTXO picker so you can choose which coins fund the swap; pass `--auto-select` to let the wallet pick them automatically.
+By default, the command opens an interactive UTXO picker so you can choose which coins fund the swap; pass `--auto-select` to let the wallet pick them automatically. In the picker, Enter confirms the selection (with nothing selected, the wallet picks the coins), and Esc or Ctrl-C cancels the command.
 
 The swap runs in two phases. First it prepares the swap — discovering makers, negotiating with each hop, and computing the fees — then prints a summary and asks for confirmation:
 

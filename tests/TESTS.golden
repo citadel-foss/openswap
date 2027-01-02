@@ -465,6 +465,7 @@ openswap utill::tests::list_values_parse_only_on_one_well_formed_line
 openswap utill::tests::parse_field_refuses_a_value_it_cannot_read
 openswap utill::tests::parse_field_uses_the_default_only_for_a_missing_key
 openswap utill::tests::password_file_drops_one_trailing_newline
+openswap utill::tests::picker_esc_and_ctrl_c_cancel_but_enter_confirms
 openswap utill::tests::set_config_key_touches_only_its_line
 openswap utill::tests::test_generate_maker_keys
 openswap utill::tests::test_hd_path_from_descriptor
