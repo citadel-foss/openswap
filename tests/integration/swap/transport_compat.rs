@@ -2,8 +2,8 @@
 //! plaintext framing with releases from before it, and nobody can strip it
 //! from a maker that serves it.
 //!
-//! `PlaintextOnly` makers and takers stand in for those releases: they speak
-//! only plaintext and never list BIP324.
+//! `PlaintextOnly` makers and takers stand in for the transport of those
+//! releases: they speak only plaintext and never list BIP324.
 
 use bitcoin::Amount;
 use openswap::{
@@ -17,9 +17,10 @@ fn lists_bip324(record: &MakerOfferCandidate) -> bool {
     record.features().iter().any(|name| name == BIP324)
 }
 
-/// Old taker, new makers: a taker from before BIP324 runs a whole swap with
-/// current makers in plaintext. The balances are those of the standard
-/// Legacy swap: the transport changes nothing on-chain.
+/// A current taker runs a whole Legacy swap with current makers in plaintext.
+/// Only the transport is old: Legacy swaps now need the handover preimage, so
+/// a release from before BIP324 cannot run one. The balances are those of the
+/// standard Legacy swap: the transport changes nothing on-chain.
 #[world_test(
     backend = BitcoindBackend,
     maker_behaviors = [Normal, Normal],
@@ -31,7 +32,7 @@ fn lists_bip324(record: &MakerOfferCandidate) -> bool {
         verify_maker_pre_swap_balances(),
     ],
 )]
-fn a_taker_from_before_bip324_swaps_with_current_makers(world: &mut World) {
+fn a_current_legacy_swap_completes_over_plaintext(world: &mut World) {
     let before = world.balances();
     let params = SwapParams::new(ProtocolVersion::Legacy, Amount::from_sat(500_000), 2)
         .with_tx_count(3)

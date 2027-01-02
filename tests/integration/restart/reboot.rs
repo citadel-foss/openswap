@@ -11,17 +11,19 @@
 //! unfinished swapcoins, then is restarted before idle recovery runs.
 //! Startup recovery must not discard the committed swapcoins.
 
+use bitcoind::bitcoincore_rpc::RpcApi;
 use openswap::{
     maker::{start_server, MakerBehavior, MakerError, MakerServer},
     protocol::common_messages::ProtocolVersion,
     taker::{SwapParams, Taker, TakerBehavior},
-    wallet::SwapRole,
+    wallet::{AnyBlockchain, SwapRole, Wallet},
 };
 
 use crate::test_framework::*;
 
 use log::info;
 use std::{
+    collections::HashSet,
     fs,
     net::TcpStream,
     sync::{atomic::Ordering::Relaxed, Arc},
@@ -1249,8 +1251,6 @@ fn setup_failed_maker_waits_for_an_incoming_contract_in_the_mempool(
     world: &mut World,
     params: SwapParams,
 ) {
-    use bitcoind::bitcoincore_rpc::RpcApi;
-
     let summary = world.takers_mut()[0]
         .prepare(params)
         .expect("Prepare should succeed");
@@ -1555,7 +1555,8 @@ fn setup_failed_maker_stops_after_sender_refunded_its_incoming(
         ),
         /// Legacy cooperative: the earlier sweep spends the funding output,
         /// not the contract output, and on Electrum the settling spend is
-        /// read from the indexer.
+        /// read from the indexer. Maker2's wallet is as an older build saved
+        /// it: the handed-over key without the preimage.
         legacy_electrum_setup_failed_maker_stops_after_its_earlier_cooperative_sweep(
             backend = ElectrumBackend,
             protocol = ProtocolVersion::Legacy,
@@ -1594,6 +1595,16 @@ fn run_setup_failed_maker_stops_after_its_earlier_sweep_of_its_incoming(
         .join(&victim_config.wallet_name);
     world.drop_takers();
     world.shutdown_makers();
+    if protocol == ProtocolVersion::Legacy {
+        // The handover now saves the preimage too, and a restart would sweep at
+        // once. Older builds saved only the key, and their wallets still load.
+        victim
+            .wallet
+            .write()
+            .unwrap()
+            .forget_incoming_preimages_for_test(&summary.swap_id)
+            .unwrap();
+    }
     world.drop_makers();
     drop(victim);
 
@@ -1736,5 +1747,134 @@ fn run_setup_failed_maker_stops_after_its_earlier_sweep_of_its_incoming(
         recovery_txids(&again),
         expected,
         "a settled restart must keep the recovery reports unchanged"
+    );
+}
+
+/// Test: a maker that refunded one outgoing coin still sweeps its incoming
+/// coins once the next hop claims the other outgoing coin.
+///
+/// ```text
+/// t=0   both makers close after the handover response, before sweeping
+/// then  Maker1 restarts on a wallet as an older build saved it: the
+///       handed-over key without the preimage
+/// then  only its first contract is mined; Maker1 refunds that coin by
+///       timelock while its second contract waits in the mempool
+/// then  the second contract confirms and Maker2 claims it by hashlock
+/// then  Maker1 reads the preimage from that claim and sweeps its incoming
+/// ```
+///
+/// The claimed coin is lost to Maker1. If its mined refund still held the
+/// sweep back, the sender could take the incoming coins back too.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [CloseAfterHandoverResponse, CloseAfterHandoverResponse],
+    takers = [Normal],
+    setup = [fund_taker_default(3), fund_makers_default(), start_makers(120), mine(1)],
+    swap(protocol = Legacy, sats = 500_000, makers = 2, tx_count = 2),
+)]
+fn legacy_maker_sweeps_after_one_refund_and_one_downstream_claim(
+    world: &mut World,
+    params: SwapParams,
+) {
+    let summary = world.takers_mut()[0]
+        .prepare(params)
+        .expect("Prepare should succeed");
+    world.takers_mut()[0]
+        .start(&summary.swap_id)
+        .expect("handover must complete before the makers close");
+    wait_until!(
+        Duration::from_secs(120),
+        every Duration::from_secs(1),
+        "the makers to keep their handed-over coins",
+        world.makers().iter().all(|maker| {
+            let wallet = maker.inner().wallet.read().unwrap();
+            wallet.get_incoming_swapcoins_count() == 2
+                && wallet.get_outgoing_swapcoins_count() == 2
+        })
+    );
+
+    let configs: Vec<_> = world
+        .makers()
+        .iter()
+        .map(|maker| {
+            let mut config = maker.inner().config.clone();
+            config.password = Some("integration-test".to_string());
+            config
+        })
+        .collect();
+    world.drop_takers();
+    world.shutdown_makers();
+    world.makers()[0]
+        .inner()
+        .wallet
+        .write()
+        .unwrap()
+        .forget_incoming_preimages_for_test(&summary.swap_id)
+        .unwrap();
+    world.drop_makers();
+
+    world.framework().set_block_gen_paused(true);
+    let maker1 = Arc::new(MakerServer::init(configs[0].clone()).unwrap());
+    let claimed = maker1.outgoing_contract_txs(&summary.swap_id).unwrap()[1].compute_txid();
+    world.adopt_makers([maker1.clone()]);
+    world.start_makers_without_sync(120);
+
+    // Mine everything but the second contract until the first coin is refunded.
+    wait_until!(
+        Duration::from_secs(600),
+        every Duration::from_millis(200),
+        "Maker1 to refund its first outgoing by timelock",
+        {
+            let client = &world.bitcoind().client;
+            let mut txids = client.get_raw_mempool().unwrap();
+            txids.retain(|txid| *txid != claimed);
+            let miner = client.get_new_address(None, None).unwrap().assume_checked();
+            let _: serde_json::Value = client
+                .call(
+                    "generateblock",
+                    &[
+                        serde_json::json!(miner.to_string()),
+                        serde_json::json!(txids),
+                    ],
+                )
+                .unwrap();
+            maker1.wallet.read().unwrap().get_outgoing_swapcoins_count() == 1
+        }
+    );
+    assert_eq!(
+        maker1.wallet.read().unwrap().get_incoming_swapcoins_count(),
+        2,
+        "Maker1 must keep its incoming coins while no claim shows the preimage"
+    );
+
+    // The second contract confirms far from its timelock, and Maker2 claims it.
+    world.mine(1);
+    world.framework().set_block_gen_paused(false);
+    let maker2 = MakerServer::init(configs[1].clone()).unwrap();
+    let swept = Wallet::sweep_incoming_swapcoins(
+        &maker2.wallet,
+        &AnyBlockchain::from_config(&configs[1].backend).unwrap(),
+        &maker2.shutdown,
+        Some(&HashSet::from([claimed])),
+    )
+    .unwrap();
+    assert_eq!(swept.len(), 1, "Maker2 must claim the second contract");
+
+    wait_until!(
+        Duration::from_secs(300),
+        every Duration::from_secs(2),
+        "Maker1 to sweep its incoming coins and settle",
+        {
+            let wallet = maker1.wallet.read().unwrap();
+            wallet.get_incoming_swapcoins_count() == 0 && wallet.get_outgoing_swapcoins_count() == 0
+        }
+    );
+    let log = fs::read_to_string(world.taker_log_path()).unwrap();
+    assert!(
+        log.contains(&format!(
+            "[{}] Recovered 2 incoming swapcoins via hashlock",
+            maker1.config.network_port
+        )),
+        "Maker1 must sweep both incoming coins"
     );
 }

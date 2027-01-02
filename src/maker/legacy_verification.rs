@@ -3,13 +3,15 @@
 //! Verifies taker messages received during the Legacy swap flow, mirroring
 //! the taker's `legacy_verification.rs` but from the maker's perspective.
 
-use bitcoin::PublicKey;
+use bitcoin::{hashes::Hash, PublicKey};
 
 use crate::{
     protocol::{
+        common_messages::{Preimage, PrivateKeyHandover},
         contract::{
             calculate_pubkey_from_nonce, check_multisig_has_pubkey, check_reedemscript_is_multisig,
-            create_multisig_redeemscript, is_contract_out_valid, verify_contract_tx_sig,
+            create_contract_redeemscript, create_multisig_redeemscript, create_senders_contract_tx,
+            read_hashvalue_from_contract, verify_contract_tx_sig,
         },
         legacy_messages::ContractTxInfoForSender,
         Hash160,
@@ -20,12 +22,16 @@ use crate::{
 
 use super::error::MakerError;
 
-/// Verify sender contract tx details before signing (ReqContractSigsForSender)
+/// Verify sender contract tx details before signing (ReqContractSigsForSender).
+///
+/// Each contract must equal the one we build ourselves at the negotiated
+/// `feerate`. We track and claim that txid, so no other form may be signed.
 pub(crate) fn verify_req_contract_sigs_for_sender(
     txs_info: &[ContractTxInfoForSender],
     tweakable_pubkey: &PublicKey,
     hashvalue: &Hash160,
     locktime: u16,
+    feerate: f64,
     network_port: u16,
 ) -> Result<(), MakerError> {
     if txs_info.is_empty() {
@@ -70,21 +76,6 @@ pub(crate) fn verify_req_contract_sigs_for_sender(
             )
         })?;
 
-        // Validate contract tx structure (1 input, 1 output)
-        if txinfo.senders_contract_tx.input.len() != 1
-            || txinfo.senders_contract_tx.output.len() != 1
-        {
-            return Err(MakerError::General(
-                format!(
-                    "Sender contract tx {} has invalid structure: {} inputs, {} outputs",
-                    i,
-                    txinfo.senders_contract_tx.input.len(),
-                    txinfo.senders_contract_tx.output.len()
-                )
-                .leak(),
-            ));
-        }
-
         // Derive the hashlock pubkey from the nonce and maker's tweakable point
         let hashlock_pubkey = calculate_pubkey_from_nonce(tweakable_pubkey, &txinfo.hashlock_nonce)
             .map_err(|_| {
@@ -93,21 +84,30 @@ pub(crate) fn verify_req_contract_sigs_for_sender(
                 )
             })?;
 
-        is_contract_out_valid(
-            &txinfo.senders_contract_tx.output[0],
+        let contract_redeemscript = create_contract_redeemscript(
             &hashlock_pubkey,
             &txinfo.timelock_pubkey,
             hashvalue,
             &taker_locktime,
-            &0,
-        )
-        .map_err(|e| {
-            MakerError::General(format!("Sender contract {} output invalid: {:?}", i, e).leak())
-        })?;
+        );
+        let Some(funding_input) = txinfo.senders_contract_tx.input.first() else {
+            return Err(MakerError::General("Sender contract tx has no input"));
+        };
+        let expected = create_senders_contract_tx(
+            funding_input.previous_output,
+            txinfo.funding_input_value,
+            &contract_redeemscript,
+            feerate,
+        )?;
+        if txinfo.senders_contract_tx != expected {
+            return Err(MakerError::General(
+                "Sender contract tx is not the negotiated contract",
+            ));
+        }
     }
 
     log::info!(
-        "[{}] Verified {} sender contract txs (multisig, pubkeys, structure, P2WSH output)",
+        "[{}] Verified {} sender contract txs (multisig, pubkeys, exact contract tx)",
         network_port,
         txs_info.len()
     );
@@ -190,12 +190,19 @@ pub(crate) fn verify_contract_sigs(
     Ok(())
 }
 
-/// Verify Legacy private key handover from taker.
+/// Verify Legacy private key handover from taker, and return its preimage.
+/// The preimage must open every incoming contract, not just one.
 pub(crate) fn verify_legacy_privkey_handover(
-    privkeys: &[crate::protocol::common_messages::SwapPrivkey],
+    handover: &PrivateKeyHandover,
     incoming_swapcoins: &[IncomingSwapCoin],
     network_port: u16,
-) -> Result<(), MakerError> {
+) -> Result<Preimage, MakerError> {
+    let privkeys = &handover.privkeys;
+    let preimage = handover.preimage.ok_or(MakerError::General(
+        "Legacy handover is missing the hash preimage",
+    ))?;
+    let hashvalue = Hash160::hash(&preimage);
+
     if privkeys.len() != incoming_swapcoins.len() {
         return Err(MakerError::General(
             format!(
@@ -225,14 +232,23 @@ pub(crate) fn verify_legacy_privkey_handover(
                 "Privkey derives pubkey that doesn't match expected other_pubkey",
             ));
         }
+
+        let redeemscript = incoming.contract_redeemscript().ok_or(MakerError::General(
+            "Missing contract redeemscript on incoming swapcoin",
+        ))?;
+        if read_hashvalue_from_contract(redeemscript)? != hashvalue {
+            return Err(MakerError::General(
+                "Handover preimage does not open the incoming contract",
+            ));
+        }
     }
 
     log::info!(
-        "[{}] Verified {} Legacy private keys (derived pubkey matches expected)",
+        "[{}] Verified {} Legacy private keys and the preimage",
         network_port,
         privkeys.len()
     );
-    Ok(())
+    Ok(preimage)
 }
 
 #[cfg(test)]
@@ -240,15 +256,12 @@ mod tests {
     use super::*;
     use bitcoin::{
         absolute::LockTime,
-        hashes::Hash,
         secp256k1::{Secp256k1, SecretKey},
-        transaction, Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+        transaction::Version,
+        Amount, OutPoint, Sequence, Transaction, Txid,
     };
 
-    use crate::{
-        protocol::contract::{create_contract_redeemscript, create_multisig_redeemscript},
-        utill::redeemscript_to_scriptpubkey,
-    };
+    const FEERATE: f64 = 2.0;
 
     fn pubkey(byte: u8) -> PublicKey {
         let secp = Secp256k1::new();
@@ -280,23 +293,14 @@ mod tests {
             &locktime.wrapping_add(REFUND_LOCKTIME_STEP),
         );
 
-        let senders_contract_tx = Transaction {
-            version: transaction::Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: Txid::all_zeros(),
-                    vout: 0,
-                },
-                script_sig: bitcoin::ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_000),
-                script_pubkey: redeemscript_to_scriptpubkey(&contract_redeemscript).unwrap(),
-            }],
-        };
+        let funding_input_value = Amount::from_sat(60_000);
+        let senders_contract_tx = create_senders_contract_tx(
+            OutPoint::new(Txid::all_zeros(), 0),
+            funding_input_value,
+            &contract_redeemscript,
+            FEERATE,
+        )
+        .unwrap();
 
         (
             vec![ContractTxInfoForSender {
@@ -305,7 +309,7 @@ mod tests {
                 timelock_pubkey,
                 senders_contract_tx,
                 multisig_redeemscript,
-                funding_input_value: Amount::from_sat(60_000),
+                funding_input_value,
             }],
             tweakable_pubkey,
             hashvalue,
@@ -321,6 +325,7 @@ mod tests {
             &tweakable_pubkey,
             &hashvalue,
             u16::MAX,
+            FEERATE,
             0,
         )
         .unwrap_err();
@@ -331,12 +336,41 @@ mod tests {
         ));
     }
 
+    /// Only a transaction equal in full to the one we build is signed. A witness
+    /// does not change the txid, so comparing txids alone would let it through.
     #[test]
-    fn normal_locktime_is_accepted() {
+    fn only_the_exact_negotiated_contract_is_accepted() {
         let locktime = 100;
         let (txs_info, tweakable_pubkey, hashvalue) = sender_contract(locktime);
+        let verify = |txs_info: &[ContractTxInfoForSender], feerate| {
+            verify_req_contract_sigs_for_sender(
+                txs_info,
+                &tweakable_pubkey,
+                &hashvalue,
+                locktime,
+                feerate,
+                0,
+            )
+        };
+        verify(&txs_info, FEERATE).unwrap();
 
-        verify_req_contract_sigs_for_sender(&txs_info, &tweakable_pubkey, &hashvalue, locktime, 0)
-            .unwrap();
+        assert!(verify(&txs_info, FEERATE + 1.0).is_err());
+        let mut other_value = txs_info.clone();
+        other_value[0].funding_input_value += Amount::from_sat(1);
+        assert!(verify(&other_value, FEERATE).is_err());
+        let changes: [fn(&mut Transaction); 7] = [
+            |tx| tx.input[0].witness.push([1]),
+            |tx| tx.version = Version::ONE,
+            |tx| tx.lock_time = LockTime::from_consensus(1),
+            |tx| tx.input[0].sequence = Sequence::MAX,
+            |tx| tx.output[0].value -= Amount::from_sat(1),
+            |tx| tx.output.push(tx.output[0].clone()),
+            |tx| tx.input.clear(),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut changed = txs_info.clone();
+            change(&mut changed[0].senders_contract_tx);
+            assert!(verify(&changed, FEERATE).is_err(), "change {}", i);
+        }
     }
 }

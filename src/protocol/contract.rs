@@ -609,30 +609,6 @@ pub(crate) fn create_receivers_contract_tx(
     create_senders_contract_tx(input, input_value, contract_redeemscript, fee_rate)
 }
 
-/// Check if a contract output is valid.
-pub(crate) fn is_contract_out_valid(
-    contract_output: &TxOut,
-    hashlock_pubkey: &PublicKey,
-    timelock_pubkey: &PublicKey,
-    hashvalue: &Hash160,
-    locktime: &u16,
-    minimum_locktime: &u16,
-) -> Result<(), ProtocolError> {
-    if minimum_locktime > locktime {
-        return Err(ProtocolError::General("Locktime too short"));
-    }
-
-    let redeemscript_from_request =
-        create_contract_redeemscript(hashlock_pubkey, timelock_pubkey, hashvalue, locktime);
-    let contract_spk_from_request = redeemscript_to_scriptpubkey(&redeemscript_from_request)?;
-    if contract_output.script_pubkey != contract_spk_from_request {
-        return Err(ProtocolError::General(
-            "Given transaction does not pay to requested contract",
-        ));
-    }
-    Ok(())
-}
-
 /// Validate a contract transaction.
 pub(crate) fn validate_contract_tx(
     receivers_contract_tx: &Transaction,
@@ -1030,16 +1006,11 @@ mod test {
         let locktime = read_contract_locktime(&contract_script).unwrap();
         let (pub1, pub2) = read_pubkeys_from_contract_reedimscript(&contract_script).unwrap();
 
-        // Validates if contract outpoint is correct
-        assert!(is_contract_out_valid(
-            &contract_tx.output[0],
-            &pub1,
-            &pub2,
-            &hashvalue,
-            &locktime,
-            &2
-        )
-        .is_ok());
+        // The script rebuilt from its own fields is the same contract
+        assert_eq!(
+            create_contract_redeemscript(&pub1, &pub2, &hashvalue, &locktime),
+            contract_script
+        );
 
         // Validate if the contract transaction is spending correct utxo
         assert!(validate_contract_tx(&contract_tx, Some(&spending_utxo), &contract_script).is_ok());

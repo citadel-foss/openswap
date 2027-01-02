@@ -3,6 +3,7 @@
 use bitcoin::{bip32::ChainCode, hashes::sha256d::Hash, Amount, PublicKey};
 use serde::{Deserialize, Serialize};
 use serde_cbor::Value;
+use std::fmt;
 
 use super::{
     legacy_messages::{
@@ -239,12 +240,28 @@ pub struct SwapPrivkey {
 }
 
 /// Private key handover for swap completion.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PrivateKeyHandover {
     /// Unique swap ID.
     pub id: String,
     /// Private keys for cooperative spending.
     pub privkeys: Vec<SwapPrivkey>,
+    /// Hash preimage, sent only by the taker of a Legacy swap. The maker needs
+    /// it to claim by hashlock if the incoming contract is broadcast anyway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preimage: Option<Preimage>,
+}
+
+/// The maker logs whole messages, and the preimage can still claim live
+/// contracts, so only its presence is shown.
+impl fmt::Debug for PrivateKeyHandover {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrivateKeyHandover")
+            .field("id", &self.id)
+            .field("privkeys", &self.privkeys)
+            .field("preimage", &self.preimage.map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// All messages sent from Taker to Maker.
@@ -362,6 +379,22 @@ mod tests {
             body,
         )])))
         .unwrap()
+    }
+
+    #[test]
+    fn handover_debug_hides_the_preimage() {
+        let logged = |preimage| {
+            let message = TakerToMakerMessage::LegacyPrivateKeyHandover(PrivateKeyHandover {
+                id: "swap".into(),
+                privkeys: vec![],
+                preimage,
+            });
+            format!("{message:?}")
+        };
+        let sent = logged(Some([0xab; 32]));
+        assert!(sent.contains("redacted"));
+        assert!(!sent.contains("171") && !sent.contains("abab"), "{}", sent);
+        assert!(logged(None).contains("preimage: None"));
     }
 
     #[test]

@@ -108,6 +108,7 @@ openswap maker::api::tests::drain_refuses_new_swaps_and_lets_known_ones_resume
 openswap maker::api::tests::drain_waits_through_settling_and_a_failed_sweep
 openswap maker::api::tests::drain_with_no_swaps_stops_at_once
 openswap maker::api::tests::electrum_refund_depth_ignores_a_height_from_before_a_reorg
+openswap maker::api::tests::idle_drain_returns_funded_swaps_when_the_release_cannot_be_saved
 openswap maker::api::tests::init_rejects_zero_required_confirms
 openswap maker::api::tests::is_tx_confirmed_keeps_its_v0_2_3_answers
 openswap maker::api::tests::maker_config_checks_file_values
@@ -137,8 +138,12 @@ openswap maker::handlers::tests::mismatched_swap_id_is_rejected
 openswap maker::handlers::tests::offset_below_reaction_time_is_rejected
 openswap maker::handlers::tests::swap_id_must_be_16_hex_characters
 openswap maker::handlers::tests::taproot_refund_deadline_is_exact_at_the_boundary
+openswap maker::legacy_handlers::tests::failed_handover_save_holds_our_keys_until_it_is_on_disk
+openswap maker::legacy_handlers::tests::handover_is_refused_once_the_swap_is_no_longer_ours_to_finish
+openswap maker::legacy_handlers::tests::handover_is_refused_without_a_usable_preimage_or_funding
+openswap maker::legacy_handlers::tests::handover_saves_both_secrets_before_returning_our_key
 openswap maker::legacy_verification::tests::locktime_that_overflows_the_refund_step_is_rejected
-openswap maker::legacy_verification::tests::normal_locktime_is_accepted
+openswap maker::legacy_verification::tests::only_the_exact_negotiated_contract_is_accepted
 openswap maker::lightning_handlers::tests::a_bid_on_an_unread_family_is_recorded_before_it_is_sent
 openswap maker::lightning_handlers::tests::a_bump_paying_less_per_vbyte_than_the_pending_spend_is_not_sent
 openswap maker::lightning_handlers::tests::a_bump_tying_the_pending_spend_in_sat_per_kvb_is_not_sent
@@ -218,11 +223,15 @@ openswap maker::server::tests::compat_v023_taker_gets_readable_refusal_and_conne
 openswap maker::server::tests::established_connections_are_bounded
 openswap maker::server::tests::heartbeat_admission_rejects_throttles_and_promotes
 openswap maker::server::tests::heartbeat_socket_cannot_switch_swap_id
+openswap maker::server::tests::legacy_success_report_waits_for_the_next_hop
 openswap maker::server::tests::maker_hello_checks_features_while_wallet_is_write_locked
 openswap maker::server::tests::maker_serves_plaintext_and_bip324_takers_on_one_port
 openswap maker::server::tests::pending_connections_are_bounded
 openswap maker::server::tests::pending_deadline_stops_slow_reads
 openswap maker::server::tests::preimage_check_stops_on_an_unknown_answer
+openswap maker::server::tests::restart_after_the_senders_refund_keeps_the_outgoing_coin_until_it_is_spent
+openswap maker::server::tests::saved_handover_recovery_keeps_both_sides_until_they_settle
+openswap maker::server::tests::stale_recovery_leaves_a_later_swap_with_its_id_alone
 openswap maker::server::tests::tip_guard_accepts_only_the_same_tip_read_before_and_after
 openswap maker::server::tests::token_bucket_limits_connection_burst
 openswap maker::taproot_verification::tests::rejects_amount_that_does_not_match_contract_output
@@ -235,6 +244,7 @@ openswap maker::taproot_verification::tests::rejects_timelock_script_with_wrong_
 openswap protocol::common_messages::tests::compat_hello_and_unsupported_accept_future_fields_both_ways
 openswap protocol::common_messages::tests::compat_hello_frame_keeps_length_prefix_and_tag_both_ways
 openswap protocol::common_messages::tests::compat_swap_details_keep_bitcoin_fields_and_ignore_future_fields
+openswap protocol::common_messages::tests::handover_debug_hides_the_preimage
 openswap protocol::common_messages::tests::hello_frame_starts_with_its_frozen_tag
 openswap protocol::common_messages::tests::undecodable_messages_are_named_by_their_tag
 openswap protocol::contract2::tests::hashlock_leaf_requires_a_32_byte_preimage
@@ -273,6 +283,7 @@ openswap protocol::features::tests::compat_registry_keeps_names_flows_and_build_
 openswap protocol::features::tests::compat_requirement_versions_do_not_cross_families
 openswap protocol::features::tests::feature_lists_are_bounded
 openswap protocol::features::tests::hello_defers_known_families_to_pins
+openswap protocol::features::tests::legacy_swaps_need_the_handover_preimage_in_both_directions
 openswap protocol::features::tests::pins_are_checked_for_one_served_flow
 openswap protocol::features::tests::pins_take_only_mutual_names_for_the_flow
 openswap protocol::features::tests::registry_names_are_valid_and_lightning_needs_the_cargo_feature
@@ -309,6 +320,7 @@ openswap taker::api::tests::compat_hello_accepts_many_future_names_and_fields
 openswap taker::api::tests::compat_hello_keeps_recognized_names_bounded_by_registry
 openswap taker::api::tests::compat_hello_requires_exact_reconnect_pins_and_readable_reply
 openswap taker::api::tests::compat_maker_connection_carries_pins_into_reconnects
+openswap taker::api::tests::compat_only_the_legacy_handover_carries_the_preimage
 openswap taker::api::tests::compat_taker_cli_merge_keeps_unknown_keys_and_requirements
 openswap taker::api::tests::compat_taker_cli_merge_refuses_bad_requirements_before_changes
 openswap taker::api::tests::compat_taker_cli_merge_skips_unchanged_values
@@ -346,6 +358,7 @@ openswap taker::config::tests::test_missing_fields
 openswap taker::config::tests::test_missing_file
 openswap taker::config::tests::test_valid_config
 openswap taker::config::tests::unreadable_values_are_refused
+openswap taker::legacy_verification::tests::only_the_exact_maker_sender_contract_is_admitted
 openswap taker::lightning_swap::tests::a_claim_step_over_the_fee_cap_is_clamped_to_it
 openswap taker::lightning_swap::tests::a_claim_that_fails_to_save_is_not_kept_in_memory
 openswap taker::lightning_swap::tests::a_confirmed_spend_is_ours_only_if_one_of_our_claims_is_mined
@@ -534,6 +547,9 @@ openswap wallet::api::mempool_deferral_tests::electrum_leaves_an_unconfirmed_cla
 openswap wallet::api::mempool_deferral_tests::failed_lookup_keeps_unsent_funding_reserved
 openswap wallet::api::mempool_deferral_tests::forged_pending_tx_cannot_redirect_the_refund
 openswap wallet::api::mempool_deferral_tests::funding_batch_saves_whole_or_not_at_all
+openswap wallet::api::mempool_deferral_tests::funding_spent_between_lookups_keeps_the_claim
+openswap wallet::api::mempool_deferral_tests::handed_over_claim_ends_only_with_the_senders_confirmed_refund
+openswap wallet::api::mempool_deferral_tests::handed_over_coin_sweeps_whichever_output_is_live
 openswap wallet::api::mempool_deferral_tests::mempool_contract_is_swept_on_a_later_pass
 openswap wallet::api::mempool_deferral_tests::mempool_incoming_holds_the_matured_refund
 openswap wallet::api::mempool_deferral_tests::outbids_needs_the_full_increment
@@ -549,8 +565,10 @@ openswap wallet::api::mempool_deferral_tests::unsent_funding_is_dropped_only_onc
 openswap wallet::api::mempool_deferral_tests::unsent_funding_seen_after_release_is_recorded_as_sent
 openswap wallet::api::mempool_deferral_tests::unsent_funding_waits_out_the_grace_then_frees_only_its_inputs
 openswap wallet::api::prevout_contract_tests::cached_contract_is_idempotent_immutable_and_persistent
-openswap wallet::api::prevout_contract_tests::cached_contract_matches_only_the_approved_script
+openswap wallet::api::prevout_contract_tests::cached_contract_matches_only_the_approved_script_and_txid
+openswap wallet::api::prevout_contract_tests::failed_save_keeps_no_new_binding
 openswap wallet::api::prevout_contract_tests::proof_of_funding_rejects_missing_cached_contract
+openswap wallet::api::prevout_contract_tests::script_only_entry_from_an_older_build_is_refused
 openswap wallet::api::recovery_address_tests::first_recovery_creates_an_address
 openswap wallet::api::recovery_address_tests::retry_reuses_the_stored_recovery_address
 openswap wallet::api::restore_history_probe_tests::backup_carries_the_phrase_to_the_restored_wallet
@@ -860,6 +878,7 @@ openswap wallet::storage::tests::unknown_fields_survive_and_unreadable_cache_ent
 openswap wallet::storage::tests::unserved_names_refuse_untouched_and_stripped_names_fail_decryption
 openswap wallet::storage::tests::version_1_file_migrates_on_load
 openswap wallet::storage::tests::wallet_saves_v2_with_format_marker_and_refuses_pre_port_readers
+openswap wallet::swapcoin::requires_tests::legacy_coin_with_both_secrets_refuses_older_builds
 openswap wallet::swapcoin::requires_tests::sized_hashlock_swapcoins_require_its_name
 openswap wallet::swapcoin::timelock_spend_tests::legacy_hashlock_claim_is_not_ours
 openswap wallet::swapcoin::timelock_spend_tests::legacy_timelock_recovery_is_ours
@@ -1202,6 +1221,7 @@ openswap::integration rejection::fees::maker_without_fee_headroom_fails_before_a
 openswap::integration rejection::fees::taproot_bans_funding_fee_underpayment
 openswap::integration rejection::fees::taproot_bans_funding_fee_underpayment_electrum
 openswap::integration rejection::funding_proof::maker_errors_when_seen_funding_tx_is_evicted
+openswap::integration rejection::funding_proof::maker_rejects_contract_signed_for_another_funding_value
 openswap::integration rejection::funding_proof::maker_rejects_duplicated_funding_outpoint
 openswap::integration rejection::funding_proof::maker_rejects_legacy_funding_output_below_floor
 openswap::integration rejection::funding_proof::maker_rejects_overcounted_proof_of_funding
@@ -1254,6 +1274,7 @@ openswap::integration restart::reboot::legacy_electrum_crash_after_contract_exch
 openswap::integration restart::reboot::legacy_electrum_maker_settles_an_incoming_its_own_sweep_spent
 openswap::integration restart::reboot::legacy_electrum_restart_rebuilds_watches
 openswap::integration restart::reboot::legacy_electrum_setup_failed_maker_stops_after_its_earlier_cooperative_sweep
+openswap::integration restart::reboot::legacy_maker_sweeps_after_one_refund_and_one_downstream_claim
 openswap::integration restart::reboot::maker_restart_with_failing_bond_setup_still_recovers
 openswap::integration restart::reboot::maker_restart_with_failing_liquidity_check_still_recovers
 openswap::integration restart::reboot::maker_restart_with_unpriceable_fees_still_recovers
@@ -1323,9 +1344,9 @@ openswap::integration swap::standard::taproot_swap_survives_unconfirmed_confirma
 openswap::integration swap::taproot::taproot_two_maker_swap_completes
 openswap::integration swap::taproot::uneven_per_hop_splits_land_on_chain
 openswap::integration swap::too_few_makers::taproot_swap_fails_before_funding
+openswap::integration swap::transport_compat::a_current_legacy_swap_completes_over_plaintext
 openswap::integration swap::transport_compat::a_maker_whose_bip324_is_stripped_is_never_used
 openswap::integration swap::transport_compat::a_route_mixes_current_makers_and_makers_from_before_bip324
-openswap::integration swap::transport_compat::a_taker_from_before_bip324_swaps_with_current_makers
 openswap::integration swap::transport_compat::a_taker_requiring_bip324_refuses_a_plaintext_maker
 openswap::integration swap::transport_compat::a_taker_requiring_bip324_swaps_with_current_makers
 openswap::integration test_framework::expect::tests::a_later_row_overrides_only_what_it_sets

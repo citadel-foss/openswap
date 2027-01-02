@@ -58,6 +58,7 @@ use super::{
         SwapPhase, MAX_CONCURRENT_SWAPS, MAX_UNFUNDED_ADMISSIONS, MIN_CONTRACT_REACTION_TIME,
     },
     rpc::server::MakerRpc,
+    server::{chain_tip, tip_unchanged},
 };
 
 /// How often a pending fidelity bond is checked for confirmation.
@@ -965,6 +966,9 @@ pub const DRAIN_LIMIT: Duration = Duration::from_secs(60 * 60);
 pub(crate) struct SettlingSwap<'a> {
     count: &'a AtomicUsize,
     last_settled: &'a Mutex<Option<Instant>>,
+    /// Whether this call removed the swap's entry. If not, another connection
+    /// or recovery already has the swap.
+    pub(crate) removed: bool,
 }
 
 impl Drop for SettlingSwap<'_> {
@@ -1240,23 +1244,134 @@ impl MakerServer {
         })
     }
 
+    /// The reply to a handover we already handled, or `None` for a new one. A
+    /// Legacy one comes only from the wallet, which also knows every sweep made
+    /// since. A known handover that must not be answered is an error: handling it
+    /// as a new one could hand the keys over after weaker checks.
     pub(super) fn replay_completed_handover(
         &self,
         protocol: ProtocolVersion,
         request: &PrivateKeyHandover,
     ) -> Result<Option<MakerToTakerMessage>, MakerError> {
-        let mut completed = lock_debug!(self.completed_handovers.lock())?;
-        completed.retain(|_, handover| handover.completed_at.elapsed() < COMPLETED_HANDOVER_TTL);
-        let replay = completed
-            .get(&request.id)
-            .filter(|handover| handover.protocol == protocol && handover.request == *request)
-            .map(|handover| handover.response.clone());
+        let replay = if protocol == ProtocolVersion::Legacy {
+            match self.saved_handover(request)? {
+                Some((_, incoming)) if !self.incoming_still_ours(&request.id, &incoming)? => {
+                    return Err(MakerError::General("Handover reply refused"));
+                }
+                saved => saved.map(|(response, _)| response),
+            }
+        } else {
+            let mut completed = lock_debug!(self.completed_handovers.lock())?;
+            completed
+                .retain(|_, handover| handover.completed_at.elapsed() < COMPLETED_HANDOVER_TTL);
+            completed
+                .get(&request.id)
+                .filter(|handover| handover.protocol == protocol && handover.request == *request)
+                .map(|handover| handover.response.clone())
+        };
         if replay.is_some() {
             // A draining maker keeps serving a taker that is retrying.
             *lock_debug!(self.last_settled.lock()).map_err(|_| MakerError::MutexPossion)? =
                 Some(Instant::now());
         }
         Ok(replay)
+    }
+
+    /// The Legacy reply saved with the handover, and the swap's incoming coins,
+    /// swept or not.
+    fn saved_handover(
+        &self,
+        request: &PrivateKeyHandover,
+    ) -> Result<Option<(MakerToTakerMessage, Vec<IncomingSwapCoin>)>, MakerError> {
+        // This behavior never hands its keys over, on a retry either.
+        #[cfg(feature = "integration-test")]
+        if self.behavior == MakerBehavior::CloseAfterSweep {
+            return Ok(None);
+        }
+        let wallet = lock_debug!(self.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        let Some((saved, reply, swept)) = wallet.store.handover_replies.get(&request.id) else {
+            return Ok(None);
+        };
+        // A changed retry must not get past the replay checks as a new handover.
+        if saved != request {
+            return Err(MakerError::General("Handover differs from the saved one"));
+        }
+        // The handover's own save may have failed. Our keys must not go out while a
+        // crash could still lose the preimage.
+        wallet.save_to_disk().map_err(MakerError::Wallet)?;
+        let incoming = wallet
+            .incoming_keys_for_swap(&request.id)
+            .iter()
+            .filter_map(|key| wallet.find_incoming_swapcoin(key))
+            .chain(swept)
+            .cloned()
+            .collect();
+        Ok(Some((
+            MakerToTakerMessage::LegacyPrivateKeyHandover(reply.clone()),
+            incoming,
+        )))
+    }
+
+    /// Whether each coin's funding is unspent or went to our own sweep, or our
+    /// sweep of its contract is mined. Otherwise the sender may take that coin
+    /// back, and then the outgoing coins are ours. All read on one chain tip,
+    /// over a fresh connection: a cached answer could hide a spend.
+    fn incoming_still_ours(
+        &self,
+        swap_id: &str,
+        incoming: &[IncomingSwapCoin],
+    ) -> Result<bool, MakerError> {
+        if incoming.is_empty() {
+            return Ok(true);
+        }
+        let chain = self.backend.connect().map_err(MakerError::Wallet)?;
+        let unspent = |txid: &Txid, vout| {
+            chain
+                .get_tx_out(txid, vout, None)
+                .map(|output| output.is_some())
+                .map_err(MakerError::Wallet)
+        };
+        let tip_before = chain_tip(&chain);
+        for coin in incoming {
+            let Some(input) = coin.contract_tx.input.first() else {
+                return Ok(false);
+            };
+            let funding = input.previous_output;
+            // In a block, or in the mempool with its output there to spend. A
+            // node can still know a sweep that a reorg undid. The sender's refund
+            // can replace a sweep of the contract until that sweep is mined.
+            let swept = match &coin.spending_tx {
+                Some(sweep) => {
+                    let txid = sweep.compute_txid();
+                    chain
+                        .tx_block_height(&txid)
+                        .map_err(MakerError::Wallet)?
+                        .is_some()
+                        || (sweep.input.iter().any(|i| i.previous_output == funding)
+                            && unspent(&txid, 0)?)
+                }
+                None => false,
+            };
+            if !swept && !unspent(&funding.txid, funding.vout)? {
+                log::warn!(
+                    "[{}] Not answering the handover of {}: incoming funding {} is spent",
+                    self.config.network_port,
+                    swap_id,
+                    funding
+                );
+                return Ok(false);
+            }
+        }
+        let unchanged = tip_unchanged(tip_before, || chain_tip(&chain));
+        if !unchanged {
+            log::warn!(
+                "[{}] Not answering the handover of {}: the chain tip changed during the check",
+                self.config.network_port,
+                swap_id
+            );
+        }
+        Ok(unchanged)
     }
 
     pub(super) fn cache_completed_handover(
@@ -2023,7 +2138,15 @@ impl MakerServer {
                 freed |= wallet.release_swap_locks(id, None);
             }
             if freed {
-                wallet.save_to_disk().map_err(MakerError::Wallet)?;
+                // The funded swaps drained above still need their recovery. A
+                // later save, or the next start, makes the release permanent.
+                if let Err(e) = wallet.save_to_disk() {
+                    log::error!(
+                        "[{}] Could not save released reservations: {:?}",
+                        self.config.network_port,
+                        e
+                    );
+                }
             }
         }
 
@@ -2082,11 +2205,12 @@ impl MakerServer {
         let settling = {
             let mut swaps =
                 lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
-            swaps.remove(swap_id);
+            let removed = swaps.remove(swap_id).is_some();
             self.settling_swaps.fetch_add(1, Ordering::SeqCst);
             SettlingSwap {
                 count: &self.settling_swaps,
                 last_settled: &self.last_settled,
+                removed,
             }
         };
         self.release_swap_reservation(swap_id)?;
@@ -2149,7 +2273,8 @@ impl MakerServer {
         let swaps = lock_debug!(self.ongoing_swaps.lock()).map_err(|_| MakerError::MutexPossion)?;
         let left = swaps.len() + self.settling_swaps.load(Ordering::SeqCst);
         // A taker whose handover reply was lost retries and is answered from
-        // the in-memory replay cache. Keep it alive for that retry.
+        // the saved reply (Legacy) or the in-memory replay cache (Taproot). Keep
+        // the maker alive for that retry.
         let replay_open = lock_debug!(self.last_settled.lock())
             .map_err(|_| MakerError::MutexPossion)?
             .is_some_and(|at| now.saturating_duration_since(at) < HANDOVER_REPLAY_GRACE);
@@ -3186,10 +3311,19 @@ impl MakerTrait for MakerServer {
         &self,
         incoming: &[crate::wallet::swapcoin::IncomingSwapCoin],
         outgoing: &[crate::wallet::swapcoin::OutgoingSwapCoin],
+        handover: Option<(&PrivateKeyHandover, &PrivateKeyHandover, &MakerReport)>,
     ) -> Result<(), MakerError> {
-        lock_debug!(self.wallet.write())
-            .map_err(|_| MakerError::General("Failed to lock wallet"))?
-            .save_funding_batch(incoming, outgoing)
+        let mut wallet = lock_debug!(self.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        // The idle drain takes a swap off this map before its recovery reads the
+        // wallet. So recovery either sees this handover, or the handover is refused.
+        if let Some((request, _, _)) = handover {
+            if !lock_debug!(self.ongoing_swaps.lock())?.contains_key(&request.id) {
+                return Err(MakerError::General("Swap is no longer in progress"));
+            }
+        }
+        wallet
+            .save_funding_batch(incoming, outgoing, handover)
             .map_err(MakerError::Wallet)
     }
 
@@ -3265,6 +3399,7 @@ impl MakerTrait for MakerServer {
             &self.shutdown,
             Some(&contract_txids),
             SwapRole::Maker,
+            true,
         )
         .map_err(MakerError::Wallet)?;
 
@@ -3310,7 +3445,7 @@ impl MakerTrait for MakerServer {
             let mut wallet = lock_debug!(self.wallet.write())
                 .map_err(|_| MakerError::General("Failed to lock wallet"))?;
             wallet
-                .remove_swap_coins_and_save(swap_id, false, true)
+                .remove_swap_coins_and_save(swap_id, false, true, None)
                 .map_err(MakerError::Wallet)?;
         }
 
@@ -3638,6 +3773,7 @@ impl MakerTrait for MakerServer {
         txs_info: &[crate::protocol::legacy_messages::ContractTxInfoForSender],
         hashvalue: &crate::protocol::Hash160,
         locktime: u16,
+        feerate: f64,
     ) -> Result<Vec<bitcoin::ecdsa::Signature>, MakerError> {
         log::info!(
             "[{}] Verifying and signing {} sender contract txs",
@@ -3645,13 +3781,14 @@ impl MakerTrait for MakerServer {
             txs_info.len()
         );
 
-        // Full verification: multisig format, pubkeys, structure, P2WSH output
+        // Full verification: multisig format, pubkeys, exact contract tx
         let (tweakable_privkey, tweakable_pubkey, _) = self.get_tweakable_keypair()?;
         super::legacy_verification::verify_req_contract_sigs_for_sender(
             txs_info,
             &tweakable_pubkey,
             hashvalue,
             locktime,
+            feerate,
             self.config.network_port,
         )?;
 
@@ -3661,6 +3798,7 @@ impl MakerTrait for MakerServer {
                 (
                     txinfo.senders_contract_tx.input[0].previous_output,
                     txinfo.senders_contract_tx.output[0].script_pubkey.clone(),
+                    txinfo.senders_contract_tx.compute_txid(),
                 )
             })
             .collect::<Vec<_>>();
@@ -3702,12 +3840,13 @@ impl MakerTrait for MakerServer {
     fn verify_proof_of_funding(
         &self,
         message: &crate::protocol::legacy_messages::ProofOfFunding,
+        feerate: f64,
     ) -> Result<crate::protocol::Hash160, MakerError> {
         use super::handlers::MIN_CONTRACT_REACTION_TIME;
         use crate::{
             protocol::contract::{
                 check_hashlock_has_pubkey, check_multisig_has_pubkey,
-                check_reedemscript_is_multisig, read_contract_locktime,
+                check_reedemscript_is_multisig, create_senders_contract_tx, read_contract_locktime,
                 read_hashvalue_from_contract,
             },
             utill::redeemscript_to_scriptpubkey,
@@ -3838,10 +3977,23 @@ impl MakerTrait for MakerServer {
                 &funding_info.hashlock_nonce,
             )?;
 
-            // Check that the provided contract matches the scriptpubkey from the cache
+            // The contract we signed must be the one this funding output needs.
+            // Its value was only declared when we signed, so rebuild the contract
+            // from the real output.
             let contract_spk = redeemscript_to_scriptpubkey(&funding_info.contract_redeemscript)?;
+            let contract_txid = create_senders_contract_tx(
+                funding_outpoint,
+                funding_info.funding_tx.output[funding_output_index as usize].value,
+                &funding_info.contract_redeemscript,
+                feerate,
+            )?
+            .compute_txid();
 
-            wallet_read.ensure_prevout_matches_cached_contract(&funding_outpoint, &contract_spk)?;
+            wallet_read.ensure_prevout_matches_cached_contract(
+                &funding_outpoint,
+                &contract_spk,
+                &contract_txid,
+            )?;
 
             // Extract and verify hashvalue
             let this_hashvalue = read_hashvalue_from_contract(&funding_info.contract_redeemscript)?;
@@ -5302,6 +5454,37 @@ pub(crate) mod tests {
         assert!(maker.shutdown.load(Ordering::SeqCst));
     }
 
+    /// Releasing an unfunded swap's coins can fail to save. The funded swap
+    /// drained with it must still reach recovery.
+    #[test]
+    fn idle_drain_returns_funded_swaps_when_the_release_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (maker, _) = maker_with_a_live_swap(dir.path());
+        let coin = crate::wallet::mempool_deferral_tests::outgoing_coin();
+        {
+            let mut swaps = maker.ongoing_swaps.lock().unwrap();
+            swaps.get_mut("live").unwrap().phase = SwapPhase::AwaitingContractData;
+            let funded = SwapState {
+                outgoing_swapcoins: vec![coin],
+                ..Default::default()
+            };
+            swaps.insert("funded".to_string(), funded);
+        }
+        maker
+            .wallet
+            .write()
+            .unwrap()
+            .reserve_swap_locks("live", &[OutPoint::new(Txid::all_zeros(), 0)]);
+        // A directory at the destination forces the save to fail.
+        let path = dir.path().join("wallet");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+        let idle = maker.drain_idle_swaps(Duration::ZERO).unwrap();
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].swap_id, "funded");
+        assert!(maker.wallet.read().unwrap().store.swap_locks.is_empty());
+    }
+
     /// A failed attempt before the last retry may leave the maker's
     /// settlement timestamp untouched.
     #[test]
@@ -5352,6 +5535,7 @@ pub(crate) mod tests {
         let request = crate::protocol::common_messages::PrivateKeyHandover {
             id: "replayed".into(),
             privkeys: vec![],
+            preimage: None,
         };
         let protocol = crate::protocol::common_messages::ProtocolVersion::Taproot;
         let response =

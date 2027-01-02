@@ -1,6 +1,6 @@
 //! Public watchtower service for sending commands to and receiving events from the watcher.
 
-use bitcoin::{OutPoint, ScriptBuf};
+use bitcoin::{BlockHash, OutPoint, ScriptBuf};
 use crossbeam_channel::{unbounded, RecvTimeoutError};
 use std::{
     panic::{self, AssertUnwindSafe},
@@ -53,6 +53,8 @@ pub struct WatchService {
     alive: Arc<AtomicBool>,
     /// The watcher's latest block height, 0 while unknown.
     tip: Arc<AtomicU64>,
+    /// Hash of the last block that set `tip`.
+    tip_hash: Arc<Mutex<Option<BlockHash>>>,
 }
 
 impl WatchService {
@@ -69,6 +71,7 @@ impl WatchService {
             watcher_shutdown,
             alive,
             tip,
+            tip_hash: Arc::default(),
         }
     }
 
@@ -99,6 +102,21 @@ impl WatchService {
     pub(crate) fn tip(&self) -> Option<u64> {
         let tip = self.tip.load(Ordering::Acquire);
         (tip > 0 && self.is_alive()).then_some(tip)
+    }
+
+    /// Hash of the last block the maker's watcher heard of, `None` before the
+    /// first one. It changes on a reorg even if the height does not.
+    pub(crate) fn tip_hash(&self) -> Option<BlockHash> {
+        lock_debug!(self.tip_hash.lock())
+            .ok()
+            .and_then(|hash| *hash)
+    }
+
+    /// Publishes a block the way the watcher does.
+    #[cfg(test)]
+    pub(crate) fn set_tip(&self, height: u64, hash: BlockHash) {
+        *self.tip_hash.lock().unwrap() = Some(hash);
+        self.tip.store(height, Ordering::Release);
     }
 
     fn send_command(&self, command: WatcherCommand) -> Result<(), SendError<WatcherCommand>> {
@@ -293,11 +311,14 @@ pub fn start_maker_watch_service(
         shutdown.clone(),
     );
     // Makers don't run discovery, so pass an already-complete flag.
-    let tip = watcher.tip.clone();
-    WatchService::spawn(tx_requests, shutdown, tip, move || {
+    let (tip, tip_hash) = (watcher.tip.clone(), watcher.tip_hash.clone());
+    let service = WatchService::spawn(tx_requests, shutdown, tip, move || {
         watcher.run(Arc::new(AtomicBool::new(true)))
+    })?;
+    Ok(WatchService {
+        tip_hash,
+        ..service
     })
-    .map_err(WatcherError::from)
 }
 
 /// A watch service whose watcher answers every query with `answer`, for

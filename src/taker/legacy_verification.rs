@@ -20,7 +20,7 @@ use crate::{
     protocol::{
         contract::{
             check_contract_redeemscript_template, check_reedemscript_is_multisig,
-            read_contract_locktime, read_hashlock_pubkey_from_contract,
+            create_senders_contract_tx, read_contract_locktime, read_hashlock_pubkey_from_contract,
             read_hashvalue_from_contract, read_pubkeys_from_multisig_redeemscript,
             sum_claimed_amounts, validate_contract_tx, verify_contract_tx_sig,
         },
@@ -419,6 +419,7 @@ impl Taker {
         }
 
         let expected_hashvalue = Hash160::hash(&self.swap_state()?.preimage);
+        let feerate = self.swap_state()?.params.swap_feerate();
 
         for (i, info) in senders_info.iter().enumerate() {
             // Validate 2-of-2 multisig format
@@ -462,6 +463,17 @@ impl Taker {
                     i
                 )));
             }
+            // The next hop takes the first output paying the multisig, so the
+            // contract must spend that one and not a later copy.
+            if info.funding_tx.output[..funding_vout]
+                .iter()
+                .any(|output| output.script_pubkey == expected_multisig_spk)
+            {
+                return Err(TakerError::General(format!(
+                    "Sender contract {} does not spend the first output paying the multisig",
+                    i
+                )));
+            }
             if funding_output.value != info.funding_amount {
                 self.note_proven_violation(maker_idx);
                 return Err(TakerError::General(format!(
@@ -470,15 +482,20 @@ impl Taker {
                 )));
             }
 
-            // Validate contract tx structure (1-in, 1-out, output pays to P2WSH of contract redeemscript)
-            validate_contract_tx(&info.contract_tx, None, &info.contract_redeemscript).map_err(
-                |e| {
-                    TakerError::General(format!(
-                        "Sender contract {} has invalid contract tx: {:?}",
-                        i, e
-                    ))
-                },
+            // The next hop tracks and claims the txid of the contract it builds
+            // itself, so accept only that exact transaction.
+            let expected_contract_tx = create_senders_contract_tx(
+                info.contract_tx.input[0].previous_output,
+                funding_output.value,
+                &info.contract_redeemscript,
+                feerate,
             )?;
+            if info.contract_tx != expected_contract_tx {
+                return Err(TakerError::General(format!(
+                    "Sender contract {} is not the negotiated contract tx",
+                    i
+                )));
+            }
 
             // The checks below read fields by position; this makes sure the
             // script around them is the contract and not a lookalike that
@@ -649,5 +666,133 @@ impl Taker {
             receivers_contract_txs.len()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        protocol::{
+            contract::{create_contract_redeemscript, create_multisig_redeemscript},
+            ProtocolVersion,
+        },
+        taker::{
+            api::{Hop0Plan, MakerConnection, OngoingSwapState, SwapParams},
+            legacy_swap::forwarded_sender_info,
+        },
+        wallet::test_wallet,
+    };
+    use bitcoin::{
+        absolute::LockTime,
+        secp256k1::{Secp256k1, SecretKey},
+        transaction::Version,
+        OutPoint, Sequence, TxIn, TxOut,
+    };
+
+    /// A maker's sender contract is admitted only as the exact transaction the
+    /// next hop builds for that funding output at the negotiated feerate.
+    #[test]
+    fn only_the_exact_maker_sender_contract_is_admitted() {
+        let pubkey = |byte| {
+            let key = SecretKey::from_slice(&[byte; 32]).unwrap();
+            PublicKey::new(key.public_key(&Secp256k1::new()))
+        };
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let mut taker = Taker::for_test(test_wallet(&dir.path().join("wallet")), dir.path());
+        let preimage = [7; 32];
+        let address = if cfg!(feature = "integration-test") {
+            "127.0.0.1:6102"
+        } else {
+            "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion"
+        };
+        // A second hop follows, so the taker does not screen this funding.
+        let makers = [address; 2].map(|address| {
+            let address = MakerAddress::try_from(address.to_string()).unwrap();
+            let mut maker = MakerConnection::new(address, ProtocolVersion::Legacy, None);
+            maker.funding_splits = vec![1];
+            maker
+        });
+        taker.ongoing_swap = Some(OngoingSwapState {
+            id: "swap".into(),
+            preimage,
+            params: SwapParams::new(ProtocolVersion::Legacy, Amount::from_sat(50_000), 2)
+                .with_feerate(2),
+            makers: makers.to_vec(),
+            outgoing_swapcoins: Vec::new(),
+            incoming_swapcoins: Vec::new(),
+            watchonly_swapcoins: Vec::new(),
+            multisig_nonces: Vec::new(),
+            hashlock_nonces: Vec::new(),
+            spare_makers: Vec::new(),
+            reference_height: None,
+            hop0_plan: Hop0Plan::default(),
+            payment: None,
+        });
+
+        let multisig_redeemscript = create_multisig_redeemscript(&pubkey(1), &pubkey(2));
+        let contract_redeemscript =
+            create_contract_redeemscript(&pubkey(3), &pubkey(4), &Hash160::hash(&preimage), &20);
+        let funding_amount = Amount::from_sat(50_000);
+        let funding_tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: funding_amount,
+                script_pubkey: multisig_redeemscript.to_p2wsh(),
+            }],
+        };
+        let build = |feerate| SenderContractTxInfo {
+            contract_tx: create_senders_contract_tx(
+                OutPoint::new(funding_tx.compute_txid(), 0),
+                funding_amount,
+                &contract_redeemscript,
+                feerate,
+            )
+            .unwrap(),
+            funding_tx: funding_tx.clone(),
+            timelock_pubkey: pubkey(4),
+            contract_redeemscript: contract_redeemscript.clone(),
+            multisig_redeemscript: multisig_redeemscript.clone(),
+            funding_amount,
+            multisig_nonce: SecretKey::from_slice(&[5; 32]).unwrap(),
+            hashlock_nonce: SecretKey::from_slice(&[6; 32]).unwrap(),
+        };
+        let verify = |info| taker.verify_maker_sender_contracts(&[info], &[], &[], 20, None, 0);
+
+        verify(build(2.0)).unwrap();
+        // The next hop gets the key in the checked script, not the one beside it.
+        let mut other_key = build(2.0);
+        other_key.timelock_pubkey = pubkey(8);
+        let forwarded = forwarded_sender_info(&other_key).unwrap();
+        assert_eq!(forwarded.timelock_pubkey, pubkey(4));
+        let mut other_sequence = build(2.0);
+        other_sequence.contract_tx.input[0].sequence = Sequence::MAX;
+        // The next hop would build the contract for output 0 instead.
+        let mut second_output = build(2.0);
+        let copy = funding_tx.output[0].clone();
+        second_output.funding_tx.output.push(copy);
+        second_output.contract_tx = create_senders_contract_tx(
+            OutPoint::new(second_output.funding_tx.compute_txid(), 1),
+            funding_amount,
+            &contract_redeemscript,
+            2.0,
+        )
+        .unwrap();
+        let error = verify(second_output).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("does not spend the first output"),
+            "{:?}",
+            error
+        );
+        for info in [build(1.0), other_sequence] {
+            let error = verify(info).unwrap_err();
+            assert!(
+                format!("{error:?}").contains("not the negotiated contract tx"),
+                "{:?}",
+                error
+            );
+        }
     }
 }

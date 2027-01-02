@@ -238,6 +238,29 @@ fn maker_rejects_proof_of_funding_with_missing_contract_cache(
     );
 }
 
+/// The maker signs for a declared funding value it cannot check yet. The proof
+/// shows the real output, which needs a different contract than the one signed.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [MisdeclareFundingValue],
+    setup = [fund_taker_default(3), fund_makers_default(), start_makers(120), mine(1)],
+    swap(protocol = Legacy, sats = 500_000, makers = 1, tx_count = 1),
+)]
+fn maker_rejects_contract_signed_for_another_funding_value(world: &mut World, params: SwapParams) {
+    world.taker_mut().swap_fails(
+        params,
+        "maker must reject a contract signed for another funding value",
+    );
+
+    assert_log!(world; {
+        has "Test behavior: declaring a false funding value for signing",
+        has "does not match the cached sender contract",
+        // The maker must reject before broadcasting outgoing funding.
+        lacks "SECURITY: Broadcasting",
+    });
+}
+
 #[world_test(
     backend = BitcoindBackend,
     maker_behaviors = [Normal, Normal],

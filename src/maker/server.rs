@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bitcoin::OutPoint;
+use bitcoin::{hashes::Hash, BlockHash, OutPoint, Txid};
 
 #[cfg(not(feature = "integration-test"))]
 use crate::maker::rpc::server::MakerRpc;
@@ -24,11 +24,18 @@ use crate::{
     error::NetError,
     lock_debug,
     maker::nostr::broadcast_bond_on_nostr,
-    protocol::common_messages::{
-        message_name, MakerToTakerMessage, ProtocolVersion, TakerToMakerMessage, UnsupportedMessage,
+    protocol::{
+        common_messages::{
+            message_name, MakerToTakerMessage, ProtocolVersion, TakerToMakerMessage,
+            UnsupportedMessage,
+        },
+        contract::{read_hashvalue_from_contract, Hash160},
     },
     utill::{now_secs, HEART_BEAT_INTERVAL, MIN_RELAY_FEE_RATE, UNBROADCAST_DISCARD_GRACE},
-    wallet::{AnyBlockchain, Blockchain, RecoveryOutcome, RecoveryReport, SwapRole, Wallet},
+    wallet::{
+        AnyBlockchain, Blockchain, RecoveryOutcome, RecoveryReport, ReportUtxo, SwapRole, Wallet,
+        WalletError,
+    },
     watch_tower::{service::WatchService, watcher::WatcherEvent},
 };
 
@@ -36,8 +43,8 @@ use super::{
     api::MakerServer,
     error::MakerError,
     handlers::{
-        emit_maker_success_report, handle_message_in_session, ConnectionState, Maker,
-        MAX_CONCURRENT_SWAPS,
+        emit_maker_success_report, funding_input_utxos, handle_message_in_session, ConnectionState,
+        Maker, MAX_CONCURRENT_SWAPS,
     },
 };
 
@@ -48,7 +55,7 @@ use super::{
 /// Height and hash come from one `getblockchaininfo` answer. Reading them
 /// separately could pair the old height with the hash of a same-height reorg,
 /// or the reverse, and hide the reorg.
-fn chain_tip(chain: &AnyBlockchain) -> Option<(u64, bitcoin::BlockHash)> {
+pub(super) fn chain_tip(chain: &AnyBlockchain) -> Option<(u64, bitcoin::BlockHash)> {
     let info = chain.get_blockchain_info().ok()?;
     Some((info.blocks, info.best_block_hash))
 }
@@ -56,7 +63,7 @@ fn chain_tip(chain: &AnyBlockchain) -> Option<(u64, bitcoin::BlockHash)> {
 /// Whether the tip read before checking settling spends and the tip read after
 /// name the same block. A failed read on either side counts as changed, so the
 /// spends are not trusted and recovery retries.
-fn tip_unchanged(
+pub(super) fn tip_unchanged(
     before: Option<(u64, bitcoin::BlockHash)>,
     after: impl FnOnce() -> Option<(u64, bitcoin::BlockHash)>,
 ) -> bool {
@@ -943,16 +950,49 @@ fn handle_connection(
         let response = if let Some(response) = cached_response {
             Some(response)
         } else {
-            match handle_message_in_session(&maker, &mut state, message, session_id.as_ref()) {
-                Ok(resp) => resp,
-                Err(e) => {
-                    log::error!("[{}] Handler error: {:?}", maker.config.network_port, e);
-                    break;
+            let mut handled =
+                handle_message_in_session(&maker, &mut state, message, session_id.as_ref())
+                    .inspect_err(|e| {
+                        log::error!("[{}] Handler error: {:?}", maker.config.network_port, e)
+                    });
+            // Our Legacy keys go out only after a fresh check of the saved handover:
+            // the save takes time, and an overlapping connection may have won it.
+            if let Some((ProtocolVersion::Legacy, request)) = &handover {
+                match maker.replay_completed_handover(ProtocolVersion::Legacy, request)? {
+                    Some(reply) => handled = Ok(Some(reply)),
+                    None if matches!(
+                        handled,
+                        Ok(Some(MakerToTakerMessage::LegacyPrivateKeyHandover(_)))
+                    ) =>
+                    {
+                        return Err(MakerError::General("Handover is no longer saved"));
+                    }
+                    None => {}
                 }
             }
+            match handled {
+                Ok(resp) => resp,
+                Err(_) => break,
+            }
         };
+        // After a failed save the handler leaves the swap open, and a saved reply
+        // skips the handler. Complete it here, or its coins wait for idle recovery.
+        if let (
+            Some((ProtocolVersion::Legacy, request)),
+            Some(MakerToTakerMessage::LegacyPrivateKeyHandover(_)),
+        ) = (&handover, &response)
+        {
+            if let Some(stored) = maker.get_connection_state(&request.id)?.filter(|stored| {
+                stored.phase == super::handlers::SwapPhase::AwaitingPrivateKeyHandover
+            }) {
+                state = stored;
+                state.phase = super::handlers::SwapPhase::Completed;
+            }
+        }
         if should_cache {
-            if let (Some((protocol, request)), Some(response)) = (handover, response.as_ref()) {
+            if let (Some((protocol @ ProtocolVersion::Taproot, request)), Some(response)) =
+                (handover, response.as_ref())
+            {
                 maker.cache_completed_handover(protocol, request, response)?;
             }
         }
@@ -1033,10 +1073,16 @@ fn handle_connection(
             // a swap that has already completed successfully. The swap counts as
             // settling until this block ends, so a drain waits for the sweep, the
             // finalization and a failed sweep's re-insert.
-            let _settling = match state.swap_id {
+            let settling = match state.swap_id {
                 Some(ref swap_id) => Some(maker.begin_settling(swap_id)?),
                 None => None,
             };
+            // Two connections can send the same saved reply; only one settles.
+            if state.protocol == ProtocolVersion::Legacy
+                && settling.as_ref().is_some_and(|s| !s.removed)
+            {
+                break;
+            }
 
             log::info!(
                 "[{}] Swap completed, sweeping incoming swapcoins",
@@ -1098,6 +1144,13 @@ fn handle_connection(
                     break;
                 }
 
+                // Even a sent reply may never have reached the taker. Recovery keeps
+                // it and the outgoing coins until the next hop has those coins.
+                if state.protocol == ProtocolVersion::Legacy {
+                    settle_legacy_swap(&maker, swap_id, &state)?;
+                    break;
+                }
+
                 // Make the terminal state durable before reporting success. The
                 // in-memory state still owns everything needed by the report.
                 if let Err(error) =
@@ -1122,13 +1175,6 @@ fn handle_connection(
                             txout.script_pubkey.clone(),
                         );
                     }
-                }
-                for (outpoint, spk) in state
-                    .incoming_swapcoins
-                    .iter()
-                    .filter_map(super::legacy_handlers::funding_watch)
-                {
-                    maker.unwatch_outpoint(outpoint, spk);
                 }
             } else if let Some(ref swap_id) = state.swap_id {
                 maker.store_connection_state(swap_id, &state, false)?;
@@ -1160,16 +1206,45 @@ fn swap_is_quiet(maker: &Arc<MakerServer>, state: &ConnectionState) -> bool {
     }
 }
 
+/// Watches a fully swept Legacy swap on its own thread until its outgoing coins
+/// are spent. Without that thread the swap goes back to the idle recovery queue.
+fn settle_legacy_swap(
+    maker: &Arc<MakerServer>,
+    swap_id: &str,
+    state: &ConnectionState,
+) -> Result<(), MakerError> {
+    let settling = Arc::clone(maker);
+    let id = swap_id.to_owned();
+    let incoming = state.incoming_swapcoins.clone();
+    let outgoing = state.outgoing_swapcoins.clone();
+    let spawned = thread::Builder::new()
+        .name(format!("swap-settlement-{}", swap_id))
+        .spawn(move || {
+            if let Err(e) = recover_from_swap(settling, id.clone(), incoming, outgoing) {
+                log::error!("Failed to settle swap {}: {:?}", id, e);
+            }
+        });
+    match spawned {
+        Ok(handle) => maker.thread_pool.add_thread(handle),
+        Err(e) => {
+            maker.store_connection_state(swap_id, state, false)?;
+            Err(MakerError::IO(e))
+        }
+    }
+}
+
 /// Background thread that checks for idle swap states and spawns recovery.
 fn check_for_idle_states(maker: Arc<MakerServer>) -> Result<(), MakerError> {
+    // Drained swaps whose recovery thread has not started yet.
+    let mut waiting = Vec::new();
     loop {
         if maker.is_shutdown() {
             break;
         }
 
-        let idle_swaps = maker.drain_idle_swaps(IDLE_CONNECTION_TIMEOUT)?;
+        waiting.extend(maker.drain_idle_swaps(IDLE_CONNECTION_TIMEOUT)?);
 
-        for idle in idle_swaps {
+        for idle in std::mem::take(&mut waiting) {
             log::error!(
                 "[{}] Potential dropped connection from taker. Swap {} idle. Recovering from swap",
                 maker.config.network_port,
@@ -1189,20 +1264,29 @@ fn check_for_idle_states(maker: Arc<MakerServer>) -> Result<(), MakerError> {
 
             let swap_id = idle.swap_id.clone();
             let maker_clone = Arc::clone(&maker);
-            let handle = thread::Builder::new()
+            let incoming = idle.incoming_swapcoins.clone();
+            let outgoing = idle.outgoing_swapcoins.clone();
+            let spawned = thread::Builder::new()
                 .name(format!("swap-recovery-{}", swap_id))
                 .spawn(move || {
-                    if let Err(e) = recover_from_swap(
-                        maker_clone,
-                        idle.swap_id,
-                        idle.incoming_swapcoins,
-                        idle.outgoing_swapcoins,
-                    ) {
+                    if let Err(e) =
+                        recover_from_swap(maker_clone, swap_id.clone(), incoming, outgoing)
+                    {
                         log::error!("Failed to recover from swap {}: {:?}", swap_id, e);
                     }
-                })
-                .map_err(MakerError::IO)?;
-            maker.thread_pool.add_thread(handle)?;
+                });
+            match spawned {
+                Ok(handle) => maker.thread_pool.add_thread(handle)?,
+                Err(e) => {
+                    log::error!(
+                        "[{}] Could not start recovery of swap {}: {:?}; retrying",
+                        maker.config.network_port,
+                        idle.swap_id,
+                        e
+                    );
+                    waiting.push(idle);
+                }
+            }
         }
 
         if !maker.wait_for_shutdown(HEART_BEAT_INTERVAL) {
@@ -1365,11 +1449,12 @@ fn watched_spend(
 
 /// Read spends through the watcher, or directly through the wallet backend
 /// after the watcher exits, then persist any revealed hashlock preimages.
+/// Returns whether a spend showed one.
 fn check_for_preimage(
     maker: &MakerServer,
     outgoing_swapcoins: &[crate::wallet::swapcoin::OutgoingSwapCoin],
     incoming_swapcoins: &[crate::wallet::swapcoin::IncomingSwapCoin],
-) -> Result<(), MakerError> {
+) -> Result<bool, MakerError> {
     use bitcoin::hashes::Hash;
     use std::{collections::HashSet, convert::TryFrom};
 
@@ -1422,7 +1507,7 @@ fn check_for_preimage(
     }
 
     if preimages.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     log::info!(
@@ -1478,7 +1563,76 @@ fn check_for_preimage(
 
     wallet.save_to_disk().map_err(MakerError::Wallet)?;
 
-    Ok(())
+    Ok(true)
+}
+
+/// The confirmed spend that settles an incoming coin, and whether it is our own
+/// hashlock sweep. `None` while there is none or it cannot be read. A Legacy
+/// cooperative sweep spends the funding output, so the contract never appears.
+/// There is no transaction when a confirmed conflict ended a handed-over coin's
+/// funding: nothing can ever spend that coin.
+fn settling_spend(
+    maker: &MakerServer,
+    chain: &AnyBlockchain,
+    incoming: &crate::wallet::swapcoin::IncomingSwapCoin,
+) -> Option<(Option<bitcoin::Transaction>, bool)> {
+    let confirmed_spend = |outpoint: &OutPoint, script: &bitcoin::Script| {
+        chain
+            .confirmed_spending_transaction(outpoint, script)
+            .inspect_err(|e| {
+                log::warn!(
+                    "[{}] Could not check {} for a settling spend: {:?}",
+                    maker.config.network_port,
+                    outpoint,
+                    e
+                )
+            })
+            .ok()
+            .flatten()
+    };
+    let contract_txid = incoming.contract_tx.compute_txid();
+    let outpoint = OutPoint::new(contract_txid, incoming.get_contract_output_vout());
+    let contract_spend = incoming
+        .contract_tx
+        .output
+        .get(outpoint.vout as usize)
+        .and_then(|output| confirmed_spend(&outpoint, &output.script_pubkey));
+    if let Some(tx) = contract_spend {
+        let ours = !incoming.is_timelock_spend(&tx);
+        return Some((Some(tx), ours));
+    }
+    if incoming.protocol != ProtocolVersion::Legacy || incoming.other_privkey.is_none() {
+        return None;
+    }
+    let funding_outpoint = incoming.contract_tx.input.first()?.previous_output;
+    let funding_dead = incoming.funding_tx.as_ref().is_some_and(|funding| {
+        Wallet::inputs_spent_elsewhere(chain, funding).unwrap_or_else(|e| {
+            log::warn!(
+                "[{}] Could not check funding {} for a conflict: {:?}",
+                maker.config.network_port,
+                funding_outpoint.txid,
+                e
+            );
+            false
+        })
+    });
+    if funding_dead {
+        return Some((None, false));
+    }
+    let funding_script = match incoming.multisig_redeemscript.as_ref() {
+        Some(redeemscript) => bitcoin::ScriptBuf::new_p2wsh(&redeemscript.wscript_hash()),
+        None => chain
+            .get_raw_transaction(&funding_outpoint.txid, None)
+            .ok()?
+            .output
+            .get(funding_outpoint.vout as usize)?
+            .script_pubkey
+            .clone(),
+    };
+    confirmed_spend(&funding_outpoint, &funding_script)
+        .filter(|tx| tx.compute_txid() != contract_txid)
+        // A cooperative sweep is not a hashlock recovery.
+        .map(|tx| (Some(tx), false))
 }
 
 /// Recover maker funds after taker drops.
@@ -1492,9 +1646,65 @@ fn check_for_preimage(
 fn recover_from_swap(
     maker: Arc<MakerServer>,
     swap_id: String,
-    incoming_swapcoins: Vec<crate::wallet::swapcoin::IncomingSwapCoin>,
+    mut incoming_swapcoins: Vec<crate::wallet::swapcoin::IncomingSwapCoin>,
     outgoing_swapcoins: Vec<crate::wallet::swapcoin::OutgoingSwapCoin>,
 ) -> Result<(), MakerError> {
+    // Coins swept before a restart are only kept with the saved reply. They still
+    // belong to the swap: a reorg can undo a sweep. A handover may also have been
+    // saved since the caller copied its coins, so take the saved ones.
+    let reply = {
+        let wallet = lock_debug!(maker.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        for coin in &mut incoming_swapcoins {
+            let key = coin.contract_tx.compute_txid().to_string();
+            if let Some(saved) = wallet.find_incoming_swapcoin(&key) {
+                *coin = saved.clone();
+            }
+        }
+        wallet.store.handover_replies.get(&swap_id).cloned()
+    };
+    let reply_saved = reply.is_some();
+    for coin in reply.into_iter().flat_map(|(_, _, swept)| swept) {
+        let txid = coin.contract_tx.compute_txid();
+        if !incoming_swapcoins
+            .iter()
+            .any(|known| known.contract_tx.compute_txid() == txid)
+        {
+            incoming_swapcoins.push(coin);
+        }
+    }
+    let contract_txids: HashSet<Txid> = incoming_swapcoins
+        .iter()
+        .map(|coin| &coin.contract_tx)
+        .chain(outgoing_swapcoins.iter().map(|coin| &coin.contract_tx))
+        .map(|tx| tx.compute_txid())
+        .collect();
+    // A swap ID can be reused once every coin under it is gone, as after another
+    // worker finished this swap. What is saved under the ID is then not ours.
+    let superseded = |wallet: &Wallet| -> Result<bool, MakerError> {
+        let mut saved = wallet.incoming_keys_for_swap(&swap_id);
+        saved.extend(wallet.outgoing_keys_for_swap(&swap_id));
+        if saved.is_empty() {
+            return Ok(maker.get_connection_state(&swap_id)?.is_some());
+        }
+        Ok(!contract_txids
+            .iter()
+            .any(|txid| saved.contains(&txid.to_string())))
+    };
+    let superseded_now = || -> Result<bool, MakerError> {
+        let wallet = lock_debug!(maker.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+        superseded(&wallet)
+    };
+    // Waiting for the next hop after a full sweep is not a recovery, so its end
+    // must not stop a maker that is still serving swaps.
+    #[cfg(feature = "integration-test")]
+    let already_swept = reply_saved
+        && lock_debug!(maker.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .incoming_keys_for_swap(&swap_id)
+            .is_empty();
+
     // The watcher hears each new block, so asking the server every pass is waste.
     // The fallback uses its own connection, kept while the watcher is down and dropped on error:
     // a slow server must not hold the wallet lock.
@@ -1502,28 +1712,30 @@ fn recover_from_swap(
     // and publishes a height once it answers; asking it every pass only extends a rate limit.
     let mut fallback: Option<AnyBlockchain> = None;
     let mut deferring = false;
-    let mut tip = || -> Result<u32, MakerError> {
+    // The hash comes along, since a reorg can leave the height as it was.
+    let mut tip = || -> Result<(u32, Option<BlockHash>), MakerError> {
         if let Some(height) = maker.watch_service.tip() {
             fallback = None;
             deferring = false;
-            return Ok(height as u32);
+            return Ok((height as u32, maker.watch_service.tip_hash()));
         }
         if deferring && maker.watch_service.is_alive() {
             return Err(MakerError::General(
                 "Block height unknown; waiting for the watcher to reach the server",
             ));
         }
-        let height = fallback
+        let info = fallback
             .take()
             .map_or_else(|| maker.backend.connect(), Ok)
             .and_then(|chain| {
-                let height = chain.get_block_count()?;
+                let info = chain.get_blockchain_info()?;
                 fallback = Some(chain);
-                Ok(height)
+                Ok(info)
             })
             .map_err(MakerError::Wallet);
-        deferring = height.is_err() && maker.backend.is_electrum();
-        Ok(height? as u32)
+        deferring = info.is_err() && maker.backend.is_electrum();
+        let info = info?;
+        Ok((info.blocks as u32, Some(info.best_block_hash)))
     };
 
     // Timelock recovery may already have removed every outgoing coin before a
@@ -1533,7 +1745,10 @@ fn recover_from_swap(
         // Nothing respawns this thread, so a failed sweep retries on the next block.
         let mut tried_at = None;
         while !maker.is_shutdown() {
-            let height = tip()
+            if superseded_now()? {
+                return Ok(());
+            }
+            let block = tip()
                 .inspect_err(|e| {
                     log::warn!(
                         "[{}] Could not read the block height: {:?}",
@@ -1542,12 +1757,15 @@ fn recover_from_swap(
                     )
                 })
                 .ok();
-            if height.is_some() && tried_at != height {
-                tried_at = height;
+            if block.is_some() && tried_at != block {
+                tried_at = block;
                 match maker.sweep_incoming_swapcoins(&incoming_swapcoins) {
                     Ok(_) => {
                         let mut wallet = lock_debug!(maker.wallet.write())
                             .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+                        if superseded(&wallet)? {
+                            return Ok(());
+                        }
                         let incoming = wallet.incoming_keys_for_swap(&swap_id);
                         let refunded = wallet.swap_reports().recovery.iter().any(|report| {
                             report.swap_id == swap_id
@@ -1567,7 +1785,8 @@ fn recover_from_swap(
                         // pass, so keep retrying on the next block instead of
                         // ending this recovery with the coin still on record.
                         if settled {
-                            let saved = wallet.remove_swap_coins_and_save(&swap_id, true, true);
+                            let saved =
+                                wallet.remove_swap_coins_and_save(&swap_id, true, true, None);
                             drop(wallet);
                             match saved {
                                 Ok(()) => return Ok(()),
@@ -1627,82 +1846,7 @@ fn recover_from_swap(
                                     let tip_before = chain_tip(&chain);
                                     let spends: Option<Vec<_>> = remaining
                                         .iter()
-                                        .map(|incoming| {
-                                            let contract_txid =
-                                                incoming.contract_tx.compute_txid();
-                                            let outpoint = OutPoint::new(
-                                                contract_txid,
-                                                incoming.get_contract_output_vout(),
-                                            );
-                                            let contract_spend = incoming
-                                                .contract_tx
-                                                .output
-                                                .get(outpoint.vout as usize)
-                                                .and_then(|output| {
-                                                    chain
-                                                        .confirmed_spending_transaction(
-                                                            &outpoint,
-                                                            &output.script_pubkey,
-                                                        )
-                                                        .inspect_err(|e| {
-                                                            log::warn!(
-                                                                "[{}] Could not check {} for a settling spend: {:?}",
-                                                                maker.config.network_port,
-                                                                outpoint,
-                                                                e
-                                                            )
-                                                        })
-                                                        .ok()
-                                                        .flatten()
-                                                });
-                                            if let Some(tx) = contract_spend {
-                                                let ours = !incoming.is_timelock_spend(&tx);
-                                                return Some((tx, ours));
-                                            }
-                                            if incoming.protocol != ProtocolVersion::Legacy
-                                                || incoming.other_privkey.is_none()
-                                            {
-                                                return None;
-                                            }
-                                            let funding_outpoint =
-                                                incoming.contract_tx.input.first()?.previous_output;
-                                            let funding_script = match incoming
-                                                .multisig_redeemscript
-                                                .as_ref()
-                                            {
-                                                Some(redeemscript) => bitcoin::ScriptBuf::new_p2wsh(
-                                                    &redeemscript.wscript_hash(),
-                                                ),
-                                                None => chain
-                                                    .get_raw_transaction(
-                                                        &funding_outpoint.txid,
-                                                        None,
-                                                    )
-                                                    .ok()?
-                                                    .output
-                                                    .get(funding_outpoint.vout as usize)?
-                                                    .script_pubkey
-                                                    .clone(),
-                                            };
-                                            chain
-                                                .confirmed_spending_transaction(
-                                                    &funding_outpoint,
-                                                    &funding_script,
-                                                )
-                                                .inspect_err(|e| {
-                                                    log::warn!(
-                                                        "[{}] Could not check {} for a settling spend: {:?}",
-                                                        maker.config.network_port,
-                                                        funding_outpoint,
-                                                        e
-                                                    )
-                                                })
-                                                .ok()
-                                                .flatten()
-                                                .filter(|tx| tx.compute_txid() != contract_txid)
-                                                // A cooperative sweep is not a hashlock recovery.
-                                                .map(|tx| (tx, false))
-                                        })
+                                        .map(|incoming| settling_spend(&maker, &chain, incoming))
                                         .collect();
                                     spends.filter(|_| {
                                         // Nothing was read for an empty list.
@@ -1728,6 +1872,9 @@ fn recover_from_swap(
                                         lock_debug!(maker.wallet.write()).map_err(|_| {
                                             MakerError::General("Failed to lock wallet")
                                         })?;
+                                    if superseded(&wallet)? {
+                                        return Ok(());
+                                    }
                                     let mut recorded: HashSet<_> = wallet
                                         .swap_reports()
                                         .recovery
@@ -1741,8 +1888,11 @@ fn recover_from_swap(
                                         .collect();
                                     let mut earlier_sweeps = Vec::new();
                                     for (tx, ours) in &spends {
+                                        let Some(tx) = tx.as_ref().filter(|_| *ours) else {
+                                            continue;
+                                        };
                                         let txid = tx.compute_txid().to_string();
-                                        if *ours && recorded.insert(txid.clone()) {
+                                        if recorded.insert(txid.clone()) {
                                             earlier_sweeps.push(txid);
                                         }
                                     }
@@ -1764,7 +1914,8 @@ fn recover_from_swap(
                                             }
                                             .store_in_wallet(&mut wallet)?;
                                         }
-                                        wallet.remove_swap_coins_and_save(&swap_id, true, true)
+                                        wallet
+                                            .remove_swap_coins_and_save(&swap_id, true, true, None)
                                     })();
                                     if saved.is_err() {
                                         wallet.store.reports = previous_reports;
@@ -1904,6 +2055,263 @@ fn recover_from_swap(
         }
         Ok(true)
     };
+    // The next hop swept this outgoing coin's funding with the handed-over key.
+    let swept_with_our_key = |chain: &AnyBlockchain, contract: &Txid| -> Result<bool, MakerError> {
+        outgoing_swapcoins
+            .iter()
+            .find(|coin| coin.contract_tx.compute_txid() == *contract)
+            .map_or(Ok(false), |coin| {
+                Wallet::inputs_spent_elsewhere(chain, &coin.contract_tx)
+            })
+            .map_err(MakerError::Wallet)
+    };
+    // The next hop took an outgoing coin. A hashlock claim counts from the
+    // mempool on: it already shows the preimage.
+    let taken_downstream = |chain: &AnyBlockchain| -> Result<bool, MakerError> {
+        if claimed_downstream(chain)? {
+            return Ok(true);
+        }
+        for outgoing in &outgoing_swapcoins {
+            let txid = outgoing.contract_tx.compute_txid();
+            if swept_with_our_key(chain, &txid)? {
+                return Ok(true);
+            }
+            let outpoint = OutPoint::new(txid, outgoing.get_contract_output_vout());
+            let (Some(output), Some(redeemscript)) = (
+                outgoing.contract_tx.output.get(outpoint.vout as usize),
+                outgoing.contract_redeemscript.as_ref(),
+            ) else {
+                continue;
+            };
+            let hash = read_hashvalue_from_contract(redeemscript)?;
+            if chain
+                .spending_transaction(&outpoint, &output.script_pubkey, None)
+                .map_err(MakerError::Wallet)?
+                .is_some_and(|tx| {
+                    tx.input.iter().any(|input| {
+                        input.previous_output == outpoint
+                            && input.witness.nth(1).is_some_and(|item| {
+                                item.len() == PREIMAGE_LEN && Hash160::hash(item) == hash
+                            })
+                    })
+                })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let swap_scope = HashSet::from([swap_id.clone()]);
+    let handover_persisted = !incoming_swapcoins.is_empty()
+        && incoming_swapcoins
+            .iter()
+            .all(|incoming| incoming.other_privkey.is_some());
+    // The saved reply still shows the handover once every incoming coin is swept.
+    let legacy_handover = reply_saved
+        || (handover_persisted
+            && incoming_swapcoins
+                .iter()
+                .all(|incoming| incoming.protocol == ProtocolVersion::Legacy));
+    let refund_outgoing = |chain: &AnyBlockchain| {
+        let recovered = Wallet::refund_outgoing_swapcoins(
+            &maker.wallet,
+            chain,
+            &maker.shutdown,
+            Some(&swap_scope),
+            // After a handover the next hop can still claim a sibling coin, so
+            // keep checking for that instead of waiting for the refund.
+            !legacy_handover,
+        )
+        // Nothing respawns this thread: a failed wait retries on the next pass.
+        .unwrap_or_else(|e| {
+            log::warn!(
+                "[{}] Timelock recovery pass failed: {:?}",
+                maker.config.network_port,
+                e
+            );
+            RecoveryOutcome::default()
+        });
+        if !recovered.is_empty() {
+            log::info!(
+                "[{}] Recovered {} outgoing swapcoins via timelock",
+                maker.config.network_port,
+                recovered.len()
+            );
+        }
+    };
+    // After a handover a sibling coin may need its refund now, so don't wait for a
+    // sweep to be mined: a later pass records it.
+    let sweep_incoming = |chain: &AnyBlockchain| {
+        Wallet::sweep_incoming_swapcoins_for_role(
+            &maker.wallet,
+            chain,
+            &maker.shutdown,
+            Some(&contract_txids),
+            SwapRole::Maker,
+            !legacy_handover,
+        )
+    };
+    // Every outgoing coin has a confirmed spend: of its contract, of its funding by
+    // the next hop with the handed-over key, or of an input that its funding needs
+    // and now can never spend. `Some` once all do, with whether the next hop took
+    // them all: only then did we earn the fee.
+    let outgoing_settled = |chain: &AnyBlockchain| -> Result<Option<bool>, MakerError> {
+        let mut all_taken = true;
+        for coin in &outgoing_swapcoins {
+            let txid = coin.contract_tx.compute_txid();
+            let outpoint = OutPoint::new(txid, coin.get_contract_output_vout());
+            let Some(output) = coin.contract_tx.output.get(outpoint.vout as usize) else {
+                return Ok(None);
+            };
+            let spend = chain
+                .confirmed_spending_transaction(&outpoint, &output.script_pubkey)
+                .map_err(MakerError::Wallet)?;
+            if let Some(tx) = spend {
+                all_taken &= !coin.is_own_timelock_spend(&tx);
+            } else if !swept_with_our_key(chain, &txid)? {
+                let funding_dead = match coin.funding_tx.as_ref() {
+                    Some(funding) => Wallet::inputs_spent_elsewhere(chain, funding)
+                        .map_err(MakerError::Wallet)?,
+                    None => false,
+                };
+                if !funding_dead {
+                    return Ok(None);
+                }
+                all_taken = false;
+            }
+        }
+        Ok(Some(all_taken))
+    };
+    // The report saved with the handover, now with the swap's UTXOs and end time.
+    // The incoming ones come from the sweeps just verified: a reorg can replace an
+    // earlier one. The lookups are slow, so check the chain tip after them.
+    let finished_report = |spends: &[(Option<bitcoin::Transaction>, bool)]| {
+        let (report, swept) = {
+            let wallet = lock_debug!(maker.wallet.read())
+                .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+            let swept = wallet.store.handover_replies.get(&swap_id);
+            (
+                wallet.store.pending_maker_reports.get(&swap_id).cloned(),
+                swept.map(|(_, _, swept)| swept.clone()).unwrap_or_default(),
+            )
+        };
+        Ok::<_, MakerError>(report.map(|mut report| {
+            report.incoming_utxos = swept
+                .iter()
+                .filter_map(|coin| coin.spending_tx.as_ref())
+                .chain(spends.iter().filter_map(|(tx, _)| tx.as_ref()))
+                .flat_map(|tx| &tx.output)
+                .filter_map(|output| ReportUtxo::from_txout(output, maker.network()))
+                .collect();
+            report.outgoing_utxos = funding_input_utxos(&maker, &outgoing_swapcoins);
+            report.end_timestamp = now_secs();
+            report.swap_duration_seconds =
+                report.end_timestamp.saturating_sub(report.start_timestamp) as f64;
+            report
+        }))
+    };
+    // The swap is over; its contract and funding watches are no longer needed.
+    let unwatch_swap = || {
+        let incoming = incoming_swapcoins.iter().map(|s| &s.contract_tx);
+        let outgoing = outgoing_swapcoins.iter().map(|s| &s.contract_tx);
+        for contract_tx in incoming.chain(outgoing) {
+            let txid = contract_tx.compute_txid();
+            for (vout, txout) in contract_tx.output.iter().enumerate() {
+                maker.unwatch_outpoint(
+                    bitcoin::OutPoint {
+                        txid,
+                        vout: vout as u32,
+                    },
+                    txout.script_pubkey.clone(),
+                );
+            }
+        }
+        for (outpoint, spk) in incoming_swapcoins
+            .iter()
+            .filter_map(super::legacy_handlers::funding_watch)
+        {
+            maker.unwatch_outpoint(outpoint, spk);
+        }
+    };
+    // Every incoming coin swept so far still has its sweep in a block. One that a
+    // reorg undid goes back to the wallet, so a later pass claims it again.
+    let sweeps_hold = |chain: &AnyBlockchain| -> Result<bool, MakerError> {
+        let swept = lock_debug!(maker.wallet.read())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .store
+            .handover_replies
+            .get(&swap_id)
+            .map(|(_, _, swept)| swept.clone())
+            .unwrap_or_default();
+        let mut reopened = Vec::new();
+        for coin in swept {
+            let mined = match &coin.spending_tx {
+                Some(tx) => chain
+                    .tx_block_height(&tx.compute_txid())
+                    .map_err(MakerError::Wallet)?
+                    .is_some(),
+                None => false,
+            };
+            if !mined {
+                reopened.push(coin);
+            }
+        }
+        if reopened.is_empty() {
+            return Ok(true);
+        }
+        log::warn!(
+            "[{}] {} incoming sweep(s) of swap {swap_id} are no longer mined; claiming again",
+            maker.config.network_port,
+            reopened.len()
+        );
+        lock_debug!(maker.wallet.write())
+            .map_err(|_| MakerError::General("Failed to lock wallet"))?
+            .reopen_swept_incoming(&swap_id, &reopened)
+            .map_err(MakerError::Wallet)?;
+        Ok(false)
+    };
+    // The sender took back every incoming coin, all read on one chain tip.
+    let sender_refunded_all = |chain: &AnyBlockchain| -> Result<bool, MakerError> {
+        let tip_before = chain_tip(chain);
+        for incoming in &incoming_swapcoins {
+            let outpoint = OutPoint::new(
+                incoming.contract_tx.compute_txid(),
+                incoming.get_contract_output_vout(),
+            );
+            let Some(output) = incoming.contract_tx.output.get(outpoint.vout as usize) else {
+                return Ok(false);
+            };
+            if !chain
+                .confirmed_spending_transaction(&outpoint, &output.script_pubkey)
+                .map_err(MakerError::Wallet)?
+                .is_some_and(|tx| incoming.is_timelock_spend(&tx))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(tip_unchanged(tip_before, || chain_tip(chain)))
+    };
+    // Our timelock refund of an outgoing coin is out, in the mempool or mined.
+    // Read from the chain, not our reports: a reorg can undo a reported refund.
+    let own_refund_out = |chain: &AnyBlockchain| -> Result<bool, MakerError> {
+        for outgoing in &outgoing_swapcoins {
+            let outpoint = OutPoint::new(
+                outgoing.contract_tx.compute_txid(),
+                outgoing.get_contract_output_vout(),
+            );
+            let Some(output) = outgoing.contract_tx.output.get(outpoint.vout as usize) else {
+                continue;
+            };
+            if chain
+                .spending_transaction(&outpoint, &output.script_pubkey, None)
+                .map_err(MakerError::Wallet)?
+                .is_some_and(|tx| outgoing.is_own_timelock_spend(&tx))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
     // The grace runs from the funding claim, so a restart does not reset it.
     // With no claim left there is nothing to release, only coins to watch.
     let grace_from = lock_debug!(maker.wallet.read())
@@ -1916,11 +2324,16 @@ fn recover_from_swap(
     let mut watchtower_down_logged = false;
     let mut last_block = None;
     let mut last_preimages_known = None;
+    // Our refund held back the incoming sweep on the last pass.
+    let mut refund_holds_sweep = false;
     // Kept across passes, so each new block does not cost a fresh handshake.
     let mut held: Option<AnyBlockchain> = None;
     while !maker.is_shutdown() {
-        let current_height = match tip() {
-            Ok(height) => height,
+        if superseded_now()? {
+            return Ok(());
+        }
+        let block = match tip() {
+            Ok(block) => block,
             Err(e) => {
                 log::warn!(
                     "[{}] Could not read the block height: {:?}; retrying recovery",
@@ -1935,11 +2348,8 @@ fn recover_from_swap(
         };
         // The chain only moves with a block, so server work waits for one. A failed
         // pass therefore retries on the next block, not every heartbeat.
-        let new_block = last_block.replace(current_height) != Some(current_height);
-        let handover_persisted = !incoming_swapcoins.is_empty()
-            && incoming_swapcoins
-                .iter()
-                .all(|incoming| incoming.other_privkey.is_some());
+        let current_height = block.0;
+        let new_block = last_block.replace(block) != Some(block);
         let completed_candidate = incoming_swapcoins.is_empty() || handover_persisted;
         // Whether `held` has read this block's tip, so its caches answer for it.
         let mut tip_refreshed = false;
@@ -1959,6 +2369,7 @@ fn recover_from_swap(
                         .map_err(MakerError::Wallet)
                         .and_then(|_| {
                             tip_refreshed = true;
+                            sweeps_hold(&chain)?;
                             all_outgoing_confirmed_settled(&chain)
                         });
                     held = Some(chain);
@@ -1979,35 +2390,74 @@ fn recover_from_swap(
         } else {
             false
         };
-        if outgoing_spent {
-            if handover_persisted {
-                if let Err(e) = maker.sweep_incoming_swapcoins(&incoming_swapcoins) {
-                    log::warn!(
-                        "[{}] Completed swap sweep failed: {:?}; retrying on the next block",
-                        maker.config.network_port,
-                        e
-                    );
-                }
-                let fully_swept = {
-                    let wallet = lock_debug!(maker.wallet.read())
-                        .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-                    incoming_swapcoins.iter().all(|incoming| {
-                        let key = incoming.contract_tx.compute_txid().to_string();
-                        wallet.find_incoming_swapcoin(&key).is_none()
-                    })
-                };
-                if !fully_swept {
-                    if !maker.wait_for_shutdown(HEART_BEAT_INTERVAL) {
-                        break;
+        let mut completed = outgoing_spent;
+        // Only a Legacy handover leaves a report to finish.
+        let mut report = None;
+        // The tip on which a Legacy handover's spends were verified.
+        let mut settled_tip = None;
+        if outgoing_spent && handover_persisted {
+            let swept = match held.as_ref().filter(|_| legacy_handover) {
+                Some(chain) => sweep_incoming(chain).map_err(MakerError::Wallet),
+                None => maker.sweep_incoming_swapcoins(&incoming_swapcoins),
+            };
+            if let Err(e) = swept {
+                log::warn!(
+                    "[{}] Completed swap sweep failed: {:?}; retrying on the next block",
+                    maker.config.network_port,
+                    e
+                );
+            }
+            completed = {
+                let wallet = lock_debug!(maker.wallet.read())
+                    .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+                incoming_swapcoins.iter().all(|incoming| {
+                    let key = incoming.contract_tx.compute_txid().to_string();
+                    wallet.find_incoming_swapcoin(&key).is_none()
+                })
+            };
+            // A reorg can undo an earlier spend, so read both sides again on one
+            // tip. The cleanup checks that tip under the wallet lock.
+            if completed && legacy_handover {
+                completed = false;
+                if let Some(chain) = held.as_ref() {
+                    let tip_before = chain_tip(chain);
+                    if matches!(sweeps_hold(chain), Ok(true))
+                        && matches!(all_outgoing_confirmed_settled(chain), Ok(true))
+                    {
+                        report = finished_report(&[])?;
+                        settled_tip = Some(tip_before);
+                        completed = true;
                     }
-                    continue;
                 }
             }
-
+            // A Legacy coin its sender already refunded can never be swept. Only
+            // the confirmed-spend checks below can settle it.
+            if !completed && !legacy_handover {
+                if !maker.wait_for_shutdown(HEART_BEAT_INTERVAL) {
+                    break;
+                }
+                continue;
+            }
+        }
+        if completed {
+            // Every incoming coin is swept and the next hop has every outgoing one.
             let saved = {
                 let mut wallet = lock_debug!(maker.wallet.write())
                     .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-                wallet.remove_swap_coins_and_save(&swap_id, false, true)
+                if superseded(&wallet)? {
+                    return Ok(());
+                }
+                // A sync can hold this lock for long, and a reorg in that time can
+                // undo a verified spend.
+                let holds = settled_tip.is_none_or(|before| {
+                    held.as_ref()
+                        .is_some_and(|chain| tip_unchanged(before, || chain_tip(chain)))
+                });
+                if holds {
+                    wallet.remove_swap_coins_and_save(&swap_id, false, true, report.as_ref())
+                } else {
+                    Err(WalletError::General("the chain tip changed".to_string()))
+                }
             };
             if let Err(error) = saved {
                 log::warn!("Cannot save cleanup for swap {swap_id}: {error:?}; retrying");
@@ -2018,20 +2468,7 @@ fn recover_from_swap(
                 continue;
             }
 
-            let incoming = incoming_swapcoins.iter().map(|s| &s.contract_tx);
-            let outgoing = outgoing_swapcoins.iter().map(|s| &s.contract_tx);
-            for contract_tx in incoming.chain(outgoing) {
-                let txid = contract_tx.compute_txid();
-                for (vout, txout) in contract_tx.output.iter().enumerate() {
-                    maker.unwatch_outpoint(
-                        bitcoin::OutPoint {
-                            txid,
-                            vout: vout as u32,
-                        },
-                        txout.script_pubkey.clone(),
-                    );
-                }
-            }
+            unwatch_swap();
 
             log::info!(
                 "[{}] Finalized completed swap {} from persisted state and removed {} outgoing swapcoin(s)",
@@ -2114,20 +2551,10 @@ fn recover_from_swap(
         }
 
         // --- Hashlock path: check if preimages are available ---
-        // Asking the watcher is local. Without it the check is a server round trip.
-        let preimage_check = (maker.watch_service.is_alive() || new_block)
+        // Asking the watcher is local. Without it the check is a server round trip,
+        // made between blocks only while our refund holds back the sweep.
+        let preimage_check = (maker.watch_service.is_alive() || new_block || refund_holds_sweep)
             .then(|| check_for_preimage(&maker, &outgoing_swapcoins, &incoming_swapcoins));
-        if let Some(Err(e)) = preimage_check {
-            log::warn!(
-                "[{}] Could not refresh contract spends: {:?}; retrying recovery",
-                maker.config.network_port,
-                e
-            );
-            if !maker.wait_for_shutdown(HEART_BEAT_INTERVAL) {
-                break;
-            }
-            continue;
-        }
         if maker.is_shutdown() {
             break;
         }
@@ -2153,10 +2580,27 @@ fn recover_from_swap(
                     .is_none_or(|s| s.is_preimage_known())
             })
         };
+        // The next hop's claim ends that hold, and it can come between blocks.
+        let claim_ends_hold = refund_holds_sweep && matches!(preimage_check, Some(Ok(true)));
+        // With a preimage missing, a failed check may hide the claim that shows
+        // it, so refund nothing. With all of them saved, go on without it.
+        if let Some(Err(e)) = preimage_check {
+            log::warn!(
+                "[{}] Could not refresh contract spends: {:?}",
+                maker.config.network_port,
+                e
+            );
+            if !all_preimages_known {
+                if !maker.wait_for_shutdown(HEART_BEAT_INTERVAL) {
+                    break;
+                }
+                continue;
+            }
+        }
 
         let preimages_changed =
             last_preimages_known.replace(all_preimages_known) != Some(all_preimages_known);
-        if !new_block && !preimages_changed {
+        if !new_block && !preimages_changed && !claim_ends_hold {
             if !maker.wait_for_shutdown(HEART_BEAT_INTERVAL) {
                 break;
             }
@@ -2229,28 +2673,44 @@ fn recover_from_swap(
 
             let chain = chain.as_ref().expect("connection created for this branch");
 
-            let contract_txids = incoming_swapcoins
-                .iter()
-                .map(|swapcoin| swapcoin.contract_tx.compute_txid())
-                .collect();
-
-            let swept = Wallet::sweep_incoming_swapcoins_for_role(
-                &maker.wallet,
-                chain,
-                &maker.shutdown,
-                Some(&contract_txids),
-                SwapRole::Maker,
-            )
-            // Retry next pass. With the preimage known the timelock refund is never
-            // an option: a hashlock claim and a refund must not both happen.
-            .unwrap_or_else(|e| {
-                log::warn!(
-                    "[{}] Hashlock sweep failed: {:?}",
-                    maker.config.network_port,
-                    e
-                );
+            // A handed-over preimage stays saved until the whole swap settles, even
+            // past our mined refund. While that refund is out, finish it: claiming
+            // too would take both sides. Once the next hop took any coin, sweep:
+            // that coin is lost to us.
+            let refunding = if legacy_handover {
+                match own_refund_out(chain)
+                    .and_then(|refunded| Ok(refunded && !taken_downstream(chain)?))
+                {
+                    Ok(refunding) => refunding,
+                    Err(e) => {
+                        log::warn!(
+                            "Cannot check our refund of {swap_id}: {e:?}; retrying on the next block"
+                        );
+                        if !maker.wait_for_shutdown(HEART_BEAT_INTERVAL) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                false
+            };
+            refund_holds_sweep = refunding;
+            let swept = if refunding {
+                refund_outgoing(chain);
                 RecoveryOutcome::default()
-            });
+            } else {
+                // Retry next pass, without a timelock refund: a hashlock claim and a
+                // refund must not both happen.
+                sweep_incoming(chain).unwrap_or_else(|e| {
+                    log::warn!(
+                        "[{}] Hashlock sweep failed: {:?}",
+                        maker.config.network_port,
+                        e
+                    );
+                    RecoveryOutcome::default()
+                })
+            };
 
             if !swept.is_empty() {
                 log::info!(
@@ -2278,55 +2738,92 @@ fn recover_from_swap(
             };
             // Each remaining coin's confirmed contract spend, or `None` while one
             // is unspent or cannot be read. The contract pays only our hashlock or
-            // the sender's timelock, so any confirmed spend settles it.
+            // the sender's timelock, so any confirmed spend settles it. So does an
+            // earlier cooperative sweep that a reorg confirmed after all, and a
+            // confirmed conflict that ended the coin's funding.
             // Spends are read one coin at a time, so the tip must be the same
             // before and after all reads: a reorg in between can orphan an
             // earlier spend. Otherwise keep the coins and retry.
             let tip_before = chain_tip(chain);
-            let settling_spends: Option<Vec<_>> = remaining
+            let spends: Vec<_> = remaining
                 .iter()
-                .map(|incoming| {
-                    let outpoint = OutPoint::new(
-                        incoming.contract_tx.compute_txid(),
-                        incoming.get_contract_output_vout(),
-                    );
-                    let output = incoming.contract_tx.output.get(outpoint.vout as usize)?;
-                    chain
-                        .confirmed_spending_transaction(&outpoint, &output.script_pubkey)
-                        .inspect_err(|e| {
-                            log::warn!(
-                                "[{}] Could not check {} for a settling spend: {:?}",
-                                maker.config.network_port,
-                                outpoint,
-                                e
-                            )
-                        })
-                        .ok()
-                        .flatten()
-                })
+                .map(|incoming| settling_spend(&maker, chain, incoming))
                 .collect();
-            let settling_spends = settling_spends.filter(|_| {
-                // Nothing was read for an empty list.
-                if remaining.is_empty() {
-                    return true;
-                }
-                let unchanged = tip_unchanged(tip_before, || chain_tip(chain));
-                if !unchanged {
-                    log::warn!(
-                        "[{}] Chain tip changed or could not be read while checking swap {swap_id} for settling spends; retrying recovery",
-                        maker.config.network_port
-                    );
-                }
-                unchanged
-            });
-            // A spend that is not the sender's refund is an earlier sweep of ours.
-            // Record it in the wallet's reports with the cleanup, so a crash cannot
+            // With no spend found there is nothing a reorg could undo.
+            let one_tip = spends.iter().all(Option::is_none)
+                || tip_unchanged(tip_before, || chain_tip(chain));
+            if !one_tip {
+                log::warn!(
+                    "[{}] Chain tip changed or could not be read while checking swap {swap_id} for settling spends; retrying recovery",
+                    maker.config.network_port
+                );
+            }
+            // The handover saves the preimage, so knowing it does not show that the
+            // next hop claimed. Once any incoming coin is lost, to the sender's refund
+            // or to dead funding, our reply is never sent again. So refund each
+            // outgoing coin that the next hop has not taken, without waiting for the
+            // other incoming coins. Otherwise nobody may ever spend it.
+            let incoming_lost = legacy_handover
+                && one_tip
+                && remaining.iter().zip(&spends).any(|(incoming, spend)| {
+                    spend.as_ref().is_some_and(|(tx, _)| {
+                        tx.as_ref().is_none_or(|tx| incoming.is_timelock_spend(tx))
+                    })
+                });
+            let tip_before = if incoming_lost {
+                refund_outgoing(chain);
+                // A reorg during that pass can reopen an incoming contract, so
+                // read both sides again on one tip.
+                chain_tip(chain)
+            } else {
+                tip_before
+            };
+            let settling_spends = spends
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .filter(|_| one_tip);
+            // Our reply may never have reached the next hop. After a handover keep
+            // the outgoing coins and the saved reply until those coins are spent.
+            let mut earned = None;
+            if let Some(spends) = settling_spends.as_ref().filter(|_| legacy_handover) {
+                let settled = outgoing_settled(chain)
+                    .and_then(|settled| {
+                        let incoming_holds = sweeps_hold(chain)?
+                            && (!incoming_lost
+                                || remaining.iter().zip(spends).all(|(incoming, spend)| {
+                                    settling_spend(&maker, chain, incoming).as_ref() == Some(spend)
+                                }));
+                        match settled.filter(|_| incoming_holds) {
+                            // A coin lost on either side means the swap earned no fee.
+                            Some(all_taken) if all_taken && !incoming_lost => {
+                                finished_report(spends).map(Some)
+                            }
+                            settled => Ok(settled.map(|_| None)),
+                        }
+                    })
+                    .unwrap_or_else(|e| {
+                        log::warn!("Cannot check contract spends of {swap_id}: {e:?}");
+                        None
+                    });
+                let Some(report) = settled else {
+                    if !maker.wait_for_shutdown(HEART_BEAT_INTERVAL) {
+                        break;
+                    }
+                    continue;
+                };
+                earned = report;
+            }
+            // A contract spend that is not the sender's refund is an earlier sweep of
+            // ours. Record it in the wallet's reports with the cleanup, so a crash cannot
             // leave the coins gone without the report. Already recorded sweeps
             // must not be added twice.
             if let Some(spends) = settling_spends {
                 let saved = {
                     let mut wallet = lock_debug!(maker.wallet.write())
                         .map_err(|_| MakerError::General("Failed to lock wallet"))?;
+                    if superseded(&wallet)? {
+                        return Ok(());
+                    }
                     let mut recorded: HashSet<_> = wallet
                         .swap_reports()
                         .recovery
@@ -2339,14 +2836,21 @@ fn recover_from_swap(
                         .flat_map(|report| report.recovery_txids)
                         .collect();
                     let mut earlier_sweeps = Vec::new();
-                    for (incoming, tx) in remaining.iter().zip(&spends) {
+                    for (tx, ours) in &spends {
+                        let Some(tx) = tx.as_ref().filter(|_| *ours) else {
+                            continue;
+                        };
                         let txid = tx.compute_txid().to_string();
-                        if !incoming.is_timelock_spend(tx) && recorded.insert(txid.clone()) {
+                        if recorded.insert(txid.clone()) {
                             earlier_sweeps.push(txid);
                         }
                     }
                     let previous_reports = wallet.store.reports.clone();
                     let saved = (|| {
+                        // As above: the spends must still hold once we have the lock.
+                        if legacy_handover && !tip_unchanged(tip_before, || chain_tip(chain)) {
+                            return Err(WalletError::General("the chain tip changed".to_string()));
+                        }
                         // A sender's refund is a loss, not our hashlock recovery.
                         if !earlier_sweeps.is_empty() {
                             RecoveryReport {
@@ -2364,10 +2868,12 @@ fn recover_from_swap(
                             }
                             .store_in_wallet(&mut wallet)?;
                         }
-                        // With the preimage known the outgoing coins are the next
-                        // hop's to claim, never ours to refund. Cleanup releases
-                        // the swap's remaining funding locks as well.
-                        wallet.remove_swap_coins_and_save(&swap_id, true, true)
+                        // After a Legacy handover every outgoing coin still here is
+                        // spent, by the next hop or by our refund, or a confirmed
+                        // conflict ended its funding. In any other swap it is the next
+                        // hop's, not ours to refund. Cleanup releases the swap's
+                        // remaining funding locks as well.
+                        wallet.remove_swap_coins_and_save(&swap_id, true, true, earned.as_ref())
                     })();
                     if saved.is_err() {
                         wallet.store.reports = previous_reports;
@@ -2382,8 +2888,9 @@ fn recover_from_swap(
                     }
                     continue;
                 }
+                unwatch_swap();
                 #[cfg(feature = "integration-test")]
-                if !stays_up_after_recovery(&maker) {
+                if !already_swept && !stays_up_after_recovery(&maker) {
                     maker.shutdown.store(true, Relaxed);
                 }
                 return Ok(());
@@ -2402,37 +2909,11 @@ fn recover_from_swap(
 
             let chain = chain.as_ref().expect("connection created for this branch");
 
-            let swap_scope = HashSet::from([swap_id.clone()]);
-            let recovered = Wallet::recover_timelocked_swapcoins(
-                &maker.wallet,
-                chain,
-                &maker.shutdown,
-                Some(&swap_scope),
-                // Our funding txs leave us unsigned, so no peer can broadcast
-                // them for us.
-                &|_| false,
-            )
-            // Nothing respawns this thread: a failed wait retries on the next pass.
-            .unwrap_or_else(|e| {
-                log::warn!(
-                    "[{}] Timelock recovery pass failed: {:?}",
-                    maker.config.network_port,
-                    e
-                );
-                RecoveryOutcome::default()
-            });
-
-            if !recovered.is_empty() {
-                log::info!(
-                    "[{}] Recovered {} outgoing swapcoins via timelock",
-                    maker.config.network_port,
-                    recovered.len()
-                );
-            }
+            refund_outgoing(chain);
 
             // The wallet keeps an outgoing coin the next hop claimed, so with none
             // left no hashlock spend can reveal the preimage: an incoming without
-            // the handed-over key is the sender's to refund.
+            // the handed-over key, or a Legacy one already refunded, is the sender's.
             let outgoing_done = lock_debug!(maker.wallet.read())
                 .map_err(|_| MakerError::General("Failed to lock wallet"))?
                 .outgoing_keys_for_swap(&swap_id)
@@ -2440,11 +2921,21 @@ fn recover_from_swap(
             let incoming_unclaimable = incoming_swapcoins
                 .iter()
                 .all(|incoming| incoming.other_privkey.is_none());
-            if outgoing_done && incoming_unclaimable {
+            if outgoing_done
+                && (incoming_unclaimable
+                    || (legacy_handover
+                        && sender_refunded_all(chain).unwrap_or_else(|e| {
+                            log::warn!("Cannot check the sender's refund of {swap_id}: {e:?}");
+                            false
+                        })))
+            {
                 let saved = {
                     let mut wallet = lock_debug!(maker.wallet.write())
                         .map_err(|_| MakerError::General("Failed to lock wallet"))?;
-                    wallet.remove_swap_coins_and_save(&swap_id, true, true)
+                    if superseded(&wallet)? {
+                        return Ok(());
+                    }
+                    wallet.remove_swap_coins_and_save(&swap_id, true, true, None)
                 };
                 if let Err(error) = saved {
                     log::warn!("Cannot save cleanup for swap {swap_id}: {error:?}; retrying");
@@ -2500,14 +2991,22 @@ pub fn bind_port_retry(port: u16) -> Result<(TcpListener, u16), MakerError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         bip324_stream::Bip324Stream,
-        maker::api::tests::compat_test_maker,
+        maker::{api::tests::compat_test_maker, handlers::maker_success_report},
         protocol::{
             common_messages::{Hello, PrivateKeyHandover},
             features::BIP324,
+        },
+        wallet::{
+            blockchain::BackendConnector,
+            mempool_deferral_tests::{
+                contract_spend, handed_over_coin, outgoing_coin, start_electrum_stub, StubChain,
+                SWAP,
+            },
+            BackendConfig, ElectrumConfig, WalletStore,
         },
         watch_tower::service::answering,
     };
@@ -2545,7 +3044,7 @@ mod tests {
 
     /// Sends `frames` to a maker connection over BIP324, the way a current
     /// taker does, and collects every reply until the maker closes.
-    fn compat_connection_replies(
+    pub(in crate::maker) fn compat_connection_replies(
         maker: &Arc<MakerServer>,
         frames: &[Vec<u8>],
         close_input: bool,
@@ -2698,10 +3197,12 @@ mod tests {
         let legacy = PrivateKeyHandover {
             id: "cached-legacy".into(),
             privkeys: vec![],
+            preimage: None,
         };
         let taproot = PrivateKeyHandover {
             id: "cached-taproot".into(),
             privkeys: vec![],
+            preimage: None,
         };
         for (protocol, request, response) in [
             (
@@ -2715,9 +3216,16 @@ mod tests {
                 MakerToTakerMessage::TaprootPrivateKeyHandover(taproot.clone()),
             ),
         ] {
-            maker
-                .cache_completed_handover(protocol, request.clone(), &response)
-                .unwrap();
+            if protocol == ProtocolVersion::Legacy {
+                let reply = (request.clone(), request.clone(), vec![]);
+                let mut wallet = maker.wallet.write().unwrap();
+                let replies = &mut wallet.store.handover_replies;
+                replies.insert(request.id.clone(), reply);
+            } else {
+                maker
+                    .cache_completed_handover(protocol, request.clone(), &response)
+                    .unwrap();
+            }
             assert!(maker
                 .replay_completed_handover(protocol, &request)
                 .unwrap()
@@ -2872,6 +3380,802 @@ mod tests {
         });
         assert_eq!(watched_spend(&service, outpoint).unwrap(), Some(claim));
         service.shutdown();
+    }
+
+    /// A crash after the handover is saved but before our reply leaves a known
+    /// preimage and an outgoing coin nobody claimed. Once the sender took its
+    /// coin back, a restart must refund ours, and drop it only when it is spent:
+    /// by our refund, by the next hop's hashlock claim, or by its cooperative
+    /// spend of the funding. With our refund already out and the sender's gone
+    /// in a reorg, the saved preimage must not claim the incoming coin too.
+    #[test]
+    fn restart_after_the_senders_refund_keeps_the_outgoing_coin_until_it_is_spent() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Outgoing {
+            Unclaimed,
+            Claimed,
+            SpentCooperatively,
+            RefundOut,
+        }
+        for case in [
+            Outgoing::Unclaimed,
+            Outgoing::Claimed,
+            Outgoing::SpentCooperatively,
+            Outgoing::RefundOut,
+        ] {
+            let (incoming, funding) = handed_over_coin();
+            let mut outgoing = outgoing_coin();
+            let mut outgoing_funding = funding.clone();
+            outgoing_funding.input[0].previous_output.vout = 1;
+            if case == Outgoing::SpentCooperatively {
+                outgoing.contract_tx.input[0].previous_output =
+                    OutPoint::new(outgoing_funding.compute_txid(), 0);
+                outgoing.funding_tx = Some(outgoing_funding.clone());
+                // The stub server checks no signature, so any will do.
+                let digest = bitcoin::secp256k1::Message::from_digest([1; 32]);
+                let key = bitcoin::secp256k1::SecretKey::from_slice(&[4; 32]).unwrap();
+                outgoing.others_contract_sig = Some(bitcoin::ecdsa::Signature::sighash_all(
+                    crate::utill::global_secp().sign_ecdsa(&digest, &key),
+                ));
+            }
+            let script = |script: &Option<bitcoin::ScriptBuf>| script.clone().unwrap();
+            let sender_refund = contract_spend(
+                &incoming.contract_tx,
+                &script(&incoming.contract_redeemscript),
+                &[],
+            );
+            let claim = contract_spend(
+                &outgoing.contract_tx,
+                &script(&outgoing.contract_redeemscript),
+                &[7; 32],
+            );
+            let own_refund = contract_spend(
+                &outgoing.contract_tx,
+                &script(&outgoing.contract_redeemscript),
+                &[],
+            );
+            let mut txs = vec![(&funding, 50), (&incoming.contract_tx, 50)];
+            txs.extend(match case {
+                Outgoing::Unclaimed => vec![(&sender_refund, 100), (&outgoing.contract_tx, 50)],
+                Outgoing::Claimed => vec![
+                    (&sender_refund, 100),
+                    (&outgoing.contract_tx, 50),
+                    (&claim, 100),
+                ],
+                Outgoing::SpentCooperatively => {
+                    vec![(&sender_refund, 100), (&outgoing_funding, 50)]
+                }
+                Outgoing::RefundOut => vec![(&outgoing.contract_tx, 50), (&own_refund, 100)],
+            });
+            let chain = StubChain::with(&txs);
+            let backend = BackendConfig::Electrum(ElectrumConfig {
+                url: start_electrum_stub(chain.clone()),
+                ..Default::default()
+            });
+
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let mut maker = compat_test_maker(dir.path(), Vec::new());
+            maker.watch_service.shutdown();
+            Arc::get_mut(&mut maker).unwrap().backend =
+                BackendConnector::new(backend.clone(), Default::default());
+            {
+                let mut wallet = maker.wallet.write().unwrap();
+                wallet.blockchain = AnyBlockchain::from_config(&backend).unwrap();
+                wallet.add_incoming_swapcoin(&incoming);
+                wallet.add_outgoing_swapcoin(&outgoing);
+                wallet.save_to_disk().unwrap();
+            }
+            let restart = || {
+                let (inc, out) = maker.wallet.read().unwrap().find_unfinished_swapcoins();
+                recover_from_swap(maker.clone(), SWAP.to_string(), inc, out).unwrap();
+            };
+
+            let key = incoming.contract_tx.compute_txid().to_string();
+            let preimage_known = || {
+                let wallet = maker.wallet.read().unwrap();
+                let coin = wallet.find_incoming_swapcoin(&key);
+                coin.map(|coin| coin.is_preimage_known())
+            };
+            let outgoing_count = || maker.wallet.read().unwrap().get_outgoing_swapcoins_count();
+            // Runs recovery until `seen`, then mines `next` and lets it end, or
+            // stops it there when nothing is left to mine.
+            let restart_until = |seen: &dyn Fn() -> bool, next: Option<&bitcoin::Transaction>| {
+                let wait = |done: &dyn Fn() -> bool| {
+                    let started = Instant::now();
+                    while started.elapsed() < Duration::from_secs(60) && !done() {
+                        sleep(Duration::from_millis(50));
+                    }
+                };
+                thread::scope(|scope| {
+                    let recovery = scope.spawn(restart);
+                    wait(seen);
+                    if let Some(tx) = next {
+                        chain.lock().unwrap().mine(tx);
+                        wait(&|| recovery.is_finished());
+                    }
+                    maker.shutdown.store(true, Relaxed);
+                    recovery.join().unwrap();
+                });
+                maker.shutdown.store(false, Relaxed);
+            };
+            let refused = || chain.lock().unwrap().refused > 0;
+
+            match case {
+                Outgoing::Unclaimed => {
+                    // The refund cannot go out yet: the coin must stay on
+                    // record, and so must the claim on the incoming one.
+                    chain.lock().unwrap().reject_broadcast = true;
+                    restart_until(&refused, None);
+                    assert_eq!(outgoing_count(), 1);
+                    assert_eq!(preimage_known(), Some(true));
+                    chain.lock().unwrap().reject_broadcast = false;
+                    restart();
+                }
+                Outgoing::Claimed => restart(),
+                Outgoing::SpentCooperatively => {
+                    // Recovery knows the preimage when the spend is mined. That
+                    // block must end it, though the incoming is never swept.
+                    chain.lock().unwrap().reject_broadcast = true;
+                    let spend = contract_spend(
+                        &outgoing_funding,
+                        &script(&outgoing.contract_redeemscript),
+                        &[],
+                    );
+                    restart_until(&refused, Some(&spend));
+                }
+                Outgoing::RefundOut => {
+                    // Our mined refund is recorded, but a reorg can undo it: the
+                    // coin and the preimage stay until the sender takes its coin.
+                    let recorded = || {
+                        let wallet = maker.wallet.read().unwrap();
+                        !wallet.swap_reports().recovery.is_empty()
+                    };
+                    restart_until(&recorded, None);
+                    assert_eq!(outgoing_count(), 1);
+                    assert_eq!(preimage_known(), Some(true));
+                    restart_until(&recorded, Some(&sender_refund));
+                }
+            }
+            let wallet = maker.wallet.read().unwrap();
+            assert_eq!(wallet.get_incoming_swapcoins_count(), 0);
+            assert_eq!(wallet.get_outgoing_swapcoins_count(), 0);
+            let refunds: Vec<_> = wallet
+                .swap_reports()
+                .recovery
+                .into_iter()
+                .filter(|report| report.recovery_type == "timelock")
+                .flat_map(|report| report.recovery_txids)
+                .collect();
+            let sent: Vec<_> = chain.lock().unwrap().broadcast.clone();
+            assert_eq!(sent.len(), (case == Outgoing::Unclaimed) as usize);
+            let expected = if case == Outgoing::RefundOut {
+                vec![own_refund.compute_txid()]
+            } else {
+                sent
+            };
+            assert_eq!(
+                refunds,
+                expected.iter().map(Txid::to_string).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Recovery of a saved handover when the next hop may still need something
+    /// from us, or already took a coin. Our incoming claim must survive, and the
+    /// outgoing records must outlive it until the next hop has its coins.
+    #[test]
+    fn saved_handover_recovery_keeps_both_sides_until_they_settle() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            /// Our reply never left, and the watcher cannot answer.
+            ReplyLost,
+            /// Every incoming swept, one outgoing claimed, its sibling unspent.
+            SiblingUnspent,
+            /// One outgoing refunded, then its sibling's hashlock claim enters the
+            /// mempool between two blocks.
+            ClaimInMempool,
+            /// The same, with our refund still unconfirmed and fee-bumped.
+            ClaimBesidePendingRefund,
+            /// One outgoing refunded, its sibling swept with our key.
+            SweptWithOurKey,
+            /// The same after a restart, with every incoming swept before it.
+            SweptThenSplit,
+            /// A reorg undid our incoming sweep, and the next hop's claim stands.
+            SweepUndone,
+            /// The same, but the sender then took the incoming coin back.
+            SenderRefunded,
+            /// A reorg confirmed our earlier cooperative sweep after the wallet
+            /// had replaced it with a hashlock one.
+            EarlierSweepConfirmed,
+            /// Our recorded refund was undone by a reorg, and the next hop claimed.
+            RefundUndone,
+            /// The sender took back one incoming coin after we swept the other,
+            /// and nobody spends the outgoing one.
+            PartlyRefunded,
+            /// The same, but the other incoming coin lost its funding in a reorg,
+            /// and only later a confirmed conflict proves that it is gone.
+            IncomingFundingDead,
+            /// The sender took back one incoming coin while our sweep of the other
+            /// is stuck in the mempool.
+            SiblingSweepPending,
+            /// A confirmed conflict means the outgoing funding can never confirm.
+            FundingDead,
+        }
+        for case in [
+            Case::ReplyLost,
+            Case::SiblingUnspent,
+            Case::ClaimInMempool,
+            Case::ClaimBesidePendingRefund,
+            Case::SweptWithOurKey,
+            Case::SweptThenSplit,
+            Case::SweepUndone,
+            Case::SenderRefunded,
+            Case::EarlierSweepConfirmed,
+            Case::RefundUndone,
+            Case::PartlyRefunded,
+            Case::IncomingFundingDead,
+            Case::SiblingSweepPending,
+            Case::FundingDead,
+        ] {
+            let second_refunded = matches!(
+                case,
+                Case::PartlyRefunded | Case::IncomingFundingDead | Case::SiblingSweepPending
+            );
+            // Every incoming coin was swept before this recovery starts.
+            let archived = matches!(
+                case,
+                Case::SiblingUnspent
+                    | Case::SweptThenSplit
+                    | Case::SweepUndone
+                    | Case::SenderRefunded
+                    | Case::RefundUndone
+                    | Case::PartlyRefunded
+                    | Case::FundingDead
+            );
+            let (mut incoming, funding) = handed_over_coin();
+            let redeemscript = incoming.contract_redeemscript.clone().unwrap();
+            let mut refunded = outgoing_coin();
+            if case == Case::ClaimBesidePendingRefund {
+                let address = bitcoin::Address::p2wsh(&redeemscript, Network::Regtest);
+                refunded.recovery_address = Some(address.into_unchecked());
+            }
+            let own_refund = contract_spend(
+                &refunded.contract_tx,
+                refunded.contract_redeemscript.as_ref().unwrap(),
+                &[],
+            );
+            // The next hop's coin opens with the same preimage as the incoming one.
+            let mut outgoing = outgoing_coin();
+            let mut outgoing_funding = funding.clone();
+            outgoing_funding.input[0].previous_output.vout = 1;
+            // The outgoing funding's own input, and a conflict that takes it.
+            let parent = outgoing_funding.clone();
+            outgoing_funding.input[0].previous_output = OutPoint::new(parent.compute_txid(), 0);
+            let conflict = contract_spend(&parent, &redeemscript, &[]);
+            outgoing.contract_tx.input[0].previous_output =
+                OutPoint::new(outgoing_funding.compute_txid(), 0);
+            outgoing.contract_tx.output[0].script_pubkey = redeemscript.to_p2wsh();
+            outgoing.contract_redeemscript = Some(redeemscript.clone());
+            outgoing.funding_tx = Some(outgoing_funding.clone());
+            let claim = contract_spend(&outgoing.contract_tx, &redeemscript, &[7; 32]);
+            let key_sweep = contract_spend(&outgoing_funding, &redeemscript, &[]);
+            let mut earlier_sweep = contract_spend(&funding, &redeemscript, &[]);
+            earlier_sweep.output[0].script_pubkey = redeemscript.to_p2wsh();
+            let mut second = incoming.clone();
+            let mut second_funding = funding.clone();
+            second_funding.input[0].previous_output.vout = 2;
+            second.contract_tx.input[0].previous_output =
+                OutPoint::new(second_funding.compute_txid(), 0);
+            if case == Case::IncomingFundingDead {
+                // No outgoing coin uses this funding here, so its conflict serves.
+                incoming.contract_tx.input[0].previous_output =
+                    OutPoint::new(outgoing_funding.compute_txid(), 0);
+                incoming.funding_tx = Some(outgoing_funding.clone());
+            }
+            let sender_refund = contract_spend(
+                if second_refunded {
+                    &second.contract_tx
+                } else {
+                    &incoming.contract_tx
+                },
+                &redeemscript,
+                &[],
+            );
+            if case == Case::EarlierSweepConfirmed {
+                incoming.spending_tx = Some(contract_spend(
+                    &incoming.contract_tx,
+                    &redeemscript,
+                    &[7; 32],
+                ));
+            }
+            if archived {
+                incoming.spending_tx = Some(earlier_sweep.clone());
+            }
+
+            let mut txs = vec![(&funding, 50), (&parent, 50)];
+            if !matches!(case, Case::FundingDead | Case::IncomingFundingDead) {
+                txs.push((&outgoing_funding, 50));
+            }
+            if second_refunded {
+                txs.push((&second_funding, 50));
+            }
+            txs.extend(match case {
+                Case::ReplyLost => vec![],
+                Case::FundingDead => vec![(&earlier_sweep, 100), (&conflict, 100)],
+                Case::PartlyRefunded => vec![
+                    (&earlier_sweep, 100),
+                    (&second.contract_tx, 50),
+                    (&sender_refund, 100),
+                    (&refunded.contract_tx, 50),
+                ],
+                Case::IncomingFundingDead | Case::SiblingSweepPending => vec![
+                    (&second.contract_tx, 50),
+                    (&sender_refund, 100),
+                    (&refunded.contract_tx, 50),
+                ],
+                Case::SiblingUnspent => vec![
+                    (&earlier_sweep, 100),
+                    (&outgoing.contract_tx, 50),
+                    (&claim, 100),
+                    (&refunded.contract_tx, 50),
+                ],
+                // The sibling's own timelock has not matured yet.
+                Case::ClaimInMempool => vec![
+                    (&incoming.contract_tx, 50),
+                    (&refunded.contract_tx, 50),
+                    (&own_refund, 100),
+                    (&outgoing.contract_tx, 595),
+                ],
+                Case::ClaimBesidePendingRefund => vec![
+                    (&incoming.contract_tx, 50),
+                    (&refunded.contract_tx, 50),
+                    (&own_refund, 0),
+                    (&outgoing.contract_tx, 595),
+                ],
+                Case::SweptThenSplit => vec![
+                    (&earlier_sweep, 100),
+                    (&refunded.contract_tx, 50),
+                    (&own_refund, 100),
+                    (&key_sweep, 100),
+                ],
+                Case::SweepUndone => vec![
+                    (&incoming.contract_tx, 50),
+                    (&outgoing.contract_tx, 50),
+                    (&claim, 100),
+                ],
+                Case::SenderRefunded => vec![
+                    (&incoming.contract_tx, 50),
+                    (&sender_refund, 100),
+                    (&outgoing.contract_tx, 50),
+                    (&claim, 100),
+                ],
+                Case::SweptWithOurKey => vec![
+                    (&incoming.contract_tx, 50),
+                    (&refunded.contract_tx, 50),
+                    (&own_refund, 100),
+                    (&key_sweep, 100),
+                ],
+                Case::EarlierSweepConfirmed | Case::RefundUndone => vec![
+                    (&earlier_sweep, 100),
+                    (&outgoing.contract_tx, 50),
+                    (&claim, 100),
+                ],
+            });
+            let chain = StubChain::with(&txs);
+            let backend = BackendConfig::Electrum(ElectrumConfig {
+                url: start_electrum_stub(chain.clone()),
+                ..Default::default()
+            });
+
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let mut maker = compat_test_maker(dir.path(), Vec::new());
+            maker.watch_service.shutdown();
+            let server = Arc::get_mut(&mut maker).unwrap();
+            server.backend = BackendConnector::new(backend.clone(), Default::default());
+            if case == Case::ReplyLost {
+                server.watch_service = answering(WatcherEvent::NoOutpoint);
+            }
+            {
+                let mut wallet = maker.wallet.write().unwrap();
+                wallet.blockchain = AnyBlockchain::from_config(&backend).unwrap();
+                let handover = PrivateKeyHandover {
+                    id: SWAP.into(),
+                    privkeys: vec![],
+                    preimage: None,
+                };
+                let mut swept = Vec::new();
+                if archived {
+                    swept.push(incoming.clone());
+                } else {
+                    wallet.add_incoming_swapcoin(&incoming);
+                }
+                let reply = (handover.clone(), handover, swept);
+                wallet.store.handover_replies.insert(SWAP.into(), reply);
+                if second_refunded {
+                    wallet.add_incoming_swapcoin(&second);
+                } else {
+                    wallet.add_outgoing_swapcoin(&outgoing);
+                }
+                if !matches!(
+                    case,
+                    Case::ReplyLost
+                        | Case::SweepUndone
+                        | Case::SenderRefunded
+                        | Case::EarlierSweepConfirmed
+                        | Case::RefundUndone
+                        | Case::FundingDead
+                ) {
+                    wallet.add_outgoing_swapcoin(&refunded);
+                }
+                wallet.save_to_disk().unwrap();
+            }
+            // The handover saved a report. It counts only if the chain shows that
+            // we got every incoming coin and the next hop every outgoing one.
+            let earned = matches!(
+                case,
+                Case::ReplyLost
+                    | Case::SweepUndone
+                    | Case::EarlierSweepConfirmed
+                    | Case::RefundUndone
+            );
+            {
+                let state = ConnectionState::new(ProtocolVersion::Legacy);
+                let report = maker_success_report(&maker, &state, SWAP);
+                let mut wallet = maker.wallet.write().unwrap();
+                wallet
+                    .store
+                    .pending_maker_reports
+                    .insert(SWAP.into(), report);
+                if case == Case::RefundUndone {
+                    RecoveryReport {
+                        swap_id: SWAP.into(),
+                        role: SwapRole::Maker,
+                        node: None,
+                        recovery_type: "timelock".into(),
+                        recovery_txids: vec![own_refund.compute_txid().to_string()],
+                        network: Network::Regtest.to_string(),
+                        timestamp: 0,
+                    }
+                    .store_in_wallet(&mut wallet)
+                    .unwrap();
+                }
+                wallet.save_to_disk().unwrap();
+            }
+            let counts = || {
+                let wallet = maker.wallet.read().unwrap();
+                (
+                    wallet.get_incoming_swapcoins_count(),
+                    wallet.get_outgoing_swapcoins_count(),
+                )
+            };
+            // Runs recovery as a restart does, until `seen` or until it ends.
+            let restart_until = |seen: &dyn Fn() -> bool| {
+                thread::scope(|scope| {
+                    let recovery = scope.spawn(|| {
+                        let (inc, out) = maker.wallet.read().unwrap().find_unfinished_swapcoins();
+                        recover_from_swap(maker.clone(), SWAP.to_string(), inc, out).unwrap();
+                    });
+                    let started = Instant::now();
+                    while started.elapsed() < Duration::from_secs(60)
+                        && !seen()
+                        && !recovery.is_finished()
+                    {
+                        sleep(Duration::from_millis(50));
+                    }
+                    maker.shutdown.store(true, Relaxed);
+                    recovery.join().unwrap();
+                });
+                maker.shutdown.store(false, Relaxed);
+            };
+
+            match case {
+                Case::ReplyLost => {
+                    restart_until(&|| counts().0 == 0);
+                    assert_eq!(counts(), (0, 1), "{:?}", case);
+                    chain.lock().unwrap().mine(&key_sweep);
+                }
+                Case::SiblingUnspent => {
+                    // Two heartbeats: the first pass must not drop the records.
+                    let started = Instant::now();
+                    restart_until(&|| started.elapsed() > 2 * HEART_BEAT_INTERVAL);
+                    assert_eq!(counts(), (0, 2), "{:?}", case);
+                    chain.lock().unwrap().mine(&own_refund);
+                }
+                Case::IncomingFundingDead => {
+                    // One sender refund is enough to start ours. The records stay
+                    // until the other incoming coin is proven gone.
+                    restart_until(&|| !chain.lock().unwrap().broadcast.is_empty());
+                    assert_eq!(chain.lock().unwrap().broadcast.len(), 1, "{:?}", case);
+                    assert_eq!(counts(), (2, 1), "{:?}", case);
+                    chain.lock().unwrap().mine(&conflict);
+                }
+                Case::SiblingSweepPending => {
+                    // Our refund must go out while the sweep is still unconfirmed.
+                    chain.lock().unwrap().broadcast_height = 0;
+                    restart_until(&|| chain.lock().unwrap().broadcast.len() == 2);
+                    assert_eq!(chain.lock().unwrap().broadcast.len(), 2, "{:?}", case);
+                    assert_eq!(counts(), (2, 1), "{:?}", case);
+                    chain.lock().unwrap().mine_mempool();
+                }
+                Case::ClaimInMempool => {
+                    // The recorded refund shows the sweep is held back. Its coin
+                    // stays, since a reorg can undo the refund.
+                    let held = || {
+                        let wallet = maker.wallet.read().unwrap();
+                        !wallet.swap_reports().recovery.is_empty()
+                    };
+                    restart_until(&|| {
+                        if held() {
+                            chain.lock().unwrap().add_to_mempool(&claim);
+                        }
+                        counts().0 == 0
+                    });
+                    assert_eq!(counts(), (0, 2), "{:?}", case);
+                    chain.lock().unwrap().mine(&claim);
+                }
+                Case::ClaimBesidePendingRefund => {
+                    {
+                        let mut chain = chain.lock().unwrap();
+                        chain.feerate = 20.0;
+                        chain.broadcast_height = 0;
+                    }
+                    // The bumped refund shows the sweep is held back. The claim
+                    // must end that hold with no new block.
+                    restart_until(&|| {
+                        let mut chain = chain.lock().unwrap();
+                        if !chain.broadcast.is_empty() && chain.broadcast_height == 0 {
+                            chain.add_to_mempool(&claim);
+                            chain.broadcast_height = 600;
+                        }
+                        drop(chain);
+                        counts().0 == 0
+                    });
+                    assert_eq!(counts(), (0, 2), "{:?}", case);
+                    let mut chain = chain.lock().unwrap();
+                    chain.mine(&claim);
+                    chain.mine(&own_refund);
+                }
+                Case::SweptWithOurKey => {
+                    // Recording the refund must keep the preimage, the sibling
+                    // that shows why, and the coin a reorg could reopen.
+                    Wallet::recover_timelocked_swapcoins(
+                        &maker.wallet,
+                        &AnyBlockchain::from_config(&backend).unwrap(),
+                        &maker.shutdown,
+                        None,
+                        &|_| false,
+                    )
+                    .unwrap();
+                    assert_eq!(counts(), (1, 2), "{:?}", case);
+                    let key = incoming.contract_tx.compute_txid().to_string();
+                    let wallet = maker.wallet.read().unwrap();
+                    assert!(wallet
+                        .find_incoming_swapcoin(&key)
+                        .unwrap()
+                        .is_preimage_known());
+                }
+                Case::SweptThenSplit
+                | Case::SweepUndone
+                | Case::SenderRefunded
+                | Case::EarlierSweepConfirmed
+                | Case::RefundUndone
+                | Case::PartlyRefunded
+                | Case::FundingDead => {}
+            }
+            restart_until(&|| false);
+            assert_eq!(counts(), (0, 0), "{:?}", case);
+            {
+                let wallet = maker.wallet.read().unwrap();
+                assert!(wallet.store.pending_maker_reports.is_empty(), "{:?}", case);
+                let reports: Vec<_> = wallet
+                    .swap_reports()
+                    .maker
+                    .into_values()
+                    .flatten()
+                    .collect();
+                assert_eq!(reports.len(), earned as usize, "{:?}", case);
+                // The report names the sweep that confirmed, not the replaced one.
+                if case == Case::EarlierSweepConfirmed {
+                    let utxo = ReportUtxo::from_txout(&earlier_sweep.output[0], Network::Regtest);
+                    assert_eq!(reports[0].incoming_utxos[0].address, utxo.unwrap().address);
+                }
+            }
+            // Our only spend is the one sweep of the incoming coin, after the
+            // bumped refund where there is one.
+            let sent = chain.lock().unwrap().broadcast.len();
+            let expected = match case {
+                Case::SiblingUnspent
+                | Case::SweptThenSplit
+                | Case::SenderRefunded
+                | Case::EarlierSweepConfirmed
+                | Case::RefundUndone
+                | Case::FundingDead => 0,
+                Case::ClaimBesidePendingRefund | Case::SiblingSweepPending => 2,
+                _ => 1,
+            };
+            assert_eq!(sent, expected, "{:?}", case);
+            maker.watch_service.shutdown();
+        }
+    }
+
+    /// A swept Legacy swap earns its fee only once the next hop has its coin.
+    /// Until then the saved reply and the outgoing coin stay, with no report. A
+    /// restart in that wait must not lose the report. Neither may a reorg that
+    /// undoes the next hop's spend while the report's inputs are looked up. The
+    /// next hop sweeps with our key or claims by hashlock, and recovery finishes
+    /// each of the two on its own path.
+    #[test]
+    fn legacy_success_report_waits_for_the_next_hop() {
+        let check = |restart: bool, claimed: bool| {
+            let (mut incoming, funding) = handed_over_coin();
+            let redeemscript = incoming.contract_redeemscript.clone().unwrap();
+            let sweep = contract_spend(&funding, &redeemscript, &[]);
+            incoming.spending_tx = Some(sweep.clone());
+            let mut outgoing = outgoing_coin();
+            let mut outgoing_funding = funding.clone();
+            outgoing_funding.input[0].previous_output.vout = 1;
+            outgoing.contract_tx.input[0].previous_output =
+                OutPoint::new(outgoing_funding.compute_txid(), 0);
+            outgoing.funding_tx = Some(outgoing_funding.clone());
+            let mut txs = vec![(&funding, 50), (&outgoing_funding, 50), (&sweep, 100)];
+            let settlement = if claimed {
+                txs.push((&outgoing.contract_tx, 595));
+                let script = outgoing.contract_redeemscript.as_ref().unwrap();
+                contract_spend(&outgoing.contract_tx, script, &[7; 32])
+            } else {
+                contract_spend(&outgoing_funding, &redeemscript, &[])
+            };
+            let chain = StubChain::with(&txs);
+            let backend = BackendConfig::Electrum(ElectrumConfig {
+                url: start_electrum_stub(chain.clone()),
+                ..Default::default()
+            });
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let mut maker = compat_test_maker(dir.path(), Vec::new());
+            maker.watch_service.shutdown();
+            let server = Arc::get_mut(&mut maker).unwrap();
+            server.backend = BackendConnector::new(backend.clone(), Default::default());
+            if !restart {
+                // A live watcher, so recovery hears of blocks only from it.
+                server.watch_service = answering(WatcherEvent::NoOutpoint);
+                let hash = BlockHash::from_byte_array([0; 32]);
+                server.watch_service.set_tip(600, hash);
+            }
+            let mut state = ConnectionState::new(ProtocolVersion::Legacy);
+            state.incoming_swapcoins = vec![incoming.clone()];
+            state.outgoing_swapcoins = vec![outgoing.clone()];
+            state.service_fee_sats = 500;
+            let mut report = maker_success_report(&maker, &state, SWAP);
+            // The handover came long before the next hop settled.
+            report.start_timestamp -= 1_000;
+            report.end_timestamp = report.start_timestamp;
+            {
+                let mut wallet = maker.wallet.write().unwrap();
+                wallet.blockchain = AnyBlockchain::from_config(&backend).unwrap();
+                let handover = PrivateKeyHandover {
+                    id: SWAP.into(),
+                    privkeys: vec![],
+                    preimage: None,
+                };
+                let reply = (handover.clone(), handover, vec![incoming]);
+                wallet.store.handover_replies.insert(SWAP.into(), reply);
+                wallet
+                    .store
+                    .pending_maker_reports
+                    .insert(SWAP.into(), report);
+                wallet.add_outgoing_swapcoin(&outgoing);
+                wallet.save_to_disk().unwrap();
+            }
+            settle_legacy_swap(&maker, SWAP, &state).unwrap();
+
+            let reported = || {
+                let wallet = maker.wallet.read().unwrap();
+                !wallet.swap_reports().maker.is_empty()
+            };
+            // Two heartbeats: the first pass must neither report nor clean up.
+            sleep(2 * HEART_BEAT_INTERVAL);
+            assert!(!reported());
+            {
+                let wallet = maker.wallet.read().unwrap();
+                assert_eq!(wallet.get_outgoing_swapcoins_count(), 1);
+                assert!(wallet.store.handover_replies.contains_key(SWAP));
+            }
+            if restart {
+                maker.shutdown.store(true, Relaxed);
+                maker.thread_pool.join_all_threads().unwrap();
+                assert!(!reported());
+                maker.shutdown.store(false, Relaxed);
+                // Only what is on disk survives.
+                let mut wallet = maker.wallet.write().unwrap();
+                let password = Some("test-password".into());
+                wallet.store = WalletStore::read_from_disk(&wallet.wallet_file_path, password)
+                    .unwrap()
+                    .0;
+            }
+            let wait_until = |done: &dyn Fn() -> bool| {
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_secs(60) && !done() {
+                    sleep(Duration::from_millis(50));
+                }
+            };
+            // Only the report looks up the parent of the outgoing funding.
+            let parent = outgoing_funding.input[0].previous_output.txid;
+            {
+                let mut chain = chain.lock().unwrap();
+                chain.orphan_at_lookup = Some((parent, settlement.clone()));
+                // The running thread must also see a reorg that keeps the height.
+                chain.reorg_in(&settlement);
+            }
+            if restart {
+                let (inc, out) = maker.wallet.read().unwrap().find_unfinished_swapcoins();
+                let recovering = maker.clone();
+                let recovery = thread::spawn(move || {
+                    recover_from_swap(recovering, SWAP.to_string(), inc, out).unwrap()
+                });
+                maker.thread_pool.add_thread(recovery).unwrap();
+            } else {
+                let hash = BlockHash::from_byte_array([1; 32]);
+                maker.watch_service.set_tip(600, hash);
+            }
+            wait_until(&|| chain.lock().unwrap().orphan_at_lookup.is_none());
+            assert!(chain.lock().unwrap().orphan_at_lookup.is_none());
+            sleep(2 * HEART_BEAT_INTERVAL);
+            assert!(!reported(), "restart: {}, claimed: {}", restart, claimed);
+            {
+                let wallet = maker.wallet.read().unwrap();
+                assert_eq!(wallet.get_outgoing_swapcoins_count(), 1);
+                assert!(wallet.store.handover_replies.contains_key(SWAP));
+            }
+            chain.lock().unwrap().reorg_in(&settlement);
+            if !restart {
+                let hash = BlockHash::from_byte_array([2; 32]);
+                maker.watch_service.set_tip(601, hash);
+            }
+            wait_until(&reported);
+            let wallet = maker.wallet.read().unwrap();
+            let fees: Vec<_> = wallet
+                .swap_reports()
+                .maker
+                .into_values()
+                .flatten()
+                .map(|report| {
+                    // The end is the settlement, not the handover.
+                    assert!(report.end_timestamp >= report.start_timestamp + 1_000);
+                    assert!(report.swap_duration_seconds >= 1_000.0);
+                    report.fee_earned
+                })
+                .collect();
+            assert_eq!(fees, [500], "restart: {restart}");
+            assert_eq!(wallet.get_outgoing_swapcoins_count(), 0);
+            assert!(wallet.store.handover_replies.is_empty());
+            assert!(wallet.store.pending_maker_reports.is_empty());
+        };
+        // Each case mostly waits for heartbeats, so they run side by side.
+        thread::scope(|scope| {
+            for (restart, claimed) in [(false, false), (false, true), (true, false), (true, true)] {
+                scope.spawn(move || check(restart, claimed));
+            }
+        });
+    }
+
+    /// Another worker finished the swap, and a taker reused its ID since. The
+    /// stale worker must end without touching what the later swap saved.
+    #[test]
+    fn stale_recovery_leaves_a_later_swap_with_its_id_alone() {
+        for with_outgoing in [false, true] {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let maker = compat_test_maker(dir.path(), Vec::new());
+            maker.watch_service.shutdown();
+            let (stale, _) = handed_over_coin();
+            let mut later = stale.clone();
+            later.contract_tx.output[0].value = bitcoin::Amount::from_sat(1);
+            maker.save_incoming_swapcoin(&later).unwrap();
+            let outgoing = with_outgoing.then(outgoing_coin).into_iter().collect();
+            recover_from_swap(maker.clone(), SWAP.to_string(), vec![stale], outgoing).unwrap();
+            let key = later.contract_tx.compute_txid().to_string();
+            let wallet = maker.wallet.read().unwrap();
+            assert!(wallet.find_incoming_swapcoin(&key).is_some());
+        }
     }
 
     /// A fresh maker must get the default port when it is free.

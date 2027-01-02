@@ -31,8 +31,8 @@ use crate::{
     maker::nostr::NOSTR_RELAYS,
     protocol::{
         common_messages::{
-            GetOffer, Hello, MakerToTakerMessage, Offer, PrivateKeyHandover, ProtocolVersion,
-            SwapDetails, SwapPrivkey, TakerToMakerMessage,
+            GetOffer, Hello, MakerToTakerMessage, Offer, Preimage, PrivateKeyHandover,
+            ProtocolVersion, SwapDetails, SwapPrivkey, TakerToMakerMessage,
         },
         contract::calculate_pubkey_from_nonce,
         features::{choose_pins, recognized, supported, unmet_by_session, unmet_for_swap, BIP324},
@@ -1115,7 +1115,7 @@ impl Taker {
 
     /// A taker over `wallet` with no background services, whose watcher
     /// reports every outpoint as unwatched.
-    #[cfg(all(test, feature = "lightning"))]
+    #[cfg(test)]
     pub(crate) fn for_test(wallet: Wallet, data_dir: &std::path::Path) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let config = TakerInitConfig {
@@ -1139,10 +1139,11 @@ impl Taker {
             live_swap: Arc::new(Mutex::new(None)),
             recovery_loop: None,
             breach_detector: None,
+            #[cfg(feature = "lightning")]
             lightning: None,
             #[cfg(feature = "integration-test")]
             behavior: TakerBehavior::Normal,
-            #[cfg(feature = "integration-test")]
+            #[cfg(all(feature = "integration-test", feature = "lightning-core"))]
             ln_recovery_submissions: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -1797,7 +1798,7 @@ impl Taker {
             let mut live = lock_debug!(self.live_swap.lock())
                 .map_err(|_| TakerError::General("live swap lock poisoned".into()))?;
             let mut wallet = self.write_wallet()?;
-            wallet.remove_swap_coins_and_save(&swap_id, false, true)?;
+            wallet.remove_swap_coins_and_save(&swap_id, false, true, None)?;
             *live = None;
         }
         self.ongoing_swap = None;
@@ -3593,8 +3594,12 @@ impl Taker {
 
                         log::info!("Sending privkey to maker {} and awaiting response", i);
 
-                        let msg =
-                            Self::msg_build_handover(protocol, swap_id.clone(), &current_privkeys);
+                        let msg = Self::msg_build_handover(
+                            protocol,
+                            swap_id.clone(),
+                            &current_privkeys,
+                            self.swap_state()?.preimage,
+                        );
                         stream.send_message(&msg)?;
 
                         let msg_bytes =
@@ -3744,11 +3749,13 @@ impl Taker {
         Ok(())
     }
 
-    /// Create a protocol-appropriate private key handover message.
+    /// Create a protocol-appropriate private key handover message. Only the
+    /// Legacy one carries the preimage.
     fn msg_build_handover(
         protocol: ProtocolVersion,
         swap_id: String,
         privkeys: &[SecretKey],
+        preimage: Preimage,
     ) -> TakerToMakerMessage {
         let handover = PrivateKeyHandover {
             id: swap_id,
@@ -3759,6 +3766,7 @@ impl Taker {
                     key: *key,
                 })
                 .collect(),
+            preimage: (protocol == ProtocolVersion::Legacy).then_some(preimage),
         };
         match protocol {
             ProtocolVersion::Legacy => TakerToMakerMessage::LegacyPrivateKeyHandover(handover),
@@ -3772,7 +3780,7 @@ impl Taker {
             .map_err(|_| TakerError::General("live swap lock poisoned".into()))?;
         {
             let mut wallet = self.write_wallet()?;
-            wallet.remove_swap_coins_and_save(&swap_id, true, true)?;
+            wallet.remove_swap_coins_and_save(&swap_id, true, true, None)?;
         }
         *live = None;
         drop(live);
@@ -4573,6 +4581,9 @@ pub enum TakerBehavior {
     /// Skip the Legacy sender-signature request, broadcast real funding, and
     /// send ProofOfFunding directly (maker_rejects_proof_of_funding_with_missing_contract_cache).
     SkipSenderContractSigs,
+    /// Legacy: ask the maker to sign for a funding value one sat below the real
+    /// one (maker_rejects_contract_signed_for_another_funding_value).
+    MisdeclareFundingValue,
     /// Spend the funding output through the contract path, then still name that
     /// outpoint in ProofOfFunding (maker_rejects_spent_funding_outpoint).
     ReplaySpentFundingOutpoint,
@@ -4657,6 +4668,40 @@ pub enum TakerBehavior {
 
 #[cfg(test)]
 mod tests {
+    /// Only a Legacy handover carries the preimage. One without it encodes to
+    /// the bytes older builds send, and theirs still decode.
+    #[test]
+    fn compat_only_the_legacy_handover_carries_the_preimage() {
+        #[derive(serde::Serialize)]
+        struct OldHandover {
+            id: String,
+            privkeys: Vec<SwapPrivkey>,
+        }
+        let key = SecretKey::from_slice(&[1; 32]).unwrap();
+        let build = |protocol| Taker::msg_build_handover(protocol, "swap".into(), &[key], [7; 32]);
+
+        let TakerToMakerMessage::LegacyPrivateKeyHandover(legacy) = build(ProtocolVersion::Legacy)
+        else {
+            panic!("expected a Legacy handover")
+        };
+        assert_eq!(legacy.preimage, Some([7; 32]));
+        let TakerToMakerMessage::TaprootPrivateKeyHandover(taproot) =
+            build(ProtocolVersion::Taproot)
+        else {
+            panic!("expected a Taproot handover")
+        };
+        let old = serde_cbor::to_vec(&OldHandover {
+            id: taproot.id.clone(),
+            privkeys: taproot.privkeys.clone(),
+        })
+        .unwrap();
+        assert_eq!(serde_cbor::to_vec(&taproot).unwrap(), old);
+        assert_eq!(
+            serde_cbor::from_slice::<PrivateKeyHandover>(&old).unwrap(),
+            taproot
+        );
+    }
+
     #[test]
     fn clearnet_connect_enforces_the_supplied_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

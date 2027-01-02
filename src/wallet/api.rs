@@ -39,7 +39,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     lock_debug,
-    protocol::{contract::create_multisig_redeemscript, ProtocolVersion},
+    protocol::{
+        common_messages::PrivateKeyHandover, contract::create_multisig_redeemscript,
+        ProtocolVersion,
+    },
     utill::{
         capped_fee, compute_checksum, fee_at_rate_sats, generate_keypair,
         get_hd_path_from_descriptor, now_secs, redeemscript_to_scriptpubkey, HEART_BEAT_INTERVAL,
@@ -59,7 +62,7 @@ use super::{
     blockchain::{AnyBlockchain, BackendConfig, Blockchain, HdOrigin},
     deniability::verify_swap_proof,
     error::WalletError,
-    report::{RecoveryReport, SwapRole},
+    report::{MakerReport, RecoveryReport, SwapRole},
     seed::{seal_mnemonic, SEED_NOT_BACKED_UP},
     seed_cli::{WalletInUse, IN_USE_MESSAGE},
     storage::{AddressType, SecretXpriv, SwapReservation, WalletStore},
@@ -879,13 +882,37 @@ impl Wallet {
     }
 
     /// Saves a funding batch's swapcoins in one write: a crash must not leave
-    /// half a batch. A failed save leaves none of it.
+    /// half a batch. A failed save leaves none of it in memory and writes the old
+    /// state back. If that fails too, the file may hold the whole batch, as after
+    /// a crash right after the save. `handover` is the Legacy request that
+    /// updated these coins and our reply, kept for a retry, and the swap's
+    /// success report, kept until the swap settles. It is refused once the swap
+    /// has a saved reply or no outgoing coin left, so a retry is replayed instead,
+    /// and when `incoming` is not what is saved under its reusable swap ID.
+    /// A handover stays in memory when its save fails: the file may hold it, and a
+    /// replay saves again before our keys go out.
     pub(crate) fn save_funding_batch(
         &mut self,
         incoming: &[super::swapcoin::IncomingSwapCoin],
         outgoing: &[super::swapcoin::OutgoingSwapCoin],
+        handover: Option<(&PrivateKeyHandover, &PrivateKeyHandover, &MakerReport)>,
     ) -> Result<(), WalletError> {
+        // Two connections can send the same handover at once. The later save would
+        // forget the sweeps kept with the first reply and bring back stale coins.
         let key = |tx: &Transaction| tx.compute_txid().to_string();
+        if handover.is_some_and(|(request, _, _)| {
+            let saved = self.incoming_keys_for_swap(&request.id);
+            self.store.handover_replies.contains_key(&request.id)
+                || self.outgoing_keys_for_swap(&request.id).is_empty()
+                || saved.len() != incoming.len()
+                || incoming
+                    .iter()
+                    .any(|coin| !saved.contains(&key(&coin.contract_tx)))
+        }) {
+            return Err(WalletError::General(
+                "Handover already saved, or its swap is closed".to_string(),
+            ));
+        }
         let previous_incoming: Vec<_> = incoming
             .iter()
             .map(|coin| key(&coin.contract_tx))
@@ -902,8 +929,14 @@ impl Wallet {
         outgoing
             .iter()
             .for_each(|coin| self.add_outgoing_swapcoin(coin));
+        if let Some((request, reply, report)) = handover {
+            let id = request.id.clone();
+            let saved = (request.clone(), reply.clone(), Vec::new());
+            self.store.handover_replies.insert(id.clone(), saved);
+            self.store.pending_maker_reports.insert(id, report.clone());
+        }
         let saved = self.save_to_disk();
-        if saved.is_err() {
+        if saved.is_err() && handover.is_none() {
             for (k, coin) in previous_incoming {
                 match coin {
                     Some(coin) => self.store.incoming_swapcoins.insert(k, coin),
@@ -915,6 +948,11 @@ impl Wallet {
                     Some(coin) => self.store.outgoing_swapcoins.insert(k, coin),
                     None => self.store.outgoing_swapcoins.remove(&k),
                 };
+            }
+            // The save can fail after the new file is in place. Put the old state
+            // back there too, or a restart acts on a batch we reported as failed.
+            if let Err(e) = self.save_to_disk() {
+                log::error!("Could not write the wallet back after a failed save: {e:?}");
             }
         }
         saved
@@ -1164,12 +1202,39 @@ impl Wallet {
             .any(|coin| coin.swap_id.as_deref() == Some(swap_id) && !coin.committed)
     }
 
-    /// Keep retry state in memory when cleanup cannot be saved.
+    /// Puts back incoming coins kept with the saved Legacy reply, after a reorg
+    /// undid their sweeps, so recovery claims them again.
+    pub(crate) fn reopen_swept_incoming(
+        &mut self,
+        swap_id: &str,
+        reopened: &[super::swapcoin::IncomingSwapCoin],
+    ) -> Result<(), WalletError> {
+        let previous_incoming = self.store.incoming_swapcoins.clone();
+        let previous_replies = self.store.handover_replies.clone();
+        if let Some((_, _, swept)) = self.store.handover_replies.get_mut(swap_id) {
+            swept.retain(|coin| !reopened.contains(coin));
+        }
+        reopened
+            .iter()
+            .for_each(|coin| self.add_incoming_swapcoin(coin));
+        let saved = self.save_to_disk();
+        if saved.is_err() {
+            self.store.incoming_swapcoins = previous_incoming;
+            self.store.handover_replies = previous_replies;
+        }
+        saved
+    }
+
+    /// Keep retry state in memory when cleanup cannot be saved. Dropping the
+    /// outgoing coins also drops the swap's pending success report. `earned` is
+    /// the finished report to write in its place, if the swap earned its fee. It
+    /// is ignored when another worker already took the pending one.
     pub(crate) fn remove_swap_coins_and_save(
         &mut self,
         swap_id: &str,
         remove_incoming: bool,
         remove_outgoing: bool,
+        earned: Option<&MakerReport>,
     ) -> Result<(), WalletError> {
         let incoming: Vec<_> = if remove_incoming {
             self.incoming_keys_for_swap(swap_id)
@@ -1202,8 +1267,36 @@ impl Wallet {
         } else {
             None
         };
+        let reply = if remove_outgoing {
+            self.store.handover_replies.remove(swap_id)
+        } else {
+            None
+        };
+        let pending_report = if remove_outgoing {
+            self.store.pending_maker_reports.remove(swap_id)
+        } else {
+            None
+        };
+        let earned = earned.filter(|_| pending_report.is_some());
+        let previous_reports = earned.map(|_| self.store.reports.clone());
         let reservation = self.store.swap_locks.remove(swap_id);
-        if let Err(error) = self.save_to_disk() {
+        let saved = earned
+            .map_or(Ok(()), |report| report.store_in_wallet(self))
+            .and_then(|()| self.save_to_disk());
+        if let Err(error) = saved {
+            if let Some(reports) = previous_reports {
+                self.store.reports = reports;
+            }
+            if let Some(report) = pending_report {
+                self.store
+                    .pending_maker_reports
+                    .insert(swap_id.to_owned(), report);
+            }
+            if let Some(reply) = reply {
+                self.store
+                    .handover_replies
+                    .insert(swap_id.to_owned(), reply);
+            }
             self.store.incoming_swapcoins.extend(incoming);
             self.store.outgoing_swapcoins.extend(outgoing);
             if let Some(coins) = watchonly {
@@ -1227,15 +1320,23 @@ impl Wallet {
                 remaining
             );
         }
+        if let Some(report) = earned {
+            report.print();
+        }
         Ok(())
     }
 
     /// Whether a confirmed transaction other than `tx` spends one of its
     /// inputs, so `tx` can never confirm.
-    fn inputs_spent_elsewhere(
+    pub(crate) fn inputs_spent_elsewhere(
         chain: &AnyBlockchain,
         tx: &Transaction,
     ) -> Result<bool, WalletError> {
+        // A mined `tx` spent its inputs itself. Without this, Core scans every
+        // block since each input's parent to find that out.
+        if chain.tx_block_height(&tx.compute_txid())?.is_some() {
+            return Ok(false);
+        }
         for input in &tx.input {
             let outpoint = input.previous_output;
             let parent = match chain.get_raw_transaction(&outpoint.txid, None) {
@@ -1547,7 +1648,7 @@ impl Wallet {
                 "Funding for {} was confirmed spent elsewhere, dropping the kept swap",
                 swap_id
             );
-            w.remove_swap_coins_and_save(swap_id, true, true)?;
+            w.remove_swap_coins_and_save(swap_id, true, true, None)?;
             pass.finished = true;
             return Ok(pass);
         }
@@ -1646,6 +1747,18 @@ impl Wallet {
         swap_scope: Option<&HashSet<String>>,
         _funding_shared_with_peer: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<RecoveryOutcome, WalletError> {
+        Self::refund_outgoing_swapcoins(wallet, chain, shutdown, swap_scope, true)
+    }
+
+    /// [`Self::recover_timelocked_swapcoins`], where `wait` says whether to wait
+    /// for the refunds to be mined. Without it a later pass records them.
+    pub(crate) fn refund_outgoing_swapcoins(
+        wallet: &std::sync::RwLock<Wallet>,
+        chain: &AnyBlockchain,
+        shutdown: &std::sync::atomic::AtomicBool,
+        swap_scope: Option<&HashSet<String>>,
+        wait: bool,
+    ) -> Result<RecoveryOutcome, WalletError> {
         let (refunds, discarded) = Self::broadcast_timelock_recoveries(
             wallet,
             chain,
@@ -1659,7 +1772,7 @@ impl Wallet {
         Ok(Self::finish_recoveries(
             wallet,
             chain,
-            shutdown,
+            wait.then_some(shutdown),
             Vec::new(),
             refunds,
             discarded,
@@ -1677,8 +1790,9 @@ impl Wallet {
     /// `claimed_by_hashlock` names swaps whose incoming coin we claimed. Their
     /// outgoing coins are the first maker's to claim with the preimage, so they
     /// are refunded only once that can provably never happen. `claim_proven`
-    /// is the part of those with real evidence of a claim; only such a swap
-    /// keeps its preimage when it is refunded.
+    /// is the part of those with real evidence of a claim; such a swap keeps its
+    /// preimage when it is refunded. A maker also keeps a handed-over Legacy
+    /// preimage until its recovery sees both sides of the swap spent.
     ///
     /// `synced` skips the wallet sync when the pass already ran one, and is set
     /// once this call syncs.
@@ -2017,8 +2131,9 @@ impl Wallet {
                     }
                     // This refund settles an unclaimed swap: a hashlock sweep of
                     // its incoming after it would take both sides. Give up that
-                    // claim before it goes out. A maker never refunds a known preimage.
-                    // A sweep we already built proves a claim too.
+                    // claim before it goes out. A sweep we already built proves a
+                    // claim too. A maker keeps a handed-over Legacy preimage until
+                    // the swap settles: a reorg can reopen the incoming first.
                     let unclaimed = swapcoin.swap_id.as_ref().filter(|id| {
                         !proven
                             && !w.store.incoming_swapcoins.values().any(|coin| {
@@ -2028,7 +2143,9 @@ impl Wallet {
                     let mut changed = created;
                     if let Some(id) = unclaimed {
                         for coin in w.store.incoming_swapcoins.values_mut() {
-                            if coin.swap_id.as_ref() == Some(id) {
+                            let handed_over = coin.protocol == ProtocolVersion::Legacy
+                                && coin.other_privkey.is_some();
+                            if coin.swap_id.as_ref() == Some(id) && !(keep_unsent && handed_over) {
                                 changed |= coin.hash_preimage.take().is_some();
                             }
                         }
@@ -2064,11 +2181,13 @@ impl Wallet {
 
     /// Waits once for every broadcast sweep and refund, then drops each coin
     /// whose spend was mined. The next pass records any spend mined later.
-    /// Returns the (incoming, outgoing) outcomes.
+    /// `wait` is the shutdown flag that ends the wait; `None` skips the wait.
+    /// A maker's outgoing coins stay after a Legacy handover, for swap recovery
+    /// to drop. Returns the (incoming, outgoing) outcomes.
     fn finish_recoveries(
         wallet: &std::sync::RwLock<Wallet>,
         chain: &AnyBlockchain,
-        shutdown: &std::sync::atomic::AtomicBool,
+        wait: Option<&std::sync::atomic::AtomicBool>,
         sweeps: Vec<SentSpend>,
         refunds: Vec<SentSpend>,
         discarded: Vec<String>,
@@ -2079,12 +2198,14 @@ impl Wallet {
             .chain(&refunds)
             .map(|(_, _, txid)| *txid)
             .collect();
-        let confirmed =
-            wait_for_tx_confirmation(chain, &txids, 1, TX_BROADCAST_TIMEOUT, Some(shutdown), None);
-        // A failed batch wait says nothing about each tx, so ask for each one
+        let confirmed = wait.map_or(Ok(None), |shutdown| {
+            wait_for_tx_confirmation(chain, &txids, 1, TX_BROADCAST_TIMEOUT, Some(shutdown), None)
+                .map(Some)
+        });
+        // A failed or skipped wait says nothing about each tx, so ask for each one
         // before taking the guard. A sibling that did confirm is still recorded.
         let mined = |(_, _, txid): &SentSpend| {
-            confirmed.is_ok() || matches!(chain.tx_block_height(txid), Ok(Some(_)))
+            matches!(confirmed, Ok(Some(_))) || matches!(chain.tx_block_height(txid), Ok(Some(_)))
         };
         let sweeps: Vec<_> = sweeps.into_iter().filter(mined).collect();
         let refunds: Vec<_> = refunds.into_iter().filter(mined).collect();
@@ -2095,18 +2216,34 @@ impl Wallet {
         let previous_incoming = w.store.incoming_swapcoins.clone();
         let previous_outgoing = w.store.outgoing_swapcoins.clone();
         let previous_reports = w.store.reports.clone();
+        let previous_replies = w.store.handover_replies.clone();
         let mut reports: HashMap<(String, bool), Vec<String>> = HashMap::new();
         let mut incoming = RecoveryOutcome::default();
         for (key, contract_txid, txid) in sweeps {
             log::info!("Sweep transaction {} confirmed", txid);
             if let Some(coin) = w.remove_incoming_swapcoin(&key) {
+                let reply = coin
+                    .swap_id
+                    .as_ref()
+                    .and_then(|id| w.store.handover_replies.get_mut(id));
+                if let Some((_, _, swept)) = reply {
+                    swept.push(coin.clone());
+                }
                 if let Some(id) = coin.swap_id {
                     for outgoing in w.store.outgoing_swapcoins.values_mut() {
                         if outgoing.swap_id.as_ref() == Some(&id) {
                             outgoing.incoming_claimed = true;
                         }
                     }
-                    if coin.other_privkey.is_none() {
+                    // With both secrets stored, a Legacy sweep of the contract
+                    // rather than the funding was a hashlock claim.
+                    let swept_contract = coin.protocol == ProtocolVersion::Legacy
+                        && coin.spending_tx.is_some_and(|tx| {
+                            tx.input
+                                .iter()
+                                .any(|i| i.previous_output.txid == contract_txid)
+                        });
+                    if coin.other_privkey.is_none() || swept_contract {
                         reports
                             .entry((id, true))
                             .or_default()
@@ -2117,17 +2254,62 @@ impl Wallet {
             }
         }
         let mut outgoing = RecoveryOutcome::default();
+        // After a Legacy handover a maker keeps every outgoing coin and the saved
+        // preimage: a reorg can undo a refund, and then the next hop may take the
+        // coin. Swap recovery drops them once both sides are spent.
+        let handed_over = |store: &WalletStore, swap_id: &Option<String>| {
+            report_role == Some(SwapRole::Maker)
+                && swap_id.as_ref().is_some_and(|id| {
+                    store.handover_replies.contains_key(id)
+                        || store.incoming_swapcoins.values().any(|incoming| {
+                            incoming.swap_id.as_ref() == Some(id)
+                                && incoming.protocol == ProtocolVersion::Legacy
+                                && incoming.other_privkey.is_some()
+                                && incoming.hash_preimage.is_some()
+                        })
+                })
+        };
+        let reported: HashSet<_> = w
+            .swap_reports()
+            .recovery
+            .into_iter()
+            .flat_map(|report| report.recovery_txids)
+            .collect();
         for (key, contract_txid, txid) in refunds {
             log::info!("Timelock recovery tx {} confirmed", txid);
+            let newly_mined = !reported.contains(&txid.to_string());
+            let swap_id = w
+                .store
+                .outgoing_swapcoins
+                .get(&key)
+                .and_then(|coin| coin.swap_id.clone());
+            if handed_over(&w.store, &swap_id) {
+                if newly_mined {
+                    reports
+                        .entry((swap_id.unwrap_or(key), false))
+                        .or_default()
+                        .push(txid.to_string());
+                    outgoing.resolved.push((contract_txid, txid));
+                }
+                continue;
+            }
             if let Some(coin) = w.remove_outgoing_swapcoin(&key) {
-                reports
-                    .entry((coin.swap_id.unwrap_or(key), false))
-                    .or_default()
-                    .push(txid.to_string());
+                if newly_mined {
+                    reports
+                        .entry((coin.swap_id.unwrap_or(key), false))
+                        .or_default()
+                        .push(txid.to_string());
+                }
                 outgoing.resolved.push((contract_txid, txid));
             }
         }
         for id in &discarded {
+            // The next hop may have swept this coin with the handed-over key, which
+            // shows no preimage. Swap recovery needs its record to see that spend.
+            let coin = w.store.outgoing_swapcoins.get(id);
+            if coin.is_some_and(|coin| handed_over(&w.store, &coin.swap_id)) {
+                continue;
+            }
             if let Some(sc) = w.store.outgoing_swapcoins.remove(id) {
                 outgoing.discarded.push(sc.contract_tx.compute_txid());
             }
@@ -2163,6 +2345,7 @@ impl Wallet {
                 w.store.incoming_swapcoins = previous_incoming;
                 w.store.outgoing_swapcoins = previous_outgoing;
                 w.store.reports = previous_reports;
+                w.store.handover_replies = previous_replies;
                 return Err(e);
             }
             #[cfg(debug_assertions)]
@@ -2242,7 +2425,7 @@ impl Wallet {
         Self::finish_recoveries(
             wallet,
             chain,
-            shutdown,
+            Some(shutdown),
             sweeps,
             refunds,
             discarded,
@@ -2346,7 +2529,8 @@ impl Wallet {
         })
     }
 
-    /// Ensures a funding prevout is bound to the expected cached contract.
+    /// Ensures a funding prevout is bound to the expected cached contract, by
+    /// both its script and its txid.
     ///
     /// Proof-of-funding verification must fail closed when the binding is absent:
     /// the maker only caches it after approving the sender contract transaction.
@@ -2354,9 +2538,15 @@ impl Wallet {
         &self,
         prevout: &OutPoint,
         contract_scriptpubkey: &Script,
+        contract_txid: &Txid,
     ) -> Result<(), WalletError> {
         match self.store.prevout_to_contract_map.get(prevout) {
-            Some(cached_contract) if cached_contract == contract_scriptpubkey => Ok(()),
+            Some(cached_contract)
+                if cached_contract == contract_scriptpubkey
+                    && self.store.prevout_to_contract_txid.get(prevout) == Some(contract_txid) =>
+            {
+                Ok(())
+            }
             Some(_) => Err(WalletError::General(
                 "Provided contract does not match the cached sender contract".to_string(),
             )),
@@ -2366,30 +2556,60 @@ impl Wallet {
         }
     }
 
-    /// Stores an entry into [`WalletStore`]'s prevout-to-contract map.
-    /// Refuses to rebind a prevout that already has a different contract — that
-    /// refusal stops a taker re-binding a prevout the maker already signed for.
+    /// Binds each funding prevout to the script and txid of the one contract the
+    /// maker signs for it. The whole batch is checked before any of it is stored.
+    ///
+    /// Refuses a prevout repeated in the batch or already bound to another
+    /// contract. An old entry without a txid is refused too: nothing tells
+    /// which contract was signed for it. A failed save keeps none of the batch:
+    /// a proof must not pass on a contract we never signed. The save can fail
+    /// after it replaced the file, so the old state is then written back too.
     pub(crate) fn cache_prevout_to_contract(
         &mut self,
-        bindings: &[(OutPoint, ScriptBuf)],
+        bindings: &[(OutPoint, ScriptBuf, Txid)],
     ) -> Result<(), WalletError> {
-        for (prevout, contract) in bindings {
-            if self
-                .store
-                .prevout_to_contract_map
-                .get(prevout)
-                .is_some_and(|cached_contract| cached_contract != contract)
-            {
+        let mut seen = HashSet::with_capacity(bindings.len());
+        for (prevout, contract, txid) in bindings {
+            if !seen.insert(prevout) {
+                return Err(WalletError::General(format!(
+                    "Funding prevout {prevout} is repeated in one batch"
+                )));
+            }
+            let bound = (
+                self.store.prevout_to_contract_map.get(prevout),
+                self.store.prevout_to_contract_txid.get(prevout),
+            );
+            if bound != (None, None) && bound != (Some(contract), Some(txid)) {
                 return Err(WalletError::General(format!(
                     "Refusing to rebind funding prevout {prevout} to a different contract"
                 )));
             }
         }
 
-        self.store
-            .prevout_to_contract_map
-            .extend(bindings.iter().cloned());
-        self.save_to_disk()
+        let mut added = Vec::new();
+        for (prevout, contract, txid) in bindings {
+            self.store
+                .prevout_to_contract_map
+                .insert(*prevout, contract.clone());
+            let previous = self.store.prevout_to_contract_txid.insert(*prevout, *txid);
+            if previous.is_none() {
+                added.push(prevout);
+            }
+        }
+        let saved = self.save_to_disk();
+        if saved.is_err() {
+            for prevout in added {
+                self.store.prevout_to_contract_map.remove(prevout);
+                self.store.prevout_to_contract_txid.remove(prevout);
+            }
+            if let Err(e) = self.save_to_disk() {
+                log::warn!(
+                    "Could not write back the wallet without the refused bindings: {:?}",
+                    e
+                );
+            }
+        }
+        saved
     }
 
     //pub(crate) fn get_recovery_phrase_from_file()
@@ -2645,6 +2865,21 @@ impl Wallet {
     #[cfg(feature = "integration-test")]
     pub fn release_swap_locks_for_test(&mut self, swap_key: &str) -> Result<(), WalletError> {
         self.release_swap_locks(swap_key, None);
+        self.save_to_disk()
+    }
+
+    /// Test-only: drop the swap's incoming preimages and persist it, as in a
+    /// wallet whose Legacy handover was saved by a build that kept only the key,
+    /// and no reply.
+    #[cfg(feature = "integration-test")]
+    pub fn forget_incoming_preimages_for_test(&mut self, swap_id: &str) -> Result<(), WalletError> {
+        for coin in self.store.incoming_swapcoins.values_mut() {
+            if coin.swap_id.as_deref() == Some(swap_id) {
+                coin.hash_preimage = None;
+            }
+        }
+        self.store.handover_replies.remove(swap_id);
+        self.store.pending_maker_reports.remove(swap_id);
         self.save_to_disk()
     }
 
@@ -4089,7 +4324,7 @@ impl Wallet {
         Ok(Self::finish_recoveries(
             wallet,
             chain,
-            shutdown,
+            Some(shutdown),
             sweeps,
             Vec::new(),
             Vec::new(),
@@ -4098,20 +4333,22 @@ impl Wallet {
         .0)
     }
 
-    /// Recovery sweeps record their report with the coin removal.
+    /// Recovery sweeps record their report with the coin removal. Without `wait`
+    /// a sweep that is not mined yet is recorded on a later pass.
     pub(crate) fn sweep_incoming_swapcoins_for_role(
         wallet: &std::sync::RwLock<Wallet>,
         chain: &AnyBlockchain,
         shutdown: &std::sync::atomic::AtomicBool,
         contract_txids: Option<&HashSet<Txid>>,
         role: SwapRole,
+        wait: bool,
     ) -> Result<RecoveryOutcome, WalletError> {
         let (sweeps, _) =
             Self::broadcast_incoming_sweeps(wallet, chain, shutdown, contract_txids, &mut false)?;
         Ok(Self::finish_recoveries(
             wallet,
             chain,
-            shutdown,
+            wait.then_some(shutdown),
             sweeps,
             Vec::new(),
             Vec::new(),
@@ -4172,7 +4409,18 @@ impl Wallet {
             "Sweeping {} completed incoming swap coins",
             completed_swapcoins.len()
         );
-        for (swap_id, swapcoin) in completed_swapcoins.into_iter() {
+        // Whether the sender's timelock refund of the coin's contract is confirmed.
+        let sender_refunded = |coin: &super::swapcoin::IncomingSwapCoin| {
+            let vout = coin.get_contract_output_vout();
+            let Some(output) = coin.contract_tx.output.get(vout as usize) else {
+                return Ok(false);
+            };
+            let outpoint = OutPoint::new(coin.contract_tx.compute_txid(), vout);
+            chain
+                .confirmed_spending_transaction(&outpoint, &output.script_pubkey)
+                .map(|spend| spend.is_some_and(|tx| coin.is_timelock_spend(&tx)))
+        };
+        for (swap_id, mut swapcoin) in completed_swapcoins.into_iter() {
             // One failing coin must not hold back the other coins' sweeps.
             if let Err(e) = (|| -> Result<(), WalletError> {
                 let contract_txid = swapcoin.contract_tx.compute_txid();
@@ -4180,23 +4428,25 @@ impl Wallet {
                     // A sweep we built before may already be out. If the backend
                     // does not know it, the contract output checks below decide.
                     let txid = spend_tx.compute_txid();
-                    match chain.is_tx_unknown(&txid) {
+                    let handed_over = swapcoin.protocol == ProtocolVersion::Legacy
+                        && swapcoin.other_privkey.is_some()
+                        && swapcoin.hash_preimage.is_some();
+                    let unknown = match chain.is_tx_unknown(&txid) {
+                        // A backend can still return a sweep that a reorg undid, and
+                        // the contract may need the hashlock claim now. So the sweep
+                        // must be mined, or in the mempool with its output unspent.
+                        Ok(false) if handed_over => match chain.tx_block_height(&txid) {
+                            Ok(None) => chain.get_tx_out(&txid, 0, None).map(|out| out.is_none()),
+                            height => height.map(|_| false),
+                        },
+                        answer => answer,
+                    };
+                    match unknown {
                         // Our hashlock sweep put the preimage out. Only the sender's
                         // confirmed timelock refund proves that claim is over.
                         Ok(true) if swapcoin.other_privkey.is_none() => {
-                            let outpoint =
-                                OutPoint::new(contract_txid, swapcoin.get_contract_output_vout());
-                            let refunded =
-                                match swapcoin.contract_tx.output.get(outpoint.vout as usize) {
-                                    Some(output) => chain
-                                        .confirmed_spending_transaction(
-                                            &outpoint,
-                                            &output.script_pubkey,
-                                        )
-                                        .inspect_err(|_| claiming.extend(swapcoin.swap_id.clone()))?
-                                        .is_some_and(|tx| swapcoin.is_timelock_spend(&tx)),
-                                    None => false,
-                                };
+                            let refunded = sender_refunded(&swapcoin)
+                                .inspect_err(|_| claiming.extend(swapcoin.swap_id.clone()))?;
                             if !refunded {
                                 claiming.extend(swapcoin.swap_id.clone());
                             }
@@ -4212,6 +4462,61 @@ impl Wallet {
                             return Err(e);
                         }
                     }
+                }
+                // A Legacy coin with both secrets sweeps the funding output, until the
+                // contract spends it. From then on only the hashlock can claim.
+                let mut handed_over = false;
+                let funding = swapcoin
+                    .contract_tx
+                    .input
+                    .first()
+                    .map(|i| i.previous_output);
+                if let (ProtocolVersion::Legacy, Some(_), Some(_), Some(funding)) = (
+                    swapcoin.protocol,
+                    swapcoin.other_privkey,
+                    swapcoin.hash_preimage,
+                    funding,
+                ) {
+                    handed_over = true;
+                    let contract = OutPoint::new(contract_txid, 0);
+                    let unspent = |outpoint: &OutPoint| {
+                        chain
+                            .get_tx_out(&outpoint.txid, outpoint.vout, None)
+                            .map(|output| output.is_some())
+                    };
+                    // The contract output exists only once the funding is spent.
+                    let source = (|| {
+                        Ok(if unspent(&contract)? {
+                            Some(contract)
+                        } else if unspent(&funding)? {
+                            Some(funding)
+                        } else {
+                            None
+                        })
+                    })()
+                    .inspect_err(|_: &WalletError| claiming.extend(swapcoin.swap_id.clone()))?;
+                    let Some(source) = source else {
+                        // Only the sender's confirmed refund ends the claim. Any
+                        // other spend, or a failed lookup, holds our own refund.
+                        let refunded = sender_refunded(&swapcoin)
+                            .inspect_err(|_| claiming.extend(swapcoin.swap_id.clone()))?;
+                        if !refunded {
+                            claiming.extend(swapcoin.swap_id.clone());
+                        }
+                        return Ok(());
+                    };
+                    // Ours to claim, even if the contract spends the funding before
+                    // the lookups below: the next pass then sweeps the contract.
+                    claiming.extend(swapcoin.swap_id.clone());
+                    if source == contract {
+                        swapcoin.other_privkey = None;
+                    }
+                    // The stored sweep is not out. One that spends the other
+                    // output can no longer confirm, so build a new one.
+                    swapcoin.spending_tx = swapcoin
+                        .spending_tx
+                        .take()
+                        .filter(|tx| tx.input.iter().any(|i| i.previous_output == source));
                 }
                 // Determine which UTXO to spend based on protocol and spending path.
                 let (utxo_txid, utxo_vout, input_value) = match swapcoin.protocol {
@@ -4298,6 +4603,9 @@ impl Wallet {
                         return Ok(());
                     } else if swapcoin.other_privkey.is_none()
                         && swapcoin.others_contract_sig.is_some()
+                        // Its contract vanished since it was picked above, so the
+                        // funding may be live again. The next pass picks anew.
+                        && !handed_over
                     {
                         log::info!(
                             "Contract output not on-chain for {} — broadcasting signed contract tx",
@@ -5978,7 +6286,16 @@ mod swap_reservation_tests {
 #[cfg(test)]
 mod prevout_contract_tests {
     use super::{test_support::test_wallet, *};
+    use crate::{protocol::features::LEGACY_HANDOVER_PREIMAGE, wallet::storage::Requires};
+    use bitcoin::hashes::Hash;
     use bitcoind::tempfile::tempdir;
+    use std::collections::BTreeSet;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    fn txid(byte: u8) -> Txid {
+        Txid::from_byte_array([byte; 32])
+    }
 
     #[test]
     fn proof_of_funding_rejects_missing_cached_contract() {
@@ -5989,6 +6306,7 @@ mod prevout_contract_tests {
             .ensure_prevout_matches_cached_contract(
                 &OutPoint::null(),
                 ScriptBuf::from_bytes(vec![0x51]).as_script(),
+                &txid(1),
             )
             .unwrap_err();
 
@@ -5999,7 +6317,7 @@ mod prevout_contract_tests {
     }
 
     #[test]
-    fn cached_contract_matches_only_the_approved_script() {
+    fn cached_contract_matches_only_the_approved_script_and_txid() {
         let temp_dir = tempdir().unwrap();
         let mut wallet = test_wallet(&temp_dir.path().join("wallet.cbor"));
         let prevout = OutPoint::null();
@@ -6007,15 +6325,94 @@ mod prevout_contract_tests {
         let different_contract = ScriptBuf::from_bytes(vec![0x52]);
 
         wallet
-            .cache_prevout_to_contract(&[(prevout, approved_contract.clone())])
+            .cache_prevout_to_contract(&[(prevout, approved_contract.clone(), txid(1))])
+            .unwrap();
+        // An older build would sign another contract with the same script.
+        let mut required = BTreeSet::new();
+        wallet.store.requires(&mut required);
+        assert!(required.contains(LEGACY_HANDOVER_PREIMAGE));
+
+        for (contract, contract_txid, matches) in [
+            (&approved_contract, txid(1), true),
+            (&different_contract, txid(1), false),
+            (&approved_contract, txid(2), false),
+        ] {
+            let checked =
+                wallet.ensure_prevout_matches_cached_contract(&prevout, contract, &contract_txid);
+            assert_eq!(checked.is_ok(), matches);
+        }
+    }
+
+    /// An entry saved before txids were bound does not say which contract we
+    /// signed, so it neither passes a proof nor takes a txid now.
+    #[test]
+    fn script_only_entry_from_an_older_build_is_refused() {
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&temp_dir.path().join("wallet.cbor"));
+        let prevout = OutPoint::null();
+        let contract = ScriptBuf::from_bytes(vec![0x51]);
+        wallet
+            .store
+            .prevout_to_contract_map
+            .insert(prevout, contract.clone());
+
+        assert!(wallet
+            .ensure_prevout_matches_cached_contract(&prevout, &contract, &txid(1))
+            .is_err());
+        assert!(wallet
+            .cache_prevout_to_contract(&[(prevout, contract, txid(1))])
+            .is_err());
+        assert!(wallet.store.prevout_to_contract_txid.is_empty());
+    }
+
+    #[test]
+    fn failed_save_keeps_no_new_binding() {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("wallet.cbor");
+        let mut wallet = test_wallet(&path);
+        let binding = |vout| {
+            let prevout = OutPoint::new(txid(9), vout);
+            (prevout, ScriptBuf::from_bytes(vec![0x51]), txid(1))
+        };
+        let (saved, new) = (binding(0), binding(1));
+        wallet
+            .cache_prevout_to_contract(std::slice::from_ref(&saved))
             .unwrap();
 
-        wallet
-            .ensure_prevout_matches_cached_contract(&prevout, approved_contract.as_script())
-            .unwrap();
+        // A directory at the destination forces the save to fail.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
         assert!(wallet
-            .ensure_prevout_matches_cached_contract(&prevout, different_contract.as_script())
+            .cache_prevout_to_contract(&[saved.clone(), new.clone()])
             .is_err());
+        for ((prevout, contract, txid), kept) in [(&saved, true), (&new, false)] {
+            let checked = wallet.ensure_prevout_matches_cached_contract(prevout, contract, txid);
+            assert_eq!(checked.is_ok(), kept);
+        }
+
+        // A directory we can write but not open must fail the save before the
+        // file is replaced. Root can open it anyway, so it skips this part.
+        #[cfg(unix)]
+        {
+            let set_mode = |mode| {
+                let permissions = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(temp_dir.path(), permissions).unwrap();
+            };
+            std::fs::remove_dir(&path).unwrap();
+            wallet.save_to_disk().unwrap();
+            set_mode(0o300);
+            if std::fs::File::open(temp_dir.path()).is_err() {
+                assert!(wallet
+                    .cache_prevout_to_contract(std::slice::from_ref(&new))
+                    .is_err());
+                set_mode(0o700);
+                let (on_disk, _) =
+                    WalletStore::read_from_disk(&path, Some("test-password".to_string())).unwrap();
+                assert!(on_disk.prevout_to_contract_txid.contains_key(&saved.0));
+                assert!(!on_disk.prevout_to_contract_txid.contains_key(&new.0));
+            }
+            set_mode(0o700);
+        }
     }
 
     #[test]
@@ -6030,28 +6427,35 @@ mod prevout_contract_tests {
         };
         let approved_contract = ScriptBuf::from_bytes(vec![0x51]);
 
+        let approved = (prevout, approved_contract.clone(), txid(1));
+        let new = (new_prevout, ScriptBuf::from_bytes(vec![0x53]), txid(3));
         wallet
-            .cache_prevout_to_contract(&[(prevout, approved_contract.clone())])
+            .cache_prevout_to_contract(std::slice::from_ref(&approved))
             .unwrap();
-        wallet
-            .cache_prevout_to_contract(&[(prevout, approved_contract.clone())])
-            .unwrap();
-        assert!(wallet
-            .cache_prevout_to_contract(&[
-                (new_prevout, ScriptBuf::from_bytes(vec![0x53])),
-                (prevout, ScriptBuf::from_bytes(vec![0x52])),
-            ])
-            .is_err());
-        assert!(!wallet
-            .store
-            .prevout_to_contract_map
-            .contains_key(&new_prevout));
+        wallet.cache_prevout_to_contract(&[approved]).unwrap();
+        // One bad entry refuses its whole batch: another script, another txid,
+        // or a prevout listed twice.
+        for bad in [
+            (prevout, ScriptBuf::from_bytes(vec![0x52]), txid(1)),
+            (prevout, approved_contract.clone(), txid(2)),
+            new.clone(),
+        ] {
+            assert!(wallet
+                .cache_prevout_to_contract(&[new.clone(), bad])
+                .is_err());
+            assert_eq!(wallet.store.prevout_to_contract_map.len(), 1);
+            assert_eq!(wallet.store.prevout_to_contract_txid.len(), 1);
+        }
 
         let (reloaded_store, _) =
             WalletStore::read_from_disk(&wallet_path, Some("test-password".to_string())).unwrap();
         assert_eq!(
             reloaded_store.prevout_to_contract_map.get(&prevout),
             Some(&approved_contract)
+        );
+        assert_eq!(
+            reloaded_store.prevout_to_contract_txid.get(&prevout),
+            Some(&txid(1))
         );
     }
 }
@@ -7207,7 +7611,9 @@ mod timelock_reconcile_tests {
     use super::*;
     use crate::{
         protocol::contract::{create_contract_redeemscript, Hash160},
-        wallet::{blockchain::Electrum, swapcoin::OutgoingSwapCoin, test_wallet},
+        wallet::{
+            blockchain::Electrum, report::MakerReport, swapcoin::OutgoingSwapCoin, test_wallet,
+        },
     };
     use bitcoin::{
         consensus::encode::serialize_hex, hashes::Hash, locktime::absolute::LockTime, BlockHash,
@@ -7842,17 +8248,50 @@ mod timelock_reconcile_tests {
         let (_, outgoing) = wallet.find_unfinished_swapcoins();
         assert_eq!(outgoing.len(), 1);
         assert!(outgoing[0].committed && outgoing[0].incoming_claimed);
+        let report = MakerReport::success(
+            "swap".into(),
+            Instant::now(),
+            10_000,
+            9_500,
+            500,
+            vec![],
+            vec![],
+            60,
+            "regtest".into(),
+            None,
+            None,
+        );
+        wallet
+            .store
+            .pending_maker_reports
+            .insert("swap".into(), report.clone());
         wallet.save_to_disk().unwrap();
 
         // A directory at the destination forces the atomic replacement to fail.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert!(wallet
-            .remove_swap_coins_and_save("swap", true, true)
+            .remove_swap_coins_and_save("swap", true, true, Some(&report))
             .is_err());
         let (_, outgoing) = wallet.find_unfinished_swapcoins();
         assert_eq!(outgoing.len(), 1);
         assert!(outgoing[0].committed && outgoing[0].incoming_claimed);
+        // The report still waits, with no copy left among the finished ones.
+        assert_eq!(
+            wallet.store.pending_maker_reports.get("swap"),
+            Some(&report)
+        );
+        assert!(wallet.swap_reports().maker.is_empty());
+
+        // Two workers hold the same report. Only the first cleanup writes it.
+        std::fs::remove_dir(&path).unwrap();
+        for _ in 0..2 {
+            wallet
+                .remove_swap_coins_and_save("swap", true, true, Some(&report))
+                .unwrap();
+            let reports = wallet.swap_reports().maker;
+            assert_eq!(reports.values().flatten().count(), 1);
+        }
     }
 
     #[test]
@@ -7969,10 +8408,6 @@ mod timelock_reconcile_tests {
         recovery: Transaction,
         recovery_mined: bool,
     ) -> String {
-        use std::io::Read;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
-        let addr = listener.local_addr().unwrap().to_string();
         let header = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header;
         let block_hash = |height: i64| BlockHash::from_byte_array([height as u8; 32]);
         let mut mined =
@@ -8082,6 +8517,17 @@ mod timelock_reconcile_tests {
                 other => panic!("core stub: unexpected call {}", other),
             })
         };
+        serve_core_stub(answer)
+    }
+
+    /// Core JSON-RPC server that answers each call with `answer`.
+    pub(super) fn serve_core_stub(
+        answer: impl Fn(&str, &Value) -> Result<Value, Value> + Send + Sync + 'static,
+    ) -> String {
+        use std::io::Read;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let addr = listener.local_addr().unwrap().to_string();
         let answer = Arc::new(answer);
 
         thread::spawn(move || {
@@ -8135,7 +8581,7 @@ mod timelock_reconcile_tests {
         addr
     }
 
-    fn core(url: String) -> AnyBlockchain {
+    pub(super) fn core(url: String) -> AnyBlockchain {
         AnyBlockchain::CoreRPC(
             crate::wallet::CoreRPC::new(&crate::wallet::CoreRpcConfig {
                 url,
@@ -8199,18 +8645,22 @@ mod timelock_reconcile_tests {
 /// Recovery against the mempool: an incoming contract still there is swept on
 /// a later pass, and our own stuck refund is replaced once fees outbid it.
 #[cfg(test)]
-mod mempool_deferral_tests {
+pub(crate) mod mempool_deferral_tests {
     use super::{
         timelock_reconcile_tests::{
-            electrum, key, pubkey, scripthash, shutdown_after, stub_wallet,
+            core, electrum, key, pubkey, scripthash, serve_core_stub, shutdown_after, stub_wallet,
             taproot_coin_and_recovery, tx, PASSWORD,
         },
         *,
     };
     use crate::{
-        protocol::contract::{create_contract_redeemscript, Hash160},
+        protocol::{
+            contract::{create_contract_redeemscript, Hash160},
+            features::LEGACY_HANDOVER_PREIMAGE,
+        },
         wallet::{
             blockchain::SCRIPT_CACHE_TTL,
+            storage::Requires,
             swapcoin::{IncomingSwapCoin, OutgoingSwapCoin},
             BondReplacement, FidelityBond, FidelityError,
         },
@@ -8223,7 +8673,7 @@ mod mempool_deferral_tests {
     };
     use bitcoind::tempfile::tempdir;
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         fs,
         io::{BufRead, BufReader, Write as IoWrite},
         net::TcpListener,
@@ -8234,13 +8684,20 @@ mod mempool_deferral_tests {
     const TIP: i64 = 600;
     /// Leaves the outgoing contract's 20-block CSV matured at `TIP`.
     const OUTGOING_HEIGHT: i64 = 50;
-    const SWAP: &str = "swap";
+    pub(crate) const SWAP: &str = "swap";
 
     /// What the stub server knows. A height of `0` is the mempool.
-    struct StubChain {
+    pub(crate) struct StubChain {
         txs: HashMap<Txid, (Transaction, i64)>,
-        broadcast: Vec<Txid>,
-        reject_broadcast: bool,
+        pub(crate) broadcast: Vec<Txid>,
+        pub(crate) reject_broadcast: bool,
+        /// Broadcasts turned away by `reject_broadcast`.
+        pub(crate) refused: usize,
+        tip: i64,
+        /// Nonce of every header, so a reorg can change the tip at one height.
+        nonce: u32,
+        /// Orphaned txs the server still returns by txid, in no history.
+        orphans: HashMap<Txid, Transaction>,
         /// Answers a broadcast with this error instead of its txid, after
         /// taking the tx into the chain when the flag is set.
         broadcast_error: Option<(Value, bool)>,
@@ -8248,8 +8705,12 @@ mod mempool_deferral_tests {
         fail_lookups: HashSet<Txid>,
         /// A broadcast tx joins `fail_lookups`.
         fail_lookups_after_broadcast: bool,
+        /// The first lookup of this txid orphans the tx, as a reorg would.
+        pub(crate) orphan_at_lookup: Option<(Txid, Transaction)>,
         /// Every fee estimate, in sat/vB.
-        feerate: f64,
+        pub(crate) feerate: f64,
+        /// Where a broadcast tx lands.
+        pub(crate) broadcast_height: i64,
         /// The wallet file to read at each broadcast request.
         wallet_file: Option<PathBuf>,
         /// Per broadcast request, whether `wallet_file` already held the
@@ -8258,7 +8719,7 @@ mod mempool_deferral_tests {
     }
 
     impl StubChain {
-        fn with(txs: &[(&Transaction, i64)]) -> Arc<Mutex<Self>> {
+        pub(crate) fn with(txs: &[(&Transaction, i64)]) -> Arc<Mutex<Self>> {
             Arc::new(Mutex::new(StubChain {
                 txs: txs
                     .iter()
@@ -8266,13 +8727,50 @@ mod mempool_deferral_tests {
                     .collect(),
                 broadcast: Vec::new(),
                 reject_broadcast: false,
+                refused: 0,
+                tip: TIP,
+                nonce: 0,
+                orphans: HashMap::new(),
                 broadcast_error: None,
                 fail_lookups: HashSet::new(),
                 fail_lookups_after_broadcast: false,
+                orphan_at_lookup: None,
                 feerate: 1.0,
+                broadcast_height: TIP,
                 wallet_file: None,
                 saved_at_send: Vec::new(),
             }))
+        }
+
+        /// Puts `tx` in the mempool.
+        pub(crate) fn add_to_mempool(&mut self, tx: &Transaction) {
+            self.txs.insert(tx.compute_txid(), (tx.clone(), 0));
+        }
+
+        /// Mines `tx` in a new block.
+        pub(crate) fn mine(&mut self, tx: &Transaction) {
+            self.tip += 1;
+            self.txs.insert(tx.compute_txid(), (tx.clone(), self.tip));
+        }
+
+        /// Mines the whole mempool in a new block.
+        pub(crate) fn mine_mempool(&mut self) {
+            self.tip += 1;
+            for (_, height) in self.txs.values_mut().filter(|(_, height)| *height == 0) {
+                *height = self.tip;
+            }
+        }
+
+        /// Mines `tx` in a block that replaces the tip at the same height.
+        pub(crate) fn reorg_in(&mut self, tx: &Transaction) {
+            self.nonce += 1;
+            self.txs.insert(tx.compute_txid(), (tx.clone(), self.tip));
+        }
+
+        /// Forgets `tx`, as a reorg does when a conflict replaces it.
+        pub(crate) fn orphan(&mut self, tx: &Transaction) {
+            self.tip += 1;
+            self.txs.remove(&tx.compute_txid());
         }
 
         fn script_of(&self, outpoint: &OutPoint) -> Option<&ScriptBuf> {
@@ -8323,25 +8821,28 @@ mod mempool_deferral_tests {
         }
     }
 
-    /// Electrum server over `chain`. A broadcast tx is mined at `TIP` at once,
-    /// so a pass's confirmation wait returns on its first poll.
-    fn start_electrum_stub(chain: Arc<Mutex<StubChain>>) -> String {
+    /// Electrum server over `chain`. By default a broadcast tx is mined at `TIP`
+    /// at once, so a pass's confirmation wait returns on its first poll.
+    pub(crate) fn start_electrum_stub(chain: Arc<Mutex<StubChain>>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
         let url = format!("tcp://{}", listener.local_addr().unwrap());
         let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
         let genesis_hash = genesis.block_hash().to_string();
-        let header_hex = serialize_hex(&genesis.header);
+        let header = genesis.header;
 
         thread::spawn(move || {
             for incoming in listener.incoming() {
                 let Ok(stream) = incoming else { continue };
                 let _ = stream.set_nodelay(true);
-                let (genesis_hash, header_hex) = (genesis_hash.clone(), header_hex.clone());
+                let genesis_hash = genesis_hash.clone();
                 let chain = chain.clone();
                 thread::spawn(move || {
                     let answer = |req: &Value| -> Value {
                         let param = req["params"][0].as_str().unwrap_or_default();
                         let mut chain = chain.lock().unwrap();
+                        let mut header = header;
+                        header.nonce += chain.nonce;
+                        let header_hex = serialize_hex(&header);
                         let result = match req["method"].as_str().unwrap_or_default() {
                             "server.features" => json!({
                                 "server_version": "stub",
@@ -8352,7 +8853,7 @@ mod mempool_deferral_tests {
                                 "pruning": Value::Null,
                             }),
                             "blockchain.headers.subscribe" => {
-                                json!({"height": TIP, "hex": header_hex})
+                                json!({"height": chain.tip, "hex": header_hex})
                             }
                             "blockchain.block.header" => json!(header_hex),
                             "blockchain.estimatefee" => json!(chain.feerate / 100_000.0),
@@ -8368,8 +8869,18 @@ mod mempool_deferral_tests {
                                 }});
                             }
                             "blockchain.transaction.get" => {
-                                match param.parse::<Txid>().ok().and_then(|t| chain.txs.get(&t)) {
-                                    Some((tx, _)) => json!(serialize_hex(tx)),
+                                let txid = param.parse::<Txid>().ok();
+                                if let Some((_, tx)) = chain
+                                    .orphan_at_lookup
+                                    .take_if(|(wanted, _)| Some(*wanted) == txid)
+                                {
+                                    chain.orphan(&tx);
+                                }
+                                match txid.and_then(|t| {
+                                    let known = chain.txs.get(&t).map(|(tx, _)| tx);
+                                    known.or_else(|| chain.orphans.get(&t))
+                                }) {
+                                    Some(tx) => json!(serialize_hex(tx)),
                                     None => {
                                         return json!({"jsonrpc": "2.0", "id": req["id"], "error": {
                                             "code": 2,
@@ -8399,6 +8910,7 @@ mod mempool_deferral_tests {
                                     chain.saved_at_send.push(saved);
                                 }
                                 if chain.reject_broadcast {
+                                    chain.refused += 1;
                                     return json!({"jsonrpc": "2.0", "id": req["id"], "error": {
                                         "code": -26, "message": "transaction temporarily rejected",
                                     }});
@@ -8414,7 +8926,8 @@ mod mempool_deferral_tests {
                                     }
                                     return json!({"jsonrpc": "2.0", "id": req["id"], "error": error});
                                 }
-                                chain.txs.insert(txid, (tx, TIP));
+                                let height = chain.broadcast_height;
+                                chain.txs.insert(txid, (tx, height));
                                 chain.broadcast.push(txid);
                                 json!(txid.to_string())
                             }
@@ -8467,7 +8980,7 @@ mod mempool_deferral_tests {
     }
 
     /// Our Legacy outgoing coin of the same swap.
-    fn outgoing_coin() -> OutgoingSwapCoin {
+    pub(crate) fn outgoing_coin() -> OutgoingSwapCoin {
         let redeemscript =
             create_contract_redeemscript(&pubkey(5), &pubkey(6), &Hash160::all_zeros(), &20);
         let contract_tx = tx(
@@ -8572,6 +9085,218 @@ mod mempool_deferral_tests {
                 .unwrap();
         assert_eq!(resent, sent);
         assert_eq!(chain.lock().unwrap().broadcast, vec![sweep]);
+    }
+
+    /// A Legacy incoming coin after the handover, holding the peer's key and
+    /// the preimage, with the funding tx its contract spends.
+    pub(crate) fn handed_over_coin() -> (IncomingSwapCoin, Transaction) {
+        let mut coin = incoming_coin();
+        let multisig = coin.multisig_redeemscript.as_ref().unwrap().to_p2wsh();
+        let parent = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        let funding = tx(parent, 51_000, multisig);
+        coin.contract_tx.input[0].previous_output = OutPoint::new(funding.compute_txid(), 0);
+        coin.funding_amount = Amount::from_sat(51_000);
+        coin.set_other_privkey(key(4));
+        (coin, funding)
+    }
+
+    /// A spend of a Legacy contract: with `preimage` a hashlock claim, without
+    /// it a timelock refund.
+    pub(crate) fn contract_spend(
+        contract_tx: &Transaction,
+        redeemscript: &ScriptBuf,
+        preimage: &[u8],
+    ) -> Transaction {
+        let outpoint = OutPoint::new(contract_tx.compute_txid(), 0);
+        let mut spend = tx(outpoint, 49_000, ScriptBuf::new());
+        spend.input[0].witness =
+            Witness::from_slice(&[&[1; 71][..], preimage, redeemscript.as_bytes()]);
+        spend
+    }
+
+    /// With both secrets the sweep follows the chain: the funding output while
+    /// it is unspent, the contract output by hashlock once the contract is out.
+    /// A stored sweep of the other output can never confirm and is rebuilt, even
+    /// when the server still returns it by txid after a reorg orphaned it.
+    #[test]
+    fn handed_over_coin_sweeps_whichever_output_is_live() {
+        for (contract_out, orphaned) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let (mut incoming, funding) = handed_over_coin();
+            let contract_txid = incoming.contract_tx.compute_txid();
+            let mut chain = vec![(&funding, 50)];
+            let contract_tx = incoming.contract_tx.clone();
+            let mut stale = incoming.clone();
+            if contract_out {
+                chain.push((&contract_tx, 50));
+            } else {
+                stale.other_privkey = None;
+            }
+            let stale_sweep = stale
+                .sign_spend_transaction(Amount::from_sat(50_000), &ScriptBuf::new(), 1.0)
+                .unwrap();
+            incoming.spending_tx = Some(stale_sweep.clone());
+
+            let chain = StubChain::with(&chain);
+            if orphaned {
+                let txid = stale_sweep.compute_txid();
+                chain
+                    .lock()
+                    .unwrap()
+                    .orphans
+                    .insert(txid, stale_sweep.clone());
+            }
+            let url = start_electrum_stub(chain.clone());
+            let temp_dir = tempdir().unwrap();
+            let path = temp_dir.path().join("wallet.cbor");
+            let wallet = wallet_with(&path, &url, &incoming, None);
+            let handover = PrivateKeyHandover {
+                id: SWAP.into(),
+                privkeys: vec![],
+                preimage: None,
+            };
+            let reply = (handover.clone(), handover, vec![]);
+            wallet
+                .write()
+                .unwrap()
+                .store
+                .handover_replies
+                .insert(SWAP.into(), reply);
+            let outcome = Wallet::sweep_incoming_swapcoins_for_role(
+                &wallet,
+                &electrum(&url),
+                &shutdown_after(60),
+                None,
+                SwapRole::Maker,
+                true,
+            )
+            .unwrap();
+
+            let chain = chain.lock().unwrap();
+            let [sweep] = chain.broadcast[..] else {
+                panic!("expected one sweep, got {:?}", chain.broadcast);
+            };
+            assert_ne!(sweep, stale_sweep.compute_txid());
+            assert_eq!(outcome.resolved, vec![(contract_txid, sweep)]);
+            let input = &chain.txs[&sweep].0.input[0];
+            let source = if contract_out {
+                assert_eq!(input.witness.nth(1), Some(&[7; 32][..]));
+                contract_txid
+            } else {
+                funding.compute_txid()
+            };
+            assert_eq!(input.previous_output, OutPoint::new(source, 0));
+            // The saved reply keeps the coin with its sweep, to check a replay.
+            let (saved, _) = WalletStore::read_from_disk(&path, Some(PASSWORD.into())).unwrap();
+            let [kept] = &saved.handover_replies[SWAP].2[..] else {
+                panic!("expected one swept coin");
+            };
+            assert_eq!(kept.spending_tx.as_ref().unwrap().compute_txid(), sweep);
+            // An older build would not see that coin.
+            let mut required = BTreeSet::new();
+            saved.requires(&mut required);
+            assert!(required.contains(LEGACY_HANDOVER_PREIMAGE));
+            // Only the hashlock claim is reported as a recovery.
+            let reports = wallet.read().unwrap().swap_reports().recovery;
+            assert_eq!(reports.len(), contract_out as usize);
+        }
+    }
+
+    /// The contract can spend the funding right after the pass picked it, and a
+    /// reorg can drop the contract after the pass picked that. The claim must
+    /// hold, or the same pass refunds our outgoing coin. The contract must not
+    /// be sent again either: the funding may be live.
+    #[test]
+    fn funding_spent_between_lookups_keeps_the_claim() {
+        for contract_vanishes in [false, true] {
+            let (mut incoming, funding) = handed_over_coin();
+            let digest = secp256k1::Message::from_digest([1; 32]);
+            incoming.others_contract_sig = Some(bitcoin::ecdsa::Signature::sighash_all(
+                crate::utill::global_secp().sign_ecdsa(&digest, &key(4)),
+            ));
+            let picked = if contract_vanishes {
+                incoming.contract_tx.compute_txid()
+            } else {
+                funding.compute_txid()
+            };
+            let looked = Mutex::new(false);
+            let sent = Arc::new(Mutex::new(false));
+            let stub_sent = sent.clone();
+            let url = serve_core_stub(move |method, params| {
+                if method != "gettxout" {
+                    *stub_sent.lock().unwrap() = true;
+                    return Ok(Value::Null);
+                }
+                // The picked output is live at the first look only.
+                let live = params[0] == json!(picked.to_string())
+                    && !std::mem::replace(&mut *looked.lock().unwrap(), true);
+                Ok(if live {
+                    json!({
+                        "bestblock": Txid::all_zeros(), "confirmations": 1,
+                        "value": 0.00051, "coinbase": false,
+                        "scriptPubKey": {"asm": "", "hex": "", "type": null},
+                    })
+                } else {
+                    Value::Null
+                })
+            });
+            let temp_dir = tempdir().unwrap();
+            let path = temp_dir.path().join("wallet.cbor");
+            let mut wallet = stub_wallet(&path, core(url.clone()));
+            wallet.add_incoming_swapcoin(&incoming);
+            let (sweeps, claiming) = Wallet::broadcast_incoming_sweeps(
+                &RwLock::new(wallet),
+                &core(url),
+                &shutdown_after(60),
+                None,
+                &mut true,
+            )
+            .unwrap();
+            assert!(sweeps.is_empty());
+            assert_eq!(claiming, HashSet::from([SWAP.to_string()]));
+            assert!(!*sent.lock().unwrap());
+        }
+    }
+
+    /// Once the contract output is gone too, only the sender's confirmed
+    /// refund ends the claim. One still in the mempool, or a backend that
+    /// cannot answer, keeps it, so our own refund does not go out.
+    #[test]
+    fn handed_over_claim_ends_only_with_the_senders_confirmed_refund() {
+        for (refund_height, lookup_fails, held) in
+            [(TIP, false, false), (0, false, true), (TIP, true, true)]
+        {
+            let (incoming, funding) = handed_over_coin();
+            let contract_txid = incoming.contract_tx.compute_txid();
+            let redeemscript = incoming.contract_redeemscript.as_ref().unwrap();
+            let refund = contract_spend(&incoming.contract_tx, redeemscript, &[]);
+            let chain = StubChain::with(&[
+                (&funding, 50),
+                (&incoming.contract_tx, 50),
+                (&refund, refund_height),
+            ]);
+            if lookup_fails {
+                chain.lock().unwrap().fail_lookups.insert(contract_txid);
+            }
+            let url = start_electrum_stub(chain.clone());
+            let temp_dir = tempdir().unwrap();
+            let path = temp_dir.path().join("wallet.cbor");
+            let wallet = wallet_with(&path, &url, &incoming, None);
+            let (sweeps, claiming) = Wallet::broadcast_incoming_sweeps(
+                &wallet,
+                &electrum(&url),
+                &shutdown_after(60),
+                None,
+                &mut false,
+            )
+            .unwrap();
+
+            assert!(sweeps.is_empty() && chain.lock().unwrap().broadcast.is_empty());
+            assert_eq!(claiming.contains(SWAP), held);
+            let wallet = wallet.read().unwrap();
+            let kept = &wallet.store.incoming_swapcoins[&contract_txid.to_string()];
+            assert!(kept.other_privkey.is_some() && kept.hash_preimage.is_some());
+        }
     }
 
     /// Txs one recovery pass broadcasts for a swap whose outgoing timelock has
@@ -9047,14 +9772,18 @@ mod mempool_deferral_tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert!(wallet
-            .save_funding_batch(std::slice::from_ref(&incoming), std::slice::from_ref(&coin))
+            .save_funding_batch(
+                std::slice::from_ref(&incoming),
+                std::slice::from_ref(&coin),
+                None
+            )
             .is_err());
         assert_eq!(wallet.get_incoming_swapcoins_count(), 0);
         assert_eq!(wallet.get_outgoing_swapcoins_count(), 0);
 
         std::fs::remove_dir(&path).unwrap();
         wallet
-            .save_funding_batch(std::slice::from_ref(&incoming), &[coin])
+            .save_funding_batch(std::slice::from_ref(&incoming), &[coin], None)
             .unwrap();
         let (store, _) = WalletStore::read_from_disk(&path, Some(PASSWORD.into())).unwrap();
         assert_eq!(store.incoming_swapcoins.len(), 1);
@@ -9116,6 +9845,7 @@ mod mempool_deferral_tests {
                 &shutdown_after(60),
                 None,
                 role,
+                true,
             )
             .unwrap();
             assert_eq!(swept.resolved.len(), 1);
@@ -9172,7 +9902,7 @@ mod mempool_deferral_tests {
         assert!(Wallet::finish_recoveries(
             &wallet,
             &backend,
-            &shutdown,
+            Some(&shutdown),
             sweeps.clone(),
             Vec::new(),
             Vec::new(),
@@ -9191,7 +9921,7 @@ mod mempool_deferral_tests {
         let recovered = Wallet::finish_recoveries(
             &wallet,
             &backend,
-            &shutdown,
+            Some(&shutdown),
             sweeps,
             Vec::new(),
             Vec::new(),

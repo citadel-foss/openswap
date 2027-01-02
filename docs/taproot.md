@@ -33,7 +33,9 @@ with exactly 32 bytes; a leaf that took any length would let a taker claim with
 a longer preimage and leave the maker unable to claim its own incoming coin.
 Builds from before this check use a leaf without it and do not list the
 `taproot-sized-hashlock` feature. Every Taproot swap requires that feature, so
-those peers are refused for Taproot and can still swap over Legacy.
+those peers are refused for Taproot. A Legacy swap needs both peers to support
+`legacy-handover-preimage`, so a peer without that feature is refused for Legacy
+as well.
 
 ## Complete Message Flow (1 Taker + 2 Makers)
 
@@ -215,6 +217,7 @@ MakerToTakerMessage::TaprootPrivateKeyHandover(PrivateKeyHandover)
 PrivateKeyHandover {
     id: String,                  // Swap ID
     privkeys: Vec<SwapPrivkey>,  // One outgoing contract key per contract
+    preimage: Option<Preimage>,  // Only the Legacy taker sends it; Taproot leaves it out
 }
 ```
 
@@ -398,6 +401,7 @@ TaprootContractData {
 PrivateKeyHandover {
     id: String,
     privkeys: Vec<SwapPrivkey>,
+    preimage: Option<Preimage>,  // Only the Legacy taker sends it; Taproot leaves it out
 }
 
 SwapPrivkey {

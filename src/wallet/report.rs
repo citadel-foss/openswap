@@ -532,7 +532,7 @@ fn print_report_utxos(label: &str, utxos: &[ReportUtxo]) {
 }
 
 /// Maker-perspective record for one swap.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MakerReport {
     /// Unique swap identifier derived from the preimage hash.
     pub swap_id: String,
@@ -600,11 +600,16 @@ impl MakerReport {
 
     /// Stores this report, and its proof if any, in `wallet` and saves it.
     pub fn save_to_wallet(&self, wallet: &mut Wallet) -> Result<(), WalletError> {
+        self.store_in_wallet(wallet)?;
+        wallet.save_to_disk()
+    }
+
+    /// Stores this report, and its proof if any. The caller saves the wallet.
+    pub(crate) fn store_in_wallet(&self, wallet: &mut Wallet) -> Result<(), WalletError> {
         if let Some(proof) = &self.deniability_proof {
             wallet.push_report(DENIABILITY_PROOFS, proof)?;
         }
-        wallet.push_report(MAKER_REPORTS, self)?;
-        wallet.save_to_disk()
+        wallet.push_report(MAKER_REPORTS, self)
     }
 
     /// Print a human-readable summary to stdout.

@@ -15,7 +15,7 @@ use crate::{
     protocol::{
         common_messages::ProtocolVersion,
         contract2::{calculate_contract_sighash, parse_hashlock_script},
-        features::TAPROOT_SIZED_HASHLOCK,
+        features::{LEGACY_HANDOVER_PREIMAGE, TAPROOT_SIZED_HASHLOCK},
         musig_interface::{
             aggregate_partial_signatures_compat, generate_new_nonce_pair_compat,
             generate_partial_signature_compat, get_aggregated_nonce_compat,
@@ -138,6 +138,10 @@ pub struct IncomingSwapCoin {
     pub internal_key: Option<XOnlyPublicKey>,
     /// Persisted incoming sweep transaction, reused during crash recovery.
     pub spending_tx: Option<Transaction>,
+    /// The sender's funding transaction (Legacy maker only). A confirmed spend of
+    /// one of its inputs elsewhere shows that this coin can never be claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_tx: Option<Transaction>,
     /// PaySwap settlement destination; `None` sweeps to a wallet-internal address.
     pub payment_target: Option<PaymentTarget>,
     /// Negotiated swap feerate (sats/vB). Settlement sweeps pay this rate:
@@ -154,12 +158,12 @@ impl Requires for IncomingSwapCoin {
             my_privkey: _,
             my_pubkey: _,
             other_pubkey: _,
-            other_privkey: _,
+            other_privkey,
             contract_tx: _,
             contract_txid: _,
             hashlock_privkey: _,
             funding_amount: _,
-            hash_preimage: _,
+            hash_preimage,
             swap_id: _,
             contract_redeemscript: _,
             multisig_redeemscript: _,
@@ -169,11 +173,21 @@ impl Requires for IncomingSwapCoin {
             tap_tweak: _,
             internal_key: _,
             spending_tx: _,
+            // Without it an older build only keeps waiting for a spend.
+            funding_tx: _,
             payment_target,
             negotiated_feerate: _,
         } = self;
         protocol_requires(protocol);
         hashlock_requires(hashlock_script, out);
+        // An older build given both secrets sweeps only the funding output. Once
+        // the contract spends that, it never makes the hashlock claim.
+        if *protocol == ProtocolVersion::Legacy
+            && other_privkey.is_some()
+            && hash_preimage.is_some()
+        {
+            out.insert(LEGACY_HANDOVER_PREIMAGE);
+        }
         if let Some(PaymentTarget {
             script_pubkey: _,
             amount: _,
@@ -221,6 +235,7 @@ impl IncomingSwapCoin {
             tap_tweak: None,
             internal_key: None,
             spending_tx: None,
+            funding_tx: None,
             payment_target: None,
             negotiated_feerate,
         }
@@ -255,6 +270,7 @@ impl IncomingSwapCoin {
             tap_tweak: None,
             internal_key: None,
             spending_tx: None,
+            funding_tx: None,
             payment_target: None,
             negotiated_feerate,
         }
@@ -1739,8 +1755,11 @@ mod timelock_spend_tests {
 #[cfg(test)]
 mod requires_tests {
     use super::*;
-    use crate::protocol::contract2::{
-        create_hashlock_script, create_timelock_script, create_unsized_hashlock_script,
+    use crate::protocol::{
+        contract2::{
+            create_hashlock_script, create_timelock_script, create_unsized_hashlock_script,
+        },
+        features::{check_requires, supported},
     };
     use bitcoin::{
         absolute::LockTime, secp256k1::Secp256k1, transaction::Version, PublicKey as BtcPublicKey,
@@ -1799,6 +1818,43 @@ mod requires_tests {
         // Swaps stored before the size check still open in older builds.
         for required in coins(create_unsized_hashlock_script(&[7; 32], &xonly)) {
             assert!(required.is_empty());
+        }
+    }
+
+    /// Only a Legacy coin with both secrets keeps out builds that would skip its
+    /// hashlock claim. With one secret or none they still sweep it correctly.
+    #[test]
+    fn legacy_coin_with_both_secrets_refuses_older_builds() {
+        let key = SecretKey::from_slice(&[2; 32]).unwrap();
+        let pubkey = BtcPublicKey::new(key.public_key(&Secp256k1::new()));
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        };
+        let older: Vec<_> = supported()
+            .into_iter()
+            .filter(|name| *name != LEGACY_HANDOVER_PREIMAGE)
+            .collect();
+        for (privkey, preimage) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut coin = IncomingSwapCoin::new_legacy(
+                key,
+                pubkey,
+                tx.clone(),
+                ScriptBuf::new(),
+                key,
+                Amount::ONE_BTC,
+                2,
+            );
+            coin.other_privkey = privkey.then_some(key);
+            coin.hash_preimage = preimage.then_some([7; 32]);
+            let required = names(&coin);
+            assert_eq!(
+                check_requires(&required, &older).is_err(),
+                privkey && preimage
+            );
+            assert_eq!(check_requires(&required, &supported()), Ok(()));
         }
     }
 }

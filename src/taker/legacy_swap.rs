@@ -13,7 +13,8 @@ use crate::{
         common_messages::{MakerToTakerMessage, TakerToMakerMessage},
         contract::{
             create_contract_redeemscript, create_multisig_redeemscript, create_senders_contract_tx,
-            read_pubkeys_from_multisig_redeemscript, sign_contract_tx,
+            read_pubkeys_from_multisig_redeemscript, read_timelock_pubkey_from_contract,
+            sign_contract_tx,
         },
         error::ProtocolError,
         legacy_messages::{
@@ -37,6 +38,22 @@ use super::{
 
 /// Delay to allow the Maker to broadcast its funding transactions before we poll.
 const MAKER_BROADCAST_DELAY: Duration = Duration::from_secs(2);
+
+/// The signing request the next hop gets for a maker's checked sender contract.
+/// It rebuilds the contract from the timelock key, so send the one in the
+/// checked script, not the one the maker named beside it.
+pub(super) fn forwarded_sender_info(
+    info: &SenderContractTxInfo,
+) -> Result<ContractTxInfoForSender, TakerError> {
+    Ok(ContractTxInfoForSender {
+        multisig_nonce: info.multisig_nonce,
+        hashlock_nonce: info.hashlock_nonce,
+        timelock_pubkey: read_timelock_pubkey_from_contract(&info.contract_redeemscript)?,
+        senders_contract_tx: info.contract_tx.clone(),
+        multisig_redeemscript: info.multisig_redeemscript.clone(),
+        funding_input_value: info.funding_amount,
+    })
+}
 
 impl Taker {
     /// Create Legacy (ECDSA) funding transactions and swapcoins (static version).
@@ -279,6 +296,16 @@ impl Taker {
                     "Step 1: Requesting sender contract signatures from maker {}",
                     maker_idx
                 );
+                #[cfg(feature = "integration-test")]
+                if self.behavior == super::api::TakerBehavior::MisdeclareFundingValue {
+                    log::warn!("Test behavior: declaring a false funding value for signing");
+                    // The contract pays the declared value less a fixed fee, so
+                    // both move together and the maker still signs.
+                    for coin in &mut self.swap_state_mut()?.outgoing_swapcoins {
+                        coin.funding_amount -= bitcoin::Amount::ONE_SAT;
+                        coin.contract_tx.output[0].value -= bitcoin::Amount::ONE_SAT;
+                    }
+                }
                 let sender_sigs = self.exchange_req_sender_sigs(
                     &maker_address,
                     &swap_id,
@@ -1350,18 +1377,10 @@ impl Taker {
         locktime: u16,
     ) -> Result<Vec<bitcoin::ecdsa::Signature>, TakerError> {
         let mut stream = self.net_connect(maker_address)?;
-        // Build ContractTxInfoForSender from SenderContractTxInfo
-        let txs_info: Vec<ContractTxInfoForSender> = senders_info
+        let txs_info = senders_info
             .iter()
-            .map(|info| ContractTxInfoForSender {
-                multisig_nonce: info.multisig_nonce,
-                hashlock_nonce: info.hashlock_nonce,
-                timelock_pubkey: info.timelock_pubkey,
-                senders_contract_tx: info.contract_tx.clone(),
-                multisig_redeemscript: info.multisig_redeemscript.clone(),
-                funding_input_value: info.funding_amount,
-            })
-            .collect();
+            .map(forwarded_sender_info)
+            .collect::<Result<Vec<_>, TakerError>>()?;
 
         let req = ReqContractSigsForSender {
             id: swap_id.to_string(),

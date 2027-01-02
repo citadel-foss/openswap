@@ -469,7 +469,7 @@ impl SwapHtlc {
     }
 
     /// Verifies that `output` pays the expected script and exactly
-    /// `expected_value` (recreate-and-compare, like `is_contract_out_valid`).
+    /// `expected_value` (recreate-and-compare).
     pub fn validate_funding_output(
         &self,
         output: &TxOut,

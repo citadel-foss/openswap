@@ -8,8 +8,9 @@
 
 use crate::{
     protocol::{
+        common_messages::PrivateKeyHandover,
         contract::ln_swapout_claim_needs_auth,
-        features::{LN_SWAP_OUT_AUTH, LN_SWAP_OUT_CLAIM},
+        features::{LEGACY_HANDOVER_PREIMAGE, LN_SWAP_OUT_AUTH, LN_SWAP_OUT_CLAIM},
     },
     security::{
         decrypt_struct, decrypt_with_password, encrypt_struct, encrypt_struct_v2,
@@ -21,11 +22,14 @@ use crate::{
 };
 
 use super::{
-    backup::RestoreOptions, error::WalletError, fidelity::FidelityBond, report::SwapReportFile,
+    backup::RestoreOptions,
+    error::WalletError,
+    fidelity::FidelityBond,
+    report::{MakerReport, SwapReportFile},
 };
 
 use bip39::Mnemonic;
-use bitcoin::{bip32::Xpriv, Network, OutPoint, ScriptBuf};
+use bitcoin::{bip32::Xpriv, Network, OutPoint, ScriptBuf, Txid};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_cbor::{value::from_value, Value};
 #[cfg(unix)]
@@ -295,8 +299,31 @@ pub(crate) struct WalletStore {
     /// Map of swap_id to watch-only swapcoins.
     #[serde(default)]
     pub(super) watchonly_swapcoins: HashMap<String, Vec<WatchOnlySwapCoin>>,
-    /// Map of prevout to contract redeemscript.
+    /// Map of prevout to the scriptPubKey of the contract signed for it.
     pub(super) prevout_to_contract_map: HashMap<OutPoint, ScriptBuf>,
+    /// Txid of the one contract we signed for each prevout in the map above.
+    /// An entry saved before this field existed has no txid, and is refused.
+    #[serde(default)]
+    pub(super) prevout_to_contract_txid: HashMap<OutPoint, Txid>,
+    /// The Legacy handover request of each open swap and our reply, by swap id,
+    /// so a retry gets the same keys after a restart. The incoming coins swept
+    /// since are kept with their sweeps: a reorg can undo one before the retry.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[allow(clippy::type_complexity)]
+    pub(crate) handover_replies: HashMap<
+        String,
+        (
+            PrivateKeyHandover,
+            PrivateKeyHandover,
+            Vec<IncomingSwapCoin>,
+        ),
+    >,
+    /// The success report of each open Legacy swap, by swap id, saved with the
+    /// handover and still without its UTXOs. Cleanup adds those, sets the end time
+    /// and moves it to `reports`, or drops it unless the confirmed spends show a
+    /// fee was earned.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) pending_maker_reports: HashMap<String, MakerReport>,
     /// Set of swept incoming swap coin scriptpubkeys to prevent mixing with regular UTXOs
     pub(crate) swept_incoming_swapcoins: HashSet<ScriptBuf>,
     /// List of all fidelity bonds.
@@ -381,6 +408,10 @@ impl Requires for WalletStore {
             outgoing_swapcoins,
             watchonly_swapcoins,
             prevout_to_contract_map: _,
+            prevout_to_contract_txid,
+            handover_replies,
+            // An older build only leaves the report unwritten.
+            pending_maker_reports: _,
             swept_incoming_swapcoins: _,
             fidelity_bond,
             last_synced_height: _,
@@ -406,6 +437,12 @@ impl Requires for WalletStore {
             // Kept for a newer build; this one needs nothing from them.
             extra: _,
         } = self;
+        // An older build checks only the script, so it could sign a second
+        // contract for a prevout whose txid is already bound. It also cannot see
+        // the swept coins kept with a reply, to claim one again after a reorg.
+        if !prevout_to_contract_txid.is_empty() || !handover_replies.is_empty() {
+            out.insert(LEGACY_HANDOVER_PREIMAGE);
+        }
         incoming_swapcoins.values().for_each(|c| c.requires(out));
         outgoing_swapcoins.values().for_each(|c| c.requires(out));
         watchonly_swapcoins
@@ -882,6 +919,9 @@ impl WalletStore {
             outgoing_swapcoins: HashMap::new(),
             watchonly_swapcoins: HashMap::new(),
             prevout_to_contract_map: HashMap::new(),
+            prevout_to_contract_txid: HashMap::new(),
+            handover_replies: HashMap::new(),
+            pending_maker_reports: HashMap::new(),
             swept_incoming_swapcoins: HashSet::new(),
             fidelity_bond: Vec::new(),
             last_synced_height: None,
@@ -1245,6 +1285,9 @@ pub(crate) mod compat_support {
         store.wallet_birthday = Some(101);
         store.last_synced_height = Some(202);
         store.prevout_to_contract_map.insert(point, script.clone());
+        store
+            .prevout_to_contract_txid
+            .insert(point, tx.compute_txid());
         store.swept_incoming_swapcoins.insert(script.clone());
         store.fidelity_bond.push(FidelityBond {
             outpoint: point,
@@ -1566,6 +1609,9 @@ pub(crate) mod compat_support {
         assert_eq!(
             file.requires,
             [
+                // The sample has a bound contract txid, and a Legacy incoming
+                // coin with both secrets.
+                LEGACY_HANDOVER_PREIMAGE,
                 "ln-swap-in",
                 "ln-swap-out",
                 crate::security::WALLET_STORE_FORMAT
@@ -1593,7 +1639,7 @@ pub(crate) mod compat_support {
 
 /// Writes `path` through a fsynced tempfile in the same directory, then
 /// renames it into place (refusing an existing file when `no_clobber`).
-/// A failure at any step leaves `path` as it was.
+/// A failure leaves `path` as it was, unless only the last directory sync failed.
 fn write_atomic(
     path: &Path,
     no_clobber: bool,
@@ -1612,6 +1658,9 @@ fn write_atomic(
     writer.flush()?;
     drop(writer);
     tmp.as_file().sync_all()?;
+    // Opened before the rename, so a failure here leaves the old file in place.
+    #[cfg(not(windows))]
+    let directory = File::open(parent)?;
     if no_clobber {
         tmp.persist_noclobber(path)
     } else {
@@ -1620,7 +1669,7 @@ fn write_atomic(
     .map_err(|e| e.error)?;
     // Without this the rename itself may not survive a crash.
     #[cfg(not(windows))]
-    File::open(parent)?.sync_all()?;
+    directory.sync_all()?;
     Ok(())
 }
 

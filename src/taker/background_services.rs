@@ -219,7 +219,7 @@ impl RecoveryLoop {
                         // A failed save keeps the coins for the next pass.
                         let saved = lock_debug!(wallet.write()).is_ok_and(|mut w| {
                             swap_ids.iter().all(|swap_id| {
-                                w.remove_swap_coins_and_save(swap_id, true, true)
+                                w.remove_swap_coins_and_save(swap_id, true, true, None)
                                     .inspect_err(|e| {
                                         log::warn!("Recovery loop: cleanup save: {:?}", e)
                                     })
@@ -937,7 +937,7 @@ mod tests {
             let mut guard = live.lock().unwrap();
             let mut wallet = wallet.write().unwrap();
             assert!(wallet
-                .remove_swap_coins_and_save("prepared", true, true)
+                .remove_swap_coins_and_save("prepared", true, true, None)
                 .is_err());
             assert_eq!(guard.as_deref(), Some("prepared"));
             assert_eq!(wallet.get_incoming_swapcoins_count(), 1);
@@ -956,7 +956,7 @@ mod tests {
             let mut guard = live.lock().unwrap();
             let mut wallet = wallet.write().unwrap();
             wallet
-                .remove_swap_coins_and_save("prepared", true, true)
+                .remove_swap_coins_and_save("prepared", true, true, None)
                 .unwrap();
             RecoveryLoop::finish_handover(&wallet, &mut guard).unwrap();
             assert_eq!(wallet.get_incoming_swapcoins_count(), 0);

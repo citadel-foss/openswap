@@ -54,6 +54,11 @@ pub const KNOWN: &[Feature] = &[
         flows: &["taproot"],
         lightning: false,
     },
+    Feature {
+        name: LEGACY_HANDOVER_PREIMAGE,
+        flows: &["legacy"],
+        lightning: false,
+    },
 ];
 
 /// The peer serves BIP324 connections. A transport, not a flow: it is never
@@ -75,8 +80,16 @@ pub const TRANSPORTS: &[&str] = &[BIP324];
 /// downstream claim reveals and let the sender refund the incoming coin.
 pub const TAPROOT_SIZED_HASHLOCK: &str = "taproot-sized-hashlock";
 
+/// The Legacy taker sends the preimage with its private keys, and the maker
+/// refuses a handover without it.
+///
+/// A maker without the preimage cannot claim an incoming contract that is
+/// broadcast before its sweep. A peer without this name neither sends nor
+/// saves the preimage, so it is refused before funding.
+pub const LEGACY_HANDOVER_PREIMAGE: &str = "legacy-handover-preimage";
+
 /// Requirements every swap of their flow has, on top of any configured.
-pub const BUILT_IN_REQUIRES: &[&str] = &[TAPROOT_SIZED_HASHLOCK];
+pub const BUILT_IN_REQUIRES: &[&str] = &[TAPROOT_SIZED_HASHLOCK, LEGACY_HANDOVER_PREIMAGE];
 
 /// Required by a stored swap-out record that holds an authorization secret.
 ///
@@ -428,11 +441,7 @@ mod tests {
     fn a_taker_requiring_bip324_swaps_only_over_bip324() {
         let required = vec![BIP324.to_string()];
         for flow in ["legacy", "taproot", "ln-swap-in", "ln-swap-out"] {
-            let pins = if flow == "taproot" {
-                names(&[flow, TAPROOT_SIZED_HASHLOCK])
-            } else {
-                names(&[flow])
-            };
+            let pins = full_pins(flow);
             assert_eq!(unmet_for_swap(&required, &pins, flow, true), Ok(()));
             assert_eq!(
                 unmet_for_swap(&required, &pins, flow, false),
@@ -547,6 +556,15 @@ mod tests {
         list.iter().map(|n| n.to_string()).collect()
     }
 
+    /// Every pin a swap on `flow` needs, built-in requirements included.
+    fn full_pins(flow: &str) -> Vec<String> {
+        match flow {
+            "taproot" => names(&[flow, TAPROOT_SIZED_HASHLOCK]),
+            "legacy" => names(&[flow, LEGACY_HANDOVER_PREIMAGE]),
+            _ => names(&[flow]),
+        }
+    }
+
     #[test]
     fn pins_take_only_mutual_names_for_the_flow() {
         let theirs = names(&["legacy", "taproot", TAPROOT_SIZED_HASHLOCK, "future-v9"]);
@@ -592,11 +610,7 @@ mod tests {
         for flow in ["legacy", "taproot", "ln-swap-in", "ln-swap-out"] {
             let pins = choose_pins(flow, &theirs);
             let served = supported().contains(&flow);
-            let full = if flow == "taproot" {
-                names(&[flow, TAPROOT_SIZED_HASHLOCK])
-            } else {
-                names(&[flow])
-            };
+            let full = full_pins(flow);
             assert_eq!(pins, if served { full.clone() } else { vec![] });
             assert_eq!(check_pins(&full, &[]).is_ok(), served);
             assert!(check_pins(&names(&[flow, flow]), &[]).is_err());
@@ -625,8 +639,24 @@ mod tests {
             Err(names(&[TAPROOT_SIZED_HASHLOCK]))
         );
         assert!(check_pins(&pins, &[]).is_err());
-        // Other flows with the same peer are untouched.
-        assert_eq!(unmet_for_flow(&[], &names(&["legacy"]), "legacy"), Ok(()));
-        assert_eq!(check_pins(&names(&["legacy"]), &[]), Ok("legacy"));
+    }
+
+    #[test]
+    fn legacy_swaps_need_the_handover_preimage_in_both_directions() {
+        let old_peer = names(&["legacy", "taproot", TAPROOT_SIZED_HASHLOCK]);
+        // Our taker refuses an old maker, whose Hello lacks the name.
+        let pins = choose_pins("legacy", &old_peer);
+        assert_eq!(
+            unmet_for_flow(&[], &pins, "legacy"),
+            Err(names(&[LEGACY_HANDOVER_PREIMAGE]))
+        );
+        // Our maker refuses the pins an old taker sends.
+        assert!(check_pins(&names(&["legacy"]), &[]).is_err());
+        assert_eq!(check_pins(&full_pins("legacy"), &[]), Ok("legacy"));
+        // Taproot with the same peer is untouched.
+        assert_eq!(
+            check_pins(&choose_pins("taproot", &old_peer), &[]),
+            Ok("taproot")
+        );
     }
 }

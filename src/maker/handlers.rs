@@ -16,7 +16,8 @@ use crate::{
     protocol::{
         common_messages::{
             AckSwapDetails, FidelityProof, GetOffer, Hello, MakerToTakerMessage, Offer,
-            ProtocolVersion, SwapDetails, TakerToMakerMessage, UnsupportedMessage,
+            PrivateKeyHandover, ProtocolVersion, SwapDetails, TakerToMakerMessage,
+            UnsupportedMessage,
         },
         features::{check_bounds, check_pins, supported, unmet_at_hello, unmet_by_session},
         legacy_messages::LegacyTakerMessage,
@@ -567,11 +568,14 @@ pub trait Maker: Send + Sync {
     /// Save outgoing swapcoin to wallet.
     fn save_outgoing_swapcoin(&self, swapcoin: &OutgoingSwapCoin) -> Result<(), MakerError>;
 
-    /// Save a funding batch's swapcoins in one write, before its sends.
+    /// Save a funding batch's swapcoins in one write, before its sends, or the
+    /// coins of a Legacy `handover` with its request, our reply and the swap's
+    /// pending success report.
     fn save_funding_batch(
         &self,
         incoming: &[IncomingSwapCoin],
         outgoing: &[OutgoingSwapCoin],
+        handover: Option<(&PrivateKeyHandover, &PrivateKeyHandover, &MakerReport)>,
     ) -> Result<(), MakerError>;
 
     /// Persist a fresh unbroadcast grace for `swap_id` just before one of its
@@ -668,12 +672,15 @@ pub trait Maker: Send + Sync {
         txs_info: &[crate::protocol::legacy_messages::ContractTxInfoForSender],
         hashvalue: &crate::protocol::Hash160,
         locktime: u16,
+        feerate: f64,
     ) -> Result<Vec<bitcoin::ecdsa::Signature>, MakerError>;
 
-    /// Verify proof of funding and return the hashvalue.
+    /// Verify proof of funding and return the hashvalue. `feerate` is the
+    /// negotiated rate the signed contracts were built at.
     fn verify_proof_of_funding(
         &self,
         message: &crate::protocol::legacy_messages::ProofOfFunding,
+        feerate: f64,
     ) -> Result<crate::protocol::Hash160, MakerError>;
 
     /// Initialize outgoing swap by executing the funding plan frozen at
@@ -1031,10 +1038,50 @@ pub(super) fn emit_maker_success_report<M: Maker>(
     swept: &RecoveryOutcome,
 ) {
     let network = maker.network();
+    let incoming_contract_txids: HashSet<_> = state
+        .incoming_swapcoins
+        .iter()
+        .map(|swapcoin| swapcoin.contract_tx.compute_txid())
+        .collect();
+    let incoming_utxos = swept
+        .resolved
+        .iter()
+        .filter(|(contract_txid, _)| incoming_contract_txids.contains(contract_txid))
+        .filter_map(
+            |(_, sweep_txid)| match maker.get_raw_transaction(sweep_txid) {
+                Ok(transaction) => Some(transaction),
+                Err(error) => {
+                    log::warn!(
+                        "Failed to load sweep transaction {} for swap report: {:?}",
+                        sweep_txid,
+                        error
+                    );
+                    None
+                }
+            },
+        )
+        .flat_map(|transaction| transaction.output)
+        .filter_map(|output| ReportUtxo::from_txout(&output, network))
+        .collect();
+    let mut report = maker_success_report(maker, state, swap_id);
+    report.incoming_utxos = incoming_utxos;
+    report.outgoing_utxos = funding_input_utxos(maker, &state.outgoing_swapcoins);
+    report.print();
+    if let Err(error) = maker.save_report(&report) {
+        log::warn!("Failed to save maker success report: {error:?}");
+    }
+}
+
+/// The wallet UTXOs spent to fund `outgoing`, for the swap report.
+pub(super) fn funding_input_utxos<M: Maker>(
+    maker: &Arc<M>,
+    outgoing: &[OutgoingSwapCoin],
+) -> Vec<ReportUtxo> {
+    let network = maker.network();
     let mut seen_inputs = HashSet::new();
     let mut outgoing_utxos = Vec::new();
 
-    for swapcoin in &state.outgoing_swapcoins {
+    for swapcoin in outgoing {
         let funding_tx = match swapcoin.protocol {
             ProtocolVersion::Legacy => swapcoin.funding_tx.as_ref(),
             ProtocolVersion::Taproot => Some(&swapcoin.contract_tx),
@@ -1062,32 +1109,16 @@ pub(super) fn emit_maker_success_report<M: Maker>(
         }
     }
 
-    let incoming_contract_txids: HashSet<_> = state
-        .incoming_swapcoins
-        .iter()
-        .map(|swapcoin| swapcoin.contract_tx.compute_txid())
-        .collect();
-    let incoming_utxos = swept
-        .resolved
-        .iter()
-        .filter(|(contract_txid, _)| incoming_contract_txids.contains(contract_txid))
-        .filter_map(
-            |(_, sweep_txid)| match maker.get_raw_transaction(sweep_txid) {
-                Ok(transaction) => Some(transaction),
-                Err(error) => {
-                    log::warn!(
-                        "Failed to load sweep transaction {} for swap report: {:?}",
-                        sweep_txid,
-                        error
-                    );
-                    None
-                }
-            },
-        )
-        .flat_map(|transaction| transaction.output)
-        .filter_map(|output| ReportUtxo::from_txout(&output, network))
-        .collect();
+    outgoing_utxos
+}
 
+/// Builds a swap's success report without its UTXOs. It reads no chain data, so
+/// a Legacy handover can save it before the reply goes out.
+pub(super) fn maker_success_report<M: Maker>(
+    maker: &Arc<M>,
+    state: &ConnectionState,
+    swap_id: &str,
+) -> MakerReport {
     let incoming_total = state
         .incoming_swapcoins
         .iter()
@@ -1104,23 +1135,19 @@ pub(super) fn emit_maker_success_report<M: Maker>(
         .and_then(|swapcoin| swapcoin.get_timelock())
         .unwrap_or(0);
 
-    let report = MakerReport::success(
+    MakerReport::success(
         swap_id.to_string(),
         state.swap_start_time,
         incoming_total,
         outgoing_total,
         state.service_fee_sats,
-        incoming_utxos,
-        outgoing_utxos,
+        Vec::new(),
+        Vec::new(),
         timelock,
-        network.to_string(),
+        maker.network().to_string(),
         state.incoming_swapcoins.first(),
         state.outgoing_swapcoins.first(),
-    );
-    report.print();
-    if let Err(error) = maker.save_report(&report) {
-        log::warn!("Failed to save maker success report: {error:?}");
-    }
+    )
 }
 
 /// Fail closed after admission; persistence limits the check-to-broadcast race.

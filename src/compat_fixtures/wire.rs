@@ -197,6 +197,7 @@ pub(super) fn generate(release: &Path) {
             identifier: multisig_script.clone(),
             key: secret,
         }],
+        preimage: None,
     };
     let sender = ReqContractSigsForSender {
         id: swap_id.clone(),
@@ -391,7 +392,12 @@ pub(super) fn generate(release: &Path) {
         ),
         (
             "legacy-handover",
-            TakerToMakerMessage::LegacyPrivateKeyHandover(handover.clone()),
+            // `None` is left out of the bytes, so only a set preimage pins
+            // the field's name and encoding.
+            TakerToMakerMessage::LegacyPrivateKeyHandover(PrivateKeyHandover {
+                preimage: Some(preimage),
+                ..handover.clone()
+            }),
         ),
         (
             "taproot-data",

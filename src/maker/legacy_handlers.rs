@@ -7,7 +7,8 @@ use bitcoin::{secp256k1::SecretKey, Amount, PublicKey, ScriptBuf, Txid};
 use super::{
     error::MakerError,
     handlers::{
-        incoming_matches_swap_amount, is_already_broadcast_error, ConnectionState, Maker, SwapPhase,
+        incoming_matches_swap_amount, is_already_broadcast_error, maker_success_report,
+        ConnectionState, Maker, SwapPhase,
     },
 };
 #[cfg(feature = "integration-test")]
@@ -116,8 +117,12 @@ fn process_req_contract_sigs_for_sender<M: Maker>(
     );
 
     // Verify and sign the sender's contract transactions
-    let sigs =
-        maker.verify_and_sign_sender_contract_txs(&req.txs_info, &req.hashvalue, req.locktime)?;
+    let sigs = maker.verify_and_sign_sender_contract_txs(
+        &req.txs_info,
+        &req.hashvalue,
+        req.locktime,
+        state.swap_feerate,
+    )?;
 
     // Well formed signatures over the right contracts, made with a key the
     // taker never agreed to: only its own verification can catch this.
@@ -333,6 +338,7 @@ fn process_proof_of_funding<M: Maker>(
             state.swap_feerate as u64,
         );
         incoming_swapcoin.swap_id = Some(pof.id.clone());
+        incoming_swapcoin.funding_tx = Some(funding_info.funding_tx.clone());
 
         incoming_swapcoins.push(incoming_swapcoin);
         incoming_amount += funding_output.value;
@@ -352,7 +358,7 @@ fn process_proof_of_funding<M: Maker>(
     super::handlers::pause_in_funding_step(maker.as_ref(), &pof.id);
     maker.claim_incoming_contract_txids(&pof.id, &incoming_txids)?;
 
-    let hashvalue = maker.verify_proof_of_funding(&pof)?;
+    let hashvalue = maker.verify_proof_of_funding(&pof, state.swap_feerate)?;
 
     for funding_info in &pof.confirmed_funding_txes {
         maker.screen_funding_tx(&funding_info.funding_tx)?;
@@ -714,7 +720,7 @@ fn process_resp_contract_sigs_for_recvr_and_sender<M: Maker>(
     // store BEFORE broadcasting funding txs. Without this, a crash after
     // broadcast leaves the wallet with no record of these swapcoins,
     // making timelock recovery impossible.
-    maker.save_funding_batch(&state.incoming_swapcoins, &state.outgoing_swapcoins)?;
+    maker.save_funding_batch(&state.incoming_swapcoins, &state.outgoing_swapcoins, None)?;
 
     refuse_if_breached(maker.as_ref(), &resp.id)?;
     refuse_if_funding_spent(maker.as_ref(), state, &resp.id)?;
@@ -986,8 +992,10 @@ fn process_req_contract_sigs_for_recvr<M: Maker>(
 }
 
 /// Process Legacy private key handover.
-/// Stores the received privkey on incoming swapcoins, extracts outgoing privkeys
-/// as a response, then sweeps.
+/// Saves the received privkeys and preimage on the incoming swapcoins, along
+/// with our reply, then returns the outgoing privkeys. The save comes first: once
+/// our keys are out, the preimage is our only claim if the incoming contract is
+/// broadcast.
 fn process_legacy_handover<M: Maker>(
     maker: &Arc<M>,
     state: &mut ConnectionState,
@@ -1019,9 +1027,9 @@ fn process_legacy_handover<M: Maker>(
         return Err(MakerError::General("No outgoing swapcoin found"));
     }
 
-    // Verify the received private keys before proceeding
-    super::legacy_verification::verify_legacy_privkey_handover(
-        &handover.privkeys,
+    // Verify the received private keys and preimage before proceeding
+    let preimage = super::legacy_verification::verify_legacy_privkey_handover(
+        &handover,
         &state.incoming_swapcoins,
         maker.network_port(),
     )?;
@@ -1040,15 +1048,30 @@ fn process_legacy_handover<M: Maker>(
         });
     }
 
-    // Store received privkey on incoming swapcoins
-    for (i, incoming) in state.incoming_swapcoins.iter_mut().enumerate() {
-        if let Some(privkey) = handover.privkeys.get(i) {
-            incoming.other_privkey = Some(privkey.key);
-        }
+    // Saved from a copy, so a failed save leaves this connection's state unchanged.
+    // The wallet still keeps the handover in memory, for a replay to save again.
+    let mut completed = state.clone();
+    for (incoming, privkey) in completed
+        .incoming_swapcoins
+        .iter_mut()
+        .zip(&handover.privkeys)
+    {
+        incoming.set_other_privkey(privkey.key);
+        incoming.set_preimage(preimage);
     }
-    for incoming in &state.incoming_swapcoins {
-        maker.save_incoming_swapcoin(incoming)?;
-    }
+    let response = PrivateKeyHandover {
+        id: handover.id.clone(),
+        privkeys,
+        preimage: None,
+    };
+    // Saved now, so a crash at any later point cannot lose the earned fee's report.
+    let report = maker_success_report(maker, &completed, &handover.id);
+    maker.save_funding_batch(
+        &completed.incoming_swapcoins,
+        &[],
+        Some((&handover, &response, &report)),
+    )?;
+    state.incoming_swapcoins = completed.incoming_swapcoins;
 
     // Mark swap as completed — sweep happens in the server loop after the
     // response is delivered to the taker.
@@ -1083,13 +1106,8 @@ fn process_legacy_handover<M: Maker>(
         "[{}] Legacy swap {} completed successfully, returning {} private key(s)",
         maker.network_port(),
         handover.id,
-        privkeys.len()
+        response.privkeys.len()
     );
-
-    let response = PrivateKeyHandover {
-        id: handover.id,
-        privkeys,
-    };
 
     Ok(Some(MakerToTakerMessage::LegacyPrivateKeyHandover(
         response,
@@ -1148,4 +1166,345 @@ fn find_funding_output_index(funding_tx_info: &FundingTxInfo) -> Result<u32, Mak
         .ok_or(MakerError::General(
             "Funding output doesn't match with multisig redeem script",
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        maker::{
+            api::{tests::compat_test_maker, MakerServer},
+            server::tests::compat_connection_replies,
+        },
+        protocol::{
+            common_messages::{Hello, Preimage, TakerToMakerMessage},
+            contract::{create_contract_redeemscript, create_senders_contract_tx, Hash160},
+        },
+        wallet::{
+            blockchain::BackendConnector,
+            mempool_deferral_tests::{contract_spend, start_electrum_stub, StubChain},
+            AnyBlockchain, BackendConfig, ElectrumConfig, WalletStore,
+        },
+    };
+    use bitcoin::{
+        absolute::LockTime, hashes::Hash, secp256k1::Secp256k1, transaction::Version, OutPoint,
+        Transaction, TxOut,
+    };
+    use std::sync::{atomic::Ordering, Mutex};
+
+    const PREIMAGE: Preimage = [7; 32];
+
+    fn key(byte: u8) -> SecretKey {
+        SecretKey::from_slice(&[byte; 32]).unwrap()
+    }
+
+    fn pubkey(byte: u8) -> PublicKey {
+        PublicKey::new(key(byte).public_key(&Secp256k1::new()))
+    }
+
+    /// A maker waiting for the handover of a swap with two incoming coins,
+    /// whose taker keys are `key(3)` and `key(4)`. The second coin's contract
+    /// opens with `second_preimage`; `spent` is whether both contracts are out.
+    fn awaiting_handover(
+        dir: &std::path::Path,
+        second_preimage: Preimage,
+        spent: bool,
+    ) -> (Arc<MakerServer>, ConnectionState, Arc<Mutex<StubChain>>) {
+        let value = Amount::from_sat(50_000);
+        let funding = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: [(1, 3), (2, 4)]
+                .map(|(mine, other)| TxOut {
+                    value,
+                    script_pubkey: create_multisig_redeemscript(&pubkey(mine), &pubkey(other))
+                        .to_p2wsh(),
+                })
+                .to_vec(),
+        };
+        let contract = |vout, preimage: Preimage| {
+            let redeemscript = create_contract_redeemscript(
+                &pubkey(5),
+                &pubkey(6),
+                &Hash160::hash(&preimage),
+                &20,
+            );
+            let outpoint = OutPoint::new(funding.compute_txid(), vout);
+            let tx = create_senders_contract_tx(outpoint, value, &redeemscript, 1.0).unwrap();
+            (tx, redeemscript)
+        };
+        let mut state = ConnectionState::new(ProtocolVersion::Legacy);
+        state.swap_id = Some("swap".into());
+        state.phase = SwapPhase::AwaitingPrivateKeyHandover;
+        for (vout, mine, other, preimage) in [(0, 1, 3, PREIMAGE), (1, 2, 4, second_preimage)] {
+            let (tx, redeemscript) = contract(vout, preimage);
+            let mut coin = IncomingSwapCoin::new_legacy(
+                key(mine),
+                pubkey(other),
+                tx,
+                redeemscript,
+                key(5),
+                value,
+                1,
+            );
+            coin.swap_id = state.swap_id.clone();
+            state.incoming_swapcoins.push(coin);
+        }
+        let (tx, redeemscript) = contract(2, PREIMAGE);
+        let mut outgoing =
+            OutgoingSwapCoin::new_legacy(key(8), pubkey(9), tx, redeemscript, key(6), value, 1);
+        outgoing.swap_id = state.swap_id.clone();
+        state.outgoing_swapcoins.push(outgoing);
+
+        let mut txs = vec![(&funding, 1)];
+        if spent {
+            let coins = state.incoming_swapcoins.iter();
+            txs.extend(coins.map(|coin| (&coin.contract_tx, 1)));
+        }
+        let chain = StubChain::with(&txs);
+        let backend = BackendConfig::Electrum(ElectrumConfig {
+            url: start_electrum_stub(chain.clone()),
+            ..Default::default()
+        });
+        let mut maker = compat_test_maker(dir, Vec::new());
+        {
+            let mut wallet = maker.wallet.write().unwrap();
+            wallet.blockchain = AnyBlockchain::from_config(&backend).unwrap();
+            wallet.add_outgoing_swapcoin(&state.outgoing_swapcoins[0]);
+            for coin in &state.incoming_swapcoins {
+                wallet.add_incoming_swapcoin(coin);
+            }
+            wallet.save_to_disk().unwrap();
+        }
+        // Only a completed state may be stored without an admission.
+        let mut stored = state.clone();
+        stored.phase = SwapPhase::Completed;
+        maker
+            .store_connection_state("swap", &stored, false)
+            .unwrap();
+        Arc::get_mut(&mut maker).unwrap().backend =
+            BackendConnector::new(backend, Default::default());
+        (maker, state, chain)
+    }
+
+    fn handover(preimage: Option<Preimage>) -> PrivateKeyHandover {
+        PrivateKeyHandover {
+            id: "swap".into(),
+            privkeys: [3, 4]
+                .map(|byte| SwapPrivkey {
+                    identifier: ScriptBuf::new(),
+                    key: key(byte),
+                })
+                .to_vec(),
+            preimage,
+        }
+    }
+
+    /// Whether each incoming coin is saved in the wallet with both secrets.
+    fn saved(maker: &MakerServer, state: &ConnectionState) -> Vec<bool> {
+        let wallet = maker.wallet.read().unwrap();
+        let coins = state.incoming_swapcoins.iter();
+        coins
+            .map(|coin| {
+                wallet
+                    .find_incoming_swapcoin(&coin.contract_tx.compute_txid().to_string())
+                    .is_some_and(|c| c.other_privkey.is_some() && c.hash_preimage == Some(PREIMAGE))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn handover_saves_both_secrets_before_returning_our_key() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (maker, mut state, chain) = awaiting_handover(dir.path(), PREIMAGE, false);
+        let path = dir.path().join("wallet");
+
+        let mut overlapping = state.clone();
+        let reply = process_legacy_handover(&maker, &mut state, handover(Some(PREIMAGE))).unwrap();
+        let Some(MakerToTakerMessage::LegacyPrivateKeyHandover(reply)) = reply else {
+            panic!("expected our handover");
+        };
+        assert_eq!(reply.privkeys[0].key, key(8));
+        assert_eq!(reply.preimage, None);
+        assert_eq!(state.phase, SwapPhase::Completed);
+        let (store, _) = WalletStore::read_from_disk(&path, Some("test-password".into())).unwrap();
+        // A crash right after the reply must not lose the fee report.
+        assert!(store.pending_maker_reports.contains_key("swap"));
+        maker.wallet.write().unwrap().store = store;
+        assert_eq!(saved(&maker, &state), [true, true]);
+
+        // A second connection that missed the saved reply must not save over it.
+        let sent = handover(Some(PREIMAGE));
+        let refused = process_legacy_handover(&maker, &mut overlapping, sent).unwrap_err();
+        assert!(format!("{refused:?}").contains("already saved"));
+
+        // The reloaded wallet answers the same request again, and no other. A
+        // refusal is an error, never the `None` that handles it as a new one.
+        let replay = |maker: &MakerServer, sent| {
+            maker
+                .replay_completed_handover(ProtocolVersion::Legacy, &sent)
+                .ok()
+                .map(|message| match message {
+                    Some(MakerToTakerMessage::LegacyPrivateKeyHandover(reply)) => reply,
+                    other => panic!("unexpected replay {:?}", other),
+                })
+        };
+        assert_eq!(replay(&maker, handover(Some(PREIMAGE))), Some(reply));
+        assert_eq!(replay(&maker, handover(Some([8; 32]))), None);
+        maker.watch_service.shutdown();
+
+        // Once the sender's contract spends a funding, our keys stay back.
+        let request = handover(Some(PREIMAGE));
+        let contract = state.incoming_swapcoins[0].contract_tx.clone();
+        chain.lock().unwrap().mine(&contract);
+        assert_eq!(replay(&maker, request.clone()), None);
+        chain.lock().unwrap().orphan(&contract);
+
+        // Both coins are swept, and the saved reply keeps them.
+        for coin in &mut state.incoming_swapcoins {
+            let sweep = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: coin.contract_tx.input.clone(),
+                output: vec![TxOut {
+                    value: Amount::from_sat(49_000),
+                    script_pubkey: ScriptBuf::new(),
+                }],
+            };
+            chain.lock().unwrap().mine(&sweep);
+            coin.spending_tx = Some(sweep);
+            maker.save_incoming_swapcoin(coin).unwrap();
+        }
+        {
+            let mut wallet = maker.wallet.write().unwrap();
+            for coin in &state.incoming_swapcoins {
+                wallet.remove_incoming_swapcoin(&coin.contract_tx.compute_txid().to_string());
+            }
+            let reply = wallet.store.handover_replies.get_mut("swap").unwrap();
+            reply.2 = state.incoming_swapcoins.clone();
+        }
+        assert!(replay(&maker, request.clone()).is_some());
+
+        // A reorg undoes one sweep, and the sender takes that coin back.
+        let coin = &state.incoming_swapcoins[0];
+        let redeemscript = coin.contract_redeemscript.as_ref().unwrap();
+        let refund = contract_spend(&contract, redeemscript, &[]);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.orphan(coin.spending_tx.as_ref().unwrap());
+            chain.mine(&contract);
+            chain.mine(&refund);
+        }
+        assert_eq!(replay(&maker, request.clone()), None);
+
+        // Our hashlock sweep counts only once it is mined: until then the
+        // sender's refund can replace it.
+        let sweep = contract_spend(&contract, redeemscript, &PREIMAGE);
+        {
+            let mut wallet = maker.wallet.write().unwrap();
+            let reply = wallet.store.handover_replies.get_mut("swap").unwrap();
+            reply.2[0].spending_tx = Some(sweep.clone());
+            let mut chain = chain.lock().unwrap();
+            chain.orphan(&refund);
+            chain.add_to_mempool(&sweep);
+        }
+        assert_eq!(replay(&maker, request.clone()), None);
+        chain.lock().unwrap().mine(&sweep);
+        assert!(replay(&maker, request).is_some());
+    }
+
+    /// The file may or may not hold a handover whose save failed. We keep it in
+    /// memory either way, and our keys wait until a later save works. The
+    /// connection that then sends them also sweeps the coins.
+    #[test]
+    fn failed_handover_save_holds_our_keys_until_it_is_on_disk() {
+        let dir = bitcoind::tempfile::tempdir().unwrap();
+        let (maker, mut state, chain) = awaiting_handover(dir.path(), PREIMAGE, false);
+        maker.store_connection_state("swap", &state, false).unwrap();
+        let path = dir.path().join("wallet");
+        // A directory at the destination forces every save to fail.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let sent = handover(Some(PREIMAGE));
+        assert!(process_legacy_handover(&maker, &mut state, sent.clone()).is_err());
+        assert_eq!(state.phase, SwapPhase::AwaitingPrivateKeyHandover);
+        assert_eq!(saved(&maker, &state), [true, true]);
+        let replay = || maker.replay_completed_handover(ProtocolVersion::Legacy, &sent);
+        assert!(replay().is_err());
+
+        std::fs::remove_dir(&path).unwrap();
+        assert!(replay().unwrap().is_some());
+        let (store, _) = WalletStore::read_from_disk(&path, Some("test-password".into())).unwrap();
+        assert!(store.handover_replies.contains_key("swap"));
+        maker.wallet.write().unwrap().store = store;
+        assert_eq!(saved(&maker, &state), [true, true]);
+
+        let frames = [
+            TakerToMakerMessage::Hello(Hello::default()),
+            TakerToMakerMessage::LegacyPrivateKeyHandover(sent.clone()),
+        ]
+        .map(|message| serde_cbor::to_vec(&message).unwrap());
+        let replies = compat_connection_replies(&maker, &frames, false);
+        assert!(matches!(
+            replies.as_slice(),
+            [
+                MakerToTakerMessage::Hello(_),
+                MakerToTakerMessage::LegacyPrivateKeyHandover(_)
+            ]
+        ));
+        assert_eq!(chain.lock().unwrap().broadcast.len(), 2);
+        assert!(maker.get_connection_state("swap").unwrap().is_none());
+        // Another connection with the same reply must not settle it again.
+        assert!(!maker.begin_settling("swap").unwrap().removed);
+        maker.watch_service.shutdown();
+        maker.shutdown.store(true, Ordering::Relaxed);
+        maker.thread_pool.join_all_threads().unwrap();
+    }
+
+    /// A connection that still holds an old copy of the swap must not save its
+    /// handover: recovery may have the swap, or a later swap may have its ID.
+    #[test]
+    fn handover_is_refused_once_the_swap_is_no_longer_ours_to_finish() {
+        for reused in [false, true] {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let (maker, mut state, _) = awaiting_handover(dir.path(), PREIMAGE, false);
+            if reused {
+                let coin = &state.incoming_swapcoins[0];
+                let mut later = coin.clone();
+                later.contract_tx.output[0].value = Amount::from_sat(1);
+                let mut wallet = maker.wallet.write().unwrap();
+                wallet.remove_incoming_swapcoin(&coin.contract_tx.compute_txid().to_string());
+                wallet.add_incoming_swapcoin(&later);
+            } else {
+                maker.remove_swap_state("swap").unwrap();
+            }
+            let sent = handover(Some(PREIMAGE));
+            assert!(process_legacy_handover(&maker, &mut state, sent).is_err());
+            let wallet = maker.wallet.read().unwrap();
+            assert!(wallet.store.handover_replies.is_empty());
+            let (incoming, _) = wallet.find_unfinished_swapcoins();
+            assert!(incoming.iter().all(|coin| coin.other_privkey.is_none()));
+            maker.watch_service.shutdown();
+        }
+    }
+
+    #[test]
+    fn handover_is_refused_without_a_usable_preimage_or_funding() {
+        for (sent, second, spent, reason) in [
+            (None, PREIMAGE, false, "missing the hash preimage"),
+            (Some([8; 32]), PREIMAGE, false, "does not open"),
+            // Opening one coin is not enough.
+            (Some(PREIMAGE), [8; 32], false, "does not open"),
+            (Some(PREIMAGE), PREIMAGE, true, "ContractBroadcast"),
+        ] {
+            let dir = bitcoind::tempfile::tempdir().unwrap();
+            let (maker, mut state, _) = awaiting_handover(dir.path(), second, spent);
+            let error = process_legacy_handover(&maker, &mut state, handover(sent)).unwrap_err();
+            assert!(format!("{error:?}").contains(reason), "{:?}", error);
+            assert_eq!(state.phase, SwapPhase::AwaitingPrivateKeyHandover);
+            assert_eq!(saved(&maker, &state), [false, false]);
+            maker.watch_service.shutdown();
+        }
+    }
 }

@@ -4,7 +4,7 @@ mod api;
 #[cfg(all(test, feature = "lightning"))]
 pub(crate) use api::test_support::add_seed_coin;
 #[cfg(test)]
-pub(crate) use api::test_support::test_wallet;
+pub(crate) use api::{mempool_deferral_tests, test_support::test_wallet};
 mod backup;
 pub(crate) mod blockchain;
 pub mod deniability;

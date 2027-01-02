@@ -8,7 +8,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver as StdReceiver, RecvTimeoutError},
-        Arc,
+        Arc, Mutex,
     },
     thread,
 };
@@ -17,6 +17,7 @@ use bitcoin::{consensus::deserialize, Block, BlockHash, OutPoint, ScriptBuf, Tra
 use crossbeam_channel::Sender as CbSender;
 
 use crate::{
+    lock_debug,
     utill::HEART_BEAT_INTERVAL,
     wallet::{
         blockchain::{network_for_chain_name, WatchEvent},
@@ -59,6 +60,9 @@ pub struct Watcher<R: Role> {
     /// Latest block height from the backend's block events, 0 while unknown.
     /// Shared with `WatchService`, so recovery need not ask the server each pass.
     pub(crate) tip: Arc<AtomicU64>,
+    /// Hash of the last block that set `tip`, so recovery sees a reorg that
+    /// leaves the height as it was.
+    pub(crate) tip_hash: Arc<Mutex<Option<BlockHash>>>,
     _role: PhantomData<R>,
 }
 
@@ -138,6 +142,7 @@ impl<R: Role> Watcher<R> {
             pending_reconcile: Vec::new(),
             shutdown,
             tip: Arc::new(AtomicU64::new(0)),
+            tip_hash: Arc::default(),
             _role: PhantomData,
         }
     }
@@ -805,6 +810,9 @@ impl<R: Role> Watcher<R> {
                 // Core's ZMQ events carry no height, so Core never publishes one. With
                 // nothing watched no later block would be read, so publish nothing.
                 if b.height > 0 && self.registry.list_watches().is_ok_and(|w| !w.is_empty()) {
+                    if let Ok(mut tip_hash) = lock_debug!(self.tip_hash.lock()) {
+                        *tip_hash = deserialize(&b.hash).ok();
+                    }
                     self.tip.store(b.height, Ordering::Release);
                 }
                 // ZMQ ships full block bytes; Electrum ships just the 32-byte hash.
@@ -1230,12 +1238,13 @@ pub(crate) mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
         );
-        let block = |height| {
+        let block_with = |height, byte| {
             WatchEvent::BlockConnected(BlockRef {
                 height,
-                hash: vec![0; 32],
+                hash: vec![byte; 32],
             })
         };
+        let block = |height| block_with(height, 0);
         let (outpoint, script_pubkey) = (OutPoint::null(), ScriptBuf::new());
 
         watcher.handle_command(WatcherCommand::RegisterWatchRequest {
@@ -1250,6 +1259,13 @@ pub(crate) mod tests {
         );
         watcher.handle_event(block(7));
         assert_eq!(watcher.tip.load(Ordering::Acquire), 7);
+        let hash = Some(BlockHash::from_byte_array([0; 32]));
+        assert_eq!(*watcher.tip_hash.lock().unwrap(), hash);
+        // A reorg at the same height must publish the replacement hash.
+        watcher.handle_event(block_with(7, 1));
+        assert_eq!(watcher.tip.load(Ordering::Acquire), 7);
+        let hash = Some(BlockHash::from_byte_array([1; 32]));
+        assert_eq!(*watcher.tip_hash.lock().unwrap(), hash);
         // A deaf backend misses blocks, so its last height is withdrawn.
         watcher.handle_event(WatchEvent::Unreachable);
         assert_eq!(watcher.tip.load(Ordering::Acquire), 0);

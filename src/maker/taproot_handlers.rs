@@ -519,7 +519,7 @@ fn process_taproot_contract<M: Maker>(
     // committed only once its own send is accepted. Recovery never sends an
     // uncommitted coin: it keeps it, and frees its inputs after a grace unless
     // the backend has seen it.
-    maker.save_funding_batch(&incoming_swapcoins, &outgoing_swapcoins)?;
+    maker.save_funding_batch(&incoming_swapcoins, &outgoing_swapcoins, None)?;
 
     for (index, outgoing) in outgoing_swapcoins.iter().enumerate() {
         // A crash during this send must not free its inputs at once.
@@ -803,6 +803,7 @@ fn process_taproot_handover<M: Maker>(
     let response = PrivateKeyHandover {
         id: handover.id,
         privkeys,
+        preimage: None,
     };
 
     Ok(Some(MakerToTakerMessage::TaprootPrivateKeyHandover(
