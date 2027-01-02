@@ -347,14 +347,21 @@ Offerbook summary → good: 2, banned: 0, unavailable: 0 (total: 2)
 
 ### List Cached Offers
 
-To list the makers already stored in the local offerbook without triggering a network sync:
+To list the makers the taker already knows, without requesting a sync:
 
 ```bash
 $ taker list-offers
 ```
 
-This prints the same per-maker display as `fetch-offers`, but reads only the locally cached offerbook.
-If a cached offer's bond has expired, both commands show `Expired` in the bond's value field and continue listing makers.
+This prints the same per-maker display as `fetch-offers`, from the offerbook the taker holds in memory at that moment. To work out what each bond is worth, it reads the block height and block times from your Bitcoin Core node or Electrum server. If the book has makers and that backend does not answer, the command fails.
+
+A sync removes a maker once it sees a block height past the locktime signed in the maker's bond. A sync that cannot read the block height removes no maker for an expired bond. These makers stay listed, with `Expired` in the bond's value field:
+
+- a banned maker
+- a maker that has announced a new bond but has not proven it yet
+- any maker with an expired bond, until the taker's first search for makers has finished
+
+`list-offers` does not wait for a sync. The taker also syncs in the background, so a maker shown as `Expired` can be gone the next time you list.
 
 ### Poll or Remove a Single Maker
 
@@ -369,6 +376,8 @@ And remove a maker from the local offerbook by address:
 ```bash
 $ taker remove-maker --address <maker-onion-address>
 ```
+
+When a sync removes a maker because its bond expired or was spent, the taker still remembers the maker's key. It rejects an offer from that address signed with a different key. If you know the maker changed its key on purpose, run `remove-maker` for the address. This clears the saved key, even if `list-offers` no longer shows the maker.
 
 ### Block Funding Sources
 
