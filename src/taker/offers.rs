@@ -6,6 +6,7 @@
 //! It uses asynchronous channels for concurrent processing of maker offers.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     convert::TryFrom,
     fmt,
@@ -21,7 +22,8 @@ use std::{
 #[cfg(feature = "integration-test")]
 use std::net::TcpStream;
 
-use bitcoin::{Network, OutPoint};
+use bitcoin::{Network, OutPoint, PublicKey, ScriptBuf};
+use bitcoind::bitcoincore_rpc::{jsonrpc, Error as CoreRpcError};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
@@ -38,7 +40,7 @@ use crate::{
     },
     wallet::{
         blockchain::network_for_chain_name, verify_fidelity_checks, AnyBlockchain, Blockchain,
-        FidelityError, WalletError,
+        FidelityError, WalletError, MAX_FIDELITY_TIMELOCK,
     },
     watch_tower::{
         registry_storage::FileRegistry,
@@ -110,9 +112,9 @@ const DISCOVERY_WAIT_MAX: Duration = Duration::from_secs(10);
 
 const OFFER_SYNC_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Makers without a successful offer download for this long are removed from
-/// the visible offerbook. Their compact suppression record prevents an
-/// unchanged fidelity announcement from immediately adding them back.
+/// Makers that never proved a bond are removed from the visible offerbook after
+/// this long. Their compact suppression record prevents an unchanged fidelity
+/// announcement from immediately adding them back.
 const STALE_MAKER_AGE: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 
 /// Represents an offer along with the corresponding maker address.
@@ -190,6 +192,7 @@ pub struct MakerOfferCandidate {
     pub(crate) features: Vec<String>,
 
     /// Timestamp(secs) of last successful offer download, used to avoid re-downloading offers too frequently.
+    /// Cleared on a maker whose proven bond is dead, until it proves another.
     pub last_offer_update_ts: Option<u64>,
 
     /// Timestamp (secs) when this candidate first entered the offerbook. This
@@ -211,6 +214,29 @@ impl MakerOfferCandidate {
     /// Feature names from the maker's last Hello that this build recognizes.
     pub fn features(&self) -> &[String] {
         &self.features
+    }
+
+    /// The bond in the maker's last verified offer, or the one discovery
+    /// announced while it has proven none. An announcement can be forged.
+    fn bond_outpoint(&self) -> Option<OutPoint> {
+        self.offer
+            .as_ref()
+            .map(|offer| offer.fidelity.bond.outpoint)
+            .or(self.fidelity_outpoint)
+    }
+
+    /// Whether the proven bond's locktime has passed at `height` (0 if the tip
+    /// is unknown). False for a maker that has proven none.
+    fn proven_bond_has_expired(&self, height: u32) -> bool {
+        self.offer
+            .as_ref()
+            .is_some_and(|offer| offer.fidelity.bond.lock_time.to_consensus_u32() < height)
+    }
+
+    /// Whether the proven bond is dead and the maker is kept only in case it
+    /// proves another. Any verified offer sets the timestamp again.
+    fn awaits_replacement_bond(&self) -> bool {
+        self.offer.is_some() && self.last_offer_update_ts.is_none()
     }
 
     fn mark_success(
@@ -285,14 +311,6 @@ impl MakerOfferCandidate {
         }
     }
 
-    /// Whether a route may use the stored offer: one refreshed
-    /// [`STALE_MAKER_AGE`] ago or longer waits for a poll, as staleness would
-    /// have removed it had the maker been in reach.
-    fn offer_is_current(&self, now_ts: u64) -> bool {
-        self.last_offer_update_ts
-            .is_none_or(|refreshed| now_ts.saturating_sub(refreshed) < STALE_MAKER_AGE.as_secs())
-    }
-
     fn as_offer_and_address(&self) -> Option<OfferAndAddress> {
         match (&self.offer, &self.protocol) {
             (Some(offer), Some(protocol)) => Some(OfferAndAddress {
@@ -351,7 +369,7 @@ pub enum UnavailableReason {
     BondUnconfirmed,
     /// The bond's locktime has passed, so it no longer backs anything.
     BondExpired,
-    /// The bond output vanished from a chain that still calls it locked.
+    /// The bond output is gone, and its locktime is not known to have passed.
     BondReorged,
     /// The bond check failed without proving anything against the maker.
     BondUnverified,
@@ -593,10 +611,7 @@ impl OfferBookHandle {
         let book = lock_debug!(self.inner.read())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
         let mut makers = book.active_makers(protocol);
-        let now_ts = crate::utill::now_secs();
-        makers.retain(|maker| {
-            reach.admits(&maker.address) && book.offer_is_current(&maker.address, now_ts)
-        });
+        makers.retain(|maker| reach.admits(&maker.address));
         Ok(makers)
     }
 
@@ -606,10 +621,7 @@ impl OfferBookHandle {
         let book = lock_debug!(self.inner.read())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
         let mut makers = book.good_makers();
-        let now_ts = crate::utill::now_secs();
-        makers.retain(|maker| {
-            reach.admits(&maker.address) && book.offer_is_current(&maker.address, now_ts)
-        });
+        makers.retain(|maker| reach.admits(&maker.address));
         Ok(makers)
     }
 
@@ -649,8 +661,8 @@ impl OfferBookHandle {
         Ok(makers)
     }
 
-    /// The tweakable key of `address`'s stored offer, whatever state the
-    /// maker is in. `None` when it has no stored offer.
+    /// The tweakable key of the offer last stored for `address`, whatever state
+    /// the maker is in. It outlives a maker removed for a dead bond.
     pub(crate) fn identity(&self, address: &str) -> Result<Option<bitcoin::PublicKey>, TakerError> {
         Ok(lock_debug!(self.inner.read())
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
@@ -721,10 +733,12 @@ impl OfferBookHandle {
             .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
         let before = book.makers.len();
         book.makers.retain(|m| &m.address != address);
-        // Both collections, or a suppressed record would recreate the maker -
+        // All collections, or a suppressed record would recreate the maker -
         // and its ban - on the next discovery cycle.
-        let removed =
-            book.suppressed_makers.remove(address).is_some() || book.makers.len() < before;
+        let suppressed = book.suppressed_makers.remove(address).is_some();
+        let retired = book.retired_identities.remove(address).is_some();
+        book.unbacked_makers.remove(address);
+        let removed = suppressed || retired || book.makers.len() < before;
         if removed {
             book.write_to_disk(&self.path)?;
         }
@@ -937,6 +951,7 @@ impl OfferSyncHandle {
                 .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
             book.makers.iter().any(|maker| maker.address == address)
                 || book.suppressed_makers.contains_key(&address)
+                || book.retired_identities.contains_key(&address)
         };
         let (done_tx, done_rx) = mpsc::channel();
         if self
@@ -1054,23 +1069,70 @@ impl OfferSyncService {
             flag: &self.offerbook.is_syncing,
         };
 
-        let network = self.network();
-
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_secs();
 
+        // Once Electrum has used up its retries, or Core has not answered, every
+        // further check would wait as long. The rest of this sync's checks stay
+        // unknown instead.
+        let unreachable = Cell::new(false);
+        let note_outage = |e: &WalletError| {
+            if matches!(
+                e,
+                WalletError::ElectrumUnreachable { .. }
+                    | WalletError::Rpc(CoreRpcError::JsonRpc(jsonrpc::Error::Transport(_)))
+            ) {
+                unreachable.set(true);
+            }
+        };
         let height = match self.blockchain.get_block_count() {
             Ok(h) => h as u32,
             Err(e) => {
+                note_outage(&e);
                 log::warn!("get_block_count failed; skipping fidelity prune this cycle: {e:?}");
                 0
             }
         };
+        // Read before the registry, so a snapshot completing in between does not
+        // make an older listing count as complete.
+        let discovered = self.initial_sync_complete.load(Ordering::SeqCst);
         let fidelities = self.registry.list_fidelity(height)?;
+        // Discovery and the cached proofs often name the same bond: ask once.
+        // `None` is a failed check, which says nothing about the output. An
+        // answer is the output's confirmations, if the backend has it at all.
+        let mut checked: HashMap<OutPoint, Option<Option<u32>>> = HashMap::new();
+        let mut is_unspent = |outpoint: OutPoint| {
+            *checked.entry(outpoint).or_insert_with(|| {
+                if unreachable.get() {
+                    return None;
+                }
+                self.blockchain
+                    .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))
+                    .map(|output| output.map(|output| output.confirmations))
+                    .inspect_err(|e| {
+                        note_outage(e);
+                        log::warn!(
+                            "Failed to check fidelity output {outpoint}; leaving offerbook unchanged: {e:?}"
+                        )
+                    })
+                    .ok()
+            })
+        };
+        let (proven_bonds, expired_bonds) = {
+            let book = lock_debug!(self.offerbook.inner.read())
+                .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+            (book.proven_bonds(), book.expired_bonds_at(height))
+        };
+        // While the tip is unknown, every recorded bond counts as expired.
+        let is_expired = |outpoint: &OutPoint| {
+            expired_bonds
+                .get(outpoint)
+                .is_some_and(|locktime| height == 0 || *locktime < height)
+        };
         let mut registry_candidates = HashSet::new();
-        let mut spent_outpoints = Vec::new();
+        let mut absent_outpoints = Vec::new();
         let mut live_outpoints = Vec::new();
         for fidelity in fidelities {
             let outpoint = OutPoint::new(fidelity.txid, 0);
@@ -1081,24 +1143,65 @@ impl OfferSyncService {
                     continue;
                 }
             };
-            if !self.can_reach(&address) {
+            // An announcement can claim a later expiry than the signed locktime.
+            // It would bring the maker back once its expired proof is gone.
+            // While the tip is unknown it only keeps a maker already listed.
+            let expired = is_expired(&outpoint);
+            if !expired || height == 0 {
+                registry_candidates.insert((address.clone(), outpoint));
+            }
+            if expired || !self.can_reach(&address) {
                 continue;
             }
-            registry_candidates.insert((address.clone(), outpoint));
-            match self
-                .blockchain
-                .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))
-            {
-                Ok(Some(_)) => {
-                    live_outpoints.push((address, outpoint, Some(fidelity.expire_height)));
+            match is_unspent(outpoint) {
+                Some(Some(_)) => {
+                    live_outpoints.push((address, outpoint, Some(fidelity.expire_height)))
                 }
-                Ok(None) => spent_outpoints.push(outpoint),
-                Err(e) => log::warn!(
-                    "Failed to check fidelity output {outpoint}; leaving offerbook unchanged: {e:?}"
-                ),
+                Some(None) => absent_outpoints.push(outpoint),
+                None => {}
             }
         }
         let live_candidates = group_live_fidelity_candidates(live_outpoints);
+
+        // A missing output may only be unknown to the backend, so a proven bond
+        // counts as spent only once its spend is confirmed.
+        let mut live_bonds = HashSet::new();
+        let mut spent_bonds = HashSet::new();
+        let mut bond_backing = Vec::new();
+        for (outpoint, script) in proven_bonds {
+            let answer = is_unspent(outpoint);
+            if let Some(confirmations) = answer {
+                bond_backing.push((outpoint, confirmations.is_some_and(|n| n > 0)));
+            }
+            match answer {
+                Some(Some(_)) => {
+                    if !is_expired(&outpoint) {
+                        live_bonds.insert(outpoint);
+                    }
+                    continue;
+                }
+                Some(None) if !unreachable.get() => {}
+                _ => continue,
+            }
+            // Core needs two queries to show a spend. A reorg between them could
+            // pass off a vanished bond as spent, so both must see the same tip.
+            let spent = match &*self.blockchain {
+                AnyBlockchain::CoreRPC(core) => core.is_spend_buried(&outpoint, &script, 1),
+                AnyBlockchain::Electrum(electrum) => {
+                    electrum.is_confirmed_spend(&outpoint, &script)
+                }
+            };
+            match spent {
+                Ok(true) => {
+                    spent_bonds.insert(outpoint);
+                }
+                Ok(false) => log::warn!("Fidelity output {outpoint} is missing but not spent"),
+                Err(e) => {
+                    note_outage(&e);
+                    log::warn!("Failed to look up the spend of {outpoint}: {e:?}")
+                }
+            }
+        }
 
         {
             let mut book = lock_debug!(self.offerbook.inner.write())
@@ -1107,45 +1210,84 @@ impl OfferSyncService {
             let pruned = book.prune_stale_makers(now);
             let expired_suppressions = book.prune_expired_suppressions(height);
             let mut changed = deferred || pruned > 0 || expired_suppressions > 0;
+            changed |= book.expired_bonds != expired_bonds;
+            book.expired_bonds = expired_bonds;
+            for (outpoint, backed) in bond_backing {
+                changed |= book.record_bond_backing(outpoint, backed);
+            }
+            changed |= book.retire_dead_bonds(
+                height,
+                &spent_bonds,
+                discovered.then_some(&registry_candidates),
+                now,
+            );
             // The registry is memory-only and starts empty. Until Nostr's initial
             // snapshot completes, absence from it does not invalidate a saved offer.
-            if self.initial_sync_complete.load(Ordering::SeqCst) {
+            if discovered {
                 let before = book.makers.len();
                 // Only a manual delete lifts a ban, so an expired or spent bond
                 // must not take the ban with it.
                 book.makers.retain(|maker| {
                     matches!(maker.state, MakerState::Banned(_))
                         || !self.can_reach(&maker.address)
+                        || maker.offer.is_some()
                         || maker.fidelity_outpoint.is_none_or(|outpoint| {
                             registry_candidates.contains(&(maker.address.clone(), outpoint))
                         })
                 });
                 changed |= book.makers.len() != before;
             }
-            for outpoint in spent_outpoints {
+            for outpoint in absent_outpoints {
                 changed |= book.remove_fidelity_outpoint(outpoint);
             }
             changed |= book.apply_live_candidates(&live_candidates, now);
             if pruned > 0 {
-                log::info!("Pruned {pruned} makers not synced for at least two days");
+                log::info!("Pruned {pruned} makers that proved no bond for at least two days");
             }
             if changed {
-                book.write_to_disk(&self.offerbook.path)?;
+                book.sync_unsaved = true;
+            }
+            if book.sync_unsaved {
+                if let Err(e) = book.save(&self.offerbook.path) {
+                    log::warn!("failed to persist offerbook sync, retrying next sync: {e:?}");
+                }
             }
         }
 
-        let mut to_poll = lock_debug!(self.offerbook.inner.read())
-            .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?
-            .makers_to_poll(now, &live_candidates);
-        to_poll.retain(|address| self.can_reach(address));
+        let to_poll = {
+            let book = lock_debug!(self.offerbook.inner.read())
+                .map_err(|_| TakerError::General("offerbook lock poisoned".into()))?;
+            let mut to_poll = book.makers_to_poll(now, &live_candidates);
+            // Without a bond known to be live, a poll would blame the maker for
+            // what our backend cannot see. It stays due for the next sync.
+            to_poll.retain(|address| {
+                book.contested.contains_key(address)
+                    || !book.makers.iter().any(|maker| {
+                        maker.address == *address
+                            && maker.offer.is_some()
+                            && maker
+                                .bond_outpoint()
+                                .is_none_or(|bond| !live_bonds.contains(&bond))
+                    })
+            });
+            to_poll.retain(|address| self.can_reach(address));
+            to_poll
+        };
 
-        match network {
-            _ if to_poll.is_empty() => {}
-            Ok(network) => {
-                let handles = self.spawn_offer_workers(to_poll, network)?;
-                Self::join_offer_workers(handles);
+        if !to_poll.is_empty() {
+            // The network lookup and each worker would wait out the same outage.
+            let network = if unreachable.get() {
+                Err(TakerError::General("the backend stopped answering".into()))
+            } else {
+                self.network()
+            };
+            match network {
+                Ok(network) => {
+                    let handles = self.spawn_offer_workers(to_poll, network)?;
+                    Self::join_offer_workers(handles);
+                }
+                Err(e) => self.defer_polls(&to_poll, e, now)?,
             }
-            Err(e) => self.defer_polls(&to_poll, e, now)?,
         }
 
         let finished_at = SystemTime::now()
@@ -1196,8 +1338,12 @@ impl OfferSyncService {
         if shutdown.load(Ordering::Relaxed) {
             return None;
         }
-        let (expected_bonds, identity) = match lock_debug!(offerbook.inner.read()) {
-            Ok(book) => (book.expected_bonds(&addr), book.identity(&addr)),
+        let (expected_bonds, identity, proven_bond) = match lock_debug!(offerbook.inner.read()) {
+            Ok(book) => (
+                book.expected_bonds(&addr),
+                book.identity(&addr),
+                book.undecided_proven_bond(&addr),
+            ),
             Err(_) => {
                 log::error!("offerbook lock poisoned; skipping maker {addr}");
                 return None;
@@ -1223,14 +1369,7 @@ impl OfferSyncService {
                     )
                 })
                 .and_then(|()| {
-                    verify_fidelity_with_backend(
-                        blockchain,
-                        &oa.offer.fidelity,
-                        &oa.address.to_string(),
-                        expected_bonds.as_deref(),
-                        &oa.offer.tweakable_point,
-                        &oa.offer.tweak_chain_code,
-                    )
+                    verify_offered_bond(blockchain, &oa, expected_bonds.as_deref(), proven_bond)
                 });
             // The height our backend saw is the one we price the bond at, so a
             // maker that reorged, or lied, cannot age its own bond.
@@ -1568,6 +1707,8 @@ impl OfferSyncService {
 enum OfferCheckError {
     /// The backend did not answer, so the maker is not judged at all.
     BackendDown(TakerError),
+    /// The backend cannot see a bond the maker already proved. Not judged either.
+    UnseenBond(TakerError),
     /// Something the maker can recover from.
     Lifecycle(UnavailableReason, TakerError),
     /// Something the maker is proven to have done.
@@ -1599,6 +1740,23 @@ fn classify_bond_failure(error: WalletError) -> OfferCheckError {
         _ => UnavailableReason::BondUnverified,
     };
     OfferCheckError::Lifecycle(reason, TakerError::Wallet(error))
+}
+
+/// Turns a failure to find an already proven bond on chain into a retry. Our
+/// backend may be behind or reorging, which is not the maker's doing. A failed
+/// check of the proof itself still counts.
+fn defer_unseen_bond(error: OfferCheckError) -> OfferCheckError {
+    match error {
+        OfferCheckError::Lifecycle(
+            UnavailableReason::BondReorged
+            | UnavailableReason::BondUnconfirmed
+            | UnavailableReason::BondUnverified,
+            cause,
+        ) if !matches!(cause, TakerError::Wallet(WalletError::Fidelity(_))) => {
+            OfferCheckError::UnseenBond(cause)
+        }
+        error => error,
+    }
 }
 
 /// Checks the bond a maker proves against the bonds discovery found for it.
@@ -1645,6 +1803,31 @@ fn ensure_bond_announces_npub(
             transaction.compute_txid()
         )),
     ))
+}
+
+/// Verifies the bond behind a downloaded offer. Failing to see `proven_bond`,
+/// which this maker proved before, is retried rather than held against it.
+fn verify_offered_bond(
+    blockchain: &AnyBlockchain,
+    oa: &OfferAndAddress,
+    expected_bonds: Option<&[OutPoint]>,
+    proven_bond: Option<OutPoint>,
+) -> Result<u32, OfferCheckError> {
+    verify_fidelity_with_backend(
+        blockchain,
+        &oa.offer.fidelity,
+        &oa.address.to_string(),
+        expected_bonds,
+        &oa.offer.tweakable_point,
+        &oa.offer.tweak_chain_code,
+    )
+    .map_err(|e| {
+        if proven_bond == Some(oa.offer.fidelity.bond.outpoint) {
+            defer_unseen_bond(e)
+        } else {
+            e
+        }
+    })
 }
 
 /// Verifies a fidelity proof against the blockchain, returning the height our
@@ -1751,10 +1934,34 @@ pub struct OfferBook {
     #[serde(skip)]
     bip324_unsaved: bool,
 
+    /// Proven bonds past their signed locktime, with that locktime. While the
+    /// tip is past it, an announcement claiming a later expiry must not bring
+    /// back a maker whose proof is gone. A rollback keeps the entry, since the
+    /// tip can pass the locktime again.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    expired_bonds: HashMap<OutPoint, u32>,
+
+    /// Keys of makers removed because their proven bond died. A relay may still
+    /// deliver such a maker's next bond, and whoever proves it must hold this
+    /// key. Only a manual delete forgets it.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    retired_identities: HashMap<MakerAddress, PublicKey>,
+
     /// Addresses whose live discovered bonds disagree with each other or with
     /// the cached bond. Rebuilt on every sync, never persisted.
     #[serde(skip)]
     contested: HashMap<MakerAddress, LiveBonds>,
+
+    /// Makers whose proven bond the chain last showed as missing or
+    /// unconfirmed. They are kept without blame but cannot be picked, and a
+    /// restart must not forget that.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    unbacked_makers: HashSet<MakerAddress>,
+
+    /// Whether an in-memory sync mutation has not yet been written to disk.
+    /// Kept set after a failed save so the next sync retries persisting it.
+    #[serde(skip)]
+    sync_unsaved: bool,
 }
 
 impl OfferBook {
@@ -1776,7 +1983,7 @@ impl OfferBook {
                 .makers
                 .iter()
                 .find(|m| &m.address == address)
-                .and_then(|m| m.fidelity_outpoint);
+                .and_then(|m| m.bond_outpoint());
             let undisputed = match bonds.first_key_value() {
                 Some((&outpoint, &expiry))
                     if bonds.len() == 1 && cached.is_none_or(|c| c == outpoint) =>
@@ -1815,13 +2022,15 @@ impl OfferBook {
     /// The bonds a maker may prove: its cached bond and any of its disputed
     /// claims. `None` accepts any bond, as for a manual entry.
     fn expected_bonds(&self, address: &MakerAddress) -> Option<Vec<OutPoint>> {
-        let cached = self
-            .makers
-            .iter()
-            .find(|m| &m.address == address)
-            .and_then(|m| m.fidelity_outpoint);
+        let maker = self.makers.iter().find(|m| &m.address == address);
+        let cached = maker.and_then(|m| m.bond_outpoint());
         let Some(bonds) = self.contested.get(address) else {
-            return cached.map(|outpoint| vec![outpoint]);
+            // A dead bond must not pin a maker that has yet to prove its next one.
+            return maker
+                .filter(|m| !m.awaits_replacement_bond())
+                .and_then(|m| m.fidelity_outpoint)
+                .and(cached)
+                .map(|outpoint| vec![outpoint]);
         };
         let mut expected: Vec<OutPoint> = bonds.keys().copied().collect();
         // A cached bond can be missing from one sync, when its output check
@@ -1833,25 +2042,51 @@ impl OfferBook {
         Some(expected)
     }
 
-    /// Caches the bond a disputed maker proved as its own.
+    /// Caches the bond a disputed maker proved as its own. An undisputed maker
+    /// that proved a new bond only forgets its retired one.
     fn adopt_proven_bond(&mut self, address: &MakerAddress, outpoint: OutPoint) {
-        let Some(&expiry) = self
-            .contested
-            .get(address)
-            .and_then(|bonds| bonds.get(&outpoint))
-        else {
-            return;
-        };
-        if let Some(maker) = self
+        let Some(maker) = self
             .makers
             .iter_mut()
             .find(|m| &m.address == address && !matches!(m.state, MakerState::Banned(_)))
-        {
+        else {
+            return;
+        };
+        let Some(bonds) = self.contested.get(address) else {
+            // v0.2.3 drops a maker whose outpoint its registry has not seen yet,
+            // so the new one is left for discovery to fill in.
+            if maker.fidelity_outpoint.is_some_and(|old| old != outpoint) {
+                maker.fidelity_outpoint = None;
+                maker.fidelity_expiry_height = None;
+            }
+            return;
+        };
+        if let Some(&expiry) = bonds.get(&outpoint) {
             maker.fidelity_outpoint = Some(outpoint);
             if expiry.is_some() {
                 maker.fidelity_expiry_height = expiry;
             }
         }
+    }
+
+    /// Records the chain's answer about `bond` for every maker that proved it.
+    /// Returns whether any maker's answer changed, so the caller can save it.
+    fn record_bond_backing(&mut self, bond: OutPoint, backed: bool) -> bool {
+        let mut changed = false;
+        for maker in &self.makers {
+            if maker
+                .offer
+                .as_ref()
+                .is_some_and(|offer| offer.fidelity.bond.outpoint == bond)
+            {
+                changed |= if backed {
+                    self.unbacked_makers.remove(&maker.address)
+                } else {
+                    self.unbacked_makers.insert(maker.address.clone())
+                };
+            }
+        }
+        changed
     }
 
     fn retain_valid_addresses(&mut self) -> usize {
@@ -1877,7 +2112,7 @@ impl OfferBook {
             let mut changed = false;
             if let Some(outpoint) = fidelity_outpoint {
                 if existing
-                    .fidelity_outpoint
+                    .bond_outpoint()
                     .is_some_and(|current| current != outpoint)
                 {
                     return false;
@@ -2005,16 +2240,118 @@ impl OfferBook {
         changed
     }
 
-    /// Removes makers whose last successful offer is at least two days old.
-    /// Never-successful makers use their first-seen timestamp as the age anchor.
+    /// The bond output and script of every maker that has proven one. Bans are
+    /// left out: no bond state lifts them.
+    fn proven_bonds(&self) -> HashMap<OutPoint, ScriptBuf> {
+        self.makers
+            .iter()
+            .filter(|maker| !matches!(maker.state, MakerState::Banned(_)))
+            .filter_map(|maker| maker.offer.as_ref())
+            .map(|offer| &offer.fidelity.bond)
+            .map(|bond| (bond.outpoint, bond.script_pub_key()))
+            .collect()
+    }
+
+    /// [`expired_bonds`](Self::expired_bonds) as of `height` (0 if the tip is
+    /// unknown), with every proven bond that has expired added. Only a bond that
+    /// no valid announcement can outlive is dropped.
+    fn expired_bonds_at(&self, height: u32) -> HashMap<OutPoint, u32> {
+        let mut expired = self.expired_bonds.clone();
+        expired.retain(|_, locktime| height < locktime.saturating_add(MAX_FIDELITY_TIMELOCK));
+        for maker in &self.makers {
+            if let Some(offer) = &maker.offer {
+                if maker.proven_bond_has_expired(height) {
+                    let bond = &offer.fidelity.bond;
+                    expired.insert(bond.outpoint, bond.lock_time.to_consensus_u32());
+                }
+            }
+        }
+        expired
+    }
+
+    /// The bond `address` has proven, unless it is known to be dead.
+    fn undecided_proven_bond(&self, address: &MakerAddress) -> Option<OutPoint> {
+        self.makers
+            .iter()
+            .find(|m| &m.address == address && !m.awaits_replacement_bond())
+            .and_then(|m| m.offer.as_ref())
+            .map(|offer| offer.fidelity.bond.outpoint)
+    }
+
+    /// Removes proven makers whose bond is in `spent` or expired at `height` (0
+    /// if the tip is unknown). Judges the bond cached now, since a poll may have
+    /// replaced the one the chain was asked about.
+    ///
+    /// A maker with another bond in `announced` stays, but cannot be picked:
+    /// whoever proves that bond must still hold the identity on record. So does
+    /// every maker while `announced` is `None`: discovery has not finished, and
+    /// may still deliver such a bond. A removed maker leaves its key behind in
+    /// `retired_identities`.
+    fn retire_dead_bonds(
+        &mut self,
+        height: u32,
+        spent: &HashSet<OutPoint>,
+        announced: Option<&HashSet<(MakerAddress, OutPoint)>>,
+        now_ts: u64,
+    ) -> bool {
+        let mut changed = false;
+        let retired_identities = &mut self.retired_identities;
+        let unbacked_makers = &mut self.unbacked_makers;
+        self.makers.retain_mut(|maker| {
+            let expired = maker.proven_bond_has_expired(height);
+            let is_spent = maker
+                .offer
+                .as_ref()
+                .is_some_and(|offer| spent.contains(&offer.fidelity.bond.outpoint));
+            if !(expired || is_spent) || matches!(maker.state, MakerState::Banned(_)) {
+                return true;
+            }
+            let kept = announced.is_none_or(|announced| {
+                announced.iter().any(|(address, other)| {
+                    *address == maker.address && Some(*other) != maker.bond_outpoint()
+                })
+            });
+            if kept && !maker.awaits_replacement_bond() {
+                if maker.state == MakerState::Good {
+                    maker.state = MakerState::Unavailable(UnavailableState {
+                        reason: if expired {
+                            UnavailableReason::BondExpired
+                        } else {
+                            UnavailableReason::BondReorged
+                        },
+                        since_ts: Some(now_ts),
+                        last_attempt_ts: None,
+                        attempts: 0,
+                    });
+                }
+                // Poll for the new proof once its bond is confirmed live, not
+                // when the old bond's refresh or retry comes due.
+                maker.last_offer_update_ts = None;
+                maker.next_offer_check_ts = None;
+                changed = true;
+            }
+            if !kept {
+                if let Some(offer) = &maker.offer {
+                    retired_identities.insert(maker.address.clone(), offer.tweakable_point);
+                }
+                unbacked_makers.remove(&maker.address);
+                changed = true;
+            }
+            kept
+        });
+        changed
+    }
+
+    /// Removes makers that have proven no bond for at least two days since they
+    /// were first seen. A proven maker leaves through `retire_dead_bonds`.
     fn prune_stale_makers(&mut self, now_ts: u64) -> usize {
         let before = self.makers.len();
         let suppressed_makers = &mut self.suppressed_makers;
 
         self.makers.retain(|maker| {
             // Hiding a ban would drop the one record that keeps a proven cheat
-            // out of every route.
-            if matches!(maker.state, MakerState::Banned(_)) {
+            // out of every route. Hiding a proven maker would drop its identity.
+            if matches!(maker.state, MakerState::Banned(_)) || maker.offer.is_some() {
                 return true;
             }
 
@@ -2086,10 +2423,13 @@ impl OfferBook {
         changed
     }
 
+    /// Forgets an announced bond whose output is missing. A maker that proved
+    /// its bond stays, since a missing output alone does not show a spend.
     fn remove_fidelity_outpoint(&mut self, outpoint: OutPoint) -> bool {
         let before = self.makers.len();
         self.makers.retain(|maker| {
             matches!(maker.state, MakerState::Banned(_))
+                || maker.offer.is_some()
                 || maker.fidelity_outpoint != Some(outpoint)
         });
         let before_suppressed = self.suppressed_makers.len();
@@ -2135,6 +2475,8 @@ impl OfferBook {
         now_ts: u64,
     ) {
         self.learn_transport(address, &features);
+        // A verified offer has a confirmed, unspent bond.
+        self.unbacked_makers.remove(address);
         if let Some(m) = self.makers.iter_mut().find(|m| &m.address == address) {
             m.mark_success(offer, protocol, features, now_ts);
         }
@@ -2159,7 +2501,7 @@ impl OfferBook {
                 log::warn!("Offer check failed for {address} with {reason:?}: {e:?}");
                 self.mark_failure(address, reason.clone(), now_ts);
             }
-            OfferCheckError::BackendDown(e) => {
+            OfferCheckError::BackendDown(e) | OfferCheckError::UnseenBond(e) => {
                 let retry_at = now_ts.saturating_add(OFFER_SYNC_INTERVAL.as_secs());
                 if let Some(maker) = self
                     .makers
@@ -2170,6 +2512,12 @@ impl OfferBook {
                     maker.next_offer_check_ts = Some(retry_at);
                 }
                 log::warn!("Backend failed verifying {address}; retrying at {retry_at}: {e:?}");
+            }
+        }
+        // Not blamed, but a bond the chain does not show cannot back a swap.
+        if matches!(err, OfferCheckError::UnseenBond(_)) {
+            if let Some(bond) = self.undecided_proven_bond(address) {
+                self.record_bond_backing(bond, false);
             }
         }
     }
@@ -2183,6 +2531,7 @@ impl OfferBook {
             .iter()
             .filter(|m| !matches!(m.state, MakerState::Banned(_)))
             .filter(|m| match m.fidelity_outpoint {
+                _ if m.offer.is_some() => true,
                 None => true,
                 Some(outpoint) => {
                     self.contested.contains_key(&m.address)
@@ -2235,6 +2584,7 @@ impl OfferBook {
             .makers
             .iter()
             .filter(|m| m.state == MakerState::Good)
+            .filter(|m| !self.unbacked_makers.contains(&m.address))
             .filter(|m| {
                 m.protocol
                     .as_ref()
@@ -2247,20 +2597,19 @@ impl OfferBook {
         result
     }
 
-    /// Whether a route may use `address`'s stored offer at `now_ts`.
-    fn offer_is_current(&self, address: &MakerAddress, now_ts: u64) -> bool {
-        self.makers
-            .iter()
-            .find(|m| &m.address == address)
-            .is_some_and(|m| m.offer_is_current(now_ts))
-    }
-
+    /// Every selectable maker, online ones first. A live bond keeps an offline
+    /// maker listed, and it must not be picked ahead of one that answers.
     fn good_makers(&self) -> Vec<OfferAndAddress> {
-        self.makers
+        let mut makers: Vec<_> = self
+            .makers
             .iter()
             .filter(|m| !matches!(m.state, MakerState::Banned(_)))
+            .filter(|m| !m.awaits_replacement_bond())
+            .filter(|m| !self.unbacked_makers.contains(&m.address))
             .filter_map(|m| m.as_offer_and_address())
-            .collect()
+            .collect();
+        makers.sort_by_key(|m| m.state != MakerState::Good);
+        makers
     }
 
     /// Gets all offers.
@@ -2268,13 +2617,15 @@ impl OfferBook {
         self.makers.to_vec()
     }
 
-    /// The tweakable key of the offer last stored for `address`, if any.
-    fn identity(&self, address: &MakerAddress) -> Option<bitcoin::PublicKey> {
+    /// The tweakable key of the offer last stored for `address`, if any, even
+    /// if the maker was since removed for a dead bond.
+    fn identity(&self, address: &MakerAddress) -> Option<PublicKey> {
         self.makers
             .iter()
             .find(|m| &m.address == address)
             .and_then(|m| m.offer.as_ref())
             .map(|offer| offer.tweakable_point)
+            .or_else(|| self.retired_identities.get(address).copied())
     }
 
     /// How to reach `address`: BIP324 once it has answered over BIP324 with a
@@ -2300,11 +2651,12 @@ impl OfferBook {
         self.bip324_unsaved
     }
 
-    /// [`write_to_disk`](Self::write_to_disk), then marks every BIP324 record
+    /// [`write_to_disk`](Self::write_to_disk), then marks pending records
     /// saved. A failed write leaves them owed, so the next one retries.
     fn save(&mut self, path: &Path) -> Result<(), TakerError> {
         self.write_to_disk(path)?;
         self.bip324_unsaved = false;
+        self.sync_unsaved = false;
         Ok(())
     }
 
@@ -2514,17 +2866,6 @@ pub fn format_state(state: &MakerState, now_ts: u64) -> String {
     }
 }
 
-/// A maker's state for the listing, with a note when its stored offer is too
-/// old for a route, as after a long clearnet run shows an onion maker again.
-pub fn format_candidate_state(candidate: &MakerOfferCandidate, now_ts: u64) -> String {
-    let state = format_state(&candidate.state, now_ts);
-    if matches!(candidate.state, MakerState::Good) && !candidate.offer_is_current(now_ts) {
-        format!("{state} (offer out of date, run `fetch-offers`)")
-    } else {
-        state
-    }
-}
-
 /// Plain-words age for the maker listing, so a reader never meets a raw
 /// timestamp.
 fn elapsed_since(then_ts: u64, now_ts: u64) -> String {
@@ -2580,16 +2921,21 @@ pub(crate) mod tests {
         }
     }
     use crate::{
-        wallet::{CoreRPC, CoreRpcConfig},
-        watch_tower::utils::FidelityAnnouncement,
+        wallet::{blockchain::mock_electrum, CoreRPC, CoreRpcConfig, Electrum, ElectrumConfig},
+        watch_tower::{
+            utils::FidelityAnnouncement,
+            watcher::tests::{mock_core_rpc, Node},
+        },
     };
     use bitcoin::{
         absolute::LockTime,
         hashes::Hash,
         secp256k1::{Message, Secp256k1, SecretKey},
-        Amount, OutPoint, Txid,
+        transaction::Version,
+        Amount, OutPoint, Transaction, TxOut, Txid,
     };
     use bitcoind::tempfile::tempdir;
+    use serde_json::{json, Value};
     #[cfg(not(feature = "integration-test"))]
     use sha3::{Digest, Sha3_256};
 
@@ -3131,11 +3477,13 @@ pub(crate) mod tests {
     }
 
     fn good_maker(address: MakerAddress, outpoint: OutPoint, now: u64) -> MakerOfferCandidate {
+        let mut offer = dummy_offer(&address.to_string());
+        offer.fidelity.bond.outpoint = outpoint;
         MakerOfferCandidate {
             address: address.clone(),
             fidelity_outpoint: Some(outpoint),
             fidelity_expiry_height: Some(500),
-            offer: Some(dummy_offer(&address.to_string())),
+            offer: Some(offer),
             state: MakerState::Good,
             legacy_proven_violation: false,
             protocol: Some(MakerProtocol::Taproot),
@@ -3145,6 +3493,772 @@ pub(crate) mod tests {
             backend_retry_pending: false,
             next_offer_check_ts: None,
         }
+    }
+
+    /// Core's reply for an output that is still unspent.
+    fn unspent_output() -> Result<Value, Value> {
+        Ok(json!({
+            "bestblock": "00".repeat(32),
+            "confirmations": 1,
+            "value": 0.00001,
+            "scriptPubKey": { "asm": "", "hex": "", "type": "nonstandard" },
+            "coinbase": false,
+        }))
+    }
+
+    /// The offerbook after one sync of `maker`, and the calls Core was asked.
+    /// Discovery is complete and knows `claims` for the maker's address. Core
+    /// replies with `answer`; it cannot name its chain, so due polls are only
+    /// marked as pending. A maker that leaves must not return on the next sync.
+    fn sync_maker(
+        maker: MakerOfferCandidate,
+        claims: &[OutPoint],
+        answer: impl Fn(&str, &Value) -> Result<Value, Value> + Send + Sync + 'static,
+    ) -> (OfferBook, Vec<String>) {
+        let dir = tempdir().unwrap();
+        let registry = FileRegistry::new();
+        for claim in claims {
+            let announcement = FidelityAnnouncement {
+                onion: maker.address.to_string(),
+                expires_at_height: 2_000,
+            };
+            assert!(registry.insert_fidelity(claim.txid, announcement).unwrap());
+        }
+        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        handle.inner.write().unwrap().makers.push(maker);
+        let (url, calls) = mock_core_rpc(answer);
+        let config = CoreRpcConfig {
+            url,
+            ..CoreRpcConfig::default()
+        };
+        let service = OfferSyncService::new(
+            handle.clone(),
+            registry,
+            0,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        service.run_once().unwrap();
+        let calls = calls.lock().unwrap().clone();
+        let book = handle.snapshot().unwrap();
+        if book.makers.is_empty() {
+            service.run_once().unwrap();
+            assert!(handle.snapshot().unwrap().makers.is_empty());
+        }
+        (book, calls)
+    }
+
+    /// Only an expired or provably spent bond removes a maker that proved it,
+    /// on either side of the stale age. It is polled only while its bond is
+    /// known to be live, and every check names the output its proof names.
+    #[test]
+    fn a_verified_maker_leaves_only_when_its_bond_is_dead() {
+        let funding = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut::NULL, TxOut::NULL],
+        };
+        let bond = OutPoint::new(funding.compute_txid(), 1);
+        let conflicting = OutPoint::new(Txid::from_slice(&[35; 32]).unwrap(), 0);
+        let down = || Err(json!({ "code": -32603, "message": "backend unavailable" }));
+        let null = || Ok(Value::Null);
+        let tip = |height: u32| Ok(json!(height));
+        // The bond is locked until height 1000. Per case: the tip, the output
+        // with and without the mempool, whether the funding is mined (`None`
+        // if that lookup fails), and whether the maker stays.
+        let cases = [
+            (
+                "live",
+                tip(1_000),
+                unspent_output(),
+                null(),
+                Some(true),
+                true,
+            ),
+            ("spent", tip(1_000), null(), null(), Some(true), false),
+            (
+                "expired",
+                tip(1_001),
+                unspent_output(),
+                null(),
+                Some(true),
+                false,
+            ),
+            ("unknown", tip(1_000), null(), null(), Some(false), true),
+            (
+                "unmined spend",
+                tip(1_000),
+                null(),
+                unspent_output(),
+                Some(true),
+                true,
+            ),
+            (
+                "output check fails",
+                tip(1_000),
+                down(),
+                down(),
+                Some(true),
+                true,
+            ),
+            ("spend check fails", tip(1_000), null(), null(), None, true),
+            (
+                "unknown tip",
+                down(),
+                unspent_output(),
+                null(),
+                Some(true),
+                true,
+            ),
+        ];
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (case, tip, with_mempool, confirmed, mined, stays) in cases {
+            for age in [STALE_MAKER_AGE.as_secs() - 60, STALE_MAKER_AGE.as_secs()] {
+                let mut maker = good_maker(addr("6130"), bond, now - age);
+                maker.fidelity_outpoint = Some(conflicting);
+                let identity = maker.offer.as_ref().unwrap().tweakable_point;
+                let mut node = Node::default();
+                node.mine(vec![]);
+                if mined == Some(true) {
+                    node.mine(vec![funding.clone()]);
+                }
+                let (tip, with_mempool, confirmed) =
+                    (tip.clone(), with_mempool.clone(), confirmed.clone());
+                let asked = Arc::new(Mutex::new(Vec::new()));
+                let seen = asked.clone();
+                let (book, _) = sync_maker(maker, &[], move |method, params| {
+                    if method == "gettxout" {
+                        let output = (params[0].clone(), params[1].clone());
+                        seen.lock().unwrap().push(output);
+                    }
+                    match method {
+                        "getblockcount" => tip.clone(),
+                        "gettxout" if params[2] == json!(true) => with_mempool.clone(),
+                        "gettxout" => confirmed.clone(),
+                        "getrawtransaction" if mined.is_none() => down(),
+                        _ => node.answer(method, params),
+                    }
+                });
+                let asked = asked.lock().unwrap();
+                assert!(!asked.is_empty(), "{}", case);
+                let output = (json!(bond.txid), json!(bond.vout));
+                assert!(asked.iter().all(|a| *a == output), "{}: {:?}", case, asked);
+
+                assert_eq!(book.makers.len(), usize::from(stays), "{case}, age {age}");
+                assert!(book.suppressed_makers.is_empty(), "{}, age {}", case, age);
+                if stays {
+                    assert_eq!(book.identity(&addr("6130")), Some(identity), "{case}");
+                    assert_eq!(book.makers[0].state, MakerState::Good, "{case}");
+                    let missing = ["unknown", "unmined spend", "spend check fails"];
+                    assert_selectable(&book, !missing.contains(&case), case);
+                    let polled = ["live", "unknown tip"].contains(&case);
+                    assert_eq!(book.makers[0].backend_retry_pending, polled, "{case}");
+                }
+            }
+        }
+
+        // An announcement that outlives the signed locktime does not bring the
+        // maker back.
+        let bond = OutPoint::new(funding.compute_txid(), 0);
+        let maker = good_maker(addr("6130"), bond, now);
+        let (book, _) = sync_maker(maker, &[bond], |method, _| match method {
+            "getblockcount" => Ok(json!(1_001)),
+            "gettxout" => unspent_output(),
+            _ => Err(json!({ "code": -32603, "message": "backend unavailable" })),
+        });
+        assert!(book.makers.is_empty());
+
+        // A reorg that drops the funding between Core's two answers leaves a
+        // mined funding and a missing output, which is not a spend.
+        let bond = OutPoint::new(funding.compute_txid(), 1);
+        let mut node = Node::default();
+        node.mine(vec![]);
+        node.mine(vec![funding]);
+        let node = Mutex::new(node);
+        let maker = good_maker(addr("6130"), bond, now);
+        let (book, _) = sync_maker(maker, &[], move |method, params| {
+            let mut node = node.lock().unwrap();
+            match method {
+                "getblockcount" => Ok(json!(1_000)),
+                "gettxout" if params[2] == json!(false) => {
+                    *node = Node::default();
+                    (0..3).for_each(|_| node.mine(vec![]));
+                    Ok(Value::Null)
+                }
+                _ => node.answer(method, params),
+            }
+        });
+        assert_eq!(book.makers.len(), 1);
+        assert_eq!(book.makers[0].state, MakerState::Good);
+        assert_selectable(&book, false, "reorged");
+    }
+
+    fn assert_selectable(book: &OfferBook, selectable: bool, case: &str) {
+        let expected = usize::from(selectable);
+        assert_eq!(book.good_makers().len(), expected, "{case}");
+        let active = book.active_makers(&MakerProtocol::Taproot);
+        assert_eq!(active.len(), expected, "{case}");
+    }
+
+    /// A bond with no confirmation keeps its maker unpicked until the chain
+    /// shows it mined.
+    #[test]
+    fn an_unconfirmed_bond_cannot_be_picked_until_it_is_mined() {
+        let bond = OutPoint::new(Txid::from_slice(&[47; 32]).unwrap(), 0);
+        let maker = good_maker(addr("6139"), bond, 0);
+        let (mut book, _) = sync_maker(maker, &[], |method, _| match method {
+            "getblockcount" => Ok(json!(1_000)),
+            "gettxout" => unspent_output().map(|mut output| {
+                output["confirmations"] = json!(0);
+                output
+            }),
+            _ => Err(json!({ "code": -32603, "message": "backend unavailable" })),
+        });
+        assert_eq!(book.makers[0].state, MakerState::Good);
+        assert_selectable(&book, false, "0-conf");
+
+        book.record_bond_backing(bond, true);
+        assert_selectable(&book, true, "mined");
+    }
+
+    /// A missing output alone keeps a proven maker, unpicked until it is back.
+    #[test]
+    fn a_missing_bond_cannot_be_picked_until_it_is_backed() {
+        let bond = OutPoint::new(Txid::from_slice(&[50; 32]).unwrap(), 0);
+        let maker = good_maker(addr("6142"), bond, 0);
+        let (book, _) = sync_maker(maker, &[], |method, _| match method {
+            "getblockcount" => Ok(json!(1_000)),
+            "gettxout" => Ok(Value::Null),
+            _ => Err(json!({ "code": -32603, "message": "backend unavailable" })),
+        });
+        assert_eq!(book.makers[0].state, MakerState::Good);
+        assert_selectable(&book, false, "missing");
+        let saved = serde_json::to_string(&book).unwrap();
+        let mut book: OfferBook = serde_json::from_str(&saved).unwrap();
+        assert_selectable(&book, false, "reloaded");
+
+        book.record_bond_backing(bond, true);
+        assert!(book.unbacked_makers.is_empty());
+        assert_selectable(&book, true, "backed");
+    }
+
+    /// A failed offerbook save logs and keeps polling, while leaving the sync
+    /// dirty so the next sync retries persisting `unbacked_makers` even when
+    /// nothing else changes.
+    #[test]
+    fn an_unbacked_maker_that_failed_to_save_is_saved_by_the_next_sync() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let address = addr("6143");
+        let other = addr("6144");
+        let bond = OutPoint::new(Txid::from_slice(&[51; 32]).unwrap(), 0);
+        let book = OfferBook {
+            makers: vec![good_maker(address.clone(), bond, 0)],
+            ..Default::default()
+        };
+        book.write_to_disk(&path).unwrap();
+
+        let (url, _) = mock_core_rpc(|method, _| match method {
+            "getblockcount" => Ok(json!(1_000)),
+            "gettxout" => Ok(Value::Null),
+            _ => Err(json!({ "code": -32603, "message": "backend unavailable" })),
+        });
+        let config = CoreRpcConfig {
+            url,
+            ..CoreRpcConfig::default()
+        };
+        let offerbook = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let service = OfferSyncService::new(
+            offerbook.clone(),
+            FileRegistry::new(),
+            0,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let blocker = path.with_extension("partial");
+        std::fs::create_dir(&blocker).unwrap();
+        service.run_once().unwrap();
+        lock_debug!(offerbook.inner.write())
+            .unwrap()
+            .makers
+            .push(candidate(other.clone()));
+        service.run_once().unwrap();
+        assert!(offerbook.last_sync_ts() > 0);
+        assert!(
+            offerbook
+                .snapshot()
+                .unwrap()
+                .makers
+                .iter()
+                .find(|m| m.address == other)
+                .unwrap()
+                .backend_retry_pending
+        );
+        assert!(OfferBook::read_from_disk(&path)
+            .unwrap()
+            .unbacked_makers
+            .is_empty());
+
+        std::fs::remove_dir(&blocker).unwrap();
+        service.run_once().unwrap();
+
+        let reloaded = OfferBook::read_from_disk(&path).unwrap();
+        assert!(reloaded.unbacked_makers.contains(&address));
+        assert_selectable(&reloaded, false, "reloaded");
+    }
+
+    #[test]
+    fn an_uncontested_replacement_forgets_the_retired_outpoint() {
+        let address = addr("6141");
+        let old = OutPoint::new(Txid::from_slice(&[48; 32]).unwrap(), 0);
+        let new = OutPoint::new(Txid::from_slice(&[49; 32]).unwrap(), 0);
+        let mut book = OfferBook {
+            makers: vec![good_maker(address.clone(), old, 0)],
+            ..Default::default()
+        };
+
+        book.adopt_proven_bond(&address, old);
+        assert_eq!(book.makers[0].fidelity_outpoint, Some(old));
+
+        book.adopt_proven_bond(&address, new);
+        assert_eq!(book.makers[0].fidelity_outpoint, None);
+        assert_eq!(book.makers[0].fidelity_expiry_height, None);
+    }
+
+    /// Until discovery finishes, an expired maker stays with its identity but
+    /// cannot be picked. Once it is removed, its key stays on record and its
+    /// announcement stays refused after a restart, unless the tip rolls back to
+    /// the locktime. This holds for a maker that was added by hand.
+    #[test]
+    fn an_expired_maker_waits_for_discovery_then_stays_gone() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let address = addr("6133");
+        let bond = OutPoint::new(Txid::from_slice(&[36; 32]).unwrap(), 0);
+        let height = Arc::new(AtomicU64::new(1_001));
+        let tip = height.clone();
+        let (url, _) = mock_core_rpc(move |method, _| match method {
+            "getblockcount" if tip.load(Ordering::SeqCst) > 0 => {
+                Ok(json!(tip.load(Ordering::SeqCst)))
+            }
+            "gettxout" => unspent_output(),
+            _ => Err(json!({ "code": -32603, "message": "backend unavailable" })),
+        });
+        let config = CoreRpcConfig {
+            url,
+            ..CoreRpcConfig::default()
+        };
+        // Each call is a fresh start that loads the offerbook from disk.
+        let sync = |announce: bool, discovered: bool| {
+            let registry = FileRegistry::new();
+            if announce {
+                let announcement = FidelityAnnouncement {
+                    onion: address.to_string(),
+                    expires_at_height: 2_000,
+                };
+                assert!(registry.insert_fidelity(bond.txid, announcement).unwrap());
+            }
+            OfferSyncService::new(
+                OfferBookHandle::load_or_create(dir.path()).unwrap(),
+                registry,
+                0,
+                Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+                Arc::new(AtomicBool::new(discovered)),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .run_once()
+            .unwrap();
+            OfferBook::read_from_disk(&path).unwrap()
+        };
+        let mut maker = good_maker(address.clone(), bond, 0);
+        maker.fidelity_outpoint = None;
+        maker.fidelity_expiry_height = None;
+        let identity = maker.offer.as_ref().unwrap().tweakable_point;
+        let book = OfferBook {
+            makers: vec![maker],
+            ..Default::default()
+        };
+        book.write_to_disk(&path).unwrap();
+
+        let book = sync(false, false);
+        assert_eq!(book.identity(&address), Some(identity));
+        assert!(book.good_makers().is_empty());
+        assert!(!book.makers[0].backend_retry_pending);
+
+        // The announcement may also arrive only after the maker is gone.
+        assert!(sync(false, true).makers.is_empty());
+        let book = sync(true, true);
+        assert!(book.makers.is_empty());
+        assert_eq!(book.expired_bonds, HashMap::from([(bond, 1_000)]));
+        assert_eq!(book.expired_bonds_at(0), book.expired_bonds);
+        // No valid announcement of this bond lasts longer.
+        let last = 1_000 + MAX_FIDELITY_TIMELOCK;
+        assert_eq!(book.expired_bonds_at(last - 1), book.expired_bonds);
+        assert!(book.expired_bonds_at(last).is_empty());
+
+        height.store(1_000, Ordering::SeqCst);
+        let book = sync(true, true);
+        assert_eq!(book.makers.len(), 1);
+        assert!(book.makers[0].offer.is_none());
+        assert_eq!(book.identity(&address), Some(identity));
+
+        // A failed tip lookup keeps the row and its retry state.
+        assert!(book.makers[0].backend_retry_pending);
+        height.store(0, Ordering::SeqCst);
+        assert_eq!(sync(true, true).makers, book.makers);
+
+        // The tip passes the locktime again before the maker re-proves the bond.
+        height.store(1_001, Ordering::SeqCst);
+        let book = sync(true, true);
+        assert!(book.makers.is_empty());
+        assert_eq!(book.identity(&address), Some(identity));
+
+        // A failed tip lookup does not let the announcement back in.
+        height.store(0, Ordering::SeqCst);
+        assert!(sync(true, true).makers.is_empty());
+
+        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        assert!(handle.remove(&address).unwrap());
+        assert_eq!(handle.identity(&address.to_string()).unwrap(), None);
+    }
+
+    /// Once Core leaves a check unanswered, the rest of the sync asks it nothing
+    /// and defers the poll that is due.
+    #[test]
+    fn a_core_outage_is_waited_out_once_per_sync() {
+        let (url, calls) = mock_core_rpc(|method, _| match method {
+            "getblockcount" => Ok(json!(1_000)),
+            "gettxout" => panic!("closes the connection without a reply"),
+            _ => Err(json!({ "code": -32603, "message": "backend unavailable" })),
+        });
+        let config = CoreRpcConfig {
+            url,
+            ..CoreRpcConfig::default()
+        };
+        let dir = tempdir().unwrap();
+        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        for n in 42..47 {
+            let bond = OutPoint::new(Txid::from_slice(&[n; 32]).unwrap(), 0);
+            let maker = good_maker(addr(&format!("61{n}")), bond, 0);
+            handle.inner.write().unwrap().makers.push(maker);
+        }
+        let mut due = candidate(addr("6147"));
+        due.first_seen_ts = Some(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        );
+        let state = due.state.clone();
+        handle.inner.write().unwrap().makers.push(due);
+        OfferSyncService::new(
+            handle.clone(),
+            FileRegistry::new(),
+            0,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .run_once()
+        .unwrap();
+
+        assert_eq!(handle.good_makers().unwrap().len(), 5);
+        let due = handle.all_makers().unwrap().pop().unwrap();
+        assert!(due.backend_retry_pending);
+        assert_eq!(due.state, state);
+        let calls = calls.lock().unwrap();
+        let lookups = calls.iter().filter(|call| *call == "gettxout").count();
+        // The RPC client may resend a request once on a fresh connection.
+        assert!((1..=2).contains(&lookups), "{} lookups", lookups);
+        assert!(!calls.iter().any(|call| call == "getblockchaininfo"));
+    }
+
+    /// Only the first failed check of a sync waits out an Electrum outage, and
+    /// no maker is polled during it.
+    #[test]
+    fn an_electrum_outage_is_waited_out_once_per_sync() {
+        let server = mock_electrum(|_, _| Ok(Value::Null));
+        let config = ElectrumConfig {
+            url: server.url.clone(),
+            max_retries: 1,
+            ..Default::default()
+        };
+        let blockchain = AnyBlockchain::Electrum(Electrum::new(&config).unwrap());
+        // The tip is still served; each bond lookup drops the connection.
+        server.drop_requests_for(Some("blockchain.transaction.get"));
+
+        let dir = tempdir().unwrap();
+        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for n in 37..40 {
+            let bond = OutPoint::new(Txid::from_slice(&[n; 32]).unwrap(), 0);
+            let maker = good_maker(addr(&format!("61{n}")), bond, now);
+            handle.inner.write().unwrap().makers.push(maker);
+        }
+        let mut due = candidate(addr("6140"));
+        due.first_seen_ts = Some(now);
+        let state = due.state.clone();
+        handle.inner.write().unwrap().makers.push(due);
+        OfferSyncService::new(
+            handle.clone(),
+            FileRegistry::new(),
+            0,
+            Arc::new(blockchain),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .run_once()
+        .unwrap();
+
+        assert_eq!(handle.good_makers().unwrap().len(), 3);
+        let due = handle.all_makers().unwrap().pop().unwrap();
+        assert!(due.backend_retry_pending);
+        assert_eq!(due.state, state);
+        let calls = server.calls.lock().unwrap();
+        let lookups = calls
+            .iter()
+            .filter(|call| *call == "blockchain.transaction.get")
+            .count();
+        // One lookup and its one retry.
+        assert_eq!(lookups, 2);
+    }
+
+    /// A proven bond our backend cannot see is retried without blame, unless
+    /// that bond is known to be dead. A bad proof still counts.
+    #[test]
+    fn an_unseen_proven_bond_is_not_held_against_its_maker() {
+        let address = addr("6134");
+        let bond = OutPoint::new(Txid::from_slice(&[41; 32]).unwrap(), 0);
+        let mut book = OfferBook {
+            makers: vec![good_maker(address.clone(), bond, 0)],
+            ..Default::default()
+        };
+        assert_eq!(book.undecided_proven_bond(&address), Some(bond));
+        let down = OfferCheckError::BackendDown(TakerError::General("down".into()));
+        book.record_offer_failure(&address, &down, 1);
+        assert_selectable(&book, true, "backend down");
+        for reason in [
+            UnavailableReason::BondReorged,
+            UnavailableReason::BondUnconfirmed,
+            UnavailableReason::BondUnverified,
+        ] {
+            let unseen = OfferCheckError::Lifecycle(reason, TakerError::General("gone".into()));
+            book.record_offer_failure(&address, &defer_unseen_bond(unseen), 1);
+            assert_eq!(book.makers[0].state, MakerState::Good);
+            assert!(book.makers[0].backend_retry_pending);
+            assert_selectable(&book, false, "unseen bond");
+        }
+        let offer = book.makers[0].offer.clone().unwrap();
+        book.mark_success(&address, offer, MakerProtocol::Taproot, Vec::new(), 2);
+        assert_selectable(&book, true, "verified again");
+        assert!(book.unbacked_makers.is_empty());
+        for error in [
+            FidelityError::BondLocktimeExpired,
+            FidelityError::InvalidBondLocktime,
+        ] {
+            assert!(matches!(
+                defer_unseen_bond(classify_bond_failure(error.into())),
+                OfferCheckError::Lifecycle(..)
+            ));
+        }
+
+        assert!(book.retire_dead_bonds(0, &HashSet::from([bond]), None, 1));
+        assert_eq!(book.undecided_proven_bond(&address), None);
+    }
+
+    /// Only the bond this maker already proved is retried when our backend
+    /// cannot see it. Any other unseen bond counts against the offer.
+    #[test]
+    fn only_the_proven_bond_is_retried_when_unseen() {
+        let bond = OutPoint::new(Txid::from_slice(&[42; 32]).unwrap(), 0);
+        let other = OutPoint::new(Txid::from_slice(&[43; 32]).unwrap(), 0);
+        let oa = good_maker(addr("6135"), bond, 0)
+            .as_offer_and_address()
+            .unwrap();
+        // Core's "no such transaction", which is not an outage.
+        let (url, _) = mock_core_rpc(|_, _| Err(json!({ "code": -5, "message": "unknown" })));
+        let config = CoreRpcConfig {
+            url,
+            ..CoreRpcConfig::default()
+        };
+        let blockchain = AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap());
+
+        assert!(matches!(
+            verify_offered_bond(&blockchain, &oa, None, Some(bond)),
+            Err(OfferCheckError::UnseenBond(_))
+        ));
+        assert!(matches!(
+            verify_offered_bond(&blockchain, &oa, None, Some(other)),
+            Err(OfferCheckError::Lifecycle(
+                UnavailableReason::BondUnverified,
+                _
+            ))
+        ));
+    }
+
+    /// A maker added by hand has no discovered bond, so its proof decides. A
+    /// forged claim on its address neither replaces that bond nor blocks it.
+    #[test]
+    fn a_manually_verified_maker_is_kept_by_its_proof() {
+        let address = addr("6131");
+        let proven = OutPoint::new(Txid::from_slice(&[31; 32]).unwrap(), 0);
+        let forged = OutPoint::new(Txid::from_slice(&[32; 32]).unwrap(), 0);
+        let answer = |method: &str, _: &Value| match method {
+            "getblockcount" => Ok(json!(1_000)),
+            "gettxout" => unspent_output(),
+            _ => Err(json!({ "code": -32603, "message": "backend unavailable" })),
+        };
+        let mut maker = good_maker(address.clone(), proven, 0);
+        maker.fidelity_outpoint = None;
+
+        let (book, _) = sync_maker(maker.clone(), &[], answer);
+        assert!(book.makers[0].backend_retry_pending);
+        assert_eq!(book.expected_bonds(&address), None);
+
+        let (book, _) = sync_maker(maker.clone(), &[forged], answer);
+        assert_eq!(book.makers[0].fidelity_outpoint, None);
+        assert!(book.expected_bonds(&address).unwrap().contains(&proven));
+
+        // A bond known from both sources is looked up once.
+        let (book, calls) = sync_maker(maker, &[proven], answer);
+        assert_eq!(book.makers[0].fidelity_outpoint, Some(proven));
+        assert_eq!(calls.iter().filter(|call| *call == "gettxout").count(), 1);
+    }
+
+    /// When a bond expires and another is announced for the address, the old
+    /// identity stays on a maker no swap can pick until the new bond is proven.
+    #[test]
+    fn a_rotated_bond_keeps_the_identity_until_it_is_proven() {
+        let address = addr("6132");
+        let old = OutPoint::new(Txid::from_slice(&[33; 32]).unwrap(), 0);
+        let new = OutPoint::new(Txid::from_slice(&[34; 32]).unwrap(), 0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let maker = good_maker(address.clone(), old, now);
+        let mut offer = maker.offer.clone().unwrap();
+
+        // A failed check of the new bond, or a missing output, keeps the maker.
+        // It is not polled: its proof of that bond would be held against it.
+        let down = || Err(json!({ "code": -32603, "message": "backend unavailable" }));
+        for new_output in [down(), Ok(Value::Null)] {
+            let (book, _) = sync_maker(maker.clone(), &[new], move |method, params| match method {
+                "getblockcount" => Ok(json!(1_001)),
+                "gettxout" if params[0] == json!(new.txid) => new_output.clone(),
+                "gettxout" => unspent_output(),
+                _ => down(),
+            });
+            assert_eq!(book.identity(&address), Some(offer.tweakable_point));
+            assert!(book.good_makers().is_empty());
+            assert!(!book.makers[0].backend_retry_pending);
+        }
+
+        // The old bond's refresh and retry times do not delay the first poll
+        // for the new one. A failure of that poll then backs off as usual.
+        let mut failing = maker.clone();
+        failing.mark_failure(UnavailableReason::NoOfferResponse, now);
+        let mut book = OfferBook {
+            makers: vec![failing],
+            ..Default::default()
+        };
+        // A timeout alone leaves the maker selectable.
+        assert_eq!(book.good_makers().len(), 1);
+        let live = HashMap::from([(address.clone(), BTreeMap::from([(new, Some(2_000))]))]);
+        let announced = HashSet::from([(address.clone(), new)]);
+        assert!(book.retire_dead_bonds(1_001, &HashSet::new(), Some(&announced), now));
+        book.apply_live_candidates(&live, now);
+        assert!(book.good_makers().is_empty());
+        assert_eq!(book.makers_to_poll(now, &live), vec![address.clone()]);
+        book.mark_failure(&address, UnavailableReason::NoOfferResponse, now);
+        assert!(!book.retire_dead_bonds(1_001, &HashSet::new(), Some(&announced), now));
+        assert!(book.makers_to_poll(now, &live).is_empty());
+        assert!(book.good_makers().is_empty());
+
+        // A confirmed spend says nothing about the locktime.
+        let mut book = OfferBook {
+            makers: vec![maker.clone()],
+            ..Default::default()
+        };
+        assert!(book.retire_dead_bonds(0, &HashSet::from([old]), Some(&announced), now));
+        assert!(matches!(
+            &book.makers[0].state,
+            MakerState::Unavailable(state) if state.reason == UnavailableReason::BondReorged
+        ));
+
+        let (mut book, _) = sync_maker(maker, &[new], |method, _| match method {
+            "getblockcount" => Ok(json!(1_001)),
+            "gettxout" => unspent_output(),
+            _ => Err(json!({ "code": -32603, "message": "backend unavailable" })),
+        });
+        assert_eq!(book.identity(&address), Some(offer.tweakable_point));
+        assert!(matches!(
+            &book.makers[0].state,
+            MakerState::Unavailable(state) if state.reason == UnavailableReason::BondExpired
+                && state.since_ts.is_some_and(|since| since >= now)
+        ));
+        assert!(book.good_makers().is_empty());
+        // The fresh offer does not delay the poll that proves the new bond.
+        assert!(book.makers[0].backend_retry_pending);
+        assert!(book.expected_bonds(&address).unwrap().contains(&new));
+
+        offer.fidelity.bond.outpoint = new;
+        book.adopt_proven_bond(&address, new);
+        book.mark_success(&address, offer, MakerProtocol::Taproot, Vec::new(), now);
+        assert_eq!(book.makers[0].fidelity_outpoint, Some(new));
+        // A verdict on the old bond no longer applies to this maker.
+        assert!(!book.retire_dead_bonds(0, &HashSet::from([old]), Some(&HashSet::new()), now));
+        assert_eq!(book.good_makers().len(), 1);
+    }
+
+    /// A poll must be free to verify the replacement of a retired bond, even
+    /// while that bond is announced but not yet confirmed live.
+    #[test]
+    fn a_retired_bond_is_not_expected_of_its_maker() {
+        let address = addr("6136");
+        let old = OutPoint::new(Txid::from_slice(&[44; 32]).unwrap(), 0);
+        let new = OutPoint::new(Txid::from_slice(&[45; 32]).unwrap(), 0);
+        let mut book = OfferBook {
+            makers: vec![good_maker(address.clone(), old, 0)],
+            ..Default::default()
+        };
+        assert_eq!(book.expected_bonds(&address), Some(vec![old]));
+
+        let announced = HashSet::from([(address.clone(), new)]);
+        assert!(book.retire_dead_bonds(1_001, &HashSet::new(), Some(&announced), 1));
+        assert_eq!(book.expected_bonds(&address), None);
+    }
+
+    #[test]
+    fn online_makers_are_listed_before_unavailable_ones() {
+        let bond = OutPoint::new(Txid::from_slice(&[46; 32]).unwrap(), 0);
+        let offline = |port: &str| {
+            let mut maker = good_maker(addr(port), bond, 0);
+            maker.mark_failure(UnavailableReason::NoOfferResponse, 1);
+            maker
+        };
+        let book = OfferBook {
+            makers: vec![
+                offline("6137"),
+                good_maker(addr("6138"), bond, 0),
+                offline("6142"),
+                good_maker(addr("6143"), bond, 0),
+            ],
+            ..Default::default()
+        };
+        let listed: Vec<_> = book.good_makers().into_iter().map(|m| m.address).collect();
+        let expected = ["6138", "6143", "6137", "6142"].map(addr);
+        assert_eq!(listed, expected);
     }
 
     #[test]
@@ -3454,57 +4568,14 @@ pub(crate) mod tests {
         let back = handle.all_makers().unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].offer, Some(offer));
+        let selectable = |makers: Vec<OfferAndAddress>| {
+            makers.into_iter().map(|m| m.address).collect::<Vec<_>>() == [address.clone()]
+        };
         assert!(
-            handle.good_makers().unwrap().is_empty()
-                && handle
-                    .active_makers(&MakerProtocol::Taproot)
-                    .unwrap()
-                    .is_empty(),
-            "back on Tor, a route could take an offer older than staleness allows"
+            selectable(handle.good_makers().unwrap())
+                && selectable(handle.active_makers(&MakerProtocol::Taproot).unwrap()),
+            "back on Tor, the maker is not selectable as it would be had it stayed in reach"
         );
-    }
-
-    #[test]
-    fn only_a_current_offer_goes_into_a_route() {
-        let now = crate::utill::now_secs();
-        let candidate = |port: &str, refreshed: u64| {
-            let address = addr(port);
-            MakerOfferCandidate {
-                offer: Some(dummy_offer(&address.to_string())),
-                address,
-                fidelity_outpoint: None,
-                fidelity_expiry_height: None,
-                state: MakerState::Good,
-                legacy_proven_violation: false,
-                protocol: Some(MakerProtocol::Taproot),
-                features: Vec::new(),
-                last_offer_update_ts: Some(refreshed),
-                first_seen_ts: Some(refreshed),
-                backend_retry_pending: true,
-                next_offer_check_ts: None,
-            }
-        };
-        let dir = tempdir().unwrap();
-        OfferBook {
-            makers: vec![
-                candidate("6117", now - STALE_MAKER_AGE.as_secs() - 1),
-                candidate("6118", now - STALE_MAKER_AGE.as_secs() + 3600),
-            ],
-            ..Default::default()
-        }
-        .write_to_disk(&dir.path().join("offerbook.json"))
-        .unwrap();
-        let handle = OfferBookHandle::load_or_create(dir.path()).unwrap();
-        let current = vec![addr("6118")];
-        let addresses = |makers: Vec<OfferAndAddress>| {
-            makers.into_iter().map(|m| m.address).collect::<Vec<_>>()
-        };
-        assert_eq!(
-            addresses(handle.active_makers(&MakerProtocol::Taproot).unwrap()),
-            current
-        );
-        assert_eq!(addresses(handle.good_makers().unwrap()), current);
-        assert_eq!(handle.all_makers().unwrap().len(), 2);
     }
 
     #[test]
@@ -3512,19 +4583,19 @@ pub(crate) mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("offerbook.json");
         let address = addr("6109");
-        let offer = dummy_offer(&address.to_string());
-        let outpoint = offer.fidelity.bond.outpoint;
+        let outpoint = OutPoint::new(Txid::from_slice(&[2; 32]).unwrap(), 0);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
 
+        // The maker has proven no bond, so only its registry entry keeps it.
         let mut book = OfferBook {
             makers: vec![MakerOfferCandidate {
                 address,
                 fidelity_outpoint: Some(outpoint),
                 fidelity_expiry_height: Some(1_000),
-                offer: Some(offer),
+                offer: None,
                 state: MakerState::Good,
                 legacy_proven_violation: false,
                 protocol: Some(MakerProtocol::Taproot),
@@ -3874,28 +4945,6 @@ pub(crate) mod tests {
         assert_eq!(
             format_state(&banned, now_ts),
             "Banned: an invalid fidelity proof (1 hour ago)"
-        );
-    }
-
-    #[test]
-    fn a_good_maker_with_an_out_of_date_offer_says_so() {
-        let now_ts = 1_000_000;
-        let mut maker = candidate(addr("listed"));
-        maker.state = MakerState::Good;
-        maker.last_offer_update_ts = Some(now_ts - STALE_MAKER_AGE.as_secs() + 1);
-        assert_eq!(format_candidate_state(&maker, now_ts), "Good");
-        maker.last_offer_update_ts = Some(now_ts - STALE_MAKER_AGE.as_secs());
-        assert_eq!(
-            format_candidate_state(&maker, now_ts),
-            "Good (offer out of date, run `fetch-offers`)"
-        );
-        maker.state = MakerState::Banned(BanRecord {
-            reason: BanReason::InvalidFidelityProof,
-            recorded_at_ts: now_ts,
-        });
-        assert_eq!(
-            format_candidate_state(&maker, now_ts),
-            "Banned: an invalid fidelity proof (0 seconds ago)"
         );
     }
 
@@ -4460,7 +5509,14 @@ pub(crate) mod tests {
                 prune_ts - ttl,
             );
             assert!(book.makers[0].features.iter().all(|f| f != BIP324));
-            assert_eq!(book.prune_stale_makers(prune_ts), 2);
+            // The maker that proved a bond leaves when it expires, not by age.
+            assert_eq!(book.prune_stale_makers(prune_ts), 1);
+            assert!(book.retire_dead_bonds(
+                1_001,
+                &HashSet::new(),
+                Some(&HashSet::new()),
+                prune_ts
+            ));
             assert!(book.makers.is_empty());
         }
         assert_eq!(transport(&handle, &pinned), Transport::Bip324);

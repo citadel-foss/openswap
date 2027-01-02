@@ -6,8 +6,8 @@ use openswap::{
     lock_debug,
     protocol::ProtocolVersion,
     taker::{
-        error::TakerError, format_candidate_state, MakerOfferCandidate, MakerState, SwapParams,
-        Taker, TakerConfig, TakerInitConfig,
+        error::TakerError, format_state, MakerOfferCandidate, MakerState, SwapParams, Taker,
+        TakerConfig, TakerInitConfig,
     },
     utill::{parse_proxy_auth, setup_taker_logger, ConnectionType, MAX_TX_COUNT, UTXO},
     wallet::{seed_cli, AddressType, BondHint, CoreRpcConfig, RestoreOptions, Wallet},
@@ -509,7 +509,7 @@ fn display_offer(
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| "Unknown".into()),
-        state = format_candidate_state(candidate, now_ts),
+        state = format_state(&candidate.state, now_ts),
     );
 
     let Some(offer) = &candidate.offer else {

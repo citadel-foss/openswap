@@ -236,6 +236,18 @@ fn process_proof_of_funding<M: Maker>(
         ));
     }
 
+    // Segwit spends with an uncompressed key do not relay, so funding the next
+    // hop with one would leave our own coins stuck.
+    if pof
+        .next_openswap_info
+        .iter()
+        .any(|info| !info.next_multisig_pubkey.compressed || !info.next_hashlock_pubkey.compressed)
+    {
+        return Err(MakerError::General(
+            "ProofOfFunding next-hop pubkey is uncompressed",
+        ));
+    }
+
     // Checked before the confirmation wait so a bad proof costs us no time.
     // Amounts are peer-supplied, so sum them without panicking. A contract
     // below the floor can never be swept, so it is worth nothing to us.

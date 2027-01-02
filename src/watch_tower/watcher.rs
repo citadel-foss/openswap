@@ -1461,6 +1461,7 @@ pub(crate) mod tests {
                     "txindex": { "synced": !self.txindex_syncing, "best_block_height": self.tip() },
                 })),
                 "getblockcount" => Ok(json!(self.tip())),
+                "getbestblockhash" => Ok(json!(self.chain.last().unwrap().block_hash())),
                 "getblockhash" => {
                     let height = params[0].as_u64().unwrap() as usize;
                     Ok(json!(self.chain[height].block_hash()))

@@ -389,6 +389,10 @@ impl IncomingSwapCoin {
                     WalletError::General(format!("Failed to sign contract tx: {:?}", e))
                 })?;
 
+                // Older versions stored the peer's sighash flag unchecked, but only
+                // ever accepted a signature that is valid as SIGHASH_ALL.
+                let others_sig = bitcoin::ecdsa::Signature::sighash_all(others_sig.signature);
+
                 if let Some(input) = signed_tx.input.get_mut(0) {
                     crate::protocol::contract::apply_two_signatures_to_2of2_multisig_spend(
                         &my_pubkey,
@@ -1184,6 +1188,10 @@ impl OutgoingSwapCoin {
                     WalletError::General(format!("Failed to sign contract tx: {:?}", e))
                 })?;
 
+                // Older versions stored the peer's sighash flag unchecked, but only
+                // ever accepted a signature that is valid as SIGHASH_ALL.
+                let others_sig = bitcoin::ecdsa::Signature::sighash_all(others_sig.signature);
+
                 if let Some(input) = signed_tx.input.get_mut(0) {
                     crate::protocol::contract::apply_two_signatures_to_2of2_multisig_spend(
                         &my_pubkey,
@@ -1543,12 +1551,18 @@ impl WatchOnlySwapCoin {
 mod timelock_spend_tests {
     use super::*;
     use crate::protocol::{
-        contract::{create_contract_redeemscript, Hash160},
+        contract::{
+            create_contract_redeemscript, create_multisig_redeemscript,
+            read_pubkeys_from_multisig_redeemscript, sign_contract_tx, verify_contract_tx_sig,
+            Hash160,
+        },
         contract2::{create_hashlock_script, create_timelock_script},
     };
     use bitcoin::{
+        ecdsa::Signature,
         locktime::absolute::LockTime,
         secp256k1::Secp256k1,
+        sighash::EcdsaSighashType,
         taproot::{ControlBlock, LeafVersion, TaprootBuilder, TaprootSpendInfo},
         transaction::Version,
         TxIn, TxOut,
@@ -1733,6 +1747,40 @@ mod timelock_spend_tests {
             .unwrap();
         recovery.input[0].previous_output = OutPoint::null();
         assert!(!coin.is_own_timelock_spend(&recovery));
+    }
+
+    /// A peer signature stored with another sighash flag, as older versions
+    /// allowed, still gives a contract tx whose two signatures are valid.
+    #[test]
+    fn stored_peer_signature_is_spent_as_sighash_all() {
+        let mut outgoing = legacy_coin();
+        let mut incoming = IncomingSwapCoin::new_legacy(
+            key(1),
+            pubkey(4),
+            outgoing.contract_tx.clone(),
+            outgoing.contract_redeemscript.clone().unwrap(),
+            key(2),
+            CONTRACT_VALUE,
+            1,
+        );
+        let multisig = create_multisig_redeemscript(&pubkey(1), &pubkey(4));
+        let mut peer_sig =
+            sign_contract_tx(&outgoing.contract_tx, &multisig, CONTRACT_VALUE, &key(4)).unwrap();
+        peer_sig.sighash_type = EcdsaSighashType::None;
+        outgoing.others_contract_sig = Some(peer_sig);
+        incoming.others_contract_sig = Some(peer_sig);
+
+        // The witness holds the signatures in the script's key order.
+        let (key1, key2) = read_pubkeys_from_multisig_redeemscript(&multisig).unwrap();
+        for signed in [
+            outgoing.create_signed_contract_tx().unwrap(),
+            incoming.create_signed_contract_tx().unwrap(),
+        ] {
+            for (item, signer) in [(1, key1), (2, key2)] {
+                let sig = Signature::from_slice(&signed.input[0].witness[item]).unwrap();
+                verify_contract_tx_sig(&signed, &multisig, CONTRACT_VALUE, &signer, &sig).unwrap();
+            }
+        }
     }
 }
 
