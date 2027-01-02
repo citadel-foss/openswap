@@ -3769,8 +3769,8 @@ impl MakerTrait for MakerServer {
         use super::handlers::MIN_CONTRACT_REACTION_TIME;
         use crate::{
             protocol::contract::{
-                check_hashlock_has_pubkey, check_multisig_has_pubkey,
-                check_reedemscript_is_multisig, read_contract_locktime,
+                check_contract_redeemscript_template, check_hashlock_has_pubkey,
+                check_multisig_has_pubkey, check_reedemscript_is_multisig, read_contract_locktime,
                 read_hashvalue_from_contract,
             },
             utill::redeemscript_to_scriptpubkey,
@@ -3804,6 +3804,16 @@ impl MakerTrait for MakerServer {
                     "Next hop locktime too close to current hop locktime",
                 ));
             }
+            check_reedemscript_is_multisig(&funding_info.multisig_redeemscript)?;
+            // An empty preimage breaks the refund, see `is_contract_out_valid`.
+            if read_hashvalue_from_contract(&funding_info.contract_redeemscript)?
+                == crate::protocol::Hash160::hash(&[])
+            {
+                return Err(MakerError::General(
+                    "Contract hashvalue is the hash of an empty preimage",
+                ));
+            }
+            check_contract_redeemscript_template(&funding_info.contract_redeemscript)?;
             let multisig_spk = redeemscript_to_scriptpubkey(&funding_info.multisig_redeemscript)?;
             let funding_output_index = funding_info
                 .funding_tx
@@ -3884,8 +3894,6 @@ impl MakerTrait for MakerServer {
                     None => height,
                 });
             }
-
-            check_reedemscript_is_multisig(&funding_info.multisig_redeemscript)?;
 
             let (_, tweakable_pubkey, _) = wallet_read.get_tweakable_keypair()?;
 
@@ -4888,12 +4896,18 @@ pub(crate) mod tests {
     use super::{
         check_fees_can_price_a_swap, min_swap_amount, swap_cost_floor, BackendConnector,
         ConnectionState, MakerError, MakerServer, MakerServerConfig, MakerTrait, NegotiatedTerms,
-        ShutdownSignal, SwapPhase, SwapState, ThreadPool, WatchService, MIN_SWAP_STEP_SATS,
-        REFUND_LOCKTIME_BASE, UNPRICEABLE_FEES,
+        ShutdownSignal, SwapPhase, SwapState, ThreadPool, WatchService, MIN_CONTRACT_REACTION_TIME,
+        MIN_SWAP_STEP_SATS, REFUND_LOCKTIME_BASE, UNPRICEABLE_FEES,
     };
     use crate::{
-        protocol::{contract::calculate_swap_fee, ProtocolVersion},
-        utill::MIN_RELAY_FEE_RATE,
+        protocol::{
+            contract::{
+                calculate_swap_fee, create_contract_redeemscript, create_multisig_redeemscript,
+            },
+            legacy_messages::{FundingTxInfo, ProofOfFunding},
+            Hash160, ProtocolVersion,
+        },
+        utill::{generate_keypair, MIN_RELAY_FEE_RATE},
         wallet::{
             seed_cli::WalletInUse, swapcoin::OutgoingSwapCoin, test_wallet, FidelityError,
             WalletError, MIN_FIDELITY_BOND_AMOUNT_SATS,
@@ -4903,9 +4917,10 @@ pub(crate) mod tests {
     use bitcoin::{
         absolute::LockTime,
         hashes::Hash,
+        opcodes::all::OP_CHECKSIGVERIFY,
         secp256k1::{Secp256k1, SecretKey},
         transaction::Version,
-        Amount, OutPoint, PublicKey, ScriptBuf, Transaction, Txid,
+        Amount, OutPoint, PublicKey, ScriptBuf, Transaction, TxOut, Txid,
     };
     use std::{
         collections::{HashMap, HashSet},
@@ -5269,6 +5284,78 @@ pub(crate) mod tests {
             error,
             MakerError::General("Swap id belongs to an unfinished swap")
         ));
+    }
+
+    /// Bad scripts in a proof are refused before the confirmation wait. That wait
+    /// aborts at once here, as the swap is not stored, so its error marks a proof
+    /// that got that far.
+    #[test]
+    fn proof_of_funding_rejects_bad_scripts_before_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let maker = compat_test_maker(dir.path(), Vec::new());
+        let (key1, nonce) = generate_keypair();
+        let (key2, _) = generate_keypair();
+        let hashvalue = Hash160::hash(&[7; 32]);
+        let contract = |hashvalue: &Hash160, timelock_pubkey: &PublicKey| {
+            create_contract_redeemscript(
+                &key1,
+                timelock_pubkey,
+                hashvalue,
+                &MIN_CONTRACT_REACTION_TIME,
+            )
+        };
+        let verify = |multisig_redeemscript: ScriptBuf, contract_redeemscript: ScriptBuf| {
+            let funding_tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: Vec::new(),
+                output: vec![TxOut {
+                    value: Amount::from_sat(50_000),
+                    script_pubkey: multisig_redeemscript.to_p2wsh(),
+                }],
+            };
+            let error = maker
+                .verify_proof_of_funding(&ProofOfFunding {
+                    id: "swap".to_string(),
+                    confirmed_funding_txes: vec![FundingTxInfo {
+                        funding_tx,
+                        multisig_redeemscript,
+                        multisig_nonce: nonce,
+                        contract_redeemscript,
+                        hashlock_nonce: nonce,
+                    }],
+                    next_openswap_info: Vec::new(),
+                    refund_locktime: 0,
+                })
+                .unwrap_err();
+            format!("{error:?}")
+        };
+
+        let canonical = create_multisig_redeemscript(&key1, &key2);
+        let mut reversed = canonical.to_bytes();
+        reversed[2..35].copy_from_slice(&canonical.as_bytes()[36..69]);
+        reversed[36..69].copy_from_slice(&canonical.as_bytes()[2..35]);
+        let repeated = create_multisig_redeemscript(&key1, &key1);
+
+        let valid = contract(&hashvalue, &key2);
+        let empty_hash = contract(&Hash160::hash(&[]), &key2);
+        let uncompressed = contract(&hashvalue, &PublicKey::new_uncompressed(key2.inner));
+        // Every field still reads correctly, but the last opcode is wrong.
+        let mut lookalike = valid.to_bytes();
+        *lookalike.last_mut().unwrap() = OP_CHECKSIGVERIFY.to_u8();
+
+        for (multisig, contract, expected) in [
+            (canonical.clone(), valid.clone(), "Abort requested"),
+            (reversed.into(), valid.clone(), "not in canonical order"),
+            (repeated, valid, "repeats one pubkey"),
+            (canonical.clone(), empty_hash, "an empty preimage"),
+            (canonical.clone(), uncompressed, "must be compressed"),
+            (canonical, lookalike.into(), "expected contract template"),
+        ] {
+            let error = verify(multisig, contract);
+            assert!(error.contains(expected), "{}: {}", expected, error);
+        }
+        maker.watch_service.shutdown();
     }
 
     /// A maker holding one admitted swap, as the serve loop sees it.

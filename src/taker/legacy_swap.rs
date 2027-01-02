@@ -143,6 +143,9 @@ impl Taker {
         let mut _heartbeat = self.start_route_heartbeat(&swap_id);
 
         let mut prev_senders_info: Option<Vec<SenderContractTxInfo>> = None;
+        // The funding maker's multisig key for each entry of `prev_senders_info`.
+        // Set together with it, so a retried hop keeps the keys of the batch it spends.
+        let mut prev_funding_pubkeys: Vec<PublicKey> = Vec::new();
         // Taker's own keys for the last hop (set during last iteration)
         let mut taker_multisig_privkeys: Option<Vec<SecretKey>> = None;
         let mut taker_hashlock_privkeys: Option<Vec<SecretKey>> = None;
@@ -551,6 +554,7 @@ impl Taker {
                         &next_addr,
                         &swap_id,
                         &senders_contract_txs_info,
+                        &next_multisig_pubkeys,
                         hashvalue,
                         next_locktime,
                     )
@@ -625,6 +629,7 @@ impl Taker {
                     prev_senders_info
                         .as_ref()
                         .ok_or(ProtocolError::General("missing previous hop sender info"))?,
+                    &prev_funding_pubkeys,
                 )?
             };
 
@@ -650,7 +655,21 @@ impl Taker {
                 senders_sigs,
             )?;
 
-            // Store this maker's outgoing info for next hop
+            // Store this maker's outgoing info for next hop. Each multisig was checked
+            // to hold the receiver key we asked for, so the other one is this maker's.
+            prev_funding_pubkeys = senders_contract_txs_info
+                .iter()
+                .zip(&next_multisig_pubkeys)
+                .map(|(info, receiver_pubkey)| {
+                    let (pubkey1, pubkey2) =
+                        read_pubkeys_from_multisig_redeemscript(&info.multisig_redeemscript)?;
+                    Ok(if pubkey1 == *receiver_pubkey {
+                        pubkey2
+                    } else {
+                        pubkey1
+                    })
+                })
+                .collect::<Result<Vec<_>, ProtocolError>>()?;
             prev_senders_info = Some(senders_contract_txs_info.clone());
 
             // A maker's outgoing pays the next maker, except the last one's, which
@@ -865,12 +884,19 @@ impl Taker {
                 .iter()
                 .map(|info| info.contract_tx.clone())
                 .collect();
+            let last_maker_pubkeys = self
+                .swap_state()?
+                .incoming_swapcoins
+                .iter()
+                .map(IncomingSwapCoin::other_pubkey)
+                .collect::<Result<Vec<_>, _>>()?;
 
             let receiver_sigs = self.exchange_req_receiver_sigs(
                 &last_maker_address,
                 &swap_id,
                 &incoming_contract_txs,
                 last_senders_info,
+                &last_maker_pubkeys,
             )?;
 
             // Store the maker's signatures on the incoming swapcoins
@@ -1292,6 +1318,30 @@ impl Taker {
                     expected_amount,
                     maker_idx,
                 )?;
+                // The next maker derives its signing keys from these nonces, so
+                // forward only the ones we planned.
+                for (i, ((info, multisig_nonce), hashlock_nonce)) in req
+                    .senders_contract_txs_info
+                    .iter()
+                    .zip(next_multisig_nonces)
+                    .zip(next_hashlock_nonces)
+                    .enumerate()
+                {
+                    if info.multisig_nonce != *multisig_nonce {
+                        self.note_proven_violation(maker_idx);
+                        return Err(TakerError::General(format!(
+                            "Maker {} returned a different multisig nonce for sender contract {}",
+                            maker_idx, i
+                        )));
+                    }
+                    if info.hashlock_nonce != *hashlock_nonce {
+                        self.note_proven_violation(maker_idx);
+                        return Err(TakerError::General(format!(
+                            "Maker {} returned a different hashlock nonce for sender contract {}",
+                            maker_idx, i
+                        )));
+                    }
+                }
                 // Verify the maker's receiver contract txs (structure, funding reference, scriptpubkey, amounts)
                 self.verify_maker_receiver_contracts(
                     &req.receivers_contract_txs,
@@ -1341,11 +1391,13 @@ impl Taker {
     }
 
     /// Request sender contract signatures using SenderContractTxInfo.
+    /// `expected_signers` holds the asked maker's multisig key for each contract.
     fn exchange_req_sender_sigs_forwarded(
         &self,
         maker_address: &str,
         swap_id: &str,
         senders_info: &[SenderContractTxInfo],
+        expected_signers: &[PublicKey],
         hashvalue: Hash160,
         locktime: u16,
     ) -> Result<Vec<bitcoin::ecdsa::Signature>, TakerError> {
@@ -1379,7 +1431,12 @@ impl Taker {
             MakerToTakerMessage::RespContractSigsForSender(resp) => {
                 log::info!("Received {} sender signatures", resp.sigs.len());
                 // Verify each forwarded signature against the sender contract info
-                self.verify_sender_sigs_from_info(maker_address, &resp.sigs, senders_info)?;
+                if let Err(e) =
+                    Self::verify_sender_sigs_from_info(&resp.sigs, senders_info, expected_signers)
+                {
+                    self.note_proven_violation_at(maker_address);
+                    return Err(e);
+                }
                 Ok(resp.sigs)
             }
             other => Err(TakerError::General(format!(
@@ -1389,13 +1446,15 @@ impl Taker {
         }
     }
 
-    /// Request receiver signatures from previous maker.
+    /// Request receiver signatures from previous maker. `expected_signers` holds
+    /// that maker's multisig key for each contract.
     fn exchange_req_receiver_sigs(
         &self,
         maker_address: &str,
         swap_id: &str,
         receivers_txs: &[Transaction],
         prev_senders_info: &[SenderContractTxInfo],
+        expected_signers: &[PublicKey],
     ) -> Result<Vec<bitcoin::ecdsa::Signature>, TakerError> {
         let mut stream = self.net_connect(maker_address)?;
         // Build ContractTxInfoForRecvr for each receiver contract
@@ -1422,7 +1481,12 @@ impl Taker {
             MakerToTakerMessage::RespContractSigsForRecvr(resp) => {
                 log::info!("Received {} receiver signatures", resp.sigs.len());
                 // Verify each receiver signature
-                self.verify_receiver_sigs(&resp.sigs, receivers_txs, prev_senders_info)?;
+                Self::verify_receiver_sigs(
+                    &resp.sigs,
+                    receivers_txs,
+                    prev_senders_info,
+                    expected_signers,
+                )?;
                 Ok(resp.sigs)
             }
             other => Err(TakerError::General(format!(
@@ -1430,5 +1494,178 @@ impl Taker {
                 other
             ))),
         }
+    }
+}
+
+// `Taker::for_test` needs `lightning`, and a maker on a local port only has a
+// valid address under `integration-test`.
+#[cfg(all(test, feature = "integration-test", feature = "lightning"))]
+mod tests {
+    use super::{
+        super::{
+            api::{MakerConnection, OngoingSwapState},
+            legacy_verification::tests::{key, pubkey, sign_splits, two_splits},
+            offers::{BanReason, MakerAddress, MakerState},
+        },
+        *,
+    };
+    use crate::{
+        bip324_stream::Bip324Stream,
+        protocol::{
+            common_messages::{Hello, ProtocolVersion},
+            features::supported,
+            legacy_messages::{ReqContractSigsAsRecvrAndSender, RespContractSigsForSender},
+        },
+        wallet::test_wallet,
+    };
+    use bip324::Role;
+    use std::{convert::TryFrom, net::TcpListener, path::Path, thread};
+
+    /// Another maker on the route, which must never take the blame.
+    const BYSTANDER: &str = "127.0.0.1:1";
+
+    /// A maker that answers the one request on each connection with the next of
+    /// `replies`. Returns its address.
+    fn maker_replying(replies: Vec<MakerToTakerMessage>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for reply in replies {
+                let (socket, _) = listener.accept().unwrap();
+                let mut peer =
+                    Bip324Stream::new(socket, Network::Regtest, Role::Responder, None).unwrap();
+                let hello = MakerToTakerMessage::Hello(Hello {
+                    features: supported().into_iter().map(String::from).collect(),
+                    ..Default::default()
+                });
+                for answer in [hello, reply] {
+                    let _: TakerToMakerMessage = peer.read_message().unwrap();
+                    peer.send_message(&answer).unwrap();
+                }
+            }
+        });
+        address
+    }
+
+    /// A taker in a Legacy swap through `route`, each maker with two splits.
+    fn taker_on_route(dir: &Path, route: [&str; 2]) -> Taker {
+        let mut taker = Taker::for_test(test_wallet(&dir.join("wallet")), dir);
+        let makers = route.map(|address| {
+            let address = MakerAddress::try_from(address.to_string()).unwrap();
+            let mut maker = MakerConnection::new(address, ProtocolVersion::Legacy, None);
+            maker.funding_splits = vec![1, 1];
+            maker
+        });
+        taker.ongoing_swap = Some(OngoingSwapState {
+            preimage: [7; 32],
+            makers: makers.to_vec(),
+            ..Default::default()
+        });
+        taker
+    }
+
+    /// Every banned maker, with the reason.
+    fn bans(taker: &Taker) -> Vec<(String, BanReason)> {
+        let makers = taker.offerbook.snapshot().unwrap().makers;
+        makers
+            .into_iter()
+            .filter_map(|maker| match maker.state {
+                MakerState::Banned(ban) => Some((maker.address.to_string(), ban.reason)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_changed_nonce_is_blamed_on_the_maker_that_returned_it() {
+        for field in ["multisig", "hashlock"] {
+            let mut infos = two_splits();
+            // The fixture shares one hashlock nonce; each split needs its own here.
+            infos[1].hashlock_nonce = key(9);
+            // The first split's nonce is valid, but not for the second split.
+            let mut changed = infos.clone();
+            match field {
+                "multisig" => changed[1].multisig_nonce = infos[0].multisig_nonce,
+                _ => changed[1].hashlock_nonce = infos[0].hashlock_nonce,
+            }
+            let replies = [&infos, &changed].map(|infos| {
+                MakerToTakerMessage::ReqContractSigsAsRecvrAndSender(
+                    ReqContractSigsAsRecvrAndSender {
+                        receivers_contract_txs: Vec::new(),
+                        senders_contract_txs_info: infos.to_vec(),
+                    },
+                )
+            });
+            // A fresh maker and taker, so neither case starts with a ban.
+            let address = maker_replying(replies.into());
+            let dir = tempfile::tempdir().unwrap();
+            let mut taker = taker_on_route(dir.path(), [&address, BYSTANDER]);
+            let next_pubkeys = [pubkey(2), pubkey(4)];
+            let send = |taker: &mut Taker| {
+                taker.exchange_send_proof_of_funding(
+                    &address,
+                    "swap",
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &next_pubkeys,
+                    &next_pubkeys,
+                    &[infos[0].multisig_nonce, infos[1].multisig_nonce],
+                    &[infos[0].hashlock_nonce, infos[1].hashlock_nonce],
+                    20,
+                )
+            };
+
+            send(&mut taker).unwrap();
+            assert_eq!(bans(&taker), []);
+
+            let error = send(&mut taker).unwrap_err();
+            assert!(
+                format!("{error:?}")
+                    .contains(&format!("different {field} nonce for sender contract 1")),
+                "{:?}",
+                error
+            );
+            assert_eq!(bans(&taker), [(address, BanReason::ProvenViolation)]);
+        }
+    }
+
+    #[test]
+    fn an_invalid_forwarded_sender_sig_is_blamed_on_its_signer() {
+        let infos = two_splits();
+        // The second reply signs split 1 with the funding maker's key.
+        let replies = [[2, 4], [2, 3]].map(|keys| {
+            MakerToTakerMessage::RespContractSigsForSender(RespContractSigsForSender {
+                id: "swap".to_string(),
+                sigs: sign_splits(&infos, keys).to_vec(),
+            })
+        });
+        let address = maker_replying(replies.into());
+        let dir = tempfile::tempdir().unwrap();
+        let taker = taker_on_route(dir.path(), [BYSTANDER, &address]);
+        let request = || {
+            taker.exchange_req_sender_sigs_forwarded(
+                &address,
+                "swap",
+                &infos,
+                &[pubkey(2), pubkey(4)],
+                Hash160::hash(&[7; 32]),
+                20,
+            )
+        };
+
+        request().unwrap();
+        assert_eq!(bans(&taker), []);
+
+        let error = request().unwrap_err();
+        assert!(
+            format!("{error:?}").contains("Invalid forwarded sender contract signature 1"),
+            "{:?}",
+            error
+        );
+        assert_eq!(bans(&taker), [(address, BanReason::ProvenViolation)]);
     }
 }

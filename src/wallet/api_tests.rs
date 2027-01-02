@@ -686,8 +686,34 @@ mod swap_reservation_tests {
 
 #[cfg(test)]
 mod prevout_contract_tests {
-    use super::{test_support::test_wallet, *};
+    use super::{test_support::test_wallet, timelock_reconcile_tests::electrum, *};
+    use crate::wallet::blockchain::mock_electrum;
     use bitcoind::tempfile::tempdir;
+
+    #[test]
+    fn swap_address_needs_a_compressed_counterparty_key() {
+        let temp_dir = tempdir().unwrap();
+        let mut wallet = test_wallet(&temp_dir.path().join("wallet.cbor"));
+        let (compressed, _) = generate_keypair();
+        let uncompressed = PublicKey::new_uncompressed(compressed.inner);
+
+        // No Core node is running, so reaching the backend is another error.
+        let error = wallet
+            .create_and_import_swap_address(&uncompressed)
+            .unwrap_err();
+        assert!(
+            matches!(&error, WalletError::General(message) if message.contains("compressed")),
+            "{:?}",
+            error
+        );
+
+        let server = mock_electrum(|_, _| Ok(serde_json::Value::Null));
+        wallet.blockchain = electrum(&server.url);
+        assert!(wallet
+            .create_and_import_swap_address(&uncompressed)
+            .is_err());
+        wallet.create_and_import_swap_address(&compressed).unwrap();
+    }
 
     #[test]
     fn proof_of_funding_rejects_missing_cached_contract() {
