@@ -171,6 +171,75 @@ fn run_maker_partial_broadcast<B: TestBackend>(
     });
 }
 
+/// A lost reply leaves the funding reserved, but the backend can identify
+/// the accepted split. The other signed splits were never submitted.
+#[world_test(
+    maker_behaviors = [Normal],
+    takers = [LoseFundingReply],
+    setup = [fund_taker_default(3), fund_makers_default(), spawn_ready_makers_and_mine()],
+    swap(protocol = protocol, sats = 500_000, makers = 1),
+    cases = [
+        lost_legacy_funding_reply_is_reported(backend = BitcoindBackend, protocol = ProtocolVersion::Legacy),
+        lost_legacy_funding_reply_is_reported_electrum(backend = ElectrumBackend, protocol = ProtocolVersion::Legacy),
+        lost_taproot_funding_reply_is_reported(backend = BitcoindBackend, protocol = ProtocolVersion::Taproot),
+    ],
+)]
+fn run_lost_funding_reply_is_reported(world: &mut World, params: SwapParams) {
+    let id = world.taker_mut().prepare(params).unwrap().swap_id;
+    let error = world.taker_mut().start(&id).unwrap_err();
+    assert!(format!("{error:?}").contains("test-injected lost funding reply"));
+    let wallet = openswap::wallet::Wallet::open_offline(
+        &world.temp_dir().join("taker1/wallets/taker1"),
+        zeroize::Zeroizing::new("integration-test".to_string()),
+    )
+    .unwrap();
+    let reports = wallet.swap_reports();
+    let report = reports.taker.iter().find(|r| r.swap_id == id).unwrap();
+    assert!(matches!(
+        report.status,
+        openswap::wallet::SwapStatus::Failed
+    ));
+    assert_eq!(report.input_utxos.len(), 1);
+    assert_eq!(report.outgoing_utxos.len(), 1);
+    assert_eq!(report.output_change_utxos.len(), 1);
+    assert_eq!(report.funding_txids[0].len(), 1);
+    let txid = report.funding_txids[0][0].parse().unwrap();
+    let (fee, _) = tx_fee_and_vsize(world.bitcoind(), &txid);
+    assert_eq!(report.fee_paid, fee);
+    assert_eq!(report.mining_fee, fee);
+    assert_eq!(report.total_maker_fees, 0);
+    assert!(fee < report.input_utxos[0] - report.output_change_amounts[0]);
+}
+
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [LoseFundingReplyAndLookup],
+    setup = [fund_taker_default(3), fund_makers_default(), spawn_ready_makers_and_mine()],
+    swap(protocol = Taproot, sats = 500_000, makers = 1),
+)]
+fn unresolved_funding_is_reported_without_counting_a_spend(world: &mut World, params: SwapParams) {
+    let id = world.taker_mut().prepare(params).unwrap().swap_id;
+    let error = world.taker_mut().start(&id).unwrap_err();
+    assert!(format!("{error:?}").contains("test-injected lost funding reply"));
+    let wallet = openswap::wallet::Wallet::open_offline(
+        &world.temp_dir().join("taker1/wallets/taker1"),
+        zeroize::Zeroizing::new("integration-test".to_string()),
+    )
+    .unwrap();
+    let reports = wallet.swap_reports();
+    let report = reports.taker.iter().find(|r| r.swap_id == id).unwrap();
+    let message = report.error_message.as_ref().unwrap();
+    assert!(message.contains("could not be verified"));
+    assert!(message.contains("Reserved inputs"));
+    assert!(message.contains("Potential change"));
+    assert!(message.contains("sats to"));
+    assert!(report.input_utxos.is_empty());
+    assert!(report.outgoing_utxos.is_empty());
+    assert!(report.output_change_utxos.is_empty());
+    assert_eq!(report.fee_paid, 0);
+}
+
 /// The taker's second funding broadcast fails with the first split already in
 /// the mempool and a spare maker available. Substitution would delete the
 /// on-chain split's recovery material, so the first split's saved committed
@@ -276,6 +345,20 @@ fn run_taker_recovers_partial_broadcast_with_spare_maker(
         world.taker().inner().reserved_inputs().unwrap() > 0,
         "a failed broadcast must keep its inputs claimed"
     );
+    // The failure report is saved before recovery. Only the accepted split
+    // spent an input and returned change.
+    let reports = world
+        .taker()
+        .inner()
+        .get_wallet()
+        .read()
+        .unwrap()
+        .swap_reports();
+    let report = reports.taker.iter().find(|r| r.swap_id == swap_id).unwrap();
+    assert_eq!(report.input_utxos, [5_000_000]);
+    assert_eq!(report.outgoing_utxos.len(), 1);
+    assert_eq!(report.outgoing_utxos[0].value, 5_000_000);
+    assert_eq!(report.output_change_amounts, [4_750_000]);
 
     // Recovery drops the unsent split without sending it and reclaims the
     // on-chain split once its timelock matures.

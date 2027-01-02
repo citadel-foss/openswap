@@ -367,6 +367,9 @@ pub(crate) fn infer_address_type(script_pubkey: &Script) -> AddressType {
 pub struct RecoveryOutcome {
     /// (contract_txid, spending_txid) for contracts we successfully spent.
     pub resolved: Vec<(Txid, Txid)>,
+    /// Wallet proceeds of confirmed inbound sweeps, keyed by contract.
+    /// These remain available after a later spend removes the UTXO.
+    pub sweep_outputs: HashMap<Txid, bitcoin::TxOut>,
     /// Contract txids that were discarded (never broadcast, or their funding is gone).
     pub discarded: Vec<Txid>,
 }
@@ -1487,7 +1490,9 @@ impl Wallet {
 
     /// The tx our own wallet sends for this coin: Legacy's funding tx, or
     /// Taproot's contract tx, which is its funding.
-    fn own_funding(swapcoin: &super::swapcoin::OutgoingSwapCoin) -> Option<&Transaction> {
+    pub(crate) fn own_funding(
+        swapcoin: &super::swapcoin::OutgoingSwapCoin,
+    ) -> Option<&Transaction> {
         match swapcoin.protocol {
             ProtocolVersion::Taproot => Some(&swapcoin.contract_tx),
             ProtocolVersion::Legacy => swapcoin.funding_tx.as_ref(),
@@ -2111,6 +2116,13 @@ impl Wallet {
                             .entry((id, true))
                             .or_default()
                             .push(txid.to_string());
+                    }
+                }
+                if coin.payment_target.is_none() {
+                    if let Some(tx) = coin.spending_tx.filter(|tx| tx.compute_txid() == txid) {
+                        if let [output] = tx.output.as_slice() {
+                            incoming.sweep_outputs.insert(contract_txid, output.clone());
+                        }
                     }
                 }
                 incoming.resolved.push((contract_txid, txid));
@@ -11134,6 +11146,29 @@ mod legacy_recovery_tests {
         sc.funding_tx = funding_tx;
         sc.others_contract_sig = None;
         sc
+    }
+
+    #[test]
+    fn accepted_funding_releases_only_its_inputs_even_if_saving_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wallet = crate::wallet::test_wallet(&dir.path().join("wallet"));
+        let accepted = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+        let pending = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+        let funding = tx(accepted, 50_000, ScriptBuf::from_bytes(vec![0x51]));
+        let mut coin = make_legacy_outgoing_swapcoin(Some(funding.clone()));
+        coin.committed = false;
+        wallet.reserve_swap_locks("swap", &[accepted, pending]);
+        wallet.wallet_file_path = dir.path().to_path_buf();
+
+        assert!(
+            crate::taker::api::commit_sent_swapcoin(&mut wallet, "swap", &coin, &funding).is_err()
+        );
+        assert!(wallet.locked_utxos.contains(&accepted));
+        assert!(!wallet.is_swap_reserved(&accepted));
+        assert!(wallet.is_swap_reserved(&pending));
+        assert!(
+            wallet.store.outgoing_swapcoins[&coin.contract_tx.compute_txid().to_string()].committed
+        );
     }
 
     #[test]

@@ -344,6 +344,24 @@ impl CoreRPC {
         Ok(self.rpc.get_block_header_info(block_hash)?.height as u64)
     }
 
+    /// A stale txindex entry alone cannot establish that funding landed.
+    pub(crate) fn funding_unknown_for_report(&self, txid: &Txid) -> Result<bool, WalletError> {
+        if self.tx_block_height(txid)?.is_some() {
+            return Ok(false);
+        }
+        self.missing_from_mempool(txid)
+    }
+
+    fn missing_from_mempool(&self, txid: &Txid) -> Result<bool, WalletError> {
+        // Read as raw JSON: only the entry's presence matters, and the typed
+        // result needs `bip125-replaceable`, which Core 32 dropped.
+        match self.rpc.call::<Value>("getmempoolentry", &[json!(txid)]) {
+            Ok(_) => Ok(false),
+            Err(CoreRpcError::JsonRpc(jsonrpc::Error::Rpc(ref e))) if e.code == -5 => Ok(true),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Confirmations of `txid` on the active chain; `None` when Core does not
     /// know it. A reorged-out transaction stays indexed under its stale block,
     /// and Core reports it with 0 confirmations, like a mempool one.
@@ -780,13 +798,7 @@ impl Blockchain for CoreRPC {
         // transactions that were evicted from the mempool; those must count
         // as unknown so callers rebroadcast them. A live mempool entry is the
         // only proof of "known" here.
-        // Read as raw JSON: only the entry's presence matters, and the typed
-        // result needs `bip125-replaceable`, which Core 32 dropped.
-        match self.rpc.call::<Value>("getmempoolentry", &[json!(txid)]) {
-            Ok(_) => Ok(false),
-            Err(CoreRpcError::JsonRpc(jsonrpc::Error::Rpc(ref e))) if e.code == -5 => Ok(true),
-            Err(e) => Err(e.into()),
-        }
+        self.missing_from_mempool(txid)
     }
 
     fn get_tx_out(
@@ -1315,6 +1327,7 @@ pub(crate) mod tests {
                 })),
                 // The output is in no UTXO set: spent, or its tx was orphaned.
                 "gettxout" => Ok(Value::Null),
+                "getmempoolentry" => Err(json!({"code": -5, "message": "not in mempool"})),
                 other => Err(json!({ "code": -32601, "message": format!("unexpected {other}") })),
             });
             let core = CoreRPC::new(&CoreRpcConfig {
@@ -1326,6 +1339,10 @@ pub(crate) mod tests {
                 core.tx_block_height(&tx.compute_txid()).unwrap(),
                 expected,
                 "header confirmations {in_chain}"
+            );
+            assert_eq!(
+                core.funding_unknown_for_report(&tx.compute_txid()).unwrap(),
+                expected.is_none()
             );
             let outpoint = OutPoint::new(tx.compute_txid(), 0);
             assert_eq!(

@@ -294,8 +294,8 @@ pub struct TakerReport {
     /// Amount the taker received back after the swap (satoshis). Omitted for PaySwap.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub incoming_amount: u64,
-    /// Total fee paid (outgoing − wallet outputs − settled PaySwap
-    /// receiver payment, satoshis).
+    /// Total fee paid in sats. On failure, only accepted funding transaction
+    /// fees are known. Contract principal and outstanding recovery are excluded.
     pub fee_paid: u64,
     /// Mining fees paid for all transactions (satoshis).
     pub mining_fee: u64,
