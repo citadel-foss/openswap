@@ -972,6 +972,7 @@ openswap::bin/maker-cli tests::ln_recover_waits_longer_for_its_reply_than_quick_
 openswap::bin/maker-cli tests::stop_drains_unless_now_is_given
 openswap::bin/makerd tests::password_file_excludes_the_argv_password
 openswap::bin/makerd tests::plain_makerd_has_no_subcommand
+openswap::bin/makerd tests::ports_are_not_saved_while_another_makerd_holds_the_wallet
 openswap::bin/makerd tests::restore_and_backup_read_their_options
 openswap::bin/makerd tests::restore_needs_exactly_one_source
 openswap::bin/makerd tests::seed_commands_take_the_wallet_flag_the_docs_print

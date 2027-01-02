@@ -81,7 +81,7 @@ impl WalletInUse {
     /// Integration restart tests construct the replacement daemon before
     /// dropping the old one (e.g. World::restart_maker). Keep their shared
     /// guard so seed commands still cannot write during those restarts.
-    pub(crate) fn for_daemon(wallet_path: &Path) -> Result<Self, WalletError> {
+    pub fn for_daemon(wallet_path: &Path) -> Result<Self, WalletError> {
         if cfg!(feature = "integration-test") {
             Self::shared(wallet_path)
         } else {
