@@ -2,16 +2,18 @@
 //! Nothing goes wrong and the openswap completes successfully.
 //! Also asserts a 3-hop request is rejected up front when only 2 makers exist.
 
-use bitcoin::Amount;
+use bitcoin::{Amount, OutPoint, Txid};
+use bitcoind::bitcoincore_rpc::{json::ListUnspentResultEntry, RpcApi};
 use openswap::{
     protocol::common_messages::ProtocolVersion,
     taker::{error::TakerError, SwapParams},
+    wallet::{AddressType, BackendConfig, UTXOSpendInfo, Wallet, WalletBackup},
 };
 
 use crate::test_framework::*;
 
 use log::info;
-use std::{thread, time::Duration};
+use std::{collections::HashSet, fs, process::Command, thread, time::Duration};
 
 /// This test demonstrates a standard openswap round between a Taker and 2 Makers. Nothing goes wrong
 /// and the openswap completes successfully.
@@ -180,6 +182,190 @@ fn run_swap_with_custom_feerate(
             sweep_vsize_model
         );
     }
+}
+
+/// After a swap the taker holds regular coins (its change) and swept swap
+/// coins. `send-to-address --max` sends one pool per transaction: the regular
+/// coins first, reporting the swap coins it left, then the swap coins.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    setup = [
+        fund_taker_default(3),
+        fund_makers_default(),
+        spawn_ready_makers_and_mine(),
+    ],
+)]
+fn send_max_never_mixes_regular_and_swap_coins(world: &mut World) {
+    let swap_params = SwapParams::new(ProtocolVersion::Taproot, Amount::from_sat(500_000), 1)
+        .with_tx_count(2)
+        .with_required_confirms(1);
+    world
+        .taker_mut()
+        .swap(swap_params)
+        .expect("swap must complete");
+    world.mine(1);
+    world.taker().sync();
+
+    let wallet = world.taker().inner().get_wallet();
+    let outpoints = |coins: Vec<(ListUnspentResultEntry, UTXOSpendInfo)>| -> HashSet<OutPoint> {
+        coins
+            .iter()
+            .map(|(utxo, _)| OutPoint::new(utxo.txid, utxo.vout))
+            .collect()
+    };
+    let (regular, swept) = {
+        let wallet = wallet.read().unwrap();
+        (
+            outpoints(wallet.list_descriptor_utxo_spend_info()),
+            outpoints(wallet.list_swept_incoming_swap_utxos()),
+        )
+    };
+    assert!(!regular.is_empty(), "the taker keeps regular change");
+    assert!(!swept.is_empty(), "the swap leaves swept coins");
+    // Release the daemon's wallet lock before opening the same file with the CLI.
+    drop(world.take_taker());
+
+    let bitcoind = world.bitcoind();
+    let BackendConfig::CoreRpc(backend) = &world.makers()[0].inner().config.backend else {
+        panic!("expected a Bitcoin Core test backend");
+    };
+    let auth = fs::read_to_string(&bitcoind.params.cookie_file).unwrap();
+    let run_taker = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_taker"))
+            .arg("--data-directory")
+            .arg(world.temp_dir().join("taker1"))
+            .args(["--ADDRESS:PORT", &bitcoind.params.rpc_socket.to_string()])
+            .args([
+                "--USER:PASSWORD",
+                auth.trim_end(),
+                "--ZMQ",
+                &backend.zmq_addr,
+            ])
+            .args(["--WALLET", "taker1", "--PASSWORD", "integration-test"])
+            .args(args)
+            .output()
+            .expect("run the taker CLI");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let sweep = || {
+        let destination = bitcoind
+            .client
+            .get_new_address(None, None)
+            .unwrap()
+            .assume_checked();
+        let output = run_taker(&[
+            "send-to-address",
+            "--max",
+            "-t",
+            &destination.to_string(),
+            "-f",
+            "2",
+        ]);
+        let txid: Txid = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let spent: HashSet<_> = bitcoind
+            .client
+            .get_raw_transaction(&txid, None)
+            .unwrap()
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .collect();
+        (spent, String::from_utf8(output.stderr).unwrap())
+    };
+    let balances = || {
+        serde_json::from_slice::<serde_json::Value>(&run_taker(&["get-balances"]).stdout).unwrap()
+    };
+
+    // First send: the regular pool only, and the CLI reports the swap coins it left.
+    let (spent, stderr) = sweep();
+    assert_eq!(spent, regular, "no swap coin in the send");
+    assert!(
+        stderr.contains(&format!("{} swap coin(s) remain.", swept.len())),
+        "{}",
+        stderr
+    );
+    assert!(
+        stderr.contains("Use a fresh address for the swap coins"),
+        "{}",
+        stderr
+    );
+    world.mine(1);
+    let remaining = balances();
+    assert_eq!(remaining["regular"], 0);
+    assert!(
+        remaining["swap"].as_u64().unwrap() > 0,
+        "the swap coins are untouched"
+    );
+
+    // Second send: only swap coins remain.
+    let (spent, stderr) = sweep();
+    assert_eq!(spent, swept);
+    assert!(!stderr.contains("swap coin(s) remain."), "{}", stderr);
+    world.mine(1);
+    assert_eq!(balances()["spendable"], 0);
+}
+
+/// A backup must carry the exact swap output to a new wallet even when
+/// the destination was a fresh HD address with no previous swap history.
+#[world_test(
+    backend = BitcoindBackend,
+    maker_behaviors = [Normal],
+    takers = [Normal],
+    setup = [fund_taker_default(3), fund_makers_default(), spawn_ready_makers_and_mine()],
+)]
+fn backup_restore_keeps_a_swap_self_sweep_in_its_pool(world: &mut World) {
+    let params = SwapParams::new(ProtocolVersion::Taproot, Amount::from_sat(500_000), 1)
+        .with_tx_count(2)
+        .with_required_confirms(1);
+    world.taker_mut().swap(params).unwrap();
+    world.mine(1);
+    world.taker().sync();
+    let password = || zeroize::Zeroizing::new("integration-test".to_string());
+    let (backup, sweep) = {
+        let mut wallet = world.taker().inner().get_wallet().write().unwrap();
+        let external = world
+            .bitcoind()
+            .client
+            .get_new_address(None, None)
+            .unwrap()
+            .assume_checked();
+        wallet
+            .sweep_to_address(external.to_string(), Some(2.0))
+            .unwrap();
+        let address = wallet.get_next_external_address(AddressType::P2TR).unwrap();
+        let sweep = wallet
+            .sweep_to_address(address.to_string(), Some(2.0))
+            .unwrap();
+        (WalletBackup::new(&wallet, password()).unwrap(), sweep)
+    };
+    world.mine(1);
+    let backend = world
+        .framework()
+        .taker_init_config::<BitcoindBackend>(0)
+        .backend;
+    let restored = Wallet::restore(
+        &backup,
+        &world.temp_dir().join("restored-sweep"),
+        &backend,
+        password(),
+    )
+    .unwrap();
+    let coins = restored.list_swept_incoming_swap_utxos();
+    assert_eq!(coins.len(), 1);
+    assert_eq!(coins[0].0.txid, sweep.txid);
+    assert_eq!(coins[0].0.amount, sweep.amount);
+    assert!(restored.list_descriptor_utxo_spend_info().is_empty());
 }
 
 /// A maker blocked in its contract-confirmation wait refreshes the swap's

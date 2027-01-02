@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bitcoin::{
@@ -232,6 +232,13 @@ pub struct CoreRPC {
     zmq: ZmqSubscriber,
     /// Set by the owner to stop waiting for a pending rescan.
     shutdown: Arc<AtomicBool>,
+    /// Only set while the wallet is refreshing its coins before a spend.
+    pub(crate) scan_deadline: Option<Instant>,
+    /// A completed background scan remains valid across failed cache refreshes
+    /// until the wallet saves the corresponding checkpoint.
+    pub(crate) resumed_scan: bool,
+    /// A timed-out spend can rejoin this scan and check its actual result.
+    pending_scan: Mutex<Option<mpsc::Receiver<Result<(), WalletError>>>>,
 }
 
 #[derive(Deserialize)]
@@ -281,6 +288,9 @@ impl CoreRPC {
             config: config.clone(),
             zmq: ZmqSubscriber::new(config.zmq_addr.clone()),
             shutdown,
+            scan_deadline: None,
+            resumed_scan: false,
+            pending_scan: Mutex::new(None),
         })
     }
 
@@ -302,28 +312,29 @@ impl CoreRPC {
         Self::with_shutdown_flag(&self.config, shutdown)
     }
 
-    /// Run a call Core answers only when its rescan ends. A shutdown requested
-    /// while it waits stops the wait, not the scan: Core finishes it either way,
-    /// so no imported range is left unscanned, and no RPC has to succeed for the
-    /// shutdown to return. Work started after a shutdown, such as a recovery
-    /// sweep or a final sync, runs to the end.
-    fn rescan_call<T: serde::de::DeserializeOwned + Send + 'static>(
+    pub(crate) fn scan_wait(&self, interval: Duration) -> Result<Duration, WalletError> {
+        let Some(deadline) = self.scan_deadline else {
+            return Ok(interval);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(WalletError::Interrupted(
+                "Core rescan timed out before spending",
+            ));
+        }
+        Ok(interval.min(remaining))
+    }
+
+    /// The owner may stop waiting without aborting Core's scan. A shutdown
+    /// already in progress still allows recovery sweeps and final syncs.
+    fn wait_for_reply<T>(
         &self,
-        method: &'static str,
-        params: Vec<Value>,
+        replied: &mpsc::Receiver<Result<T, WalletError>>,
     ) -> Result<T, WalletError> {
         let stopping = self.shutdown.load(Ordering::SeqCst);
-        let client = Arc::clone(&self.rescan_rpc);
-        let (reply, replied) = mpsc::channel();
-        thread::Builder::new()
-            .name(format!("core-{method}"))
-            .spawn(move || {
-                let _ = reply.send(client.call::<T>(method, &params));
-            })
-            .map_err(WalletError::IO)?;
         loop {
-            match replied.recv_timeout(Duration::from_millis(500)) {
-                Ok(result) => return Ok(result?),
+            match replied.recv_timeout(self.scan_wait(Duration::from_millis(500))?) {
+                Ok(result) => return result,
                 Err(RecvTimeoutError::Timeout)
                     if !stopping && self.shutdown.load(Ordering::SeqCst) =>
                 {
@@ -331,12 +342,65 @@ impl CoreRPC {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(WalletError::General(format!(
-                        "Core {method} ended without a reply"
-                    )));
+                    return Err(WalletError::General(
+                        "Core scan ended without a reply".into(),
+                    ));
                 }
             }
         }
+    }
+
+    /// Rejoin an import or rescan left running by a timed-out spend. Only
+    /// a successful reply proves that the historical scan finished.
+    pub(crate) fn resume_scan(&self) -> Result<bool, WalletError> {
+        let mut pending = self
+            .pending_scan
+            .lock()
+            .map_err(|_| WalletError::General("Core scan lock poisoned".into()))?;
+        let Some(replied) = pending.as_ref() else {
+            return Ok(false);
+        };
+        let result = self.wait_for_reply(replied);
+        if !matches!(result, Err(WalletError::Interrupted(_))) {
+            *pending = None;
+        }
+        result.map(|()| true)
+    }
+
+    // A deadline ends the wallet's wait. The worker can still run until
+    // Core replies or the rescan client's RPC timeout expires.
+    fn start_call<T: Send + 'static>(
+        &self,
+        method: &'static str,
+        call: impl FnOnce(&Client) -> Result<T, WalletError> + Send + 'static,
+    ) -> Result<mpsc::Receiver<Result<T, WalletError>>, WalletError> {
+        self.scan_wait(Duration::ZERO)?;
+        let client = Arc::clone(&self.rescan_rpc);
+        let (reply, replied) = mpsc::channel();
+        thread::Builder::new()
+            .name(format!("core-{method}"))
+            .spawn(move || {
+                let _ = reply.send(call(&client));
+            })
+            .map_err(WalletError::IO)?;
+        Ok(replied)
+    }
+
+    fn rescan_call(
+        &self,
+        method: &'static str,
+        call: impl FnOnce(&Client) -> Result<(), WalletError> + Send + 'static,
+    ) -> Result<(), WalletError> {
+        let replied = self.start_call(method, call)?;
+        let result = self.wait_for_reply(&replied);
+        if self.scan_deadline.is_some() && matches!(result, Err(WalletError::Interrupted(_))) {
+            *self
+                .pending_scan
+                .lock()
+                .map_err(|_| WalletError::General("Core scan lock poisoned".into()))? =
+                Some(replied);
+        }
+        result
     }
 
     /// Returns the active-chain height for a block received through ZMQ.
@@ -939,28 +1003,39 @@ impl Blockchain for CoreRPC {
     }
 
     fn import_descriptors(&self, requests: &[Value]) -> Result<(), WalletError> {
-        let results: Vec<Value> =
-            self.rescan_call("importdescriptors", vec![Value::Array(requests.to_vec())])?;
-        // Core rejects a descriptor in its own result, not as an RPC error.
-        let failures: Vec<String> = requests
-            .iter()
-            .zip(&results)
-            .filter(|(_, result)| result["success"] != true)
-            .map(|(request, result)| format!("{}: {}", request["desc"], result["error"]))
-            .collect();
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(WalletError::General(format!(
-                "importdescriptors failed: {}",
-                failures.join("; ")
-            )))
-        }
+        let requests = Value::Array(requests.to_vec());
+        self.rescan_call("importdescriptors", move |client| {
+            let results: Vec<Value> =
+                client.call("importdescriptors", std::slice::from_ref(&requests))?;
+            let requests = requests.as_array().expect("descriptor requests");
+            if requests.len() != results.len() {
+                return Err(WalletError::General(
+                    "Incomplete importdescriptors response".into(),
+                ));
+            }
+            // Core rejects a descriptor in its own result, not as an RPC error.
+            let failures: Vec<_> = requests
+                .iter()
+                .zip(&results)
+                .filter(|(_, result)| result["success"] != true)
+                .map(|(request, result)| format!("{}: {}", request["desc"], result["error"]))
+                .collect();
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(WalletError::General(format!(
+                    "importdescriptors failed: {}",
+                    failures.join("; ")
+                )))
+            }
+        })
     }
 
     fn rescan_wallet_from(&self, height: u64) -> Result<(), WalletError> {
-        let _: Value = self.rescan_call("rescanblockchain", vec![json!(height)])?;
-        Ok(())
+        self.rescan_call("rescanblockchain", move |client| {
+            let _: Value = client.call("rescanblockchain", &[json!(height)])?;
+            Ok(())
+        })
     }
 
     fn wallet_scanning_status(&self) -> Result<Option<ScanningDetails>, WalletError> {
@@ -970,7 +1045,14 @@ impl Blockchain for CoreRPC {
         }
         // Parse only the field we need so upstream schema changes (e.g. v30
         // balance-field removals) do not break deserialization.
-        let info: WalletInfoScanningOnly = self.rpc.call("getwalletinfo", &[])?;
+        let info: WalletInfoScanningOnly = if self.scan_deadline.is_some() {
+            let replied = self.start_call("getwalletinfo", |client| {
+                Ok(client.call("getwalletinfo", &[])?)
+            })?;
+            self.wait_for_reply(&replied)?
+        } else {
+            self.rpc.call("getwalletinfo", &[])?
+        };
         Ok(info.scanning)
     }
 
@@ -1635,6 +1717,40 @@ pub(crate) mod tests {
         let core = CoreRPC::with_shutdown_flag(&config, Arc::clone(&shutdown)).unwrap();
         assert_shutdown_stops_the_wait(&core, shutdown);
         assert_eq!(*methods.lock().unwrap(), ["importdescriptors"]);
+    }
+
+    #[test]
+    fn pre_spend_deadline_bounds_a_blocking_core_import() {
+        let (config, methods) = slow_core(Duration::from_secs(10));
+        let mut core = CoreRPC::new(&config).unwrap();
+        let start = Instant::now();
+        core.scan_deadline = Some(start + Duration::from_millis(250));
+        let result = core.import_descriptors(&[json!({"desc": "raw(51)", "timestamp": 0})]);
+        assert!(matches!(
+            result,
+            Err(WalletError::Interrupted(
+                "Core rescan timed out before spending"
+            ))
+        ));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(*methods.lock().unwrap(), ["importdescriptors"]);
+        assert!(core.scan_wait(Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn pre_spend_deadline_bounds_a_blocking_core_scan_status() {
+        let (config, methods) = slow_core(Duration::from_secs(10));
+        let mut core = CoreRPC::new(&config).unwrap();
+        let start = Instant::now();
+        core.scan_deadline = Some(start + Duration::from_millis(250));
+        assert!(matches!(
+            core.wallet_scanning_status(),
+            Err(WalletError::Interrupted(
+                "Core rescan timed out before spending"
+            ))
+        ));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(*methods.lock().unwrap(), ["getwalletinfo"]);
     }
 
     /// Recovery sweeps and final syncs run after their owner's shutdown, so a

@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::HashSet, env, ffi::OsStr, fs, io::Write, path::PathBuf};
 
 use crate::{
-    protocol::features::{check_requires, supported},
+    protocol::features::{check_requires, supported, SWAP_SWEEP_OUTPUTS},
     security::{encrypt_struct, load_sensitive_struct, KeyMaterial, SecurityError, SerdeJson},
     utill::prompt_password,
     wallet::{Blockchain, Wallet, WalletError},
@@ -132,6 +132,9 @@ pub struct WalletBackup {
     /// Swept swap coin scripts, kept out of the regular coin pool.
     #[serde(default)]
     pub(super) swept_incoming_swapcoins: HashSet<ScriptBuf>,
+    /// Self-sweeps identify the exact output, even if the address is reused.
+    #[serde(default)]
+    pub(super) swap_sweep_outputs: HashSet<bitcoin::OutPoint>,
     /// Receive addresses handed out, including ones never funded.
     #[serde(default)]
     pub(super) external_index: u32,
@@ -189,6 +192,7 @@ impl WalletBackup {
                 )
                 .collect(),
             swept_incoming_swapcoins: wallet.store.swept_incoming_swapcoins.clone(),
+            swap_sweep_outputs: wallet.store.swap_sweep_outputs.clone(),
             external_index: wallet.store.external_index,
             internal_index: wallet.store.internal_index,
             pending_gaps: wallet
@@ -197,7 +201,11 @@ impl WalletBackup {
                 .as_ref()
                 .map(|o| (o.address_gap, o.bond_gap)),
             mnemonic,
-            requires: Vec::new(),
+            requires: if wallet.store.swap_sweep_outputs.is_empty() {
+                Vec::new()
+            } else {
+                vec![SWAP_SWEEP_OUTPUTS.to_string()]
+            },
         })
     }
 }
@@ -510,6 +518,7 @@ impl Wallet {
             &restored_enc_material,
             |store| {
                 store.swept_incoming_swapcoins = wallet_backup.swept_incoming_swapcoins.clone();
+                store.swap_sweep_outputs = wallet_backup.swap_sweep_outputs.clone();
                 store.external_index = wallet_backup.external_index;
                 store.internal_index = wallet_backup.internal_index;
                 store.sealed_mnemonic = sealed_mnemonic;
@@ -523,6 +532,7 @@ impl Wallet {
             store,
             store_enc_material: restored_enc_material,
             locked_utxos: std::collections::HashSet::new(),
+            sweep_needs_sync: false,
             retired_outputs: std::collections::HashSet::new(),
             electrum_coinbase: Default::default(),
             _in_use: Some(in_use),
@@ -580,6 +590,7 @@ impl Wallet {
             file_name,
             fidelity_bonds: Vec::new(),
             swept_incoming_swapcoins: HashSet::new(),
+            swap_sweep_outputs: HashSet::new(),
             external_index: 0,
             internal_index: 0,
             pending_gaps: None,
@@ -805,6 +816,7 @@ pub(crate) fn compat_backup() -> WalletBackup {
         file_name: "fixture.wallet".into(),
         fidelity_bonds: Vec::new(),
         swept_incoming_swapcoins: HashSet::new(),
+        swap_sweep_outputs: HashSet::new(),
         external_index: 0,
         internal_index: 0,
         pending_gaps: None,
@@ -861,6 +873,7 @@ mod tests {
             file_name: file_name.to_string(),
             fidelity_bonds: Vec::new(),
             swept_incoming_swapcoins: HashSet::new(),
+            swap_sweep_outputs: HashSet::new(),
             external_index: 0,
             internal_index: 0,
             pending_gaps: None,
@@ -929,6 +942,7 @@ mod tests {
         });
         let swept = HashSet::from([ScriptBuf::from_bytes(vec![0x51])]);
         wallet.store.swept_incoming_swapcoins = swept.clone();
+        wallet.store.swap_sweep_outputs.insert(OutPoint::null());
         wallet.store.external_index = 30;
         wallet.store.internal_index = 7;
 
@@ -945,6 +959,14 @@ mod tests {
             [BondHint { index: 3, locktime }, pending]
         );
         assert_eq!(v2.swept_incoming_swapcoins, swept);
+        assert_eq!(v2.swap_sweep_outputs, HashSet::from([OutPoint::null()]));
+        assert_eq!(v2.requires, [SWAP_SWEEP_OUTPUTS]);
+        let older: Vec<_> = supported()
+            .into_iter()
+            .filter(|name| *name != SWAP_SWEEP_OUTPUTS)
+            .collect();
+        assert!(check_requires(&v2.requires, &older).is_err());
+        assert!(check_requires(&v2.requires, &supported()).is_ok());
         assert_eq!((v2.external_index, v2.internal_index), (30, 7));
         assert_eq!(v2.pending_gaps, Some((500, 40)));
 

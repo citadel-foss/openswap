@@ -326,6 +326,17 @@ pub struct EncryptedDataV2 {
     ciphertext: Vec<u8>,
 }
 
+impl EncryptedDataV2 {
+    /// Read a current wallet with the key already held by an open handle.
+    pub(crate) fn open_with_key<T: DeserializeOwned>(
+        &self,
+        key: &KeyMaterial,
+    ) -> Result<T, SecurityError> {
+        let aad = header_aad(self.version, &self.requires)?;
+        open_cbor(&self.nonce, &self.ciphertext, &key.key, &aad)
+    }
+}
+
 /// Reads just the version, so a newer container is refused whatever its shape.
 #[derive(Deserialize)]
 struct ContainerVersion {

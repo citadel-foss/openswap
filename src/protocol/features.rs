@@ -96,10 +96,19 @@ pub const LN_SWAP_OUT_AUTH: &str = "ln-swap-out-auth";
 /// until the claim confirms and the record goes.
 pub const LN_SWAP_OUT_CLAIM: &str = "ln-swap-out-claim";
 
+/// A wallet or backup with self-swept swap outputs needs a reader that
+/// preserves their outpoints when rebuilding the two spendable pools.
+pub const SWAP_SWEEP_OUTPUTS: &str = "swap-sweep-outputs-v1";
+
 /// Names only stored records require. They mark a record layout an older
 /// build would misread, never a protocol flow, so they stay out of [`KNOWN`]
 /// and its pin negotiation; the same append-only rules apply.
 pub const RECORD_ONLY: &[Feature] = &[
+    Feature {
+        name: SWAP_SWEEP_OUTPUTS,
+        flows: &[],
+        lightning: false,
+    },
     Feature {
         name: LN_SWAP_OUT_AUTH,
         flows: &[],

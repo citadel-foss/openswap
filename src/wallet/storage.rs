@@ -9,7 +9,7 @@
 use crate::{
     protocol::{
         contract::ln_swapout_claim_needs_auth,
-        features::{LN_SWAP_OUT_AUTH, LN_SWAP_OUT_CLAIM},
+        features::{LN_SWAP_OUT_AUTH, LN_SWAP_OUT_CLAIM, SWAP_SWEEP_OUTPUTS},
     },
     security::{
         decrypt_struct, decrypt_with_password, encrypt_struct, encrypt_struct_v2,
@@ -299,6 +299,9 @@ pub(crate) struct WalletStore {
     pub(super) prevout_to_contract_map: HashMap<OutPoint, ScriptBuf>,
     /// Set of swept incoming swap coin scriptpubkeys to prevent mixing with regular UTXOs
     pub(crate) swept_incoming_swapcoins: HashSet<ScriptBuf>,
+    /// Self-sweeps identify the exact output, even if the address is reused.
+    #[serde(default)]
+    pub(crate) swap_sweep_outputs: HashSet<bitcoin::OutPoint>,
     /// List of all fidelity bonds.
     pub(crate) fidelity_bond: Vec<FidelityBond>,
     pub(super) last_synced_height: Option<u64>,
@@ -382,6 +385,7 @@ impl Requires for WalletStore {
             watchonly_swapcoins,
             prevout_to_contract_map: _,
             swept_incoming_swapcoins: _,
+            swap_sweep_outputs,
             fidelity_bond,
             last_synced_height: _,
             wallet_birthday: _,
@@ -406,6 +410,9 @@ impl Requires for WalletStore {
             // Kept for a newer build; this one needs nothing from them.
             extra: _,
         } = self;
+        if !swap_sweep_outputs.is_empty() {
+            out.insert(SWAP_SWEEP_OUTPUTS);
+        }
         incoming_swapcoins.values().for_each(|c| c.requires(out));
         outgoing_swapcoins.values().for_each(|c| c.requires(out));
         watchonly_swapcoins
@@ -883,6 +890,7 @@ impl WalletStore {
             watchonly_swapcoins: HashMap::new(),
             prevout_to_contract_map: HashMap::new(),
             swept_incoming_swapcoins: HashSet::new(),
+            swap_sweep_outputs: HashSet::new(),
             fidelity_bond: Vec::new(),
             last_synced_height: None,
             wallet_birthday,
@@ -922,6 +930,36 @@ impl WalletStore {
         path: &Path,
         store_enc_material: &KeyMaterial,
     ) -> Result<(), WalletError> {
+        // Shared library handles can hold different snapshots. Serialize the
+        // check and rename on a stable file, since the wallet inode changes.
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".write.lock");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)?;
+        lock.lock()?;
+        match std::fs::read(path).map(Zeroizing::new) {
+            Ok(bytes) if is_versioned_container(&bytes) => {
+                let header: EncryptedDataV2 = deserialize_from_cbor(&bytes)?;
+                if header
+                    .requires
+                    .iter()
+                    .any(|name| name == SWAP_SWEEP_OUTPUTS)
+                {
+                    let saved: Self = header.open_with_key(store_enc_material)?;
+                    if !saved.swap_sweep_outputs.is_subset(&self.swap_sweep_outputs) {
+                        return Err(WalletError::General("Wallet changed on disk. Reopen it before saving to preserve swap sweeps.".into()));
+                    }
+                }
+            }
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
         self.write_file(path, store_enc_material, false)
     }
 
@@ -1991,6 +2029,18 @@ mod tests {
         )
         .unwrap();
         (path, store, material)
+    }
+
+    #[test]
+    fn stale_wallet_cannot_overwrite_saved_swap_sweep_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut store, material) = stored_wallet(dir.path());
+        let (stale, key) = WalletStore::read_from_disk(&path, Some(PASSWORD.to_string())).unwrap();
+        store.swap_sweep_outputs.insert(OutPoint::null());
+        store.write_to_disk(&path, &material).unwrap();
+        assert!(stale.write_to_disk(&path, &key).is_err());
+        let (saved, _) = WalletStore::read_from_disk(&path, Some(PASSWORD.to_string())).unwrap();
+        assert_eq!(saved.swap_sweep_outputs, store.swap_sweep_outputs);
     }
 
     fn cache_entry(vout: u32) -> (OutPoint, (ListUnspentResultEntry, UTXOSpendInfo)) {

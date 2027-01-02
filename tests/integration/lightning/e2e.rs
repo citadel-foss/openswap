@@ -65,6 +65,13 @@ fn lightning_submarine_swaps_e2e(world: &mut World, taker_ln: Arc<MockLightningB
     let bitcoind = &framework.bitcoind;
     let maker = world.makers()[0].inner().clone();
     let maker_address = world.makers()[0].address();
+    // Reopen the funded wallet without a manual sync. Swap-in must refresh
+    // its funding inputs before contacting the maker or creating an invoice.
+    world.drop_takers();
+    let mut reopened =
+        openswap::taker::Taker::init(framework.taker_init_config::<BitcoindBackend>(0)).unwrap();
+    reopened.set_lightning_backend(taker_ln.clone());
+    world.adopt_taker(reopened);
     let taker = world.taker_mut().inner_mut();
 
     // ---- Swap-in: taker pays on-chain, gains Lightning balance ----
