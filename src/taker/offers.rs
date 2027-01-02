@@ -1142,7 +1142,10 @@ impl OfferSyncService {
                 log::info!("Pruned {pruned} makers that proved no bond for at least two days");
             }
             if changed {
-                book.write_to_disk(&self.offerbook.path)?;
+                book.sync_unsaved = true;
+            }
+            if book.sync_unsaved {
+                book.save(&self.offerbook.path)?;
             }
         }
 
@@ -1809,6 +1812,11 @@ pub struct OfferBook {
     /// restart must not forget that.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     unbacked_makers: HashSet<MakerAddress>,
+
+    /// Whether an in-memory sync mutation has not yet been written to disk.
+    /// Kept set after a failed save so the next sync retries persisting it.
+    #[serde(skip)]
+    sync_unsaved: bool,
 }
 
 impl OfferBook {
@@ -2481,11 +2489,12 @@ impl OfferBook {
         self.bip324_unsaved
     }
 
-    /// [`write_to_disk`](Self::write_to_disk), then marks every BIP324 record
+    /// [`write_to_disk`](Self::write_to_disk), then marks pending records
     /// saved. A failed write leaves them owed, so the next one retries.
     fn save(&mut self, path: &Path) -> Result<(), TakerError> {
         self.write_to_disk(path)?;
         self.bip324_unsaved = false;
+        self.sync_unsaved = false;
         Ok(())
     }
 
@@ -3585,6 +3594,55 @@ pub(crate) mod tests {
         book.record_bond_backing(bond, true);
         assert!(book.unbacked_makers.is_empty());
         assert_selectable(&book, true, "backed");
+    }
+
+    /// A failed offerbook save leaves the sync dirty, so the next sync retries
+    /// persisting `unbacked_makers` even when nothing else changes.
+    #[test]
+    fn an_unbacked_maker_that_failed_to_save_is_saved_by_the_next_sync() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("offerbook.json");
+        let address = addr("6143");
+        let bond = OutPoint::new(Txid::from_slice(&[51; 32]).unwrap(), 0);
+        let book = OfferBook {
+            makers: vec![good_maker(address.clone(), bond, 0)],
+            ..Default::default()
+        };
+        book.write_to_disk(&path).unwrap();
+
+        let (url, _) = mock_core_rpc(|method, _| match method {
+            "getblockcount" => Ok(json!(1_000)),
+            "gettxout" => Ok(Value::Null),
+            _ => Err(json!({ "code": -32603, "message": "backend unavailable" })),
+        });
+        let config = CoreRpcConfig {
+            url,
+            ..CoreRpcConfig::default()
+        };
+        let offerbook = OfferBookHandle::load_or_create(dir.path()).unwrap();
+        let service = OfferSyncService::new(
+            offerbook.clone(),
+            FileRegistry::new(),
+            0,
+            Arc::new(AnyBlockchain::CoreRPC(CoreRPC::new(&config).unwrap())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let blocker = path.with_extension("partial");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(service.run_once().is_err());
+        assert!(OfferBook::read_from_disk(&path)
+            .unwrap()
+            .unbacked_makers
+            .is_empty());
+
+        std::fs::remove_dir(&blocker).unwrap();
+        service.run_once().unwrap();
+
+        let reloaded = OfferBook::read_from_disk(&path).unwrap();
+        assert!(reloaded.unbacked_makers.contains(&address));
+        assert_selectable(&reloaded, false, "reloaded");
     }
 
     #[test]

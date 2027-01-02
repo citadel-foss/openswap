@@ -413,6 +413,7 @@ openswap taker::offers::tests::a_violation_clears_the_suppression_record
 openswap taker::offers::tests::an_electrum_outage_is_waited_out_once_per_sync
 openswap taker::offers::tests::an_expired_maker_waits_for_discovery_then_stays_gone
 openswap taker::offers::tests::an_offer_refresh_must_come_from_the_key_on_record
+openswap taker::offers::tests::an_unbacked_maker_that_failed_to_save_is_saved_by_the_next_sync
 openswap taker::offers::tests::an_unconfirmed_bond_cannot_be_picked_until_it_is_mined
 openswap taker::offers::tests::an_uncontested_replacement_forgets_the_retired_outpoint
 openswap taker::offers::tests::an_unpriceable_offer_does_not_ban_its_maker
