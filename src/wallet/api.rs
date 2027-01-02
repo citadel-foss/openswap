@@ -718,31 +718,33 @@ impl Wallet {
         in_use: WalletInUse,
         shutdown: &std::sync::atomic::AtomicBool,
     ) -> Result<Wallet, WalletError> {
-        let wallet = if path.exists() {
-            // wallet already exists, load the wallet. Refuse old Core first,
-            // as `Wallet::init` does for a new wallet, so callers that start
-            // without syncing get the minimum-version error up front.
-            if let AnyBlockchain::CoreRPC(core) = &blockchain {
-                core.require_v22()?;
-            }
-            let mut wallet = Self::load_with_lock(path, blockchain, password, in_use)?;
-            if wallet.store.pending_restore.is_some()
-                || (wallet.store.pending_core_rescan.is_some() && !wallet.blockchain.is_electrum())
-            {
-                log::warn!("Wallet at {path:?} has an unfinished scan; resuming it");
-                wallet.sync_and_save(shutdown)?;
-            }
-            log::info!("Wallet file at {path:?} successfully loaded.");
-            wallet
-        } else {
-            // wallet doesn't exists at the given path, create a new one
-            let wallet =
-                Self::init_with_lock(path, blockchain, password.unwrap_or_default(), in_use)?;
+        if path.exists() {
+            return Self::load_existing_with_lock(path, blockchain, password, in_use, shutdown);
+        }
+        let wallet = Self::init_with_lock(path, blockchain, password.unwrap_or_default(), in_use)?;
+        log::info!("New Wallet created at : {path:?}");
+        Ok(wallet)
+    }
 
-            log::info!("New Wallet created at : {path:?}");
-            wallet
-        };
-
+    /// Open under the caller's lock and resume any interrupted scan.
+    pub(crate) fn load_existing_with_lock(
+        path: &Path,
+        blockchain: AnyBlockchain,
+        password: Option<Zeroizing<String>>,
+        in_use: WalletInUse,
+        shutdown: &std::sync::atomic::AtomicBool,
+    ) -> Result<Wallet, WalletError> {
+        if let AnyBlockchain::CoreRPC(core) = &blockchain {
+            core.require_v22()?;
+        }
+        let mut wallet = Self::load_with_lock(path, blockchain, password, in_use)?;
+        if wallet.store.pending_restore.is_some()
+            || (wallet.store.pending_core_rescan.is_some() && !wallet.blockchain.is_electrum())
+        {
+            log::warn!("Wallet at {path:?} has an unfinished scan; resuming it");
+            wallet.sync_and_save(shutdown)?;
+        }
+        log::info!("Wallet file at {path:?} successfully loaded.");
         Ok(wallet)
     }
 
@@ -6956,6 +6958,27 @@ mod restore_history_probe_tests {
             Err(WalletError::Security(SecurityError::Decryption))
         ));
         assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(WalletInUse::exclusive_if_idle(&path).unwrap().is_some());
+    }
+
+    /// The file can disappear after the CLI checks it but before the taker opens it.
+    #[test]
+    fn taker_init_existing_never_creates_a_missing_wallet() {
+        use crate::taker::{error::TakerError, Taker, TakerInitConfig};
+
+        let dir = tempdir().unwrap();
+        let config = TakerInitConfig {
+            data_dir: Some(dir.path().to_owned()),
+            backend: BackendConfig::Electrum(electrum_config(start_stub(StdHashSet::new()))),
+            password: Some("test-password".to_string()),
+            ..Default::default()
+        };
+        let path = dir.path().join("wallets").join(&config.wallet_name);
+        assert!(matches!(
+            Taker::init_existing(config),
+            Err(TakerError::Wallet(WalletError::IO(e))) if e.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(!path.exists());
         assert!(WalletInUse::exclusive_if_idle(&path).unwrap().is_some());
     }
 

@@ -584,6 +584,7 @@ openswap wallet::api::restore_history_probe_tests::restore_probe_reports_a_windo
 openswap wallet::api::restore_history_probe_tests::resumed_restore_checks_the_window_before_syncing
 openswap wallet::api::restore_history_probe_tests::seed_is_readable_after_taker_init_fails
 openswap wallet::api::restore_history_probe_tests::sync_does_not_enter_the_backend_after_shutdown
+openswap wallet::api::restore_history_probe_tests::taker_init_existing_never_creates_a_missing_wallet
 openswap wallet::api::restore_history_probe_tests::v023_and_pre_port_backups_restore_to_marked_v2
 openswap wallet::api::restore_history_probe_tests::window_cap_and_old_core_are_not_retried
 openswap wallet::api::swap_reservation_tests::a_replaced_output_leaves_the_wallet_with_its_hold
@@ -985,6 +986,7 @@ openswap::integration cli::makerd::maker_cli_works_while_waiting_for_bond_funds
 openswap::integration cli::makerd::makerd_stops_cleanly_on_sigterm_and_sigint
 openswap::integration cli::taker::backup_prompts_and_restores_an_existing_wallet
 openswap::integration cli::taker::backup_refuses_a_missing_wallet
+openswap::integration cli::taker::recovery_requires_an_existing_wallet
 openswap::integration cli::taker::show_seed_refuses_pipes_and_argv_passwords
 openswap::integration cli::taker::taker_cli_shows_maker_states
 openswap::integration cli::taker::verify_deniability_fails_without_a_proof

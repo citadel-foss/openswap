@@ -624,6 +624,17 @@ fn run() -> Result<(), TakerError> {
         return Ok(());
     }
     let wallet_path = data_dir.join("wallets").join(&wallet_name);
+    let recovery = match args.command {
+        Commands::Recover => true,
+        #[cfg(feature = "lightning-core")]
+        Commands::LnRecover => true,
+        _ => false,
+    };
+    if recovery && !wallet_path.try_exists()? {
+        return Err(TakerError::General(format!(
+            "no wallet at {wallet_path:?} to recover"
+        )));
+    }
     if matches!(args.command, Commands::Backup) && !wallet_path.try_exists()? {
         return Err(TakerError::General(format!(
             "no wallet at {wallet_path:?} to back up"
@@ -717,7 +728,9 @@ fn run() -> Result<(), TakerError> {
         return Ok(());
     }
 
-    Wallet::init_interactive(&wallet_path, &backend, wallet_password.as_deref().cloned())?;
+    if !recovery {
+        Wallet::init_interactive(&wallet_path, &backend, wallet_password.as_deref().cloned())?;
+    }
 
     // CLI wins where a flag exists; the file fills in the rest.
     let config = TakerInitConfig {
@@ -742,7 +755,11 @@ fn run() -> Result<(), TakerError> {
         config.without_tor_check()
     };
 
-    let mut taker = Taker::init(config)?;
+    let mut taker = if recovery {
+        Taker::init_existing(config)?
+    } else {
+        Taker::init(config)?
+    };
 
     // Sync wallet after initialization. Blocklist edits only touch the local
     // JSON file, so they skip the chain sync.

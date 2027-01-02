@@ -768,7 +768,20 @@ impl Taker {
     }
 
     /// Initialize a new taker. The backend is resolved from `config` via [`TakerInitConfig::backend`].
-    pub fn init(mut config: TakerInitConfig) -> Result<Self, TakerError> {
+    pub fn init(config: TakerInitConfig) -> Result<Self, TakerError> {
+        Self::init_inner(config, true)
+    }
+
+    /// Start a taker with an existing wallet. Recovery must never create a
+    /// fresh wallet, even if the file disappears after the CLI checks it.
+    pub fn init_existing(config: TakerInitConfig) -> Result<Self, TakerError> {
+        Self::init_inner(config, false)
+    }
+
+    fn init_inner(
+        mut config: TakerInitConfig,
+        create_if_missing: bool,
+    ) -> Result<Self, TakerError> {
         let mut password = config.password.take().map(Zeroizing::new);
         // Init the Wallet
         let wallet_name = config.wallet_name.clone();
@@ -796,7 +809,12 @@ impl Taker {
         // Take the passphrase out of the config: the wallet keeps the derived
         // key material, so the cleartext passphrase must not linger in the
         // long-lived server config.
-        let wallet = Wallet::load_or_init_with_lock(
+        let open_wallet = if create_if_missing {
+            Wallet::load_or_init_with_lock
+        } else {
+            Wallet::load_existing_with_lock
+        };
+        let wallet = open_wallet(
             &wallet_path,
             blockchain,
             password.take(),

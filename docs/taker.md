@@ -535,7 +535,7 @@ WARN openswap::taker::api - Starting swap recovery...
 No unfinished coinswaps to recover
 ```
 
-This command recovers the funds from all failed swaps. In this example, your wallet holds no unfinished swap. The command has nothing to recover and exits.
+Here the wallet has no unfinished swaps, so recovery exits successfully. Both `recover` and `ln-recover` require an existing wallet. If the file is missing, they exit with an error. Check `-w` and `--data-directory` before trying again.
 
 A contract can stay locked on purpose. Once your node receives its coins from a swap, the contract you sent is owed to the first maker, the one you paid directly. Your node takes it back only after that maker takes back its own contract. At that point nobody else can ever claim yours.
 
